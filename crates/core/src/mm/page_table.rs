@@ -30,10 +30,13 @@ impl PteFlags {
     pub const GLOBAL: Self = Self(1 << 8);
     /// The mapping may not be executed.
     pub const NO_EXECUTE: Self = Self(1 << 63);
+    /// Accesses bypass the CPU cache. For device memory.
+    pub const NO_CACHE: Self = Self(1 << 4);
 
     const PRESENT: u64 = 1;
     const HUGE: u64 = 1 << 7;
-    const ALL: u64 = Self::WRITABLE.0 | Self::USER.0 | Self::GLOBAL.0 | Self::NO_EXECUTE.0;
+    const ALL: u64 =
+        Self::WRITABLE.0 | Self::USER.0 | Self::GLOBAL.0 | Self::NO_EXECUTE.0 | Self::NO_CACHE.0;
 
     /// Whether every flag in `other` is set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -234,6 +237,51 @@ impl<A: TableAccess> Mapper<A> {
             );
         }
         Ok(())
+    }
+
+    /// Share the upper (kernel) half of another address space by copying
+    /// its top-level entries. Tables below them are then common to both.
+    ///
+    /// # Safety
+    /// `source_root` must be the physical address of a valid top-level
+    /// table that is reachable through this mapper's `TableAccess`, and the
+    /// tables under its upper half must outlive this address space.
+    pub unsafe fn copy_upper_half_from(&mut self, source_root: usize) {
+        for slot in ENTRIES / 2..ENTRIES {
+            let entry = self.read(source_root, slot);
+            self.write(self.root, slot, entry);
+        }
+    }
+
+    /// Take the address space apart: report the root and every page-table
+    /// frame under its lower (user) half to `release`. The mapped pages
+    /// themselves and the shared upper half are not reported.
+    pub fn into_user_tables(self, mut release: impl FnMut(usize)) {
+        let present_table =
+            |entry: u64| entry & PteFlags::PRESENT != 0 && entry & PteFlags::HUGE == 0;
+        for slot4 in 0..ENTRIES / 2 {
+            let entry4 = self.read(self.root, slot4);
+            if entry4 & PteFlags::PRESENT == 0 {
+                continue;
+            }
+            let table3 = (entry4 & ADDRESS_MASK) as usize;
+            for slot3 in 0..ENTRIES {
+                let entry3 = self.read(table3, slot3);
+                if !present_table(entry3) {
+                    continue;
+                }
+                let table2 = (entry3 & ADDRESS_MASK) as usize;
+                for slot2 in 0..ENTRIES {
+                    let entry2 = self.read(table2, slot2);
+                    if present_table(entry2) {
+                        release((entry2 & ADDRESS_MASK) as usize);
+                    }
+                }
+                release(table2);
+            }
+            release(table3);
+        }
+        release(self.root);
     }
 
     /// Map `len` bytes starting at `vaddr` to `paddr` with pages of `size`.
@@ -459,6 +507,42 @@ mod tests {
         assert!(mapper.translate(vaddr).is_none());
         mapper.map(vaddr, 0x5000, PageSize::Size4K, RW).unwrap();
         assert_eq!(mapper.read(mapper.root(), index(vaddr, 4)), entry);
+    }
+
+    #[test]
+    fn upper_half_is_shared_and_user_tables_are_reported() {
+        let mut kernel = Mapper::new(HostTables::default()).unwrap();
+        let high = 0xFFFF_8000_0000_0000;
+        kernel.map(high, 0x9000, PageSize::Size4K, RW).unwrap();
+        let kernel_root = kernel.root();
+
+        let mut user = Mapper::new(HostTables::default()).unwrap();
+        // SAFETY: host "physical addresses" are plain pointers, so any
+        // mapper can reach the kernel's tables, which outlive `user` here.
+        unsafe { user.copy_upper_half_from(kernel_root) };
+        assert_eq!(user.translate(high + 5).unwrap().paddr, 0x9005);
+        // A later kernel mapping under the same top-level entry shows up.
+        kernel
+            .map(high + 0x1000, 0xA000, PageSize::Size4K, RW)
+            .unwrap();
+        assert_eq!(user.translate(high + 0x1000).unwrap().paddr, 0xA000);
+
+        // Two user pages far apart: root + 2 * (3 levels) tables.
+        user.map(0x40_0000, 0x1000, PageSize::Size4K, PteFlags::USER)
+            .unwrap();
+        user.map(0x7F00_0000_0000, 0x2000, PageSize::Size4K, PteFlags::USER)
+            .unwrap();
+        let root = user.root();
+        let mut released = Vec::new();
+        user.into_user_tables(|table| released.push(table));
+        assert_eq!(released.len(), 7);
+        assert_eq!(released.last(), Some(&root));
+        released.sort();
+        released.dedup();
+        assert_eq!(released.len(), 7, "a table was reported twice");
+        // None of the kernel's tables were reported.
+        assert!(!released.contains(&kernel_root));
+        assert_eq!(kernel.translate(high).unwrap().paddr, 0x9000);
     }
 
     #[test]
