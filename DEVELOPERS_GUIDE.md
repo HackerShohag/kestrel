@@ -55,8 +55,8 @@ Stage 1 milestones:
 | 1.3 | Serial console, logging, panic path | done |
 | 1.4 | GDT, TSS, IDT, trap entry | done |
 | 1.5 | Frame allocator, page tables, kernel address space, boot heap | done |
-| 1.6 | Per-CPU area, ACPI MADT, local APIC, IOAPIC, timer, clock | in progress |
-| 1.7 | SMP bring-up | todo |
+| 1.6 | Per-CPU area, ACPI MADT, local APIC, IOAPIC, timer, clock | done |
+| 1.7 | Kernel stacks, SMP bring-up | done |
 | 1.8 | Kernel stacks, context switch, tasks, scheduler hook, FPU state | todo |
 | 1.9 | User mode: address spaces, user frames, syscall and trap return | todo |
 | 1.10 | Port-I/O and MMIO handles, interrupt lines delivered to tasks | todo |
@@ -84,7 +84,8 @@ cargo test -p kestrel-core   # host unit tests of the pure-logic modules
 ```
 
 Options for `build`, `run` and `test`: `--release`, `--smp N` (default 4),
-`--mem MIB` (default 512), `--kvm`.
+`--mem MIB` (default 512), `--kvm`, `--cpu MODEL` (QEMU CPU model; for example
+`--cpu max,-x2apic` exercises the xAPIC code path).
 
 How the pieces fit:
 
@@ -141,19 +142,27 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | Module | Role |
 | --- | --- |
 | `boot` | `_start`, `rust_entry`, access to `BootInfo`, memory map, command line |
-| `arch::x86_64::gdt` | GDT and TSS, interrupt stacks |
-| `arch::x86_64::idt` | IDT |
+| `cpu` | Per-CPU areas (`CpuLocal`), CPU protection features, CPU counts |
+| `acpi` | Table discovery and the MADT parser (host-testable) |
+| `irq` | Interrupt vector layout and dispatch |
+| `time` | Monotonic clock (`now()`) and the periodic tick |
+| `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
+| `arch::x86_64::idt` | IDT, shared by all CPUs |
 | `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
-| `arch::x86_64::io`, `regs`, `serial` | Port I/O, control registers, 16550 UART |
+| `arch::x86_64::apic` | Local APIC: x2APIC or xAPIC, IPIs, timer |
+| `arch::x86_64::ioapic` | I/O APIC routing |
+| `arch::x86_64::timer` | Clock calibration against the PIT |
+| `arch::x86_64::smp` | Trampoline and start-up of the other processors |
+| `arch::x86_64::io`, `regs`, `serial` | Port I/O; control registers, MSRs, CPUID, TSC; 16550 UART |
 | `console` | Console lock and the `kprint!`, `kprintln!`, `info!`, `warn!`, `error!` macros |
 | `panic` | Panic handler: print and stop |
 | `power` | Stop the machine and report a result to QEMU |
 | `mm::buddy` | Buddy allocator over a safe metadata array (host-testable) |
 | `mm::page_table` | Four-level page-table editor, generic over how tables are reached (host-testable) |
 | `mm::frame` | The global frame pool built from the boot memory map |
-| `mm::kspace` | The kernel address space |
+| `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
-| `sync` | `SpinLock` (masks interrupts while held), `Once`, interrupt masking |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard` |
 
 The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
@@ -179,9 +188,18 @@ The composition root. `main.rs` declares the entry with
    `MemoryRegion`s (boot-services memory becomes usable), fills `BootInfo`,
    enables `EFER.NXE`, loads CR3 and jumps to `_start` with `rdi` pointing at
    `BootInfo` in the direct map.
-4. `rust_entry` (in `kestrel-core`): console, `BootInfo` validation, GDT/TSS/IDT,
-   frame pool, kernel address space (the loader's identity mapping disappears
-   here), then the kernel's `main`.
+4. `rust_entry` (in `kestrel-core`), on the boot CPU with interrupts masked:
+   console, `BootInfo` validation, IDT and the boot CPU's GDT/TSS and per-CPU
+   area, frame pool, kernel address space (the loader's identity mapping
+   disappears here), CPU protection features, ACPI tables, local APIC and
+   I/O APIC, clock calibration, periodic tick.
+5. The other processors are started one at a time. Each is woken with INIT and
+   STARTUP interrupts, runs the trampoline copied to physical `0x8000` (real
+   mode to long mode on temporary page tables), then enters `ap_entry` on its
+   own guarded kernel stack, switches to the kernel address space, installs its
+   own tables and per-CPU area, enables its local APIC and tick, and reports
+   online.
+6. Interrupts are enabled and the kernel's `main` runs.
 
 ## 7. Memory layout
 
@@ -189,10 +207,24 @@ The composition root. `main.rs` declares the entry with
 | --- | --- |
 | `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | User space |
 | `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
+| `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
 
-Physical memory below 1 MiB is never given to the frame pool; it is reserved
-for starting the other CPUs.
+Physical memory below 1 MiB is never given to the frame pool. Pages `0x8000` to
+`0xBFFF` hold the processor start-up trampoline and its temporary page tables.
+
+Interrupt vectors:
+
+| Vectors | Use |
+| --- | --- |
+| 0 to 31 | CPU exceptions |
+| 32 to 47 | Legacy PICs (remapped here, fully masked) |
+| 48 to 239 | Device interrupts |
+| `0xF0` | Local APIC timer |
+| `0xF1` | Reschedule (wakes a halted CPU) |
+| `0xF2` | TLB flush |
+| `0xF3` | Halt |
+| `0xFF` | APIC spurious |
 
 The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its
 metadata array is carved out of the first usable region that fits it. The boot
@@ -217,6 +249,13 @@ The core must stay sound no matter what safe code does with its API. When you
 add a safe function to the core, ask what the most hostile safe caller could do
 with it. Acceptable outcomes are a panic, a deadlock or a resource leak. Memory
 corruption, a data race or running one task on two CPUs is not.
+
+### Per-CPU data
+
+`cpu::local(&IrqGuard)` is the only way to reach the calling CPU's `CpuLocal`.
+The guard proves interrupts are masked, so the caller cannot be preempted and
+moved to another CPU while it holds the reference. Fields that other CPUs read
+or write are atomics.
 
 ### Mechanism and policy
 

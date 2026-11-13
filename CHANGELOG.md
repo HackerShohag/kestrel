@@ -7,6 +7,36 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 1: trusted core boots
 
+#### 2026-11-14: milestones 1.6 and 1.7
+
+All CPUs come up. Verified with 1, 4, 8 and 16 CPUs, under TCG and KVM, in
+debug and release builds, and with x2APIC disabled.
+
+Added
+
+- **Per-CPU areas (1.6).** `cpu::CpuLocal`, reached through the `GS` base. A
+  reference is only handed out together with an `IrqGuard`, because a preempted
+  task can resume on another CPU. Each CPU has its own GDT, TSS and
+  fatal-exception stacks; the IDT is shared.
+- **ACPI (1.6).** Table discovery from the RSDP through the XSDT or RSDT and a
+  MADT parser (processors, I/O APICs, interrupt overrides). Pure byte-slice
+  code with host tests. `acpi::table()` returns any table by signature.
+- **Interrupt controllers (1.6).** Local APIC in x2APIC or xAPIC mode,
+  inter-processor interrupts, I/O APIC routing. The legacy PICs are remapped
+  and masked. Vector layout and dispatch in the `irq` module.
+- **Clock and tick (1.6).** TSC and APIC timer calibrated against the PIT;
+  `time::now()` (monotonic, TSC based) and a 250 Hz periodic tick on every CPU.
+- **Kernel stacks (1.7).** 64 KiB stacks with a guard page in a dedicated
+  kernel virtual area; freed stacks are cached and stay mapped.
+- **SMP bring-up (1.7).** Real-mode trampoline at physical `0x8000` with
+  temporary page tables; INIT/STARTUP sequence; each processor installs its own
+  tables and per-CPU area and starts its tick.
+- **CPU protections.** SMEP, SMAP and UMIP are enabled on every CPU that has
+  them, in addition to write protection and no-execute.
+- **Tooling.** `cargo xtask ... --cpu MODEL` selects the QEMU CPU model.
+- **Tests.** Host tests for the ACPI parser; in-kernel tests for the clock and
+  tick and for all CPUs being online.
+
 #### 2026-11-14: milestones 1.1 to 1.5
 
 First bootable state. Verified in QEMU under OVMF with TCG and KVM, in debug
