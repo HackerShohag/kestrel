@@ -5,6 +5,35 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ## Unreleased
 
+### Stage 2: execution model
+
+#### 2026-11-14: milestone 2.1
+
+Sleeping, timeouts and tickless operation.
+
+Added
+
+- **One-shot timer mechanism (core).** `time::TimerHandler` lets the policy
+  decide when each CPU's timer fires; `time::arm` programs the calling CPU's
+  timer. Until a handler is registered the periodic tick stays. The handler is
+  consulted on timer interrupts and on reschedule interrupts.
+- **Timer queue and sleeping (`kestrel-sched`).** One timer heap per CPU;
+  `sleep`, `sleep_until` and `park_timeout`.
+- **Time slices.** A running task is preempted after 4 ms if another task waits
+  on its CPU (previously: at the next periodic tick).
+- **Tickless.** A CPU's timer is armed only for the earliest sleeper it holds
+  and for the end of a slice somebody is waiting for. An idle CPU, and a CPU
+  running a single task, take no timer interrupts.
+- **Tests.** Sleeps are never early; 40 sleepers across all CPUs; park with a
+  timeout that expires and one that is cut short; at most a handful of timer
+  interrupts during 300 ms of idleness.
+
+Changed
+
+- A program that spins alone on a CPU is no longer interrupted by a tick. The
+  user-mode self-tests that relied on that now run a helper task that
+  interrupts the CPUs.
+
 ### Stage 1: trusted core boots
 
 #### 2026-11-14: milestone 1.10, Stage 1 complete

@@ -50,7 +50,7 @@ loopback networking.
 
 | # | Milestone | State |
 | --- | --- | --- |
-| 2.1 | One-shot timer, timer queue, `sleep` and park with timeout, tickless idle | todo |
+| 2.1 | One-shot timer, timer queue, `sleep` and park with timeout, tickless idle | done |
 | 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | todo |
 | 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | todo |
 | 2.4 | SPSC rings and cross-core message passing | todo |
@@ -168,7 +168,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `acpi` | Table discovery and the MADT parser (host-testable) |
 | `irq` | Interrupt vector layout and dispatch; `IrqLine`, a device interrupt delivered to a task |
 | `io` | `IoPort` and `IoMem`: claimed, checked access to device registers |
-| `time` | Monotonic clock (`now()`) and the periodic tick |
+| `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
 | `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, idle tasks |
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
 | `arch::x86_64::idt` | IDT, shared by all CPUs |
@@ -199,11 +199,13 @@ compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
 ### crates/sched (kestrel-sched)
 
 The scheduling policy, in safe Rust. Implements `kestrel_core::task::Scheduler`
-as round robin over one run queue per CPU. A task is either pinned to a CPU
-(`spawn_on`) or placed on the CPUs in turn each time it becomes runnable
-(`spawn`). `init()` registers the policy with the core. This is the first
-example of the mechanism/policy split: the core switches tasks, this crate
-decides which.
+as round robin over one run queue per CPU, with a 4 ms time slice. A task is
+either pinned to a CPU (`spawn_on`) or placed on the CPUs in turn each time it
+becomes runnable (`spawn`). It also implements `kestrel_core::time::TimerHandler`
+and keeps a timer heap per CPU, which gives `sleep`, `sleep_until` and
+`park_timeout`. `init()` registers both roles with the core. This is the first
+example of the mechanism/policy split: the core switches tasks and programs
+timers, this crate decides which task and when.
 
 ### crates/kernel
 
@@ -311,6 +313,15 @@ or write are atomics.
   wins the runnable-to-running exchange.
 - Scheduler methods run with interrupts masked and possibly in interrupt
   context; they must not block.
+- The timer is tickless once the policy has registered. A CPU's timer fires
+  only for the earliest sleeper queued on that CPU and for the end of a time
+  slice that another task is waiting for. A task alone on its CPU, in kernel
+  or user mode, is not interrupted. Code that needs a periodic event has to
+  ask for one (`sleep` in a loop).
+- The policy's `fired` is called on timer interrupts and on reschedule
+  interrupts (`cpu::kick`), with interrupts masked. It returns the next
+  deadline for that CPU. A timer is always queued on the CPU that the sleeping
+  task was running on, so no CPU ever has to program another CPU's timer.
 - Code that runs with interrupts enabled can be preempted at any instruction
   and resume on another CPU. Anything that must be atomic with respect to that
   masks interrupts (spin locks do).
