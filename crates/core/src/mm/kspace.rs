@@ -85,7 +85,7 @@ fn map_image(
 pub(crate) fn init(info: &BootInfo) {
     let mut mapper = Mapper::new(DirectMap).expect("no memory for the kernel page table");
 
-    assert!(info.phys_map_len as usize % GIB == 0);
+    assert!((info.phys_map_len as usize).is_multiple_of(GIB));
     mapper
         .map_range(
             info.phys_map_base as usize,
@@ -208,4 +208,23 @@ impl Drop for KStack {
     fn drop(&mut self) {
         STACK_CACHE.lock().push(self.base);
     }
+}
+
+/// Map `len` bytes of device memory at physical address `paddr` into the
+/// kernel virtual area, uncached, and return the virtual address. Both
+/// values must be page aligned. The mapping is never removed.
+pub(crate) fn map_device(paddr: usize, len: usize) -> Option<usize> {
+    let vaddr = alloc_virt(len / PAGE_SIZE)?;
+    KERNEL
+        .lock()
+        .as_mut()?
+        .map_range(
+            vaddr,
+            paddr,
+            len,
+            PageSize::Size4K,
+            PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE | PteFlags::NO_CACHE,
+        )
+        .ok()?;
+    Some(vaddr)
 }

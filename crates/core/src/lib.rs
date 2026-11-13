@@ -29,7 +29,9 @@ pub mod console;
 #[cfg(target_os = "none")]
 pub mod cpu;
 #[cfg(target_os = "none")]
-mod irq;
+pub mod io;
+#[cfg(target_os = "none")]
+pub mod irq;
 #[cfg(target_os = "none")]
 mod panic;
 #[cfg(target_os = "none")]

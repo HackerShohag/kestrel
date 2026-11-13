@@ -1,0 +1,278 @@
+//! Handles for talking to devices: I/O ports and memory-mapped registers.
+//!
+//! A handle is obtained by claiming a range. The core refuses ranges it uses
+//! itself, ranges whose misuse would break the machine's memory model, and
+//! ranges somebody else holds. With a handle, safe code can read and write
+//! device registers and nothing else.
+//!
+//! What a handle cannot guarantee yet: a device with bus-master capability
+//! can be programmed through its registers to write anywhere in physical
+//! memory. Confining that needs the IOMMU, which arrives with the isolation
+//! tiers. Until then a driver holding a handle is trusted with its device.
+
+use alloc::vec::Vec;
+
+use kestrel_bootinfo::MemoryKind;
+
+use crate::arch::io;
+use crate::mm::{PAGE_SIZE, align_down, align_up, kspace};
+use crate::sync::SpinLock;
+use crate::{acpi, boot};
+
+/// Why a range could not be claimed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IoError {
+    /// The range is empty or wraps around.
+    BadRange,
+    /// The core reserves the range.
+    Reserved,
+    /// Another handle covers part of the range.
+    Busy,
+    /// No memory or address space to map the range.
+    OutOfMemory,
+}
+
+/// Port ranges (first, last) that are never handed out.
+const RESERVED_PORTS: &[(u16, u16)] = &[
+    // ISA DMA controllers and page registers: they write to memory.
+    (0x00, 0x1F),
+    (0x80, 0x8F),
+    (0xC0, 0xDF),
+    // Interrupt controllers, driven by the core.
+    (0x20, 0x21),
+    (0xA0, 0xA1),
+    // Keyboard controller and system control port A: both can switch off
+    // address line 20 and reset the machine.
+    (0x60, 0x60),
+    (0x64, 0x64),
+    (0x92, 0x92),
+    // Firmware command port: enters system-management mode.
+    (0xB2, 0xB3),
+    // The console.
+    (0x3F8, 0x3FF),
+    // PCI configuration access and the reset control register.
+    (0xCF8, 0xCFF),
+    // Test-harness exit device.
+    (0xF4, 0xF7),
+];
+
+static PORT_CLAIMS: SpinLock<Vec<(u16, u16)>> = SpinLock::new(Vec::new());
+static MEMORY_CLAIMS: SpinLock<Vec<(usize, usize)>> = SpinLock::new(Vec::new());
+
+fn overlaps<T: PartialOrd>(first: T, last: T, other_first: T, other_last: T) -> bool {
+    first <= other_last && other_first <= last
+}
+
+/// A claimed range of I/O ports. Dropping the handle releases the range.
+pub struct IoPort {
+    base: u16,
+    len: u16,
+}
+
+impl IoPort {
+    /// Claim `len` ports starting at `base`.
+    pub fn claim(base: u16, len: u16) -> Result<IoPort, IoError> {
+        let last = len
+            .checked_sub(1)
+            .and_then(|span| base.checked_add(span))
+            .ok_or(IoError::BadRange)?;
+        if RESERVED_PORTS
+            .iter()
+            .any(|&(first, end)| overlaps(base, last, first, end))
+        {
+            return Err(IoError::Reserved);
+        }
+        let mut claims = PORT_CLAIMS.lock();
+        if claims
+            .iter()
+            .any(|&(first, end)| overlaps(base, last, first, end))
+        {
+            return Err(IoError::Busy);
+        }
+        claims.push((base, last));
+        Ok(IoPort { base, len })
+    }
+
+    /// First port of the range.
+    pub fn base(&self) -> u16 {
+        self.base
+    }
+
+    /// The port at `offset`, after checking that an access of `width` bytes
+    /// stays inside the range. Panics otherwise, like slice indexing.
+    fn port(&self, offset: u16, width: u16) -> u16 {
+        assert!(
+            offset.checked_add(width).is_some_and(|end| end <= self.len),
+            "port offset {offset} is outside the claimed range"
+        );
+        self.base + offset
+    }
+
+    /// Read a byte from the port at `offset`.
+    pub fn read8(&self, offset: u16) -> u8 {
+        // SAFETY: the port belongs to this handle's range, which excludes
+        // every port whose use could break memory safety.
+        unsafe { io::inb(self.port(offset, 1)) }
+    }
+
+    /// Read a 16-bit value from the port at `offset`.
+    pub fn read16(&self, offset: u16) -> u16 {
+        // SAFETY: as in `read8`.
+        unsafe { io::inw(self.port(offset, 2)) }
+    }
+
+    /// Read a 32-bit value from the port at `offset`.
+    pub fn read32(&self, offset: u16) -> u32 {
+        // SAFETY: as in `read8`.
+        unsafe { io::inl(self.port(offset, 4)) }
+    }
+
+    /// Write a byte to the port at `offset`.
+    pub fn write8(&self, offset: u16, value: u8) {
+        // SAFETY: as in `read8`.
+        unsafe { io::outb(self.port(offset, 1), value) }
+    }
+
+    /// Write a 16-bit value to the port at `offset`.
+    pub fn write16(&self, offset: u16, value: u16) {
+        // SAFETY: as in `read8`.
+        unsafe { io::outw(self.port(offset, 2), value) }
+    }
+
+    /// Write a 32-bit value to the port at `offset`.
+    pub fn write32(&self, offset: u16, value: u32) {
+        // SAFETY: as in `read8`.
+        unsafe { io::outl(self.port(offset, 4), value) }
+    }
+}
+
+impl Drop for IoPort {
+    fn drop(&mut self) {
+        PORT_CLAIMS.lock().retain(|&(first, _)| first != self.base);
+    }
+}
+
+/// Whether physical range `start..end` may hold device registers: it must
+/// not touch RAM in any state, nor the interrupt controllers.
+fn is_device_memory(start: usize, end: usize) -> bool {
+    let ram = boot::memory_regions().iter().any(|region| {
+        region.kind != MemoryKind::RESERVED
+            && region.kind != MemoryKind::MMIO
+            && (region.start as usize) < end
+            && start < region.end() as usize
+    });
+    let madt = acpi::madt();
+    let controllers =
+        core::iter::once(madt.local_apic).chain(madt.io_apics.iter().map(|entry| entry.address));
+    let core_owned = controllers
+        .map(|address| address as usize)
+        .any(|page| page < end && start < page + PAGE_SIZE);
+    !ram && !core_owned
+}
+
+/// A claimed range of memory-mapped device registers. Dropping the handle
+/// releases the range.
+pub struct IoMem {
+    paddr: usize,
+    /// Address of the first claimed byte in the kernel's address space.
+    vaddr: usize,
+    len: usize,
+}
+
+impl IoMem {
+    /// Claim `len` bytes of device memory at physical address `paddr`.
+    pub fn claim(paddr: usize, len: usize) -> Result<IoMem, IoError> {
+        let end = paddr
+            .checked_add(len)
+            .filter(|&end| len > 0 && end <= 1 << 52)
+            .ok_or(IoError::BadRange)?;
+        // Mappings are whole pages, so the check covers whole pages too.
+        let (first_page, end_page) = (align_down(paddr, PAGE_SIZE), align_up(end, PAGE_SIZE));
+        if !is_device_memory(first_page, end_page) {
+            return Err(IoError::Reserved);
+        }
+        let mut claims = MEMORY_CLAIMS.lock();
+        if claims
+            .iter()
+            .any(|&(start, stop)| first_page < stop && start < end_page)
+        {
+            return Err(IoError::Busy);
+        }
+        let base =
+            kspace::map_device(first_page, end_page - first_page).ok_or(IoError::OutOfMemory)?;
+        claims.push((first_page, end_page));
+        Ok(IoMem {
+            paddr,
+            vaddr: base + (paddr - first_page),
+            len,
+        })
+    }
+
+    /// Physical address of the first byte.
+    pub fn paddr(&self) -> usize {
+        self.paddr
+    }
+
+    /// Length of the range in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the range is empty. It never is.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Address of the register at `offset`, after checking that an access
+    /// of `width` bytes is inside the range and aligned. Panics otherwise.
+    fn register(&self, offset: usize, width: usize) -> usize {
+        assert!(
+            offset.checked_add(width).is_some_and(|end| end <= self.len),
+            "register offset {offset:#x} is outside the claimed range"
+        );
+        assert!(
+            (self.paddr + offset).is_multiple_of(width),
+            "register offset {offset:#x} is not aligned"
+        );
+        self.vaddr + offset
+    }
+}
+
+macro_rules! register_access {
+    ($read:ident, $write:ident, $type:ty) => {
+        impl IoMem {
+            #[doc = concat!("Read the `", stringify!($type), "` register at `offset`.")]
+            pub fn $read(&self, offset: usize) -> $type {
+                let address = self.register(offset, size_of::<$type>()) as *const $type;
+                // SAFETY: the address is inside this handle's mapping of
+                // device memory, checked for bounds and alignment. Device
+                // registers are not Rust objects; a volatile access is the
+                // way to reach them.
+                unsafe { address.read_volatile() }
+            }
+
+            #[doc = concat!("Write the `", stringify!($type), "` register at `offset`.")]
+            pub fn $write(&self, offset: usize, value: $type) {
+                let address = self.register(offset, size_of::<$type>()) as *mut $type;
+                // SAFETY: as for reading. The range was checked at claim
+                // time to contain no RAM and none of the core's devices.
+                unsafe { address.write_volatile(value) }
+            }
+        }
+    };
+}
+
+register_access!(read8, write8, u8);
+register_access!(read16, write16, u16);
+register_access!(read32, write32, u32);
+register_access!(read64, write64, u64);
+
+impl Drop for IoMem {
+    fn drop(&mut self) {
+        // The mapping stays; nothing can reach it without a handle.
+        let first_page = align_down(self.paddr, PAGE_SIZE);
+        MEMORY_CLAIMS
+            .lock()
+            .retain(|&(start, _)| start != first_page);
+    }
+}
