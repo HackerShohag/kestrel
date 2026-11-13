@@ -45,7 +45,10 @@ pub struct TrapFrame {
 //
 // `trap_common` runs with the stack holding: vector, error code, rip, cs,
 // rflags, rsp, ss. The saved CS (at rsp + 24) tells whether the trap came
-// from user mode, in which case the kernel GS base is swapped in and out.
+// from user mode. Those traps do not return here: `trap_from_user` (in
+// `user.rs`) hands them to the task that entered user mode. The three fatal
+// exceptions that run on their own stacks (2, 8, 18) always take the
+// kernel path, whose handler needs no per-CPU state.
 // The assembly text itself carries no comments because comment syntax
 // differs between assembler dialects.
 global_asm!(
@@ -107,9 +110,14 @@ TRAP_NOERR 31
 .noaltmacro
 
 trap_common:
+    cmp qword ptr [rsp], 2
+    je 2f
+    cmp qword ptr [rsp], 8
+    je 2f
+    cmp qword ptr [rsp], 18
+    je 2f
     test qword ptr [rsp + 24], 3
-    jz 2f
-    swapgs
+    jnz trap_from_user
 2:
     push r15
     push r14
@@ -144,10 +152,6 @@ trap_common:
     pop r13
     pop r14
     pop r15
-    test qword ptr [rsp + 24], 3
-    jz 3f
-    swapgs
-3:
     add rsp, 16
     iretq
 

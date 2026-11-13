@@ -27,6 +27,11 @@ pub(crate) fn handle(vector: u8) {
             crate::task::on_tick();
         }
         VECTOR_RESCHEDULE => apic::end_of_interrupt(),
+        VECTOR_TLB_FLUSH => {
+            let irq = crate::sync::IrqGuard::new();
+            crate::mm::vm::handle_flush_request(crate::cpu::local(&irq));
+            apic::end_of_interrupt();
+        }
         VECTOR_HALT => crate::arch::halt_loop(),
         // Spurious interrupts are not acknowledged.
         VECTOR_SPURIOUS => {}

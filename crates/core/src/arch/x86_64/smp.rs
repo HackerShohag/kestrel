@@ -257,6 +257,7 @@ extern "sysv64" fn ap_entry(cpu: &'static CpuLocal) -> ! {
     // SAFETY: this is the processor `cpu` was allocated for, running once,
     // with interrupts masked.
     unsafe { cpu::init_ap(cpu) };
+    super::fpu::init_cpu();
 
     let apic_id = apic::init_local();
     assert!(

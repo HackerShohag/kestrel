@@ -27,6 +27,14 @@ pub(crate) fn read_cr2() -> usize {
     value
 }
 
+/// Physical address of the active top-level page table.
+pub(crate) fn read_cr3() -> usize {
+    let value: usize;
+    // SAFETY: reading a control register has no side effect.
+    unsafe { asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags)) }
+    value
+}
+
 /// # Safety
 /// `root` must be the physical address of a top-level page table that maps
 /// everything the kernel is using at the addresses it is using it.

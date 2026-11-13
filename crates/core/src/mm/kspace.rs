@@ -32,12 +32,12 @@ unsafe extern "C" {
 
 /// Page-table frames come from the frame pool and are reached through the
 /// direct map.
-struct DirectMap;
+pub(crate) struct DirectMap;
 
 // SAFETY: `alloc_table` returns a zeroed frame that the pool has handed to
 // nobody else, and every such frame, like every table of the kernel address
-// space, lies inside the direct map. The mapper is kept behind `KERNEL`'s
-// lock, so there is a single writer.
+// space and of user address spaces, lies inside the direct map. Every
+// mapper is kept behind a lock, so each has a single writer.
 unsafe impl TableAccess for DirectMap {
     fn alloc_table(&mut self) -> Option<usize> {
         frame::alloc_zeroed(0)

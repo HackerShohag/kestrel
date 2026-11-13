@@ -10,6 +10,8 @@ pub mod frame;
 mod heap;
 #[cfg(target_os = "none")]
 pub mod kspace;
+#[cfg(target_os = "none")]
+pub mod vm;
 
 /// Size of a base page and of a physical frame.
 pub const PAGE_SIZE: usize = 4096;

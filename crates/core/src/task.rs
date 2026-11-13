@@ -23,6 +23,7 @@ use core::mem::{self, ManuallyDrop};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::arch::context::{context_switch, initial_stack_pointer};
+use crate::arch::fpu::{self, FpuState};
 use crate::cpu::{self, CpuLocal};
 use crate::mm::kspace::KStack;
 use crate::sync::{IrqGuard, Once, SpinLock, irq};
@@ -56,6 +57,12 @@ pub struct Task {
     data: Box<dyn Any + Send + Sync>,
     /// Idle tasks belong to one CPU and are never given to the scheduler.
     idle: bool,
+    /// Saved floating-point and vector registers of the task's user
+    /// program; allocated when the task first enters user mode.
+    fpu: Once<Box<FpuState>>,
+    /// Whether the CPU's floating-point registers hold this task's state.
+    /// Only touched by the CPU the task is running on.
+    fpu_loaded: AtomicBool,
 }
 
 // SAFETY: `saved_sp` is the only field without its own synchronisation. It
@@ -173,6 +180,8 @@ impl Task {
             joiners: SpinLock::new(Vec::new()),
             data,
             idle,
+            fpu: Once::new(),
+            fpu_loaded: AtomicBool::new(false),
         }))
     }
 
@@ -294,6 +303,17 @@ fn switch(irq: &IrqGuard, after: After) {
         },
     };
 
+    // SAFETY: `current` is alive (see above). Its floating-point state is
+    // in this CPU's registers if the flag says so, and nothing else uses
+    // its save area: the task is running here and nowhere else.
+    unsafe {
+        if (*current).fpu_loaded.swap(false, Ordering::Relaxed)
+            && let Some(state) = (*current).fpu.get()
+        {
+            fpu::save(state);
+        }
+    }
+
     // SAFETY: both pointers are to live tasks: `current` is kept alive by
     // the reference that moves into `switch_prev` below, `next` by the
     // reference that moves into the `current` slot.
@@ -396,6 +416,19 @@ pub fn exit() -> ! {
     let irq = IrqGuard::new();
     switch(&irq, After::Exit);
     unreachable!("an exited task was resumed");
+}
+
+/// Make sure the CPU's floating-point registers hold the running task's
+/// user state. Called on the way into user mode, with interrupts masked.
+pub(crate) fn load_user_fpu(cpu: &CpuLocal) {
+    let current = current_of(cpu);
+    if !current.fpu_loaded.swap(true, Ordering::Relaxed) {
+        let state = current.fpu.call_once(FpuState::new);
+        // SAFETY: the state is a copy of the clean state or was written by
+        // `fpu::save` when this task was last switched out, and only the
+        // CPU running the task uses it.
+        unsafe { fpu::restore(state) };
+    }
 }
 
 /// Called from the timer interrupt: ask the policy whether the running task

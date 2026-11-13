@@ -53,6 +53,7 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
     cpu::init_bsp();
     mm::init(info);
     cpu::enable_protections();
+    arch::fpu::init_cpu();
     acpi::init();
     init_interrupts();
     time::init();

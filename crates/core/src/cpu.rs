@@ -9,7 +9,7 @@ use core::arch::asm;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::offset_of;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use alloc::boxed::Box;
 
@@ -18,6 +18,7 @@ use alloc::sync::Arc;
 use crate::arch::gdt::{self, CpuTables};
 use crate::arch::{apic, idt, regs};
 use crate::irq::VECTOR_RESCHEDULE;
+use crate::mm::vm::VmInner;
 use crate::sync::IrqGuard;
 use crate::task::{After, Task};
 
@@ -53,6 +54,12 @@ pub(crate) struct CpuLocal {
     pub(crate) switch_prev: Cell<Option<(Arc<Task>, After)>>,
     /// Set by the timer interrupt when the running task should be preempted.
     pub(crate) need_resched: Cell<bool>,
+    /// The user address space loaded on this CPU, kept alive while it is.
+    pub(crate) active_vm: Cell<Option<Arc<VmInner>>>,
+    /// Number of translation-cache flushes other CPUs have asked for.
+    pub(crate) flush_requested: AtomicU64,
+    /// Number of those requests that have been served.
+    pub(crate) flush_done: AtomicU64,
 }
 
 /// Offset of [`CpuLocal::self_ptr`] from the `GS` base.
@@ -88,6 +95,9 @@ impl CpuLocal {
             idle: Cell::new(ptr::null()),
             switch_prev: Cell::new(None),
             need_resched: Cell::new(false),
+            active_vm: Cell::new(None),
+            flush_requested: AtomicU64::new(0),
+            flush_done: AtomicU64::new(0),
         }
     }
 
@@ -122,6 +132,7 @@ unsafe fn install(cpu: &'static CpuLocal, ist_tops: [usize; 3]) {
         regs::wrmsr(regs::MSR_KERNEL_GS_BASE, 0);
     }
     idt::load();
+    crate::arch::user::init_cpu();
 }
 
 /// Set up the boot CPU. Runs first thing at entry, before the heap exists.
