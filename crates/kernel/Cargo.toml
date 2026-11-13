@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-kernel"
+description = "Kestrel kernel image: composition root for the safe-Rust services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kestrel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kestrel-core.workspace = true
