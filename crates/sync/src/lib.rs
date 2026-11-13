@@ -16,8 +16,11 @@
 
 extern crate alloc;
 
+pub mod channel;
+
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 pub use kestrel_core::sync::{
@@ -27,8 +30,13 @@ use kestrel_core::task::{self, Task};
 use kestrel_core::time;
 
 /// A queue of tasks waiting for some condition to become true.
+///
+/// Waking is free of locks when nobody waits, so a hot path can call
+/// [`wake_one`](WaitQueue::wake_one) unconditionally.
 pub struct WaitQueue {
     waiters: SpinLock<VecDeque<Arc<Task>>>,
+    /// Number of entries in `waiters`, readable without the lock.
+    waiting: AtomicUsize,
 }
 
 impl WaitQueue {
@@ -36,13 +44,34 @@ impl WaitQueue {
     pub const fn new() -> Self {
         Self {
             waiters: SpinLock::new(VecDeque::new()),
+            waiting: AtomicUsize::new(0),
         }
     }
 
     fn remove(&self, task: &Arc<Task>) {
-        self.waiters
-            .lock()
-            .retain(|waiter| !Arc::ptr_eq(waiter, task));
+        let mut waiters = self.waiters.lock();
+        waiters.retain(|waiter| !Arc::ptr_eq(waiter, task));
+        self.waiting.store(waiters.len(), Ordering::SeqCst);
+    }
+
+    /// Put `task` at the back of the queue, once.
+    fn insert(&self, task: &Arc<Task>) {
+        let mut waiters = self.waiters.lock();
+        waiters.retain(|waiter| !Arc::ptr_eq(waiter, task));
+        waiters.push_back(task.clone());
+        self.waiting.store(waiters.len(), Ordering::SeqCst);
+    }
+
+    /// Whether nobody waits, decided without taking the lock.
+    ///
+    /// A waiter announces itself in `waiting` and then checks its
+    /// condition; a waker changes the condition and then looks at
+    /// `waiting`. For one of the two to always see the other, the waker's
+    /// look has to be a full memory barrier: a plain load could run while
+    /// the waker's own change is still in its store buffer, invisible to
+    /// the waiter. A locked read-modify-write is such a barrier.
+    fn nobody_waits(&self) -> bool {
+        self.waiting.fetch_add(0, Ordering::SeqCst) == 0
     }
 
     /// Block the calling task until `condition` returns `Some`, and return
@@ -60,8 +89,7 @@ impl WaitQueue {
         loop {
             // Queue first, check second: a wake-up between the two finds
             // the task in the queue and leaves a token for `park`.
-            self.remove(&me);
-            self.waiters.lock().push_back(me.clone());
+            self.insert(&me);
             if let Some(result) = condition() {
                 // Not waiting after all: a later wake-up must not be spent
                 // on this task.
@@ -85,8 +113,7 @@ impl WaitQueue {
         let deadline = time::now() + timeout;
         let me = Task::current();
         loop {
-            self.remove(&me);
-            self.waiters.lock().push_back(me.clone());
+            self.insert(&me);
             if let Some(result) = condition() {
                 self.remove(&me);
                 return Some(result);
@@ -102,7 +129,15 @@ impl WaitQueue {
 
     /// Wake the task that has waited longest. Returns whether there was one.
     pub fn wake_one(&self) -> bool {
-        let waiter = self.waiters.lock().pop_front();
+        if self.nobody_waits() {
+            return false;
+        }
+        let waiter = {
+            let mut waiters = self.waiters.lock();
+            let waiter = waiters.pop_front();
+            self.waiting.store(waiters.len(), Ordering::SeqCst);
+            waiter
+        };
         match waiter {
             Some(waiter) => {
                 waiter.unpark();
@@ -114,7 +149,14 @@ impl WaitQueue {
 
     /// Wake every waiting task. Returns how many there were.
     pub fn wake_all(&self) -> usize {
-        let waiters = core::mem::take(&mut *self.waiters.lock());
+        if self.nobody_waits() {
+            return 0;
+        }
+        let waiters = {
+            let mut waiters = self.waiters.lock();
+            self.waiting.store(0, Ordering::SeqCst);
+            core::mem::take(&mut *waiters)
+        };
         let count = waiters.len();
         for waiter in waiters {
             waiter.unpark();
