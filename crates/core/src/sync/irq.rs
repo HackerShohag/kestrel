@@ -37,3 +37,57 @@ pub fn disable_save() -> IrqState {
 /// Put interrupts back the way [`disable_save`] found them.
 #[cfg(not(target_os = "none"))]
 pub fn restore(_state: IrqState) {}
+
+/// Enable interrupts on this CPU.
+#[cfg(target_os = "none")]
+pub(crate) fn enable() {
+    // SAFETY: the caller is core code at a point where being interrupted is
+    // fine; enabling interrupts touches no memory.
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)) }
+}
+
+/// Whether interrupts are enabled on this CPU.
+#[cfg(target_os = "none")]
+pub fn enabled() -> bool {
+    let flags: u64;
+    // SAFETY: reads RFLAGS through the stack; no other effect.
+    unsafe { core::arch::asm!("pushfq", "pop {flags}", flags = out(reg) flags) }
+    flags & 0x200 != 0
+}
+
+/// Whether interrupts are enabled on this CPU.
+#[cfg(not(target_os = "none"))]
+pub fn enabled() -> bool {
+    false
+}
+
+/// Interrupts are masked on this CPU for as long as the guard lives.
+///
+/// The guard also pins the running code to its CPU, since it cannot be
+/// preempted. It is `!Send`: the saved state belongs to one CPU.
+pub struct IrqGuard {
+    state: IrqState,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl IrqGuard {
+    /// Mask interrupts until the guard is dropped.
+    pub fn new() -> Self {
+        Self {
+            state: disable_save(),
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Default for IrqGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for IrqGuard {
+    fn drop(&mut self) {
+        restore(self.state);
+    }
+}

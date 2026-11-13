@@ -1,0 +1,191 @@
+//! Per-CPU state.
+//!
+//! Every CPU owns one [`CpuLocal`]. In kernel mode the `GS` base points at
+//! it. A task can be preempted and resume on another CPU, so the reference is
+//! only handed out together with proof that interrupts are masked
+//! ([`local`]). Fields that other CPUs touch are atomics.
+
+use core::arch::asm;
+use core::cell::{Cell, UnsafeCell};
+use core::mem::offset_of;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+
+use alloc::boxed::Box;
+
+use crate::arch::gdt::{self, CpuTables};
+use crate::arch::{idt, regs};
+use crate::sync::IrqGuard;
+
+/// Upper bound on CPUs. Sets of CPUs fit in one `u64`.
+pub const MAX_CPUS: usize = 64;
+
+/// State owned by one CPU.
+///
+/// The first fields are read and written by entry assembly through `gs`, so
+/// their offsets are fixed by `repr(C)` and exported as constants below.
+#[repr(C, align(64))]
+pub(crate) struct CpuLocal {
+    /// Address of this structure.
+    self_ptr: Cell<*const CpuLocal>,
+    /// Kernel stack pointer to load on system-call entry.
+    pub(crate) kernel_rsp: Cell<u64>,
+    /// Scratch slot for the user stack pointer during system-call entry.
+    pub(crate) user_rsp: Cell<u64>,
+    /// Index of this CPU, dense from 0.
+    index: usize,
+    /// This CPU's TSS and GDT.
+    tables: UnsafeCell<CpuTables>,
+    /// Hardware identifier of the CPU's local APIC.
+    pub(crate) apic_id: AtomicU32,
+    /// Set once the CPU has finished its own initialisation.
+    pub(crate) online: AtomicBool,
+}
+
+/// Offset of [`CpuLocal::self_ptr`] from the `GS` base.
+pub(crate) const OFFSET_SELF: usize = offset_of!(CpuLocal, self_ptr);
+/// Offset of [`CpuLocal::kernel_rsp`] from the `GS` base.
+pub(crate) const OFFSET_KERNEL_RSP: usize = offset_of!(CpuLocal, kernel_rsp);
+/// Offset of [`CpuLocal::user_rsp`] from the `GS` base.
+pub(crate) const OFFSET_USER_RSP: usize = offset_of!(CpuLocal, user_rsp);
+/// Offset of [`CpuLocal::index`] from the `GS` base.
+pub(crate) const OFFSET_INDEX: usize = offset_of!(CpuLocal, index);
+/// Offset of the TSS field `RSP0` from the `GS` base.
+pub(crate) const OFFSET_TSS_RSP0: usize = offset_of!(CpuLocal, tables) + gdt::TSS_RSP0_OFFSET;
+
+// SAFETY: the `Cell` and `UnsafeCell` fields are only accessed by the CPU
+// that owns the structure, with interrupts masked (enforced by `local`
+// requiring an `IrqGuard`) or from entry assembly that runs with interrupts
+// masked. Everything reachable from other CPUs is atomic or immutable.
+unsafe impl Sync for CpuLocal {}
+
+impl CpuLocal {
+    const fn new(index: usize) -> Self {
+        Self {
+            self_ptr: Cell::new(ptr::null()),
+            kernel_rsp: Cell::new(0),
+            user_rsp: Cell::new(0),
+            index,
+            tables: UnsafeCell::new(CpuTables::new()),
+            apic_id: AtomicU32::new(0),
+            online: AtomicBool::new(false),
+        }
+    }
+
+    /// Index of this CPU.
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+}
+
+/// The boot CPU's area is a static because it is needed before the heap.
+static BSP: CpuLocal = CpuLocal::new(0);
+
+static CPUS: [AtomicPtr<CpuLocal>; MAX_CPUS] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; MAX_CPUS];
+static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+static ONLINE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install `cpu` on the calling CPU: descriptor tables, the shared IDT and
+/// the `GS` base.
+///
+/// # Safety
+/// Must run once per CPU, on the CPU that will own `cpu`, with interrupts
+/// masked. `ist_tops` as for [`CpuTables::load`].
+unsafe fn install(cpu: &'static CpuLocal, ist_tops: [usize; 3]) {
+    cpu.self_ptr.set(cpu);
+    // SAFETY: `cpu` is `'static` and owned by this CPU alone; the stacks are
+    // vouched for by the caller. Loading the tables clears the `GS` base,
+    // which is set right after; nothing in between uses it.
+    unsafe {
+        CpuTables::load(cpu.tables.get(), ist_tops);
+        regs::wrmsr(regs::MSR_GS_BASE, ptr::from_ref(cpu) as u64);
+        regs::wrmsr(regs::MSR_KERNEL_GS_BASE, 0);
+    }
+    idt::load();
+}
+
+/// Set up the boot CPU. Runs first thing at entry, before the heap exists.
+pub(crate) fn init_bsp() {
+    idt::init();
+    // SAFETY: called once on the boot CPU with interrupts masked; the stacks
+    // are the statics reserved for it.
+    unsafe { install(&BSP, gdt::bsp_ist_tops()) };
+    CPUS[0].store(ptr::from_ref(&BSP).cast_mut(), Ordering::Release);
+    REGISTERED.store(1, Ordering::Release);
+}
+
+/// Allocate the area for one more CPU. Returns `None` when out of memory or
+/// when [`MAX_CPUS`] is reached.
+pub(crate) fn allocate() -> Option<&'static CpuLocal> {
+    let index = REGISTERED.load(Ordering::Acquire);
+    if index >= MAX_CPUS {
+        return None;
+    }
+    let cpu: &'static CpuLocal = Box::leak(Box::new(CpuLocal::new(index)));
+    CPUS[index].store(ptr::from_ref(cpu).cast_mut(), Ordering::Release);
+    REGISTERED.store(index + 1, Ordering::Release);
+    Some(cpu)
+}
+
+/// Set up an application processor with the area allocated for it.
+///
+/// # Safety
+/// Must run once, on the new CPU itself, with interrupts masked, and `cpu`
+/// must come from [`allocate`] and be given to no other CPU.
+pub(crate) unsafe fn init_ap(cpu: &'static CpuLocal) {
+    let tops = gdt::alloc_ist_tops().expect("no memory for exception stacks");
+    // SAFETY: forwarded from the caller; the stacks were just allocated.
+    unsafe { install(cpu, tops) };
+}
+
+/// The calling CPU's area. Holding an [`IrqGuard`] proves the caller cannot
+/// be moved to another CPU while it uses the reference.
+pub(crate) fn local<'a>(_irq: &'a IrqGuard) -> &'a CpuLocal {
+    let cpu: *const CpuLocal;
+    // SAFETY: `GS` points at this CPU's area from `install` onwards, and the
+    // first field holds the area's own address.
+    unsafe {
+        asm!("mov {}, gs:[{offset}]", out(reg) cpu, offset = const OFFSET_SELF,
+             options(nostack, readonly, preserves_flags));
+        &*cpu
+    }
+}
+
+/// The area of CPU `index`, if that CPU exists.
+pub(crate) fn get(index: usize) -> Option<&'static CpuLocal> {
+    let cpu = CPUS.get(index)?.load(Ordering::Acquire);
+    // SAFETY: non-null entries point at areas that live forever.
+    unsafe { cpu.as_ref() }
+}
+
+/// Record that the calling CPU is ready to run tasks.
+pub(crate) fn mark_online(cpu: &CpuLocal) {
+    cpu.online.store(true, Ordering::Release);
+    ONLINE.fetch_add(1, Ordering::Release);
+}
+
+/// Index of the CPU the caller is running on.
+///
+/// Unless interrupts are masked the caller may be moved to another CPU right
+/// after the call, so treat the result as a hint.
+pub fn current_id() -> usize {
+    let index: usize;
+    // SAFETY: a single instruction reads the index of whichever CPU executes
+    // it; `GS` is valid from early boot.
+    unsafe {
+        asm!("mov {}, gs:[{offset}]", out(reg) index, offset = const OFFSET_INDEX,
+             options(nostack, readonly, preserves_flags));
+    }
+    index
+}
+
+/// Number of CPUs that are up and running tasks.
+pub fn online_count() -> usize {
+    ONLINE.load(Ordering::Acquire)
+}
+
+/// Number of CPUs known to the kernel, online or not.
+pub fn count() -> usize {
+    REGISTERED.load(Ordering::Acquire)
+}

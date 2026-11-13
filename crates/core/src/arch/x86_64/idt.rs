@@ -47,7 +47,7 @@ impl Gate {
 struct Table(UnsafeCell<[Gate; VECTORS]>);
 
 // SAFETY: written only by `init`, once, on the boot CPU before interrupts
-// are possible; read only by the CPU afterwards.
+// are possible and before any other CPU runs; read only by CPUs afterwards.
 unsafe impl Sync for Table {}
 
 static IDT: Table = Table(UnsafeCell::new([Gate::EMPTY; VECTORS]));
@@ -63,7 +63,7 @@ struct DescriptorPointer {
     base: u64,
 }
 
-/// Fill the table and load it on the calling CPU.
+/// Fill the table. Runs once, on the boot CPU, before anything can trap.
 pub(crate) fn init() {
     // SAFETY: single-threaded boot (see `Table`); this is the only reference.
     let table = unsafe { &mut *IDT.0.get() };
@@ -81,13 +81,17 @@ pub(crate) fn init() {
         };
         *gate = Gate::interrupt(stubs[vector], ist);
     }
+}
 
+/// Load the table on the calling CPU.
+pub(crate) fn load() {
     let pointer = DescriptorPointer {
         limit: (VECTORS * size_of::<Gate>() - 1) as u16,
-        base: table.as_ptr() as u64,
+        base: IDT.0.get() as u64,
     };
-    // SAFETY: the table is a static and every gate points at an entry stub
-    // that saves state and calls the Rust dispatcher.
+    // SAFETY: the table is a static that `init` filled before any CPU loads
+    // it, and every gate points at an entry stub that saves state and calls
+    // the Rust dispatcher.
     unsafe {
         asm!("lidt [{}]", in(reg) &raw const pointer, options(readonly, nostack, preserves_flags))
     }

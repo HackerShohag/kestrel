@@ -9,12 +9,6 @@ pub(crate) mod regs;
 pub(crate) mod serial;
 pub mod trap;
 
-/// Set up the descriptor tables and trap entry of the boot CPU.
-pub(crate) fn init_bsp() {
-    gdt::init_bsp();
-    idt::init();
-}
-
 /// Stop this CPU for good.
 pub fn halt_loop() -> ! {
     loop {

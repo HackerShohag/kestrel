@@ -48,3 +48,117 @@ pub(crate) unsafe fn write_cr4(value: usize) {
     // SAFETY: the caller vouches for the value.
     unsafe { asm!("mov cr4, {}", in(reg) value, options(nomem, nostack, preserves_flags)) }
 }
+
+pub(crate) const CR0_MONITOR_COPROCESSOR: usize = 1 << 1;
+pub(crate) const CR0_EMULATION: usize = 1 << 2;
+pub(crate) const CR0_TASK_SWITCHED: usize = 1 << 3;
+pub(crate) const CR0_NUMERIC_ERROR: usize = 1 << 5;
+
+pub(crate) const CR4_OSFXSR: usize = 1 << 9;
+pub(crate) const CR4_OSXMMEXCPT: usize = 1 << 10;
+pub(crate) const CR4_UMIP: usize = 1 << 11;
+pub(crate) const CR4_OSXSAVE: usize = 1 << 18;
+pub(crate) const CR4_SMEP: usize = 1 << 20;
+pub(crate) const CR4_SMAP: usize = 1 << 21;
+
+pub(crate) const MSR_APIC_BASE: u32 = 0x1B;
+pub(crate) const MSR_X2APIC_BASE: u32 = 0x800;
+pub(crate) const MSR_EFER: u32 = 0xC000_0080;
+pub(crate) const MSR_STAR: u32 = 0xC000_0081;
+pub(crate) const MSR_LSTAR: u32 = 0xC000_0082;
+pub(crate) const MSR_SFMASK: u32 = 0xC000_0084;
+pub(crate) const MSR_FS_BASE: u32 = 0xC000_0100;
+pub(crate) const MSR_GS_BASE: u32 = 0xC000_0101;
+pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+pub(crate) const EFER_SYSCALL: u64 = 1 << 0;
+
+/// Read a model-specific register.
+///
+/// # Safety
+/// The register must exist on this CPU; reading a missing one faults.
+pub(crate) unsafe fn rdmsr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: the caller vouches for the register.
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high,
+             options(nomem, nostack, preserves_flags));
+    }
+    (high as u64) << 32 | low as u64
+}
+
+/// Write a model-specific register.
+///
+/// # Safety
+/// The register must exist and the value must keep the kernel's execution
+/// environment valid.
+pub(crate) unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: the caller vouches for the register and the value.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32,
+             options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// The time-stamp counter.
+pub(crate) fn rdtsc() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: RDTSC only reads a counter.
+    unsafe {
+        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+    }
+    (high as u64) << 32 | low as u64
+}
+
+/// Registers returned by CPUID.
+#[derive(Clone, Copy)]
+pub(crate) struct Cpuid {
+    pub(crate) eax: u32,
+    pub(crate) ebx: u32,
+    pub(crate) ecx: u32,
+    pub(crate) edx: u32,
+}
+
+/// Run CPUID for `leaf` and `subleaf`.
+pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
+    let (eax, ebx, ecx, edx): (u32, u64, u32, u32);
+    // SAFETY: CPUID exists on every x86-64 CPU and only writes the four
+    // registers. RBX is reserved by the compiler, so it is swapped around
+    // the instruction by hand.
+    unsafe {
+        asm!(
+            "xchg {scratch}, rbx",
+            "cpuid",
+            "xchg {scratch}, rbx",
+            scratch = inout(reg) 0u64 => ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            out("edx") edx,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    Cpuid {
+        eax,
+        ebx: ebx as u32,
+        ecx,
+        edx,
+    }
+}
+
+/// Highest basic CPUID leaf.
+pub(crate) fn cpuid_max() -> u32 {
+    cpuid(0, 0).eax
+}
+
+/// Write extended control register 0.
+///
+/// # Safety
+/// `CR4.OSXSAVE` must be set and `value` must be a feature set the CPU
+/// supports.
+pub(crate) unsafe fn xsetbv0(value: u64) {
+    // SAFETY: the caller vouches for the value.
+    unsafe {
+        asm!("xsetbv", in("ecx") 0u32, in("eax") value as u32, in("edx") (value >> 32) as u32,
+             options(nomem, nostack, preserves_flags));
+    }
+}

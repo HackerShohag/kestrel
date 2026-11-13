@@ -7,7 +7,7 @@ use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryRegion};
 
 use crate::mm::phys_to_virt;
 use crate::sync::Once;
-use crate::{arch, console, mm};
+use crate::{arch, console, cpu, mm};
 
 // The loader jumps here with a valid stack, interrupts off, and the address
 // of the boot info in `rdi`, which is passed through to `rust_entry`.
@@ -50,7 +50,7 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
     );
     let info = BOOT_INFO.call_once(|| info);
 
-    arch::init_bsp();
+    cpu::init_bsp();
     mm::init(info);
 
     // SAFETY: `kernel_main!` defines this symbol as a safe Rust function
