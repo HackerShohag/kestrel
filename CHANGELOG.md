@@ -7,6 +7,42 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 1: trusted core boots
 
+#### 2026-11-14: milestone 1.8
+
+Preemptive kernel tasks on every CPU, with the scheduling policy in a safe
+crate.
+
+Added
+
+- **Tasks (1.8).** `task::Task` with its own guarded stack: `spawn`, `current`,
+  `join`, `unpark`, and the free functions `yield_now`, `park` and `exit`.
+  Switching is direct, task to task; the bookkeeping for the task that was left
+  runs on the next context, after the old one is saved.
+- **Scheduler hook (1.8).** The `task::Scheduler` trait (`enqueue`,
+  `pick_next`, `tick`) and `task::set_scheduler`. The core accepts a task from
+  the policy only after atomically moving it from runnable to running, so a
+  faulty policy cannot run one task on two CPUs. Until a policy is registered
+  a built-in first-come-first-served queue is used.
+- **Preemption (1.8).** The timer tick asks the policy; the trap handler
+  switches away from the interrupted task at its end when told to.
+- **`kestrel-sched` (new crate, safe Rust).** Round-robin policy with one run
+  queue per CPU, optional pinning (`spawn_on`), and a reschedule interrupt
+  (`cpu::kick`) to wake a halted CPU.
+- **Boot flow.** Kernel main now runs as the first task on a guarded stack;
+  every CPU has an idle task. A panic stops the other CPUs.
+- **Tests.** Tasks before a policy exists, policy registration, 32 tasks
+  across all CPUs with join, park/unpark ping-pong, and two non-yielding tasks
+  per CPU that only progress if preemption works.
+
+Changed
+
+- **Boot image.** `xtask` now writes a FAT32 image (`target/esp.img`) itself and
+  boots from that, replacing QEMU's emulated FAT directory drive.
+- **Test runner.** A boot in which the firmware never starts the loader is
+  detected after 30 seconds and repeated (up to three times). OVMF under KVM
+  occasionally stalls before booting anything; this was reproduced with a build
+  that predates the task code, so it is not caused by the kernel.
+
 #### 2026-11-14: milestones 1.6 and 1.7
 
 All CPUs come up. Verified with 1, 4, 8 and 16 CPUs, under TCG and KVM, in

@@ -57,8 +57,8 @@ Stage 1 milestones:
 | 1.5 | Frame allocator, page tables, kernel address space, boot heap | done |
 | 1.6 | Per-CPU area, ACPI MADT, local APIC, IOAPIC, timer, clock | done |
 | 1.7 | Kernel stacks, SMP bring-up | done |
-| 1.8 | Kernel stacks, context switch, tasks, scheduler hook, FPU state | todo |
-| 1.9 | User mode: address spaces, user frames, syscall and trap return | todo |
+| 1.8 | Context switch, tasks, scheduler hook, preemption | done |
+| 1.9 | User mode: address spaces, user frames, syscall and trap return, FPU state | todo |
 | 1.10 | Port-I/O and MMIO handles, interrupt lines delivered to tasks | todo |
 
 ## 3. Prerequisites
@@ -92,14 +92,19 @@ How the pieces fit:
 - `cargo xtask` is an alias (see `.cargo/config.toml`) for running the `xtask`
   host program.
 - `build` compiles `kestrel-kernel` for `x86_64-unknown-none` and `kestrel-boot`
-  for `x86_64-unknown-uefi`, then lays out a directory that QEMU exposes as a
-  FAT drive: `target/esp/EFI/BOOT/BOOTX64.EFI` (the loader) and
-  `target/esp/kestrel/kernel.elf`. Optional files the loader picks up:
-  `kestrel/initrd` and `kestrel/cmdline`.
+  for `x86_64-unknown-uefi`, lays out the EFI system partition in `target/esp`
+  (`EFI/BOOT/BOOTX64.EFI` is the loader, `kestrel/kernel.elf` the kernel) and
+  writes it as a FAT32 image, `target/esp.img`, which QEMU boots. Optional
+  files the loader picks up: `kestrel/initrd` and `kestrel/cmdline`. File names
+  must fit the 8.3 format; the image writer (`xtask/src/fat.rs`) has no long
+  file name support.
 - `test` boots that directory with the `isa-debug-exit` device. The kernel
   writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33;
   `0x11` (status 35) on failure or panic. `xtask` requires both the line
   `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
+- OVMF under KVM sometimes hangs before it boots anything. `test` notices when
+  the loader's first line has not appeared after 30 seconds, says so, and boots
+  again (up to three times). Such a stall says nothing about the kernel.
 
 Before every commit: `cargo fmt --all`, the host tests, the audit, and
 `cargo xtask test`.
@@ -113,6 +118,7 @@ rust-toolchain.toml     toolchain pin
 boot/uefi/              kestrel-boot: the UEFI loader
 crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
 crates/core/            kestrel-core: the trusted core
+crates/sched/           kestrel-sched: scheduling policy (safe Rust)
 crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
 xtask/                  build, run, test, audit
 ```
@@ -146,9 +152,11 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `acpi` | Table discovery and the MADT parser (host-testable) |
 | `irq` | Interrupt vector layout and dispatch |
 | `time` | Monotonic clock (`now()`) and the periodic tick |
+| `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, idle tasks |
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
 | `arch::x86_64::idt` | IDT, shared by all CPUs |
 | `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
+| `arch::x86_64::context` | `context_switch` and the first stack frame of a new task |
 | `arch::x86_64::apic` | Local APIC: x2APIC or xAPIC, IPIs, timer |
 | `arch::x86_64::ioapic` | I/O APIC routing |
 | `arch::x86_64::timer` | Clock calibration against the PIT |
@@ -167,6 +175,15 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
 compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
+
+### crates/sched (kestrel-sched)
+
+The scheduling policy, in safe Rust. Implements `kestrel_core::task::Scheduler`
+as round robin over one run queue per CPU. A task is either pinned to a CPU
+(`spawn_on`) or placed on the CPUs in turn each time it becomes runnable
+(`spawn`). `init()` registers the policy with the core. This is the first
+example of the mechanism/policy split: the core switches tasks, this crate
+decides which.
 
 ### crates/kernel
 
@@ -199,7 +216,10 @@ The composition root. `main.rs` declares the entry with
    own guarded kernel stack, switches to the kernel address space, installs its
    own tables and per-CPU area, enables its local APIC and tick, and reports
    online.
-6. Interrupts are enabled and the kernel's `main` runs.
+6. The boot CPU creates its idle task and a main task and switches to the main
+   task for good; the loader's stack is not used again. The main task enables
+   interrupts and runs the kernel's `main` on a guarded stack. The other CPUs
+   are already running their idle tasks.
 
 ## 7. Memory layout
 
@@ -256,6 +276,24 @@ corruption, a data race or running one task on two CPUs is not.
 The guard proves interrupts are masked, so the caller cannot be preempted and
 moved to another CPU while it holds the reference. Fields that other CPUs read
 or write are atomics.
+
+### Tasks and scheduling
+
+- A task is in one of four states: runnable, running, parked, exited.
+- The core switches directly from one task to the next. What has to happen to
+  the task that was left (requeue, park, exit) is recorded in the per-CPU area
+  and carried out by the next context in `finish_switch`, after the old
+  context is saved. Never make a task runnable before that point.
+- `park` and `unpark` use a token, like `std::thread::park`: an `unpark` that
+  comes first makes the next `park` return at once. `park` can also return
+  spuriously, so callers loop on their condition.
+- The policy is untrusted for memory safety. `pick` accepts a task only if it
+  wins the runnable-to-running exchange.
+- Scheduler methods run with interrupts masked and possibly in interrupt
+  context; they must not block.
+- Code that runs with interrupts enabled can be preempted at any instruction
+  and resume on another CPU. Anything that must be atomic with respect to that
+  masks interrupts (spin locks do).
 
 ### Mechanism and policy
 
