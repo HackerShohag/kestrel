@@ -54,6 +54,12 @@ const TESTS: &[(&str, Test)] = &[
         "user mode: unmap reaches other CPUs",
         user::unmap_reaches_other_cpus,
     ),
+    ("devices: port claims", device::port_claims),
+    (
+        "devices: an interrupt line wakes a driver task",
+        device::interrupt_line_wakes_a_task,
+    ),
+    ("devices: memory-mapped registers", device::device_memory),
 ];
 
 /// Run every test and return the number of failures.
@@ -79,6 +85,7 @@ macro_rules! check {
     };
 }
 
+mod device;
 mod user;
 
 fn boot_info() -> Result<(), String> {
