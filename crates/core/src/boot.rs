@@ -7,8 +7,7 @@ use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryRegion};
 
 use crate::mm::phys_to_virt;
 use crate::sync::Once;
-use crate::sync::irq;
-use crate::{acpi, arch, console, cpu, mm, time};
+use crate::{acpi, arch, console, cpu, mm, task, time};
 
 // The loader jumps here with a valid stack, interrupts off, and the address
 // of the boot info in `rdi`, which is passed through to `rust_entry`.
@@ -68,14 +67,14 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
         cpu::online_count(),
         acpi::madt().cpus.len()
     );
-    irq::enable();
 
-    // SAFETY: `kernel_main!` defines this symbol as a safe Rust function
-    // with exactly this signature.
-    unsafe { __kestrel_main() };
-
-    crate::warn!("kernel main returned; halting");
-    arch::halt_loop()
+    // Kernel main runs as the first task, on a guarded stack.
+    task::start(|| {
+        // SAFETY: `kernel_main!` defines this symbol as a safe Rust function
+        // with exactly this signature.
+        unsafe { __kestrel_main() };
+        crate::warn!("kernel main returned");
+    })
 }
 
 /// Bring up the interrupt controllers on the boot CPU.

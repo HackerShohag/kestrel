@@ -3,6 +3,7 @@
 use core::arch::asm;
 
 pub(crate) mod apic;
+pub(crate) mod context;
 pub(crate) mod gdt;
 pub(crate) mod idt;
 pub(crate) mod io;

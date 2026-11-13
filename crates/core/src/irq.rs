@@ -24,6 +24,7 @@ pub(crate) fn handle(vector: u8) {
         VECTOR_TIMER => {
             apic::end_of_interrupt();
             crate::time::on_tick();
+            crate::task::on_tick();
         }
         VECTOR_RESCHEDULE => apic::end_of_interrupt(),
         VECTOR_HALT => crate::arch::halt_loop(),

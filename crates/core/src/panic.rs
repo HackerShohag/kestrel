@@ -11,6 +11,7 @@ use crate::sync::irq;
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     let _ = irq::disable_save();
+    crate::arch::apic::halt_other_cpus();
     crate::console::emergency_print(format_args!("\n*** KERNEL PANIC: {info}\n"));
     power::exit(ExitCode::Failure)
 }

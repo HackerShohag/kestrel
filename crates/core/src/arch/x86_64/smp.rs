@@ -11,7 +11,6 @@
 //! tables must be below 4 GiB because 32-bit code loads their address.
 
 use core::arch::global_asm;
-use core::mem;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
 
@@ -19,10 +18,9 @@ use kestrel_bootinfo::MemoryKind;
 
 use super::{apic, regs};
 use crate::cpu::{self, CpuLocal};
-use crate::mm::kspace::{self, KStack};
+use crate::mm::kspace;
 use crate::mm::{PAGE_SIZE, phys_to_virt};
-use crate::sync::irq;
-use crate::{acpi, boot, time};
+use crate::{acpi, boot, task, time};
 
 const TRAMPOLINE: usize = 0x8000;
 const TEMP_PML4: usize = 0x9000;
@@ -121,8 +119,7 @@ unsafe extern "C" {
 
 /// Offset of a trampoline symbol from the trampoline's start.
 fn offset_of(symbol: &'static u8) -> usize {
-    // SAFETY: only the address of the start symbol is taken.
-    symbol as *const u8 as usize - unsafe { &raw const ap_trampoline_start as usize }
+    symbol as *const u8 as usize - &raw const ap_trampoline_start as usize
 }
 
 /// Write a 64-bit value into the copy of the trampoline in low memory.
@@ -195,18 +192,17 @@ fn start_cpu(apic_id: u32) -> bool {
         return false;
     };
     cpu.apic_id.store(apic_id, Ordering::Release);
-    let Some(stack) = KStack::new() else {
+    // The processor starts on the stack of its idle task.
+    let Some(stack_top) = task::prepare_idle(cpu) else {
         return false;
     };
     // SAFETY: `prepare` succeeded, so the low pages are ours, and processors
     // are started one at a time: the previous one has left the trampoline
     // (it reported online from Rust code) or never ran it.
     unsafe {
-        write_slot(&ap_trampoline_stack, stack.top() as u64);
+        write_slot(&ap_trampoline_stack, stack_top as u64);
         write_slot(&ap_trampoline_arg, core::ptr::from_ref(cpu) as u64);
     }
-    // The processor runs on this stack from now on.
-    mem::forget(stack);
 
     apic::send_init(apic_id);
     spin_for(Duration::from_millis(10));
@@ -269,8 +265,5 @@ extern "sysv64" fn ap_entry(cpu: &'static CpuLocal) -> ! {
     );
     time::start_tick();
     cpu::mark_online(cpu);
-
-    loop {
-        irq::enable_and_halt();
-    }
+    task::run_idle(cpu)
 }

@@ -1,0 +1,491 @@
+//! Tasks: kernel threads of control, and the mechanism for switching
+//! between them.
+//!
+//! Which task runs next is policy and is decided by a [`Scheduler`] that a
+//! safe crate registers. The core does not trust that policy with memory
+//! safety: a task is only ever switched to after its state was atomically
+//! moved from runnable to running, so no bug in a scheduler can put one task
+//! on two CPUs. The worst a scheduler can do is lose or starve tasks.
+//!
+//! Switching is direct, task to task. The task being left cannot finish its
+//! own bookkeeping (it is no longer running), so the switch records what has
+//! to happen to it in the per-CPU area and the context that runs next does
+//! it in [`finish_switch`], after the old context is safely saved.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::cell::UnsafeCell;
+use core::mem::{self, ManuallyDrop};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+use crate::arch::context::{context_switch, initial_stack_pointer};
+use crate::cpu::{self, CpuLocal};
+use crate::mm::kspace::KStack;
+use crate::sync::{IrqGuard, Once, SpinLock, irq};
+
+/// In a run queue (or about to be put into one), context saved.
+const RUNNABLE: u8 = 0;
+/// Executing on some CPU.
+const RUNNING: u8 = 1;
+/// Waiting for [`Task::unpark`], context saved.
+const PARKED: u8 = 2;
+/// Finished; will never run again.
+const EXITED: u8 = 3;
+
+type Entry = Box<dyn FnOnce() + Send>;
+
+/// A kernel task.
+pub struct Task {
+    id: u64,
+    name: String,
+    /// Stack pointer of the suspended task. Written by the CPU that switches
+    /// the task out and read by the CPU that switches it in.
+    saved_sp: UnsafeCell<usize>,
+    /// Keeps the stack alive for as long as the task exists.
+    _stack: KStack,
+    state: AtomicU8,
+    /// Wake-up token: set by `unpark`, consumed by `park`.
+    notified: AtomicBool,
+    entry: SpinLock<Option<Entry>>,
+    /// Tasks waiting in `join`.
+    joiners: SpinLock<Vec<Arc<Task>>>,
+    data: Box<dyn Any + Send + Sync>,
+    /// Idle tasks belong to one CPU and are never given to the scheduler.
+    idle: bool,
+}
+
+// SAFETY: `saved_sp` is the only field without its own synchronisation. It
+// is written by `context_switch` on the CPU that suspends the task and read
+// by the CPU that resumes it. The state machine orders the two: a task
+// becomes `RUNNABLE` (or `PARKED`, from which only `unpark` makes it
+// runnable) in `finish_switch`, after its context was saved, and a CPU
+// resumes it only after winning the `RUNNABLE -> RUNNING` exchange.
+unsafe impl Sync for Task {}
+// SAFETY: as above; every other field is `Send`.
+unsafe impl Send for Task {}
+
+/// What to do with the task that was switched away from.
+#[derive(Clone, Copy)]
+pub(crate) enum After {
+    /// It is still runnable: give it back to the scheduler.
+    Requeue,
+    /// It waits for `unpark`.
+    Park,
+    /// It has finished.
+    Exit,
+    /// It is the CPU's idle task: nothing to do.
+    Idle,
+}
+
+/// Scheduling policy, provided by a safe crate.
+///
+/// Every method may be called with interrupts masked and from interrupt
+/// context, so implementations must not block.
+pub trait Scheduler: Sync {
+    /// `task` became runnable: remember it until some CPU asks for it.
+    fn enqueue(&self, task: Arc<Task>);
+    /// The task CPU `cpu` should run next, if any. The task is removed from
+    /// the scheduler's queues.
+    fn pick_next(&self, cpu: usize) -> Option<Arc<Task>>;
+    /// A timer tick arrived on `cpu` while `current` was running. Return
+    /// `true` to have `current` preempted.
+    fn tick(&self, cpu: usize, current: &Arc<Task>) -> bool;
+}
+
+static SCHEDULER: Once<&'static dyn Scheduler> = Once::new();
+
+/// Tasks that became runnable while no scheduler was registered. They run
+/// first come, first served on whichever CPU asks.
+static FALLBACK: SpinLock<VecDeque<Arc<Task>>> = SpinLock::new(VecDeque::new());
+
+/// Register the scheduling policy. Only the first call has an effect;
+/// returns whether this call was it.
+pub fn set_scheduler(scheduler: &'static dyn Scheduler) -> bool {
+    let mut first = false;
+    SCHEDULER.call_once(|| {
+        first = true;
+        scheduler
+    });
+    if first {
+        // Hand over whatever queued up before the policy existed.
+        let waiting = mem::take(&mut *FALLBACK.lock());
+        for task in waiting {
+            scheduler.enqueue(task);
+        }
+    }
+    first
+}
+
+fn enqueue(task: Arc<Task>) {
+    match SCHEDULER.get() {
+        Some(scheduler) => scheduler.enqueue(task),
+        None => FALLBACK.lock().push_back(task),
+    }
+}
+
+/// Ask the policy for the next task and claim it. A task the policy hands
+/// out that is not actually runnable is dropped from consideration.
+fn pick(cpu: usize) -> Option<Arc<Task>> {
+    // Bounded, so that a policy returning stale tasks forever cannot hang
+    // the CPU with interrupts masked.
+    for _ in 0..16 {
+        let task = match SCHEDULER.get() {
+            Some(scheduler) => scheduler.pick_next(cpu),
+            None => FALLBACK.lock().pop_front(),
+        }?;
+        let claimed = task
+            .state
+            .compare_exchange(RUNNABLE, RUNNING, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+        if claimed && !task.idle {
+            return Some(task);
+        }
+    }
+    None
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Task {
+    fn create(
+        name: &str,
+        data: Box<dyn Any + Send + Sync>,
+        entry: Option<Entry>,
+        idle: bool,
+        state: u8,
+    ) -> Option<Arc<Task>> {
+        let stack = KStack::new()?;
+        // SAFETY: the stack was just created, so nothing else uses it, and
+        // its top is page aligned.
+        let saved_sp = unsafe { initial_stack_pointer(stack.top(), task_entry) };
+        Some(Arc::new(Task {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: String::from(name),
+            saved_sp: UnsafeCell::new(saved_sp),
+            _stack: stack,
+            state: AtomicU8::new(state),
+            notified: AtomicBool::new(false),
+            entry: SpinLock::new(entry),
+            joiners: SpinLock::new(Vec::new()),
+            data,
+            idle,
+        }))
+    }
+
+    /// Create a task that runs `entry` and make it runnable. `data` is
+    /// opaque to the core; scheduling policies keep their per-task state in
+    /// it. Returns `None` if there is no memory for the task.
+    pub fn spawn(
+        name: &str,
+        data: Box<dyn Any + Send + Sync>,
+        entry: impl FnOnce() + Send + 'static,
+    ) -> Option<Arc<Task>> {
+        let task = Task::create(name, data, Some(Box::new(entry)), false, RUNNABLE)?;
+        enqueue(task.clone());
+        Some(task)
+    }
+
+    /// The task that is calling.
+    pub fn current() -> Arc<Task> {
+        let irq = IrqGuard::new();
+        let current = cpu::local(&irq).current.get();
+        assert!(!current.is_null(), "no task is running yet");
+        // SAFETY: the per-CPU slot holds a strong reference to the running
+        // task, so the pointer is valid and the count can be raised to
+        // create a second owner.
+        unsafe {
+            Arc::increment_strong_count(current);
+            Arc::from_raw(current)
+        }
+    }
+
+    /// Unique identifier of the task.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Name given at creation.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The policy data given at creation.
+    pub fn data(&self) -> &(dyn Any + Send + Sync) {
+        &*self.data
+    }
+
+    /// Whether the task has finished.
+    pub fn is_finished(&self) -> bool {
+        self.state.load(Ordering::Acquire) == EXITED
+    }
+
+    /// Make the task runnable if it is parked, or make its next [`park`]
+    /// return immediately.
+    pub fn unpark(self: &Arc<Self>) {
+        // The token is deliberately left set: clearing it here could erase
+        // the token of a later `unpark` that raced with this one.
+        self.notified.store(true, Ordering::SeqCst);
+        if self
+            .state
+            .compare_exchange(PARKED, RUNNABLE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            enqueue(self.clone());
+        }
+    }
+
+    /// Block the calling task until this task has finished.
+    pub fn join(self: &Arc<Self>) {
+        loop {
+            {
+                // `finish_switch` marks the task exited under this lock, so
+                // the check and the registration cannot miss the exit.
+                let mut joiners = self.joiners.lock();
+                if self.is_finished() {
+                    return;
+                }
+                joiners.push(Task::current());
+            }
+            park();
+        }
+    }
+}
+
+/// The running task, borrowed from the per-CPU slot.
+fn current_of(cpu: &CpuLocal) -> ManuallyDrop<Arc<Task>> {
+    let current = cpu.current.get();
+    assert!(!current.is_null(), "no task is running yet");
+    // SAFETY: the slot owns a strong reference; wrapping the reconstructed
+    // `Arc` in `ManuallyDrop` borrows that reference without releasing it.
+    // The borrow ends before the slot can change: it is tied to `cpu`,
+    // which is tied to an interrupt guard.
+    ManuallyDrop::new(unsafe { Arc::from_raw(current) })
+}
+
+/// Leave the running task and run another one. Returns when the task is
+/// resumed, possibly on another CPU. If nothing else can run and the task
+/// may continue (`Requeue`, or the idle task), returns immediately.
+fn switch(irq: &IrqGuard, after: After) {
+    let cpu = cpu::local(irq);
+    let current = cpu.current.get();
+    assert!(!current.is_null(), "no task is running yet");
+    // SAFETY: the per-CPU slot holds a strong reference to the running task.
+    let is_idle = unsafe { (*current).idle };
+    let after = if is_idle { After::Idle } else { after };
+
+    let next = match pick(cpu.index()) {
+        Some(next) => next,
+        None => match after {
+            After::Requeue | After::Idle => return,
+            After::Park | After::Exit => {
+                let idle = cpu.idle.get();
+                // SAFETY: the idle slot holds a strong reference that is
+                // never released, so the pointer is valid and a second
+                // owner can be created.
+                unsafe {
+                    Arc::increment_strong_count(idle);
+                    Arc::from_raw(idle)
+                }
+            }
+        },
+    };
+
+    // SAFETY: both pointers are to live tasks: `current` is kept alive by
+    // the reference that moves into `switch_prev` below, `next` by the
+    // reference that moves into the `current` slot.
+    let (save, load) = unsafe { ((*current).saved_sp.get(), next.saved_sp.get()) };
+    // SAFETY: this takes over the strong reference the `current` slot held;
+    // the slot is overwritten in the next statement.
+    let previous = unsafe { Arc::from_raw(current) };
+    cpu.current.set(Arc::into_raw(next));
+    cpu.switch_prev.set(Some((previous, after)));
+
+    // SAFETY: `next` was claimed by `pick` (its state went from runnable to
+    // running under this CPU's hand) or is this CPU's own idle task, which
+    // only this CPU ever resumes, so its saved context is valid and resumed
+    // nowhere else. Interrupts are masked, as `irq` proves.
+    unsafe { context_switch(save, load) };
+
+    // Running again, maybe on another CPU: look the CPU up afresh.
+    finish_switch(irq);
+}
+
+/// Complete the switch that brought the CPU to the calling context: carry
+/// out what was recorded for the task that was left.
+fn finish_switch(irq: &IrqGuard) {
+    let Some((previous, after)) = cpu::local(irq).switch_prev.take() else {
+        return;
+    };
+    match after {
+        After::Idle => {}
+        After::Requeue => {
+            previous.state.store(RUNNABLE, Ordering::Release);
+            enqueue(previous);
+        }
+        After::Park => {
+            previous.state.store(PARKED, Ordering::SeqCst);
+            // An `unpark` that ran before the state was `PARKED` only left
+            // its token. Exactly one side wins the exchange.
+            if previous.notified.swap(false, Ordering::SeqCst)
+                && previous
+                    .state
+                    .compare_exchange(PARKED, RUNNABLE, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                enqueue(previous);
+            }
+        }
+        After::Exit => {
+            let joiners = {
+                let mut joiners = previous.joiners.lock();
+                previous.state.store(EXITED, Ordering::Release);
+                mem::take(&mut *joiners)
+            };
+            for joiner in joiners {
+                joiner.unpark();
+            }
+        }
+    }
+}
+
+/// First code of every task, entered from `context_switch` with interrupts
+/// masked.
+extern "sysv64" fn task_entry() -> ! {
+    let entry = {
+        let irq = IrqGuard::new();
+        finish_switch(&irq);
+        current_of(cpu::local(&irq)).entry.lock().take()
+    };
+    irq::enable();
+    if let Some(entry) = entry {
+        entry();
+    }
+    exit()
+}
+
+/// Let other runnable tasks run. Returns immediately if there are none.
+pub fn yield_now() {
+    let irq = IrqGuard::new();
+    switch(&irq, After::Requeue);
+}
+
+/// Block the calling task until [`Task::unpark`] is called on it. Returns
+/// immediately if `unpark` was called since the last `park`.
+///
+/// May also return without an `unpark`; callers re-check their condition.
+pub fn park() {
+    let irq = IrqGuard::new();
+    let cpu = cpu::local(&irq);
+    if current_of(cpu).notified.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    switch(&irq, After::Park);
+    // A token left by the `unpark` that woke the task is stale: whatever it
+    // announced happened before the caller looks at its condition again.
+    current_of(cpu::local(&irq))
+        .notified
+        .store(false, Ordering::SeqCst);
+}
+
+/// End the calling task.
+pub fn exit() -> ! {
+    let irq = IrqGuard::new();
+    switch(&irq, After::Exit);
+    unreachable!("an exited task was resumed");
+}
+
+/// Called from the timer interrupt: ask the policy whether the running task
+/// should be preempted.
+pub(crate) fn on_tick() {
+    let irq = IrqGuard::new();
+    let cpu = cpu::local(&irq);
+    if cpu.current.get().is_null() {
+        return;
+    }
+    let current = current_of(cpu);
+    if current.idle {
+        return;
+    }
+    let preempt = match SCHEDULER.get() {
+        Some(scheduler) => scheduler.tick(cpu.index(), &current),
+        None => !FALLBACK.lock().is_empty(),
+    };
+    if preempt {
+        cpu.need_resched.set(true);
+    }
+}
+
+/// Called at the end of interrupt handling: switch away from the
+/// interrupted task if the policy asked for it.
+pub(crate) fn preempt_if_needed() {
+    let irq = IrqGuard::new();
+    if cpu::local(&irq).need_resched.replace(false) {
+        switch(&irq, After::Requeue);
+    }
+}
+
+/// Body of every idle task: run whatever becomes runnable, sleep otherwise.
+fn idle_loop() -> ! {
+    loop {
+        // Checking for work and going to sleep must not be separated by a
+        // window in which a wake-up interrupt could be taken and missed.
+        let _ = irq::disable_save();
+        {
+            let irq = IrqGuard::new();
+            switch(&irq, After::Idle);
+        }
+        irq::enable_and_halt();
+    }
+}
+
+/// Create the idle task of a CPU that has not started yet and return the
+/// top of its stack, on which that CPU is to start.
+pub(crate) fn prepare_idle(cpu: &CpuLocal) -> Option<usize> {
+    let idle = Task::create("idle", Box::new(()), None, true, RUNNING)?;
+    let top = idle._stack.top();
+    cpu.idle.set(Arc::into_raw(idle));
+    Some(top)
+}
+
+/// Turn the calling application processor, which runs on the stack from
+/// [`prepare_idle`], into its idle task.
+pub(crate) fn run_idle(cpu: &CpuLocal) -> ! {
+    let idle = cpu.idle.get();
+    // SAFETY: `prepare_idle` stored a strong reference that is never
+    // released; the `current` slot gets a reference of its own.
+    unsafe { Arc::increment_strong_count(idle) };
+    cpu.current.set(idle);
+    idle_loop()
+}
+
+/// Start tasking on the boot CPU: create its idle task and a first task
+/// running `main`, and switch to that task for good. The stack the caller
+/// runs on is never used again.
+pub(crate) fn start(main: impl FnOnce() + Send + 'static) -> ! {
+    let irq = IrqGuard::new();
+    let cpu = cpu::local(&irq);
+    let idle = Task::create(
+        "idle",
+        Box::new(()),
+        Some(Box::new(|| idle_loop())),
+        true,
+        RUNNABLE,
+    )
+    .expect("no memory for the idle task");
+    cpu.idle.set(Arc::into_raw(idle));
+    let main = Task::create("main", Box::new(()), Some(Box::new(main)), false, RUNNING)
+        .expect("no memory for the main task");
+    let load = main.saved_sp.get();
+    cpu.current.set(Arc::into_raw(main));
+
+    let mut abandoned = 0usize;
+    // SAFETY: the main task was just created with a fresh initial context
+    // and is resumed nowhere else; interrupts are masked. The boot stack's
+    // pointer is saved into a local that is never used.
+    unsafe { context_switch(&raw mut abandoned, load) };
+    unreachable!("the boot stack was resumed");
+}

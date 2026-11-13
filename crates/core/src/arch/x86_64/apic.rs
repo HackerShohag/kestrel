@@ -35,6 +35,8 @@ const ICR_INIT_DEASSERT: u32 = 0x8500;
 const ICR_STARTUP: u32 = 0x600;
 const ICR_ALL_BUT_SELF: u32 = 0b11 << 18;
 
+/// Set once the boot CPU's local APIC is enabled.
+static READY: AtomicBool = AtomicBool::new(false);
 static X2APIC: AtomicBool = AtomicBool::new(false);
 /// Virtual address of the xAPIC registers; unused in x2APIC mode.
 static MMIO_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -120,6 +122,7 @@ pub(crate) fn init_local() -> u32 {
     write(REG_LVT_LINT0, LVT_MASKED);
     write(REG_LVT_ERROR, LVT_MASKED);
     write(REG_SPURIOUS, SPURIOUS_ENABLE | VECTOR_SPURIOUS as u32);
+    READY.store(true, Ordering::Release);
     id()
 }
 
@@ -169,6 +172,14 @@ pub(crate) fn send_ipi(apic_id: u32, vector: u8) {
 /// Send interrupt `vector` to every CPU except the caller.
 pub(crate) fn send_ipi_all_but_self(vector: u8) {
     send(0, ICR_ALL_BUT_SELF | vector as u32);
+}
+
+/// Stop every other CPU for good. Used on panic, so it must work at any
+/// point of boot.
+pub(crate) fn halt_other_cpus() {
+    if READY.load(Ordering::Acquire) {
+        send_ipi_all_but_self(crate::irq::VECTOR_HALT);
+    }
 }
 
 /// Reset the CPU with local APIC `apic_id` into its wait-for-startup state.

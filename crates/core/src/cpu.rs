@@ -13,9 +13,13 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering
 
 use alloc::boxed::Box;
 
+use alloc::sync::Arc;
+
 use crate::arch::gdt::{self, CpuTables};
-use crate::arch::{idt, regs};
+use crate::arch::{apic, idt, regs};
+use crate::irq::VECTOR_RESCHEDULE;
 use crate::sync::IrqGuard;
+use crate::task::{After, Task};
 
 /// Upper bound on CPUs. Sets of CPUs fit in one `u64`.
 pub const MAX_CPUS: usize = 64;
@@ -40,6 +44,15 @@ pub(crate) struct CpuLocal {
     pub(crate) apic_id: AtomicU32,
     /// Set once the CPU has finished its own initialisation.
     pub(crate) online: AtomicBool,
+    /// The running task; the slot owns one strong reference. Null until
+    /// tasking starts on this CPU.
+    pub(crate) current: Cell<*const Task>,
+    /// This CPU's idle task; the slot owns one strong reference, forever.
+    pub(crate) idle: Cell<*const Task>,
+    /// The task the CPU just switched away from and what to do with it.
+    pub(crate) switch_prev: Cell<Option<(Arc<Task>, After)>>,
+    /// Set by the timer interrupt when the running task should be preempted.
+    pub(crate) need_resched: Cell<bool>,
 }
 
 /// Offset of [`CpuLocal::self_ptr`] from the `GS` base.
@@ -56,7 +69,9 @@ pub(crate) const OFFSET_TSS_RSP0: usize = offset_of!(CpuLocal, tables) + gdt::TS
 // SAFETY: the `Cell` and `UnsafeCell` fields are only accessed by the CPU
 // that owns the structure, with interrupts masked (enforced by `local`
 // requiring an `IrqGuard`) or from entry assembly that runs with interrupts
-// masked. Everything reachable from other CPUs is atomic or immutable.
+// masked. The one exception is `idle`, which the boot CPU fills in before
+// the owning CPU is started. Everything else reachable from other CPUs is
+// atomic or immutable.
 unsafe impl Sync for CpuLocal {}
 
 impl CpuLocal {
@@ -69,6 +84,10 @@ impl CpuLocal {
             tables: UnsafeCell::new(CpuTables::new()),
             apic_id: AtomicU32::new(0),
             online: AtomicBool::new(false),
+            current: Cell::new(ptr::null()),
+            idle: Cell::new(ptr::null()),
+            switch_prev: Cell::new(None),
+            need_resched: Cell::new(false),
         }
     }
 
@@ -207,6 +226,18 @@ pub fn current_id() -> usize {
              options(nostack, readonly, preserves_flags));
     }
     index
+}
+
+/// Interrupt CPU `index` so that it looks for runnable tasks. Scheduling
+/// policies call this after queueing a task for another CPU, which may be
+/// halted. Does nothing for the calling CPU or one that is not online.
+pub fn kick(index: usize) {
+    let Some(cpu) = get(index) else {
+        return;
+    };
+    if index != current_id() && cpu.online.load(Ordering::Acquire) {
+        apic::send_ipi(cpu.apic_id.load(Ordering::Acquire), VECTOR_RESCHEDULE);
+    }
 }
 
 /// Number of CPUs that are up and running tasks.

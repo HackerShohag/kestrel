@@ -232,6 +232,12 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
             "unhandled exception {}: {} (error code {:#x})\n{:#x?}",
             vector, EXCEPTION_NAMES[vector as usize], frame.error_code, frame
         ),
-        vector => crate::irq::handle(vector as u8),
+        vector => {
+            crate::irq::handle(vector as u8);
+            // The interrupted code ran with interrupts enabled, so it holds
+            // no spin lock and may be switched away from here. It resumes
+            // by returning from this function.
+            crate::task::preempt_if_needed();
+        }
     }
 }
