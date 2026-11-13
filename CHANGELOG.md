@@ -7,6 +7,38 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 1: trusted core boots
 
+#### 2026-11-14: milestone 1.9
+
+User mode. A ring-3 program runs, makes system calls, faults, is preempted, and
+its address space is torn down again, all driven from safe Rust.
+
+Added
+
+- **User address spaces (1.9).** `mm::vm::VmSpace` (map, unmap, query, copy
+  bytes in and out) and `UFrame`, a reference-counted frame of untyped user
+  memory. The kernel reaches user memory only by copying through the direct
+  map, never through user addresses, so SMAP stays on permanently and no
+  fault handling is needed for kernel access.
+- **Entering and leaving ring 3 (1.9).** `arch::user::UserContext::execute`
+  runs a program until it makes a system call, raises an exception or is
+  interrupted, and returns a `ReturnReason`. Safe code owns the loop. Contexts
+  the CPU must not be given (kernel or non-canonical addresses, privileged
+  flag bits) are refused or sanitised.
+- **TLB shootdown (1.9).** Unmapping flushes the page on every CPU that has the
+  address space loaded and waits for their acknowledgement before the frame is
+  released. Synchronous and unbatched; batching is Stage 2.
+- **FPU, SSE and AVX state (1.9).** Enabled on every CPU. A task's user state is
+  restored on the way into user mode and saved when the task is switched out.
+  Kernel code is built without these instructions.
+- **Page tables.** Sharing of the kernel half between address spaces, teardown
+  of the user half, and a cache-disable flag for device memory.
+- **Tests.** A hand-assembled ring-3 program: system calls with arguments and
+  return values, the user stack, vector registers, a page fault resolved by
+  mapping the page and resuming, a privileged instruction, timer interruption.
+  Also: hostile contexts and mapping requests are refused, address spaces free
+  all their frames, vector registers survive preemption between user tasks,
+  and an unmap on one CPU stops a reader on another.
+
 #### 2026-11-14: milestone 1.8
 
 Preemptive kernel tasks on every CPU, with the scheduling policy in a safe
@@ -39,7 +71,7 @@ Changed
 - **Boot image.** `xtask` now writes a FAT32 image (`target/esp.img`) itself and
   boots from that, replacing QEMU's emulated FAT directory drive.
 - **Test runner.** A boot in which the firmware never starts the loader is
-  detected after 30 seconds and repeated (up to three times). OVMF under KVM
+  detected after 20 seconds and repeated (up to six times). OVMF under KVM
   occasionally stalls before booting anything; this was reproduced with a build
   that predates the task code, so it is not caused by the kernel.
 

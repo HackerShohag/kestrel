@@ -58,7 +58,7 @@ Stage 1 milestones:
 | 1.6 | Per-CPU area, ACPI MADT, local APIC, IOAPIC, timer, clock | done |
 | 1.7 | Kernel stacks, SMP bring-up | done |
 | 1.8 | Context switch, tasks, scheduler hook, preemption | done |
-| 1.9 | User mode: address spaces, user frames, syscall and trap return, FPU state | todo |
+| 1.9 | User mode: address spaces, user frames, syscall and trap return, TLB shootdown, FPU state | done |
 | 1.10 | Port-I/O and MMIO handles, interrupt lines delivered to tasks | todo |
 
 ## 3. Prerequisites
@@ -103,8 +103,8 @@ How the pieces fit:
   `0x11` (status 35) on failure or panic. `xtask` requires both the line
   `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
 - OVMF under KVM sometimes hangs before it boots anything. `test` notices when
-  the loader's first line has not appeared after 30 seconds, says so, and boots
-  again (up to three times). Such a stall says nothing about the kernel.
+  the loader's first line has not appeared after 20 seconds, says so, and boots
+  again (up to six times). Such a stall says nothing about the kernel.
 
 Before every commit: `cargo fmt --all`, the host tests, the audit, and
 `cargo xtask test`.
@@ -157,6 +157,8 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `arch::x86_64::idt` | IDT, shared by all CPUs |
 | `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
 | `arch::x86_64::context` | `context_switch` and the first stack frame of a new task |
+| `arch::x86_64::user` | `UserContext`, entry to ring 3, the `syscall` and trap return paths |
+| `arch::x86_64::fpu` | FPU/SSE/AVX enable, save and restore of user state |
 | `arch::x86_64::apic` | Local APIC: x2APIC or xAPIC, IPIs, timer |
 | `arch::x86_64::ioapic` | I/O APIC routing |
 | `arch::x86_64::timer` | Clock calibration against the PIT |
@@ -169,6 +171,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `mm::page_table` | Four-level page-table editor, generic over how tables are reached (host-testable) |
 | `mm::frame` | The global frame pool built from the boot memory map |
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
+| `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
 | `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard` |
 
@@ -225,7 +228,7 @@ The composition root. `main.rs` declares the entry with
 
 | Virtual range | Content |
 | --- | --- |
-| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | User space |
+| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_EFFF` | User space (per `VmSpace`) |
 | `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
 | `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
@@ -294,6 +297,39 @@ or write are atomics.
 - Code that runs with interrupts enabled can be preempted at any instruction
   and resume on another CPU. Anything that must be atomic with respect to that
   masks interrupts (spin locks do).
+
+### User mode
+
+Safe code runs a user program with a loop:
+
+```rust
+let vm = VmSpace::new()?;            // map code and stack with vm.map(..)
+let mut context = UserContext::new();
+context.rip = entry; context.rsp = stack_top;
+loop {
+    match context.execute(&vm) {
+        ReturnReason::Syscall => { /* number in rax, arguments in rdi, rsi, rdx, r10, r8, r9 */ }
+        ReturnReason::Exception { vector, error_code, fault_address } => { /* e.g. map a page and retry */ }
+        ReturnReason::Interrupted => { /* an interrupt was handled; just continue */ }
+    }
+}
+```
+
+- `execute` validates the context first. A kernel or non-canonical `rip`, `rsp`
+  or segment base is reported as a general-protection exception without
+  entering user mode; `rflags` is masked to the bits a program may own.
+- User memory is untyped. The core never forms a Rust reference to it; it copies
+  bytes through the direct map with an opaque `rep movsb`.
+- A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns
+  the frame only after every CPU with the space loaded has flushed the page.
+  Do not call `unmap` while holding a spin lock.
+- A CPU keeps the last user address space loaded until another one is
+  activated or `vm::leave_user_space()` is called; call that when a task is
+  done with user mode so the space can be freed.
+- The user program used by the self-test is hand-assembled; its source is in
+  the comment at the top of `crates/kernel/src/selftest/user.rs`. To change it,
+  assemble with GNU `as` (`.intel_syntax noprefix`), dump the bytes with
+  `objcopy -O binary`, and update the label offsets from `nm`.
 
 ### Mechanism and policy
 
