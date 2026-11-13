@@ -1,9 +1,13 @@
 //! Synchronisation primitives of the core.
 
 pub mod irq;
+#[cfg(target_os = "none")]
+mod mutex;
 mod once;
 mod spin;
 
 pub use irq::IrqGuard;
+#[cfg(target_os = "none")]
+pub use mutex::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use once::Once;
 pub use spin::{SpinLock, SpinLockGuard};
