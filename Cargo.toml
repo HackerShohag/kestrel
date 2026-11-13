@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["boot/uefi", "crates/bootinfo", "crates/core", "crates/kernel", "xtask"]
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[workspace.dependencies]
+kestrel-bootinfo = { path = "crates/bootinfo" }
+kestrel-core = { path = "crates/core" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"
