@@ -51,7 +51,7 @@ loopback networking.
 | # | Milestone | State |
 | --- | --- | --- |
 | 2.1 | One-shot timer, timer queue, `sleep` and park with timeout, tickless idle | done |
-| 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | todo |
+| 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | done |
 | 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | todo |
 | 2.4 | SPSC rings and cross-core message passing | todo |
 | 2.5 | Per-core `async` executor | todo |
@@ -135,6 +135,7 @@ boot/uefi/              kestrel-boot: the UEFI loader
 crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
 crates/core/            kestrel-core: the trusted core
 crates/sched/           kestrel-sched: scheduling policy (safe Rust)
+crates/sync/            kestrel-sync: wait queues, condition variables, semaphores (safe Rust)
 crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
 xtask/                  build, run, test, audit
 ```
@@ -190,7 +191,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
-| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard` |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock` |
 
 The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
@@ -206,6 +207,12 @@ and keeps a timer heap per CPU, which gives `sleep`, `sleep_until` and
 `park_timeout`. `init()` registers both roles with the core. This is the first
 example of the mechanism/policy split: the core switches tasks and programs
 timers, this crate decides which task and when.
+
+### crates/sync (kestrel-sync)
+
+Blocking synchronisation in safe Rust, built on the core's `Mutex`, `RwLock`,
+`SpinLock` and `park`/`unpark`: `WaitQueue`, `Condvar` and `Semaphore`, each
+with a timed variant through `kestrel_sched::park_timeout`.
 
 ### crates/kernel
 
@@ -383,6 +390,20 @@ loop {
 - Until the IOMMU is in use (Stage 3) a driver is trusted with its device's
   DMA capability. PCI configuration space is not reachable through `IoPort`;
   it will be mediated by the core when PCI support arrives (Stage 5).
+
+### Choosing a lock
+
+| Lock | Waiting | Use for | Not allowed |
+| --- | --- | --- | --- |
+| `SpinLock` | spins, interrupts masked | short sections, anything shared with interrupt handlers | blocking while held |
+| `Mutex`, `RwLock` | blocks the task | long sections, sections that block | interrupt context; while holding a `SpinLock` |
+| `WaitQueue`, `Condvar`, `Semaphore` | blocks the task | waiting for a condition | same as `Mutex` |
+
+Every blocking wait can wake up spuriously. Wait in a loop on the condition
+(`Condvar::wait_while`, `WaitQueue::wait_until` do that for you). A waiter
+that stops waiting without having been woken must take itself off the wait
+list, or a later wake-up is wasted on it; the existing primitives show the
+pattern.
 
 ### Mechanism and policy
 

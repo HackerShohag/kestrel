@@ -7,6 +7,25 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.2
+
+Blocking synchronisation.
+
+Added
+
+- **Blocking locks (core).** `sync::Mutex` and `sync::RwLock` block the calling
+  task instead of spinning. They are the two primitives that need an unsafe
+  cell, so they live in the core; waiting uses `park`/`unpark` with a FIFO
+  wait list. The read-write lock holds back new readers while a writer waits.
+- **`kestrel-sync` (new crate, safe Rust).** `WaitQueue` (wait until a
+  condition holds, with and without a timeout), `Condvar` (`wait`,
+  `wait_while`, `wait_timeout`, `notify_one`, `notify_all`) and a counting
+  `Semaphore`. Re-exports the core's locks.
+- **Tests.** Mutual exclusion with tasks on every CPU that yield inside the
+  critical section; readers never observe a half-finished write and do share
+  the lock; a bounded producer/consumer queue on two condition variables;
+  semaphore limits and timed acquisition; wait queues with a timeout.
+
 #### 2026-11-14: milestone 2.1
 
 Sleeping, timeouts and tickless operation.
