@@ -46,6 +46,22 @@ Driver translation is deliberately the last stage. Until then the kernel uses
 only devices that need no translated driver: the serial console, a RAM disk and
 loopback networking.
 
+**Stage 1 is complete.** Stage 2 is next; its milestones:
+
+| # | Milestone | State |
+| --- | --- | --- |
+| 2.1 | One-shot timer, timer queue, `sleep` and park with timeout, tickless idle | todo |
+| 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | todo |
+| 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | todo |
+| 2.4 | SPSC rings and cross-core message passing | todo |
+| 2.5 | Per-core `async` executor | todo |
+| 2.6 | RCU | todo |
+| 2.7 | Per-core slab and frame caches; allocator policy outside the core | todo |
+| 2.8 | TLB shootdown batching | todo |
+| 2.9 | Lock-order checker in debug builds | todo |
+| 2.10 | Capability tables | todo |
+| 2.11 | Core allocator skeleton | todo |
+
 Stage 1 milestones:
 
 | # | Milestone | State |
@@ -59,7 +75,7 @@ Stage 1 milestones:
 | 1.7 | Kernel stacks, SMP bring-up | done |
 | 1.8 | Context switch, tasks, scheduler hook, preemption | done |
 | 1.9 | User mode: address spaces, user frames, syscall and trap return, TLB shootdown, FPU state | done |
-| 1.10 | Port-I/O and MMIO handles, interrupt lines delivered to tasks | todo |
+| 1.10 | Port-I/O and MMIO handles, interrupt lines delivered to tasks | done |
 
 ## 3. Prerequisites
 
@@ -150,7 +166,8 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `boot` | `_start`, `rust_entry`, access to `BootInfo`, memory map, command line |
 | `cpu` | Per-CPU areas (`CpuLocal`), CPU protection features, CPU counts |
 | `acpi` | Table discovery and the MADT parser (host-testable) |
-| `irq` | Interrupt vector layout and dispatch |
+| `irq` | Interrupt vector layout and dispatch; `IrqLine`, a device interrupt delivered to a task |
+| `io` | `IoPort` and `IoMem`: claimed, checked access to device registers |
 | `time` | Monotonic clock (`now()`) and the periodic tick |
 | `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, idle tasks |
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
@@ -230,7 +247,7 @@ The composition root. `main.rs` declares the entry with
 | --- | --- |
 | `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_EFFF` | User space (per `VmSpace`) |
 | `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
-| `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) |
+| `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) and device memory |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
 
 Physical memory below 1 MiB is never given to the frame pool. Pages `0x8000` to
@@ -330,6 +347,31 @@ loop {
   the comment at the top of `crates/kernel/src/selftest/user.rs`. To change it,
   assemble with GNU `as` (`.intel_syntax noprefix`), dump the bytes with
   `objcopy -O binary`, and update the label offsets from `nm`.
+
+### Devices
+
+A driver in safe code needs three things, all from the core:
+
+```rust
+let ports = IoPort::claim(0x40, 4)?;          // or IoMem::claim(paddr, len)?
+let line = IrqLine::isa(0)?;                  // legacy interrupt line 0
+ports.write8(3, 0x34);                        // program the device
+loop {
+    let interrupts = line.wait();             // sleeps until the device interrupts
+    // service the device
+}
+```
+
+- Claims are exclusive and released on drop. The core refuses ranges it uses
+  itself and ranges that could break the memory model; see `RESERVED_PORTS`
+  and `is_device_memory` in `crates/core/src/io.rs`.
+- Register accessors panic on an out-of-range or misaligned offset, like slice
+  indexing.
+- The interrupt handler proper stays in the core and is tiny: count, wake the
+  waiting task, acknowledge. Driver logic never runs in interrupt context.
+- Until the IOMMU is in use (Stage 3) a driver is trusted with its device's
+  DMA capability. PCI configuration space is not reachable through `IoPort`;
+  it will be mediated by the core when PCI support arrives (Stage 5).
 
 ### Mechanism and policy
 

@@ -7,6 +7,41 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 1: trusted core boots
 
+#### 2026-11-14: milestone 1.10, Stage 1 complete
+
+Stage 1 exit gate met: the kernel boots under OVMF on 4 cores (also tested
+with 1, 8 and 16), runs preemptive kernel tasks on every core, runs a ring-3
+program that makes system calls and whose faults are reported to safe code,
+and passes the unsafe audit. The trusted core is about 4,300 of its 20,000
+lines; every other kernel crate is `#![forbid(unsafe_code)]`.
+
+Added
+
+- **Port I/O handles (1.10).** `io::IoPort::claim` gives safe code access to a
+  range of I/O ports. Ranges the core uses, ranges that can break the memory
+  model (interrupt controllers, ISA DMA, keyboard controller, system control
+  port, PCI configuration, firmware command port) and ranges already held are
+  refused.
+- **Device memory handles (1.10).** `io::IoMem::claim` maps a physical range
+  uncached and gives bounds- and alignment-checked volatile register access.
+  Anything overlapping RAM in the boot memory map or the interrupt controllers
+  is refused.
+- **Interrupt lines (1.10).** `irq::IrqLine` owns a vector and an I/O APIC
+  route. The handler in the core only counts the interrupt and wakes the task
+  blocked in `wait()`; the driver's work runs in that task. Level-triggered
+  lines are masked while the driver works.
+- **Tests.** Port claim rules; a driver for the legacy interval timer written
+  in safe code that programs the device through `IoPort` and counts its
+  interrupts through `IrqLine`; the HPET found through ACPI and read through
+  `IoMem`; refused claims for RAM, the kernel image and the local APIC.
+
+Known limits carried into later stages
+
+- A device handle is trusted not to program its device for DMA into arbitrary
+  memory. Confining that needs the IOMMU (Stage 3).
+- TLB shootdowns are synchronous and unbatched; the scheduler is plain round
+  robin with a periodic tick; there is no sleeping with a timeout (Stage 2).
+
 #### 2026-11-14: milestone 1.9
 
 User mode. A ring-3 program runs, makes system calls, faults, is preempted, and
