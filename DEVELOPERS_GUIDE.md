@@ -53,7 +53,7 @@ loopback networking.
 | 2.1 | One-shot timer, timer queue, `sleep` and park with timeout, tickless idle | done |
 | 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | done |
 | 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | todo |
-| 2.4 | SPSC rings and cross-core message passing | todo |
+| 2.4 | SPSC rings and cross-core message passing | done |
 | 2.5 | Per-core `async` executor | todo |
 | 2.6 | RCU | todo |
 | 2.7 | Per-core slab and frame caches; allocator policy outside the core | todo |
@@ -191,7 +191,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
-| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock` |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable) |
 
 The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
@@ -212,7 +212,9 @@ timers, this crate decides which task and when.
 
 Blocking synchronisation in safe Rust, built on the core's `Mutex`, `RwLock`,
 `SpinLock` and `park`/`unpark`: `WaitQueue`, `Condvar` and `Semaphore`, each
-with a timed variant through `kestrel_sched::park_timeout`.
+with a timed variant through `kestrel_sched::park_timeout`. `channel::spsc` is
+a blocking channel over the core's lock-free ring, for handing work from one
+CPU to another.
 
 ### crates/kernel
 
@@ -398,6 +400,10 @@ loop {
 | `SpinLock` | spins, interrupts masked | short sections, anything shared with interrupt handlers | blocking while held |
 | `Mutex`, `RwLock` | blocks the task | long sections, sections that block | interrupt context; while holding a `SpinLock` |
 | `WaitQueue`, `Condvar`, `Semaphore` | blocks the task | waiting for a condition | same as `Mutex` |
+
+To pass work between two tasks or CPUs prefer `kestrel_sync::channel::spsc`
+over a shared queue behind a lock: as long as neither side has to wait, a
+transfer takes no lock.
 
 Every blocking wait can wake up spuriously. Wait in a loop on the condition
 (`Condvar::wait_while`, `WaitQueue::wait_until` do that for you). A waiter

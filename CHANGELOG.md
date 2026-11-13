@@ -7,6 +7,32 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.4
+
+Lock-free rings for work that crosses CPUs. (Done ahead of 2.3 because it is
+self-contained.)
+
+Added
+
+- **SPSC ring (core).** `sync::spsc::ring` returns a `Producer` and a
+  `Consumer` for a bounded single-producer, single-consumer ring. Each side
+  owns one index and caches the other's, so a transfer normally touches one
+  shared cache line and no lock. Builds for the host, with unit tests
+  including a two-thread transfer.
+- **SPSC channel (`kestrel-sync`).** `channel::spsc` wraps the ring with
+  blocking `send` and `recv`, non-blocking `try_send` and `try_recv`, and
+  disconnect detection in both directions.
+- **Lock-free waking.** `WaitQueue::wake_one` and `wake_all` return without
+  taking a lock when nobody waits, so a channel that never blocks takes no
+  lock at all.
+- **Tests.** Four host tests for the ring; in the kernel, 20,000 values through
+  a 16-slot channel between two CPUs, in order and complete.
+
+Not done
+
+- The ring has not been run under Miri: that needs a nightly toolchain, which
+  is not installed.
+
 #### 2026-11-14: milestone 2.2
 
 Blocking synchronisation.
