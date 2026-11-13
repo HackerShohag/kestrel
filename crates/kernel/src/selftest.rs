@@ -41,6 +41,11 @@ const TESTS: &[(&str, Test)] = &[
         "idle CPUs take no timer interrupts",
         timing::idle_cpus_take_no_timer_interrupts,
     ),
+    ("mutex excludes", sync::mutex_excludes),
+    ("read-write lock", sync::rwlock_readers_and_writers),
+    ("condition variables: bounded queue", sync::condvar_queue),
+    ("semaphore limits", sync::semaphore_limits),
+    ("wait queue", sync::wait_queue),
     (
         "user mode: syscalls, exceptions, demand mapping",
         user::syscalls_and_exceptions,
@@ -93,6 +98,7 @@ macro_rules! check {
 }
 
 mod device;
+mod sync;
 mod timing;
 mod user;
 

@@ -1,0 +1,327 @@
+//! Self-tests for the blocking synchronisation primitives.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::time::Duration;
+
+use kestrel_core::task::{self, Task};
+use kestrel_core::{cpu, time};
+use kestrel_sync::{Condvar, Mutex, RwLock, Semaphore, WaitQueue};
+
+fn oom() -> String {
+    String::from("out of memory")
+}
+
+fn join_all(tasks: &[Arc<Task>]) {
+    for task in tasks {
+        task.join();
+    }
+}
+
+pub fn mutex_excludes() -> Result<(), String> {
+    // Tasks on every CPU increment a plain integer under the mutex and
+    // give up the CPU in the middle of the critical section, so that
+    // others have to block.
+    const ROUNDS: usize = 300;
+    let tasks_count = 3 * cpu::online_count();
+    let counter = Arc::new(Mutex::new(0usize));
+    let inside = Arc::new(AtomicBool::new(false));
+    let overlaps = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for index in 0..tasks_count {
+        let (counter, inside, overlaps) = (counter.clone(), inside.clone(), overlaps.clone());
+        let task = kestrel_sched::spawn("locker", move || {
+            for round in 0..ROUNDS {
+                let mut guard = counter.lock();
+                if inside.swap(true, Ordering::AcqRel) {
+                    overlaps.fetch_add(1, Ordering::Relaxed);
+                }
+                let value = *guard;
+                if (round + index) % 4 == 0 {
+                    task::yield_now();
+                }
+                *guard = value + 1;
+                inside.store(false, Ordering::Release);
+            }
+        })
+        .ok_or_else(oom)?;
+        tasks.push(task);
+    }
+    join_all(&tasks);
+    check!(
+        overlaps.load(Ordering::Relaxed) == 0,
+        "two tasks were inside the mutex at once"
+    );
+    let total = *counter.lock();
+    check!(
+        total == tasks_count * ROUNDS,
+        "the counter is {} instead of {}",
+        total,
+        tasks_count * ROUNDS
+    );
+
+    let held = counter.lock();
+    check!(
+        counter.try_lock().is_none(),
+        "try_lock succeeded on a held mutex"
+    );
+    drop(held);
+    check!(
+        counter.try_lock().is_some(),
+        "try_lock failed on a free mutex"
+    );
+    Ok(())
+}
+
+pub fn rwlock_readers_and_writers() -> Result<(), String> {
+    // Writers keep the two halves of a pair equal, but only at the end of
+    // their critical section. A reader that ever sees them differ got in
+    // while a writer was inside.
+    const ROUNDS: usize = 200;
+    let pair = Arc::new(RwLock::new((0u64, 0u64)));
+    let torn = Arc::new(AtomicUsize::new(0));
+    let most_readers = Arc::new(AtomicUsize::new(0));
+    let readers_inside = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for index in 0..4 * cpu::online_count() {
+        let (pair, torn, most_readers, readers_inside) = (
+            pair.clone(),
+            torn.clone(),
+            most_readers.clone(),
+            readers_inside.clone(),
+        );
+        let writer = index % 4 == 0;
+        let task = kestrel_sched::spawn("rw", move || {
+            for _ in 0..ROUNDS {
+                if writer {
+                    let mut guard = pair.write();
+                    guard.0 += 1;
+                    task::yield_now();
+                    guard.1 += 1;
+                } else {
+                    let guard = pair.read();
+                    let now = readers_inside.fetch_add(1, Ordering::AcqRel) + 1;
+                    most_readers.fetch_max(now, Ordering::Relaxed);
+                    if guard.0 != guard.1 {
+                        torn.fetch_add(1, Ordering::Relaxed);
+                    }
+                    task::yield_now();
+                    readers_inside.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        })
+        .ok_or_else(oom)?;
+        tasks.push(task);
+    }
+    join_all(&tasks);
+    check!(
+        torn.load(Ordering::Relaxed) == 0,
+        "a reader saw a half-finished write"
+    );
+    let writers = cpu::online_count();
+    let (a, b) = *pair.read();
+    check!(
+        a == b && a as usize == writers * ROUNDS,
+        "the pair ended as ({}, {})",
+        a,
+        b
+    );
+    check!(
+        most_readers.load(Ordering::Relaxed) >= 2,
+        "readers never shared the lock"
+    );
+    Ok(())
+}
+
+pub fn condvar_queue() -> Result<(), String> {
+    // A bounded queue between producers and consumers.
+    const CAPACITY: usize = 4;
+    const PER_PRODUCER: usize = 250;
+    const PRODUCERS: usize = 4;
+    const CONSUMERS: usize = 3;
+    struct Channel {
+        queue: Mutex<VecDeque<usize>>,
+        not_empty: Condvar,
+        not_full: Condvar,
+    }
+    let channel = Arc::new(Channel {
+        queue: Mutex::new(VecDeque::new()),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+    });
+    let sum = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let overfull = Arc::new(AtomicUsize::new(0));
+    let total = PRODUCERS * PER_PRODUCER;
+    let mut tasks = Vec::new();
+    for producer in 0..PRODUCERS {
+        let (channel, overfull) = (channel.clone(), overfull.clone());
+        let task = kestrel_sched::spawn("producer", move || {
+            for item in 0..PER_PRODUCER {
+                let guard = channel.queue.lock();
+                let mut guard = channel
+                    .not_full
+                    .wait_while(guard, |queue| queue.len() >= CAPACITY);
+                guard.push_back(producer * PER_PRODUCER + item);
+                if guard.len() > CAPACITY {
+                    overfull.fetch_add(1, Ordering::Relaxed);
+                }
+                drop(guard);
+                channel.not_empty.notify_one();
+            }
+        })
+        .ok_or_else(oom)?;
+        tasks.push(task);
+    }
+    for _ in 0..CONSUMERS {
+        let (channel, sum, received) = (channel.clone(), sum.clone(), received.clone());
+        let task = kestrel_sched::spawn("consumer", move || {
+            loop {
+                let mut guard = channel.queue.lock();
+                // `usize::MAX` in the queue tells a consumer to stop.
+                guard = channel
+                    .not_empty
+                    .wait_while(guard, |queue| queue.is_empty());
+                let item = guard.pop_front().expect("the queue is not empty");
+                drop(guard);
+                channel.not_full.notify_one();
+                if item == usize::MAX {
+                    return;
+                }
+                sum.fetch_add(item, Ordering::Relaxed);
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .ok_or_else(oom)?;
+        tasks.push(task);
+    }
+    join_all(&tasks[..PRODUCERS]);
+    for _ in 0..CONSUMERS {
+        let guard = channel.queue.lock();
+        let mut guard = channel
+            .not_full
+            .wait_while(guard, |queue| queue.len() >= CAPACITY);
+        guard.push_back(usize::MAX);
+        drop(guard);
+        channel.not_empty.notify_one();
+    }
+    join_all(&tasks[PRODUCERS..]);
+    check!(
+        received.load(Ordering::Relaxed) == total,
+        "{} of {} items arrived",
+        received.load(Ordering::Relaxed),
+        total
+    );
+    check!(
+        sum.load(Ordering::Relaxed) == total * (total - 1) / 2,
+        "the items do not add up"
+    );
+    check!(
+        overfull.load(Ordering::Relaxed) == 0,
+        "the queue grew beyond its capacity"
+    );
+
+    // Nobody notifies: the timed wait gives up.
+    let lonely = Condvar::new();
+    let mutex = Mutex::new(());
+    let start = time::now();
+    let (_guard, timed_out) = lonely.wait_timeout(mutex.lock(), Duration::from_millis(10));
+    check!(timed_out, "a wait that nobody notified did not time out");
+    check!(
+        time::now() - start >= Duration::from_millis(10),
+        "the timed wait returned early"
+    );
+    Ok(())
+}
+
+pub fn semaphore_limits() -> Result<(), String> {
+    const PERMITS: usize = 3;
+    let semaphore = Arc::new(Semaphore::new(PERMITS));
+    let inside = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..4 * cpu::online_count() {
+        let (semaphore, inside, most) = (semaphore.clone(), inside.clone(), most.clone());
+        let task = kestrel_sched::spawn("permit", move || {
+            for _ in 0..20 {
+                semaphore.acquire();
+                let now = inside.fetch_add(1, Ordering::AcqRel) + 1;
+                most.fetch_max(now, Ordering::Relaxed);
+                task::yield_now();
+                inside.fetch_sub(1, Ordering::AcqRel);
+                semaphore.release();
+            }
+        })
+        .ok_or_else(oom)?;
+        tasks.push(task);
+    }
+    join_all(&tasks);
+    let most = most.load(Ordering::Relaxed);
+    check!(most <= PERMITS, "{} tasks held a permit at once", most);
+    check!(
+        semaphore.available() == PERMITS,
+        "{} permits are left",
+        semaphore.available()
+    );
+
+    // With every permit taken, a timed acquire gives up and a release lets
+    // a blocked task through.
+    for _ in 0..PERMITS {
+        check!(semaphore.try_acquire(), "a free permit could not be taken");
+    }
+    check!(
+        !semaphore.try_acquire(),
+        "a permit was taken from an empty semaphore"
+    );
+    check!(
+        !semaphore.acquire_timeout(Duration::from_millis(5)),
+        "the timed acquire did not time out"
+    );
+    let waiter = {
+        let semaphore = semaphore.clone();
+        kestrel_sched::spawn("blocked", move || semaphore.acquire()).ok_or_else(oom)?
+    };
+    kestrel_sched::sleep(Duration::from_millis(5));
+    check!(
+        !waiter.is_finished(),
+        "a task got through an empty semaphore"
+    );
+    semaphore.release();
+    waiter.join();
+    Ok(())
+}
+
+pub fn wait_queue() -> Result<(), String> {
+    let queue = Arc::new(WaitQueue::new());
+    let ready = Arc::new(AtomicBool::new(false));
+    let waiters = 2 * cpu::online_count();
+    let mut tasks = Vec::new();
+    for _ in 0..waiters {
+        let (queue, ready) = (queue.clone(), ready.clone());
+        let task = kestrel_sched::spawn("waiter", move || {
+            queue.wait_until(|| ready.load(Ordering::Acquire).then_some(()));
+        })
+        .ok_or_else(oom)?;
+        tasks.push(task);
+    }
+    kestrel_sched::sleep(Duration::from_millis(10));
+    check!(
+        tasks.iter().all(|task| !task.is_finished()),
+        "a waiter got through before the condition held"
+    );
+    ready.store(true, Ordering::Release);
+    queue.wake_all();
+    join_all(&tasks);
+
+    let never = WaitQueue::new();
+    let result = never.wait_until_timeout(Duration::from_millis(5), || None::<()>);
+    check!(
+        result.is_none(),
+        "a condition that never holds was reported as met"
+    );
+    check!(!never.wake_one(), "an empty queue reported a waiter");
+    Ok(())
+}
