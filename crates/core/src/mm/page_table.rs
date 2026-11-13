@@ -215,6 +215,27 @@ impl<A: TableAccess> Mapper<A> {
         Ok(())
     }
 
+    /// Make sure the top-level entry that covers `vaddr` points at a table.
+    ///
+    /// Address spaces that share the kernel half copy its top-level entries,
+    /// so an entry has to exist before the first copy is taken for later
+    /// mappings under it to be visible everywhere.
+    pub fn ensure_top_level(&mut self, vaddr: usize) -> Result<(), MapError> {
+        if !canonical(vaddr) {
+            return Err(MapError::BadAddress);
+        }
+        let slot = index(vaddr, 4);
+        if self.read(self.root, slot) & PteFlags::PRESENT == 0 {
+            let next = self.access.alloc_table().ok_or(MapError::OutOfMemory)?;
+            self.write(
+                self.root,
+                slot,
+                next as u64 | PteFlags::PRESENT | PteFlags::WRITABLE.0,
+            );
+        }
+        Ok(())
+    }
+
     /// Map `len` bytes starting at `vaddr` to `paddr` with pages of `size`.
     pub fn map_range(
         &mut self,
@@ -424,6 +445,20 @@ mod tests {
             assert_ne!(entry & PteFlags::USER.0, 0, "level {level} lacks USER");
             table = (entry & ADDRESS_MASK) as usize;
         }
+    }
+
+    #[test]
+    fn ensure_top_level_is_idempotent() {
+        let mut mapper = Mapper::new(HostTables::default()).unwrap();
+        let vaddr = 0xFFFF_C000_0000_0000;
+        mapper.ensure_top_level(vaddr).unwrap();
+        let entry = mapper.read(mapper.root(), index(vaddr, 4));
+        assert_ne!(entry & PteFlags::PRESENT, 0);
+        mapper.ensure_top_level(vaddr + 0x1000).unwrap();
+        assert_eq!(mapper.read(mapper.root(), index(vaddr, 4)), entry);
+        assert!(mapper.translate(vaddr).is_none());
+        mapper.map(vaddr, 0x5000, PageSize::Size4K, RW).unwrap();
+        assert_eq!(mapper.read(mapper.root(), index(vaddr, 4)), entry);
     }
 
     #[test]
