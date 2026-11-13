@@ -1,0 +1,274 @@
+# Kestrel developer's guide
+
+Kestrel is a framekernel written in Rust for x86-64. This guide explains what
+that means, how the repository is organised, how to build and test it, how the
+kernel boots, and the rules every change has to follow. `CHANGELOG.md` records
+what has been built so far.
+
+## 1. What a framekernel is
+
+A monolithic kernel runs everything in one address space, which is fast and
+fragile. A microkernel isolates services with hardware protection, which is
+robust and pays for it on every call. A framekernel keeps the single address
+space and uses the Rust type system as the isolation boundary:
+
+- One small crate, **`kestrel-core`**, is the only code allowed to use `unsafe`.
+  It provides mechanism: booting, page tables, physical frames, traps, context
+  switching, device access handles, synchronisation. Its budget is 20,000 lines.
+- Everything else (scheduling policy, allocators, file systems, the network
+  stack, drivers, the Linux system-call layer) is written in **safe Rust** in
+  crates marked `#![forbid(unsafe_code)]`.
+
+If the core's safe API is sound, then no bug outside the core can corrupt
+memory. The whole design follows from keeping that sentence true.
+
+Design goals taken from the architecture spec:
+
+1. Keep the kernel off the hot path (kernel bypass where possible).
+2. Pay for isolation only where trust is low (three isolation tiers).
+3. No shared mutable state across cores (per-core data, message rings).
+4. Asynchronous, batched, completion-based interfaces.
+5. Linux compatibility as a correctness layer on top, not as the fast path.
+
+## 2. Roadmap
+
+Five stages. Each ends at an exit gate that is an automated test in QEMU.
+
+| Stage | Content | Exit gate |
+| --- | --- | --- |
+| 1. Trusted core boots | UEFI loader, `kestrel-core` on x86-64: console, traps, memory, APIC and timer, SMP, tasks and context switch, user mode, device handles | 4 cores, preemptive kernel tasks on each, a ring-3 program makes syscalls |
+| 2. Execution model | Per-core scheduler (RT, EEVDF), async executor, per-core allocators, SPSC rings, RCU, lock checking, capabilities | SMP stress tests, Miri on the pure-logic parts |
+| 3. Isolation and recovery | Language domains with separate heaps, exchange heap and `RRef<T>`, interface proxies, supervisor and restart, PKS/IOMMU and address-space tiers, fault injection | every injected fault recovered without reboot |
+| 4. I/O stacks and Linux ABI | `kq` rings, block layer and file systems on a RAM disk, TCP/IP on loopback, `kestrel-linux` | static BusyBox shell from an initramfs |
+| 5. Drivers from Linux C | Driver API, translation pipeline with differential testing, virtio, NVMe, Intel and Mellanox NICs, AHCI, xHCI; Rust-for-Linux compatibility crate; benchmarks | BusyBox on virtio-blk and virtio-net; translated drivers match the C drivers' device traces |
+
+Driver translation is deliberately the last stage. Until then the kernel uses
+only devices that need no translated driver: the serial console, a RAM disk and
+loopback networking.
+
+Stage 1 milestones:
+
+| # | Milestone | State |
+| --- | --- | --- |
+| 1.1 | Workspace, toolchain pin, `xtask` | done |
+| 1.2 | UEFI loader and boot protocol | done |
+| 1.3 | Serial console, logging, panic path | done |
+| 1.4 | GDT, TSS, IDT, trap entry | done |
+| 1.5 | Frame allocator, page tables, kernel address space, boot heap | done |
+| 1.6 | Per-CPU area, ACPI MADT, local APIC, IOAPIC, timer, clock | in progress |
+| 1.7 | SMP bring-up | todo |
+| 1.8 | Kernel stacks, context switch, tasks, scheduler hook, FPU state | todo |
+| 1.9 | User mode: address spaces, user frames, syscall and trap return | todo |
+| 1.10 | Port-I/O and MMIO handles, interrupt lines delivered to tasks | todo |
+
+## 3. Prerequisites
+
+- Rust stable through `rustup`. `rust-toolchain.toml` pins the channel and
+  installs the two bare-metal targets (`x86_64-unknown-none`,
+  `x86_64-unknown-uefi`) and the components on first use.
+- `qemu-system-x86_64`.
+- OVMF firmware. Searched in the usual distribution paths (Arch:
+  `edk2-ovmf`). Override with `KESTREL_OVMF_CODE` and `KESTREL_OVMF_VARS`.
+- Optional: access to `/dev/kvm` for `--kvm`.
+
+No other dependency. The kernel and the loader use no external crates.
+
+## 4. Building, running, testing
+
+```
+cargo xtask build     # build loader and kernel, assemble target/esp
+cargo xtask run       # boot in QEMU, serial console on the terminal
+cargo xtask test      # boot, run the in-kernel self-test, check the result
+cargo xtask audit     # check the unsafe rules and the core's size budget
+cargo test -p kestrel-core   # host unit tests of the pure-logic modules
+```
+
+Options for `build`, `run` and `test`: `--release`, `--smp N` (default 4),
+`--mem MIB` (default 512), `--kvm`.
+
+How the pieces fit:
+
+- `cargo xtask` is an alias (see `.cargo/config.toml`) for running the `xtask`
+  host program.
+- `build` compiles `kestrel-kernel` for `x86_64-unknown-none` and `kestrel-boot`
+  for `x86_64-unknown-uefi`, then lays out a directory that QEMU exposes as a
+  FAT drive: `target/esp/EFI/BOOT/BOOTX64.EFI` (the loader) and
+  `target/esp/kestrel/kernel.elf`. Optional files the loader picks up:
+  `kestrel/initrd` and `kestrel/cmdline`.
+- `test` boots that directory with the `isa-debug-exit` device. The kernel
+  writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33;
+  `0x11` (status 35) on failure or panic. `xtask` requires both the line
+  `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
+
+Before every commit: `cargo fmt --all`, the host tests, the audit, and
+`cargo xtask test`.
+
+## 5. Repository layout
+
+```
+Cargo.toml              workspace (edition 2024, panic = abort)
+rust-toolchain.toml     toolchain pin
+.cargo/config.toml      xtask alias; kernel code model flags
+boot/uefi/              kestrel-boot: the UEFI loader
+crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
+crates/core/            kestrel-core: the trusted core
+crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
+xtask/                  build, run, test, audit
+```
+
+### boot/uefi (the loader)
+
+A freestanding UEFI application. It is not part of the kernel and may use
+`unsafe` (it talks to firmware).
+
+| File | Role |
+| --- | --- |
+| `main.rs` | `efi_main`: read files, load the ELF, build page tables, exit boot services, convert the memory map, jump to the kernel |
+| `efi.rs` | The minimal slice of the UEFI ABI that is used |
+| `elf.rs` | Bounds-checked ELF64 parser over a byte slice |
+| `paging.rs` | Initial page tables |
+| `serial.rs` | COM1 output for loader messages |
+
+### crates/bootinfo
+
+`BootInfo` is a `#[repr(C)]` struct of `u64` fields holding physical addresses:
+memory map, kernel image location, ACPI RSDP, optional initrd and command line,
+boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
+`KERNEL_BASE = 0xFFFF_FFFF_8000_0000`.
+
+### crates/core (kestrel-core)
+
+| Module | Role |
+| --- | --- |
+| `boot` | `_start`, `rust_entry`, access to `BootInfo`, memory map, command line |
+| `arch::x86_64::gdt` | GDT and TSS, interrupt stacks |
+| `arch::x86_64::idt` | IDT |
+| `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
+| `arch::x86_64::io`, `regs`, `serial` | Port I/O, control registers, 16550 UART |
+| `console` | Console lock and the `kprint!`, `kprintln!`, `info!`, `warn!`, `error!` macros |
+| `panic` | Panic handler: print and stop |
+| `power` | Stop the machine and report a result to QEMU |
+| `mm::buddy` | Buddy allocator over a safe metadata array (host-testable) |
+| `mm::page_table` | Four-level page-table editor, generic over how tables are reached (host-testable) |
+| `mm::frame` | The global frame pool built from the boot memory map |
+| `mm::kspace` | The kernel address space |
+| `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, interrupt masking |
+
+The modules marked host-testable also compile for the host, so their unit tests
+run with plain `cargo test` and can run under Miri. Machine-facing modules are
+compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
+
+### crates/kernel
+
+The composition root. `main.rs` declares the entry with
+`kestrel_core::kernel_main!(main)`, prints a banner and the memory report, runs
+`selftest.rs`, and reports the result. No `unsafe`.
+
+## 6. Boot flow
+
+1. Firmware starts `BOOTX64.EFI`.
+2. The loader reads `\kestrel\kernel.elf`, copies its segments into one
+   contiguous block of physical memory, finds the ACPI RSDP, allocates a boot
+   stack, and builds page tables:
+   - identity mapping of low memory (needed only until the jump),
+   - the direct map: all physical memory (at least 4 GiB) at `PHYS_MAP_BASE`
+     with 2 MiB pages, not executable,
+   - the kernel image at its link address with per-segment permissions.
+3. The loader calls `ExitBootServices`, converts the UEFI memory map into sorted
+   `MemoryRegion`s (boot-services memory becomes usable), fills `BootInfo`,
+   enables `EFER.NXE`, loads CR3 and jumps to `_start` with `rdi` pointing at
+   `BootInfo` in the direct map.
+4. `rust_entry` (in `kestrel-core`): console, `BootInfo` validation, GDT/TSS/IDT,
+   frame pool, kernel address space (the loader's identity mapping disappears
+   here), then the kernel's `main`.
+
+## 7. Memory layout
+
+| Virtual range | Content |
+| --- | --- |
+| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | User space |
+| `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
+| `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
+
+Physical memory below 1 MiB is never given to the frame pool; it is reserved
+for starting the other CPUs.
+
+The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its
+metadata array is carved out of the first usable region that fits it. The boot
+heap serves requests up to 2 KiB from power-of-two size classes and larger ones
+straight from the frame pool.
+
+## 8. Rules
+
+### Unsafe code
+
+- `unsafe` appears only in `crates/core`. Other crates under `crates/` must have
+  `#![forbid(unsafe_code)]` in their crate root.
+- In the core, every `unsafe { }` block and `unsafe impl` has a `// SAFETY:`
+  comment starting within the 12 lines above it. Every `unsafe fn` documents its
+  contract in a `# Safety` section.
+- `cargo xtask audit` checks all of this textually, plus the 20,000-line budget
+  (comment and blank lines are not counted).
+
+### Soundness of the core API
+
+The core must stay sound no matter what safe code does with its API. When you
+add a safe function to the core, ask what the most hostile safe caller could do
+with it. Acceptable outcomes are a panic, a deadlock or a resource leak. Memory
+corruption, a data race or running one task on two CPUs is not.
+
+### Mechanism and policy
+
+If a piece of code makes a decision (which task runs next, which frame to hand
+out, when to flush), it is policy and belongs in a safe crate. The core offers
+the operation and validates its arguments.
+
+### Dependencies
+
+No external crates in the kernel or the loader, and no C code.
+
+### Style
+
+- `cargo fmt --all` before committing.
+- Comments explain why and state invariants.
+- Text inside `global_asm!` carries no comments; explain the assembly in Rust
+  comments above it.
+- One logical change per commit, imperative subject line, a body that says why.
+
+## 9. Testing
+
+| Kind | Where | Runs with |
+| --- | --- | --- |
+| Host unit tests | `#[cfg(test)]` modules in `crates/core` | `cargo test -p kestrel-core` |
+| In-kernel self-test | `crates/kernel/src/selftest.rs` | `cargo xtask test` |
+| Rule audit | `xtask/src/audit.rs` | `cargo xtask audit` |
+
+Adding an in-kernel test: write a `fn name() -> Result<(), String>` in
+`selftest.rs` (the `check!` macro returns an error with a formatted message)
+and add it to the `TESTS` table.
+
+Writing host tests for code that edits page tables: use page-aligned stand-ins
+for frames (`#[repr(align(4096))]`), because entries keep only the page-aligned
+part of an address.
+
+## 10. Debugging
+
+- Everything the kernel prints goes to COM1; `cargo xtask run` shows it.
+- A kernel panic prints `*** KERNEL PANIC: ...`, including the register dump for
+  CPU exceptions, and stops QEMU with the failure status.
+- To attach GDB, run QEMU by hand with `-s -S` added to the command line that
+  `xtask` uses (see `qemu()` in `xtask/src/main.rs`) and connect with
+  `target remote :1234`; the kernel ELF with symbols is
+  `target/x86_64-unknown-none/debug/kestrel`.
+- `-d int,cpu_reset -no-reboot` on the QEMU command line logs every interrupt
+  and is the quickest way to find a triple fault.
+- `llvm-objdump -d target/x86_64-unknown-none/debug/kestrel` to read the code at
+  a faulting `rip`.
+
+## 11. License
+
+The workspace is marked `GPL-2.0-only`. The architecture spec recommends that
+for the whole kernel because drivers translated from Linux are derivative works
+of GPLv2 code. The choice is to be confirmed before the first driver is
+translated.
