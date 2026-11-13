@@ -212,3 +212,17 @@ pub(crate) fn timer_start_periodic(period: u32) {
     write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | VECTOR_TIMER as u32);
     write(REG_TIMER_INITIAL, period.max(1));
 }
+
+/// Raise [`VECTOR_TIMER`] on the calling CPU once, `delay` timer ticks from
+/// now. Replaces whatever the timer was doing.
+pub(crate) fn timer_start_oneshot(delay: u32) {
+    write(REG_TIMER_DIVIDE, TIMER_DIVIDE_16);
+    write(REG_LVT_TIMER, VECTOR_TIMER as u32);
+    write(REG_TIMER_INITIAL, delay.max(1));
+}
+
+/// Stop the calling CPU's timer.
+pub(crate) fn timer_stop() {
+    write(REG_LVT_TIMER, LVT_MASKED);
+    write(REG_TIMER_INITIAL, 0);
+}

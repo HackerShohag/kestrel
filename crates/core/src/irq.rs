@@ -29,10 +29,15 @@ pub(crate) fn handle(vector: u8) {
     match vector {
         VECTOR_TIMER => {
             apic::end_of_interrupt();
-            crate::time::on_tick();
+            crate::time::on_event(true);
             crate::task::on_tick();
         }
-        VECTOR_RESCHEDULE => apic::end_of_interrupt(),
+        // Another CPU queued work for this one: let the policy look.
+        VECTOR_RESCHEDULE => {
+            apic::end_of_interrupt();
+            crate::time::on_event(false);
+            crate::task::on_tick();
+        }
         VECTOR_TLB_FLUSH => {
             let irq = crate::sync::IrqGuard::new();
             crate::mm::vm::handle_flush_request(crate::cpu::local(&irq));
