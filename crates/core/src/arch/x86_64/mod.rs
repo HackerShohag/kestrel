@@ -9,6 +9,7 @@ pub(crate) mod io;
 pub(crate) mod ioapic;
 pub(crate) mod regs;
 pub(crate) mod serial;
+pub(crate) mod smp;
 pub(crate) mod timer;
 pub mod trap;
 

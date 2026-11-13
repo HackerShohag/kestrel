@@ -53,10 +53,21 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
 
     cpu::init_bsp();
     mm::init(info);
+    cpu::enable_protections();
     acpi::init();
     init_interrupts();
     time::init();
     time::start_tick();
+    {
+        let guard = crate::sync::IrqGuard::new();
+        cpu::mark_online(cpu::local(&guard));
+    }
+    arch::smp::boot_aps();
+    crate::info!(
+        "{} of {} CPUs online",
+        cpu::online_count(),
+        acpi::madt().cpus.len()
+    );
     irq::enable();
 
     // SAFETY: `kernel_main!` defines this symbol as a safe Rust function

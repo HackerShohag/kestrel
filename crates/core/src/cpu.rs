@@ -139,6 +139,35 @@ pub(crate) unsafe fn init_ap(cpu: &'static CpuLocal) {
     unsafe { install(cpu, tops) };
 }
 
+/// Turn on the protection features this CPU supports: global pages,
+/// supervisor-mode execution and access prevention, and user-mode
+/// instruction prevention.
+///
+/// Access prevention can stay on for good because the core reaches user
+/// memory only through the direct map, never through user addresses.
+pub(crate) fn enable_protections() {
+    let mut cr4 = regs::read_cr4() | regs::CR4_GLOBAL_PAGES;
+    if regs::cpuid_max() >= 7 {
+        let features = regs::cpuid(7, 0);
+        if features.ebx & (1 << 7) != 0 {
+            cr4 |= regs::CR4_SMEP;
+        }
+        if features.ebx & (1 << 20) != 0 {
+            cr4 |= regs::CR4_SMAP;
+        }
+        if features.ecx & (1 << 2) != 0 {
+            cr4 |= regs::CR4_UMIP;
+        }
+    }
+    // SAFETY: each bit is set only if CPUID reports the feature. The kernel
+    // maps nothing of its own as user-accessible, so the supervisor-mode
+    // restrictions do not affect it.
+    unsafe {
+        regs::write_cr0(regs::read_cr0() | regs::CR0_WRITE_PROTECT);
+        regs::write_cr4(cr4);
+    }
+}
+
 /// The calling CPU's area. Holding an [`IrqGuard`] proves the caller cannot
 /// be moved to another CPU while it uses the reference.
 pub(crate) fn local<'a>(_irq: &'a IrqGuard) -> &'a CpuLocal {

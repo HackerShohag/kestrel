@@ -46,6 +46,16 @@ pub(crate) fn enable() {
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) }
 }
 
+/// Enable interrupts and halt until the next one arrives. The two steps are
+/// one uninterruptible sequence, so an interrupt that became pending just
+/// before cannot be slept through.
+#[cfg(target_os = "none")]
+pub(crate) fn enable_and_halt() {
+    // SAFETY: `sti` takes effect after the following instruction, so the
+    // CPU enters `hlt` with the wake-up already armed. No memory is touched.
+    unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) }
+}
+
 /// Whether interrupts are enabled on this CPU.
 #[cfg(target_os = "none")]
 pub fn enabled() -> bool {
