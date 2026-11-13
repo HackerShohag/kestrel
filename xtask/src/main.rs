@@ -29,8 +29,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 const LOADER_MARKER: &str = "kestrel-boot: started";
 /// How long the firmware gets to start the loader. OVMF under KVM
 /// occasionally hangs before it boots anything; such a run is repeated.
-const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(30);
-const FIRMWARE_ATTEMPTS: u32 = 3;
+const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(20);
+const FIRMWARE_ATTEMPTS: u32 = 6;
 
 type Result<T> = std::result::Result<T, String>;
 
