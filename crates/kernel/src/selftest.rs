@@ -34,6 +34,26 @@ const TESTS: &[(&str, Test)] = &[
     ("tasks run on other CPUs and can be joined", tasks_join),
     ("park and unpark", park_unpark),
     ("spinning tasks are preempted on every CPU", preemption),
+    (
+        "user mode: syscalls, exceptions, demand mapping",
+        user::syscalls_and_exceptions,
+    ),
+    (
+        "user mode: hostile requests are refused",
+        user::hostile_requests_are_refused,
+    ),
+    (
+        "user mode: address spaces are freed",
+        user::address_spaces_are_freed,
+    ),
+    (
+        "user mode: vector registers survive preemption",
+        user::vector_state_survives_preemption,
+    ),
+    (
+        "user mode: unmap reaches other CPUs",
+        user::unmap_reaches_other_cpus,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -58,6 +78,8 @@ macro_rules! check {
         }
     };
 }
+
+mod user;
 
 fn boot_info() -> Result<(), String> {
     let info = boot::boot_info();
