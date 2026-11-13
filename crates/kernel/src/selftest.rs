@@ -10,7 +10,7 @@ use core::time::Duration;
 use kestrel_core::bootinfo::{KERNEL_BASE, PHYS_MAP_BASE};
 use kestrel_core::mm::page_table::{PageSize, PteFlags};
 use kestrel_core::mm::{PAGE_SIZE, frame, kspace};
-use kestrel_core::{arch, boot, kprintln, time};
+use kestrel_core::{acpi, arch, boot, cpu, kprintln, time};
 
 type Test = fn() -> Result<(), String>;
 
@@ -22,6 +22,7 @@ const TESTS: &[(&str, Test)] = &[
     ("heap: collections", heap_collections),
     ("kernel address space layout", address_space),
     ("clock and timer tick", clock),
+    ("every CPU is online", cpus_online),
 ];
 
 /// Run every test and return the number of failures.
@@ -223,5 +224,22 @@ fn clock() -> Result<(), String> {
     let elapsed = time::ticks() - ticks;
     check!(elapsed >= 5, "only {} timer ticks in 100 ms", elapsed);
     check!(elapsed <= 1000, "{} timer ticks in 100 ms", elapsed);
+    Ok(())
+}
+
+fn cpus_online() -> Result<(), String> {
+    let listed = acpi::madt().cpus.len();
+    check!(listed >= 1, "the firmware lists no CPU");
+    check!(
+        cpu::online_count() == listed,
+        "{} of {} CPUs are online",
+        cpu::online_count(),
+        listed
+    );
+    check!(
+        cpu::current_id() == 0,
+        "the self-test runs on CPU {}",
+        cpu::current_id()
+    );
     Ok(())
 }
