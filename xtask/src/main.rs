@@ -8,6 +8,7 @@
 //! ```
 
 mod audit;
+mod fat;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,12 @@ const LOADER_TARGET: &str = "x86_64-unknown-uefi";
 const QEMU_SUCCESS: i32 = (0x10 << 1) | 1;
 const PASS_MARKER: &str = "KESTREL-SELFTEST: PASS";
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// First line the loader prints.
+const LOADER_MARKER: &str = "kestrel-boot: started";
+/// How long the firmware gets to start the loader. OVMF under KVM
+/// occasionally hangs before it boots anything; such a run is repeated.
+const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(30);
+const FIRMWARE_ATTEMPTS: u32 = 3;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -111,8 +118,8 @@ fn cargo_build(package: &str, target: &str, release: bool) -> Result<()> {
     }
 }
 
-/// Build the loader and the kernel and lay them out as an EFI system
-/// partition directory. Returns that directory.
+/// Build the loader and the kernel and write them into a FAT32 image of an
+/// EFI system partition. Returns the path of the image.
 fn build(options: &Options) -> Result<PathBuf> {
     cargo_build("kestrel-kernel", KERNEL_TARGET, options.release)?;
     cargo_build("kestrel-boot", LOADER_TARGET, options.release)?;
@@ -138,7 +145,10 @@ fn build(options: &Options) -> Result<PathBuf> {
         target.join(KERNEL_TARGET).join(profile).join("kestrel"),
         esp.join("kestrel/kernel.elf"),
     )?;
-    Ok(esp)
+    // The firmware boots from a FAT32 image of that directory.
+    let image = target.join("esp.img");
+    fat::write_image(&esp, &image)?;
+    Ok(image)
 }
 
 /// Locate the OVMF firmware image and its variable store template.
@@ -197,10 +207,7 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
             "-drive",
             &format!("if=pflash,format=raw,file={}", vars.display()),
         ])
-        .args([
-            "-drive",
-            &format!("format=raw,file=fat:rw:{}", esp.display()),
-        ])
+        .args(["-drive", &format!("format=raw,file={}", esp.display())])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .args([
             "-serial",
@@ -228,11 +235,19 @@ fn run(options: &Options) -> Result<()> {
     Ok(())
 }
 
-/// Boot the kernel, echo its console, and require both the pass marker and
-/// the success exit status.
-fn test(options: &Options) -> Result<()> {
-    let esp = build(options)?;
-    let mut child = qemu(options, &esp)?
+/// How one boot of the test image ended.
+enum Boot {
+    /// QEMU exited by itself with this status and console output.
+    Exited(std::process::ExitStatus, String),
+    /// The firmware never started the loader.
+    FirmwareStalled,
+    /// The loader ran but the kernel did not finish in time.
+    TimedOut,
+}
+
+/// Boot the image once and echo its console.
+fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
+    let mut child = qemu(options, image)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -254,33 +269,64 @@ fn test(options: &Options) -> Result<()> {
             }
         })
     };
+    let text =
+        |output: &Mutex<Vec<u8>>| String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
 
     let started = Instant::now();
-    let status = loop {
+    let mut loader_seen = false;
+    let ended = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
+            break Ok(status);
+        }
+        loader_seen = loader_seen || text(&output).contains(LOADER_MARKER);
+        if !loader_seen && started.elapsed() > FIRMWARE_TIMEOUT {
+            break Err(Boot::FirmwareStalled);
         }
         if started.elapsed() > TEST_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err(format!("timed out after {} s", TEST_TIMEOUT.as_secs()));
+            break Err(Boot::TimedOut);
         }
         thread::sleep(Duration::from_millis(50));
     };
+    if ended.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     let _ = reader.join();
+    Ok(match ended {
+        Ok(status) => Boot::Exited(status, text(&output)),
+        Err(outcome) => outcome,
+    })
+}
 
-    let output = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-    if !output.contains(PASS_MARKER) {
-        return Err(format!(
-            "the kernel did not print `{PASS_MARKER}` ({status})"
-        ));
+/// Boot the kernel and require both the pass marker and the success exit
+/// status. A boot in which the firmware never reaches the loader says
+/// nothing about the kernel and is repeated.
+fn test(options: &Options) -> Result<()> {
+    let image = build(options)?;
+    for attempt in 1..=FIRMWARE_ATTEMPTS {
+        match boot_once(options, &image)? {
+            Boot::FirmwareStalled => println!(
+                "\nxtask: the firmware did not start the loader within {} s (attempt {attempt} of {FIRMWARE_ATTEMPTS})",
+                FIRMWARE_TIMEOUT.as_secs()
+            ),
+            Boot::TimedOut => return Err(format!("timed out after {} s", TEST_TIMEOUT.as_secs())),
+            Boot::Exited(status, output) => {
+                if !output.contains(PASS_MARKER) {
+                    return Err(format!(
+                        "the kernel did not print `{PASS_MARKER}` ({status})"
+                    ));
+                }
+                if status.code() != Some(QEMU_SUCCESS) {
+                    return Err(format!(
+                        "qemu exited with {status}, expected status {QEMU_SUCCESS}"
+                    ));
+                }
+                println!("xtask: self-test passed");
+                return Ok(());
+            }
+        }
     }
-    if status.code() != Some(QEMU_SUCCESS) {
-        return Err(format!(
-            "qemu exited with {status}, expected status {QEMU_SUCCESS}"
-        ));
-    }
-    println!("xtask: self-test passed");
-    Ok(())
+    Err(format!(
+        "the firmware stalled {FIRMWARE_ATTEMPTS} times in a row"
+    ))
 }
