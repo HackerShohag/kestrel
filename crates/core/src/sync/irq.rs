@@ -4,7 +4,10 @@
 
 /// Whether interrupts were enabled before [`disable_save`].
 #[derive(Clone, Copy, Debug)]
-pub struct IrqState(bool);
+pub struct IrqState(
+    // The host build has no interrupts to restore.
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))] bool,
+);
 
 /// Disable interrupts on this CPU and return the previous state.
 #[cfg(target_os = "none")]

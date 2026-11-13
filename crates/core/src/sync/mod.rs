@@ -5,6 +5,7 @@ pub mod irq;
 mod mutex;
 mod once;
 mod spin;
+pub mod spsc;
 
 pub use irq::IrqGuard;
 #[cfg(target_os = "none")]
