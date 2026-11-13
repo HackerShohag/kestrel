@@ -50,6 +50,7 @@ use kestrel_core::arch::user::{ReturnReason, UserContext};
 use kestrel_core::cpu;
 use kestrel_core::mm::PAGE_SIZE;
 use kestrel_core::mm::vm::{self, UFrame, USER_END, VmError, VmPerms, VmSpace};
+use kestrel_core::task::Task;
 
 use super::wait_until;
 
@@ -104,6 +105,40 @@ fn address_space() -> Result<VmSpace, String> {
     vm.map(STACK_TOP as usize - PAGE_SIZE, stack, VmPerms::READ_WRITE)
         .map_err(|e| alloc::format!("mapping stack: {e:?}"))?;
     Ok(vm)
+}
+
+/// Interrupts every CPU every few milliseconds for as long as it lives.
+///
+/// The timer is tickless: a program that spins alone on a CPU is left
+/// alone. Tests that need such a program to come back to the kernel use
+/// this to make that happen.
+struct Nudger {
+    stop: Arc<AtomicBool>,
+    task: Arc<Task>,
+}
+
+impl Nudger {
+    fn start() -> Result<Nudger, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let task = kestrel_sched::spawn("nudger", move || {
+            while !flag.load(Ordering::Relaxed) {
+                for index in 0..cpu::online_count() {
+                    cpu::kick(index);
+                }
+                // On the nudger's own CPU the end of this sleep is the
+                // interrupt.
+                kestrel_sched::sleep(Duration::from_millis(2));
+            }
+        })
+        .ok_or_else(oom)?;
+        Ok(Nudger { stop, task })
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.join();
+    }
 }
 
 fn context(entry: u64) -> UserContext {
@@ -248,8 +283,10 @@ pub fn syscalls_and_exceptions() -> Result<(), String> {
         reason
     );
 
-    // An endless loop is taken off the CPU by the timer.
+    // An endless loop comes back to the kernel when an interrupt arrives.
+    let nudger = Nudger::start()?;
     let reason = context.execute(&vm);
+    nudger.stop();
     check!(
         reason == ReturnReason::Interrupted,
         "the spinning program gave {:?}",
@@ -506,7 +543,9 @@ pub fn unmap_reaches_other_cpus() -> Result<(), String> {
         .ok_or_else(oom)?
     };
 
-    // Let the reader run long enough to have the page cached.
+    // Let the reader run long enough to have the page cached. It only
+    // reports back when it is interrupted.
+    let nudger = Nudger::start()?;
     let running = wait_until(Duration::from_secs(10), || {
         interrupts.load(Ordering::Relaxed) >= 3
     });
@@ -517,6 +556,7 @@ pub fn unmap_reaches_other_cpus() -> Result<(), String> {
     });
     stop.store(true, Ordering::Relaxed);
     reader.join();
+    nudger.stop();
     check!(running, "the reader never ran");
     check!(
         early == 0,

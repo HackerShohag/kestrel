@@ -34,6 +34,13 @@ const TESTS: &[(&str, Test)] = &[
     ("tasks run on other CPUs and can be joined", tasks_join),
     ("park and unpark", park_unpark),
     ("spinning tasks are preempted on every CPU", preemption),
+    ("sleep is not early", timing::sleep_is_not_early),
+    ("many sleepers on every CPU", timing::many_sleepers),
+    ("park with a timeout", timing::park_with_timeout),
+    (
+        "idle CPUs take no timer interrupts",
+        timing::idle_cpus_take_no_timer_interrupts,
+    ),
     (
         "user mode: syscalls, exceptions, demand mapping",
         user::syscalls_and_exceptions,
@@ -86,6 +93,7 @@ macro_rules! check {
 }
 
 mod device;
+mod timing;
 mod user;
 
 fn boot_info() -> Result<(), String> {
