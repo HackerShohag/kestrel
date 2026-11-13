@@ -357,8 +357,16 @@ pub fn channel_between_cpus() -> Result<(), String> {
         })
         .ok_or_else(oom)?
     };
-    producer.join();
-    consumer.join();
+    let done = super::wait_until(Duration::from_secs(30), || {
+        producer.is_finished() && consumer.is_finished()
+    });
+    check!(
+        done,
+        "stuck after {} values: sender is {:?}, receiver is {:?}",
+        received.load(Ordering::Relaxed),
+        producer.state(),
+        consumer.state()
+    );
     check!(
         received.load(Ordering::Relaxed) == COUNT as usize,
         "{} of {} values arrived",
@@ -368,6 +376,59 @@ pub fn channel_between_cpus() -> Result<(), String> {
     check!(
         out_of_order.load(Ordering::Relaxed) == 0,
         "values arrived out of order"
+    );
+
+    // A receiver that is already blocked when the sender goes away must
+    // be told, and a sender blocked on a full channel likewise.
+    let (sender, mut receiver) = channel::spsc::<u32>(2);
+    let saw_end = Arc::new(AtomicBool::new(false));
+    let blocked_receiver = {
+        let saw_end = saw_end.clone();
+        kestrel_sched::spawn("blocked receiver", move || {
+            saw_end.store(receiver.recv().is_none(), Ordering::Release);
+        })
+        .ok_or_else(oom)?
+    };
+    kestrel_sched::sleep(Duration::from_millis(5));
+    check!(
+        !blocked_receiver.is_finished(),
+        "recv returned on an empty, open channel"
+    );
+    drop(sender);
+    let ended = super::wait_until(Duration::from_secs(10), || blocked_receiver.is_finished());
+    check!(
+        ended,
+        "a blocked receiver was not woken when the sender went away"
+    );
+    check!(
+        saw_end.load(Ordering::Acquire),
+        "the receiver got a value from a closed, empty channel"
+    );
+
+    let (mut sender, receiver) = channel::spsc::<u32>(2);
+    let refused = Arc::new(AtomicBool::new(false));
+    let blocked_sender = {
+        let refused = refused.clone();
+        kestrel_sched::spawn("blocked sender", move || {
+            let filled = sender.send(1).is_ok() && sender.send(2).is_ok();
+            refused.store(filled && sender.send(3) == Err(3), Ordering::Release);
+        })
+        .ok_or_else(oom)?
+    };
+    kestrel_sched::sleep(Duration::from_millis(5));
+    check!(
+        !blocked_sender.is_finished(),
+        "send returned on a full, open channel"
+    );
+    drop(receiver);
+    let ended = super::wait_until(Duration::from_secs(10), || blocked_sender.is_finished());
+    check!(
+        ended,
+        "a blocked sender was not woken when the receiver went away"
+    );
+    check!(
+        refused.load(Ordering::Acquire),
+        "the blocked send did not hand its value back"
     );
 
     // A sender whose receiver is gone gets its value back.

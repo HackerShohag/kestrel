@@ -41,6 +41,10 @@ const TESTS: &[(&str, Test)] = &[
         "idle CPUs take no timer interrupts",
         timing::idle_cpus_take_no_timer_interrupts,
     ),
+    ("real-time tasks run first", classes::real_time_runs_first),
+    ("real-time priorities", classes::real_time_priorities),
+    ("fair weights share the CPU", classes::weights_share_the_cpu),
+    ("idle class runs last", classes::idle_class_runs_last),
     ("mutex excludes", sync::mutex_excludes),
     ("read-write lock", sync::rwlock_readers_and_writers),
     ("condition variables: bounded queue", sync::condvar_queue),
@@ -98,6 +102,7 @@ macro_rules! check {
     };
 }
 
+mod classes;
 mod device;
 mod sync;
 mod timing;
@@ -299,14 +304,16 @@ fn cpus_online() -> Result<(), String> {
     Ok(())
 }
 
-/// Yield until `done` holds or `timeout` has passed.
+/// Wait until `done` holds or `timeout` has passed, checking every
+/// millisecond. The caller sleeps in between, so it does not compete for a
+/// CPU with the tasks it is waiting for. Needs the scheduling policy.
 fn wait_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
     let start = time::now();
     while !done() {
         if time::now() - start > timeout {
             return false;
         }
-        task::yield_now();
+        kestrel_sched::sleep(Duration::from_millis(1));
     }
     true
 }
@@ -363,8 +370,10 @@ fn tasks_join() -> Result<(), String> {
         sum.load(Ordering::Relaxed)
     );
     let seen = cpus_seen.load(Ordering::Relaxed).count_ones() as usize;
+    // Where free tasks go is the policy's business; it only has to use
+    // more than one CPU when there is more than one.
     check!(
-        seen == cpu::online_count(),
+        seen >= cpu::online_count().min(2),
         "tasks ran on {} of {} CPUs",
         seen,
         cpu::online_count()
