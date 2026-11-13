@@ -1,0 +1,237 @@
+//! Trap entry: exceptions and interrupts.
+//!
+//! Every vector has a small stub that makes the stack uniform (the CPU pushes
+//! an error code for some exceptions only), then jumps to a common path that
+//! saves the general registers into a [`TrapFrame`] and calls
+//! [`trap_dispatch`].
+
+use core::arch::global_asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use super::regs;
+
+/// Register state saved on a trap, lowest address first.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TrapFrame {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    /// Interrupt vector number.
+    pub vector: u64,
+    /// Error code pushed by the CPU, or 0.
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// Vectors 8, 10..=14, 17, 21, 29 and 30 come with a CPU-pushed error code.
+// The other stubs push a zero so that every frame has the same shape.
+//
+// `trap_common` runs with the stack holding: vector, error code, rip, cs,
+// rflags, rsp, ss. The saved CS (at rsp + 24) tells whether the trap came
+// from user mode, in which case the kernel GS base is swapped in and out.
+// The assembly text itself carries no comments because comment syntax
+// differs between assembler dialects.
+global_asm!(
+    r#"
+.section .text.traps, "ax"
+
+.macro TRAP_NOERR num
+trap_stub_\num:
+    push 0
+    push \num
+    jmp trap_common
+.endm
+
+.macro TRAP_ERR num
+trap_stub_\num:
+    push \num
+    jmp trap_common
+.endm
+
+TRAP_NOERR 0
+TRAP_NOERR 1
+TRAP_NOERR 2
+TRAP_NOERR 3
+TRAP_NOERR 4
+TRAP_NOERR 5
+TRAP_NOERR 6
+TRAP_NOERR 7
+TRAP_ERR 8
+TRAP_NOERR 9
+TRAP_ERR 10
+TRAP_ERR 11
+TRAP_ERR 12
+TRAP_ERR 13
+TRAP_ERR 14
+TRAP_NOERR 15
+TRAP_NOERR 16
+TRAP_ERR 17
+TRAP_NOERR 18
+TRAP_NOERR 19
+TRAP_NOERR 20
+TRAP_ERR 21
+TRAP_NOERR 22
+TRAP_NOERR 23
+TRAP_NOERR 24
+TRAP_NOERR 25
+TRAP_NOERR 26
+TRAP_NOERR 27
+TRAP_NOERR 28
+TRAP_ERR 29
+TRAP_ERR 30
+TRAP_NOERR 31
+
+.altmacro
+.set trap_index, 32
+.rept 224
+    TRAP_NOERR %trap_index
+    .set trap_index, trap_index + 1
+.endr
+.noaltmacro
+
+trap_common:
+    test qword ptr [rsp + 24], 3
+    jz 2f
+    swapgs
+2:
+    push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
+    mov rdi, rsp
+    cld
+    call {dispatch}
+    pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    test qword ptr [rsp + 24], 3
+    jz 3f
+    swapgs
+3:
+    add rsp, 16
+    iretq
+
+.section .rodata.traps, "a"
+.balign 8
+.global trap_stub_table
+trap_stub_table:
+.macro TRAP_ENTRY num
+    .quad trap_stub_\num
+.endm
+.altmacro
+.set trap_index, 0
+.rept 256
+    TRAP_ENTRY %trap_index
+    .set trap_index, trap_index + 1
+.endr
+.noaltmacro
+
+.text
+"#,
+    dispatch = sym trap_dispatch,
+);
+
+static BREAKPOINTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of breakpoint exceptions handled since boot.
+pub fn breakpoint_count() -> usize {
+    BREAKPOINTS.load(Ordering::Relaxed)
+}
+
+const EXCEPTION_NAMES: [&str; 32] = [
+    "divide error",
+    "debug",
+    "non-maskable interrupt",
+    "breakpoint",
+    "overflow",
+    "bound range exceeded",
+    "invalid opcode",
+    "device not available",
+    "double fault",
+    "coprocessor segment overrun",
+    "invalid TSS",
+    "segment not present",
+    "stack-segment fault",
+    "general protection fault",
+    "page fault",
+    "reserved",
+    "x87 floating-point error",
+    "alignment check",
+    "machine check",
+    "SIMD floating-point error",
+    "virtualization exception",
+    "control protection exception",
+    "reserved",
+    "reserved",
+    "reserved",
+    "reserved",
+    "reserved",
+    "reserved",
+    "hypervisor injection exception",
+    "VMM communication exception",
+    "security exception",
+    "reserved",
+];
+
+const BREAKPOINT: u64 = 3;
+const PAGE_FAULT: u64 = 14;
+
+/// Called by the entry assembly with the saved state of the interrupted code.
+extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
+    match frame.vector {
+        BREAKPOINT => {
+            BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+        }
+        PAGE_FAULT => panic!(
+            "page fault at {:#x} (error code {:#x})\n{:#x?}",
+            regs::read_cr2(),
+            frame.error_code,
+            frame
+        ),
+        vector @ 0..32 => panic!(
+            "unhandled exception {}: {} (error code {:#x})\n{:#x?}",
+            vector, EXCEPTION_NAMES[vector as usize], frame.error_code, frame
+        ),
+        vector => crate::warn!("unexpected interrupt on vector {}", vector),
+    }
+}
