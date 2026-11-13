@@ -200,7 +200,7 @@ pub(crate) fn enable_protections() {
 
 /// The calling CPU's area. Holding an [`IrqGuard`] proves the caller cannot
 /// be moved to another CPU while it uses the reference.
-pub(crate) fn local<'a>(_irq: &'a IrqGuard) -> &'a CpuLocal {
+pub(crate) fn local(_irq: &IrqGuard) -> &CpuLocal {
     let cpu: *const CpuLocal;
     // SAFETY: `GS` points at this CPU's area from `install` onwards, and the
     // first field holds the area's own address.

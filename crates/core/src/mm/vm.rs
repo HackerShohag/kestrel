@@ -208,7 +208,7 @@ impl VmSpace {
     }
 
     fn check_page(vaddr: usize) -> Result<(), VmError> {
-        if vaddr % PAGE_SIZE != 0 || vaddr >= USER_END {
+        if !vaddr.is_multiple_of(PAGE_SIZE) || vaddr >= USER_END {
             return Err(VmError::BadAddress);
         }
         Ok(())

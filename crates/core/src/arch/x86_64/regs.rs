@@ -124,14 +124,13 @@ pub(crate) struct Cpuid {
     pub(crate) eax: u32,
     pub(crate) ebx: u32,
     pub(crate) ecx: u32,
-    pub(crate) edx: u32,
 }
 
 /// Run CPUID for `leaf` and `subleaf`.
 pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
-    let (eax, ebx, ecx, edx): (u32, u64, u32, u32);
+    let (eax, ebx, ecx): (u32, u64, u32);
     // SAFETY: CPUID exists on every x86-64 CPU and only writes the four
-    // registers. RBX is reserved by the compiler, so it is swapped around
+    // registers (EDX is not needed and discarded). RBX is reserved by the compiler, so it is swapped around
     // the instruction by hand.
     unsafe {
         asm!(
@@ -141,7 +140,7 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
             scratch = inout(reg) 0u64 => ebx,
             inout("eax") leaf => eax,
             inout("ecx") subleaf => ecx,
-            out("edx") edx,
+            out("edx") _,
             options(nomem, nostack, preserves_flags),
         );
     }
@@ -149,7 +148,6 @@ pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
         eax,
         ebx: ebx as u32,
         ecx,
-        edx,
     }
 }
 
