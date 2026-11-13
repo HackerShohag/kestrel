@@ -52,7 +52,7 @@ loopback networking.
 | --- | --- | --- |
 | 2.1 | One-shot timer, timer queue, `sleep` and park with timeout, tickless idle | done |
 | 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | done |
-| 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | todo |
+| 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | done |
 | 2.4 | SPSC rings and cross-core message passing | done |
 | 2.5 | Per-core `async` executor | todo |
 | 2.6 | RCU | todo |
@@ -199,14 +199,28 @@ compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
 
 ### crates/sched (kestrel-sched)
 
-The scheduling policy, in safe Rust. Implements `kestrel_core::task::Scheduler`
-as round robin over one run queue per CPU, with a 4 ms time slice. A task is
-either pinned to a CPU (`spawn_on`) or placed on the CPUs in turn each time it
-becomes runnable (`spawn`). It also implements `kestrel_core::time::TimerHandler`
-and keeps a timer heap per CPU, which gives `sleep`, `sleep_until` and
-`park_timeout`. `init()` registers both roles with the core. This is the first
-example of the mechanism/policy split: the core switches tasks and programs
-timers, this crate decides which task and when.
+The scheduling policy, in safe Rust. It implements the core's
+`task::Scheduler` (which task next) and `time::TimerHandler` (when each CPU's
+timer fires); `init()` registers both. This is the main example of the
+mechanism/policy split: the core switches tasks and programs timers, this
+crate decides which task and when.
+
+| Class | Rule |
+| --- | --- |
+| `Class::RealTime { priority, round_robin }` | Runs before all others, highest priority first; FIFO within a priority, optionally taking turns |
+| `Class::Fair { weight }` | Shares the remaining time in proportion to weight (EEVDF); `Class::NORMAL` is weight 1024 |
+| `Class::Idle` | Runs only when the CPU has nothing else |
+
+- `spawn(name, f)` and `spawn_on(cpu, name, f)` start ordinary fair tasks;
+  `spawn_with(name, class, cpu, f)` chooses class and pinning.
+- `sleep`, `sleep_until`, `park_timeout`: a timer heap per CPU.
+- `runtime(task)`: CPU time used.
+- Time slice: 3 ms, only enforced when a task of the same class waits.
+- A task's policy state (`SchedAttr`: class, pinning, lag, run time, last CPU)
+  is stored as the task's `data`. Tasks not started through this crate (the
+  main task) are treated as ordinary fair tasks.
+- Per-CPU state is behind one spin lock per CPU. The policy never holds two of
+  them at once.
 
 ### crates/sync (kestrel-sync)
 
@@ -322,6 +336,12 @@ or write are atomics.
   wins the runnable-to-running exchange.
 - Scheduler methods run with interrupts masked and possibly in interrupt
   context; they must not block.
+- `enqueue` is told why a task became runnable. A preempted real-time task
+  keeps its place at the head of its priority; a fair task that yields is
+  treated as having used its slice.
+- `pick_next` is told whether the current task carries on if nothing is
+  picked. A task that yields only makes room for its own class or a higher
+  one.
 - The timer is tickless once the policy has registered. A CPU's timer fires
   only for the earliest sleeper queued on that CPU and for the end of a time
   slice that another task is waiting for. A task alone on its CPU, in kernel

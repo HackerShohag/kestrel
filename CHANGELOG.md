@@ -7,6 +7,50 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.3
+
+Scheduling classes.
+
+Added
+
+- **Three classes (`kestrel-sched`).** Real-time tasks (priority 1 to 99, FIFO
+  or round robin within a priority) run before everything else. Fair tasks
+  share the remaining time in proportion to their weights using earliest
+  eligible virtual deadline first (EEVDF). Idle-class tasks run only when a
+  CPU has nothing else. `spawn_with(name, class, cpu, entry)` starts a task in
+  any class; `runtime(task)` reports its CPU time.
+- **Placement and stealing.** A free task returns to the CPU it last ran on if
+  that CPU is idle and otherwise goes to the least loaded CPU. A CPU that runs
+  out of work takes a fair task from the busiest CPU.
+- **Scheduler hook (core).** `Scheduler::enqueue` now says why the task became
+  runnable (`Runnable::{New, Woken, Yielded, Preempted}`) and
+  `Scheduler::pick_next` says whether the current task carries on when nothing
+  is picked. `Task::state()` reports a task's state for diagnostics.
+- **Tests.** A real-time task wakes on time while three fair tasks keep its CPU
+  busy; real-time tasks run in priority order; weights 1 : 2 : 4 get CPU time
+  near that ratio; an idle-class task gets no time while a fair task wants the
+  CPU and resumes when it leaves.
+
+Fixed
+
+- **Channel closure.** A blocked receiver (or sender) could sleep forever when
+  the other end was dropped: the wake-up was sent before the ring handle was
+  released, so the woken task still saw the other end as present. Each end
+  now sets a flag before waking the other. Regression tests added for both
+  directions.
+
+Changed
+
+- The self-test's polling helper sleeps between checks instead of yielding.
+- The test "tasks run on other CPUs" no longer requires every CPU to be used;
+  where free tasks run is the policy's decision.
+
+Known limits
+
+- Nothing throttles a real-time task that never blocks.
+- The fair queue is a plain vector scanned on every pick; fine for tens of
+  tasks per CPU, to be replaced by an ordered structure when it matters.
+
 #### 2026-11-14: milestone 2.4
 
 Lock-free rings for work that crosses CPUs. (Done ahead of 2.3 because it is
