@@ -5,11 +5,12 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use kestrel_core::bootinfo::{KERNEL_BASE, PHYS_MAP_BASE};
 use kestrel_core::mm::page_table::{PageSize, PteFlags};
 use kestrel_core::mm::{PAGE_SIZE, frame, kspace};
-use kestrel_core::{arch, boot, kprintln};
+use kestrel_core::{arch, boot, kprintln, time};
 
 type Test = fn() -> Result<(), String>;
 
@@ -20,6 +21,7 @@ const TESTS: &[(&str, Test)] = &[
     ("heap: large blocks return to the frame pool", heap_large),
     ("heap: collections", heap_collections),
     ("kernel address space layout", address_space),
+    ("clock and timer tick", clock),
 ];
 
 /// Run every test and return the number of failures.
@@ -202,5 +204,24 @@ fn address_space() -> Result<(), String> {
         kspace::translate(0x20_0000).is_none(),
         "low memory is still mapped"
     );
+    Ok(())
+}
+
+fn clock() -> Result<(), String> {
+    let start = time::now();
+    let ticks = time::ticks();
+    let mut previous = start;
+    // Busy-wait 100 ms; the clock must never go backwards meanwhile.
+    while time::now() - start < Duration::from_millis(100) {
+        let now = time::now();
+        check!(now >= previous, "clock went backwards");
+        previous = now;
+        core::hint::spin_loop();
+    }
+    // 100 ms is 25 ticks per CPU at 250 Hz. Emulated timing is loose, so
+    // only require a sane order of magnitude.
+    let elapsed = time::ticks() - ticks;
+    check!(elapsed >= 5, "only {} timer ticks in 100 ms", elapsed);
+    check!(elapsed <= 1000, "{} timer ticks in 100 ms", elapsed);
     Ok(())
 }
