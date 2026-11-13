@@ -78,8 +78,10 @@ unsafe impl Send for Task {}
 /// What to do with the task that was switched away from.
 #[derive(Clone, Copy)]
 pub(crate) enum After {
-    /// It is still runnable: give it back to the scheduler.
-    Requeue,
+    /// It gave up the CPU but is still runnable.
+    Yield,
+    /// It was preempted and is still runnable.
+    Preempt,
     /// It waits for `unpark`.
     Park,
     /// It has finished.
@@ -88,16 +90,48 @@ pub(crate) enum After {
     Idle,
 }
 
+/// State of a task, as reported by [`Task::state`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TaskState {
+    /// Waiting for a CPU.
+    Runnable,
+    /// Executing on a CPU.
+    Running,
+    /// Blocked until it is unparked.
+    Parked,
+    /// Finished.
+    Exited,
+}
+
+/// Why a task is being handed to the scheduler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Runnable {
+    /// It was just created.
+    New,
+    /// It was blocked and has been woken.
+    Woken,
+    /// It gave up the CPU voluntarily.
+    Yielded,
+    /// The scheduler took the CPU away from it.
+    Preempted,
+}
+
 /// Scheduling policy, provided by a safe crate.
 ///
 /// Every method may be called with interrupts masked and from interrupt
 /// context, so implementations must not block.
 pub trait Scheduler: Sync {
-    /// `task` became runnable: remember it until some CPU asks for it.
-    fn enqueue(&self, task: Arc<Task>);
+    /// `task` became runnable for the reason `why`: remember it until some
+    /// CPU asks for it.
+    fn enqueue(&self, task: Arc<Task>, why: Runnable);
     /// The task CPU `cpu` should run next, if any. The task is removed from
     /// the scheduler's queues.
-    fn pick_next(&self, cpu: usize) -> Option<Arc<Task>>;
+    ///
+    /// `current_continues` says what `None` means: if true, the task now
+    /// running on `cpu` yielded or was preempted and simply carries on; if
+    /// false, it blocked or ended (or there was none) and the CPU goes
+    /// idle.
+    fn pick_next(&self, cpu: usize, current_continues: bool) -> Option<Arc<Task>>;
     /// A timer tick arrived on `cpu` while `current` was running. Return
     /// `true` to have `current` preempted.
     fn tick(&self, cpu: usize, current: &Arc<Task>) -> bool;
@@ -121,27 +155,27 @@ pub fn set_scheduler(scheduler: &'static dyn Scheduler) -> bool {
         // Hand over whatever queued up before the policy existed.
         let waiting = mem::take(&mut *FALLBACK.lock());
         for task in waiting {
-            scheduler.enqueue(task);
+            scheduler.enqueue(task, Runnable::New);
         }
     }
     first
 }
 
-fn enqueue(task: Arc<Task>) {
+fn enqueue(task: Arc<Task>, why: Runnable) {
     match SCHEDULER.get() {
-        Some(scheduler) => scheduler.enqueue(task),
+        Some(scheduler) => scheduler.enqueue(task, why),
         None => FALLBACK.lock().push_back(task),
     }
 }
 
 /// Ask the policy for the next task and claim it. A task the policy hands
 /// out that is not actually runnable is dropped from consideration.
-fn pick(cpu: usize) -> Option<Arc<Task>> {
+fn pick(cpu: usize, current_continues: bool) -> Option<Arc<Task>> {
     // Bounded, so that a policy returning stale tasks forever cannot hang
     // the CPU with interrupts masked.
     for _ in 0..16 {
         let task = match SCHEDULER.get() {
-            Some(scheduler) => scheduler.pick_next(cpu),
+            Some(scheduler) => scheduler.pick_next(cpu, current_continues),
             None => FALLBACK.lock().pop_front(),
         }?;
         let claimed = task
@@ -194,7 +228,7 @@ impl Task {
         entry: impl FnOnce() + Send + 'static,
     ) -> Option<Arc<Task>> {
         let task = Task::create(name, data, Some(Box::new(entry)), false, RUNNABLE)?;
-        enqueue(task.clone());
+        enqueue(task.clone(), Runnable::New);
         Some(task)
     }
 
@@ -227,6 +261,17 @@ impl Task {
         &*self.data
     }
 
+    /// What the task is doing right now. Meant for diagnostics: the answer
+    /// can be out of date by the time the caller looks at it.
+    pub fn state(&self) -> TaskState {
+        match self.state.load(Ordering::Acquire) {
+            RUNNABLE => TaskState::Runnable,
+            RUNNING => TaskState::Running,
+            PARKED => TaskState::Parked,
+            _ => TaskState::Exited,
+        }
+    }
+
     /// Whether the task has finished.
     pub fn is_finished(&self) -> bool {
         self.state.load(Ordering::Acquire) == EXITED
@@ -243,7 +288,7 @@ impl Task {
             .compare_exchange(PARKED, RUNNABLE, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            enqueue(self.clone());
+            enqueue(self.clone(), Runnable::Woken);
         }
     }
 
@@ -277,7 +322,8 @@ fn current_of(cpu: &CpuLocal) -> ManuallyDrop<Arc<Task>> {
 
 /// Leave the running task and run another one. Returns when the task is
 /// resumed, possibly on another CPU. If nothing else can run and the task
-/// may continue (`Requeue`, or the idle task), returns immediately.
+/// may continue (it yielded or was preempted, or it is the idle task),
+/// returns immediately.
 fn switch(irq: &IrqGuard, after: After) {
     let cpu = cpu::local(irq);
     let current = cpu.current.get();
@@ -286,10 +332,11 @@ fn switch(irq: &IrqGuard, after: After) {
     let is_idle = unsafe { (*current).idle };
     let after = if is_idle { After::Idle } else { after };
 
-    let next = match pick(cpu.index()) {
+    let continues = matches!(after, After::Yield | After::Preempt);
+    let next = match pick(cpu.index(), continues) {
         Some(next) => next,
         None => match after {
-            After::Requeue | After::Idle => return,
+            After::Yield | After::Preempt | After::Idle => return,
             After::Park | After::Exit => {
                 let idle = cpu.idle.get();
                 // SAFETY: the idle slot holds a strong reference that is
@@ -342,9 +389,13 @@ fn finish_switch(irq: &IrqGuard) {
     };
     match after {
         After::Idle => {}
-        After::Requeue => {
+        After::Yield => {
             previous.state.store(RUNNABLE, Ordering::Release);
-            enqueue(previous);
+            enqueue(previous, Runnable::Yielded);
+        }
+        After::Preempt => {
+            previous.state.store(RUNNABLE, Ordering::Release);
+            enqueue(previous, Runnable::Preempted);
         }
         After::Park => {
             previous.state.store(PARKED, Ordering::SeqCst);
@@ -356,7 +407,7 @@ fn finish_switch(irq: &IrqGuard) {
                     .compare_exchange(PARKED, RUNNABLE, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
-                enqueue(previous);
+                enqueue(previous, Runnable::Woken);
             }
         }
         After::Exit => {
@@ -390,7 +441,7 @@ extern "sysv64" fn task_entry() -> ! {
 /// Let other runnable tasks run. Returns immediately if there are none.
 pub fn yield_now() {
     let irq = IrqGuard::new();
-    switch(&irq, After::Requeue);
+    switch(&irq, After::Yield);
 }
 
 /// Block the calling task until [`Task::unpark`] is called on it. Returns
@@ -457,7 +508,7 @@ pub(crate) fn on_tick() {
 pub(crate) fn preempt_if_needed() {
     let irq = IrqGuard::new();
     if cpu::local(&irq).need_resched.replace(false) {
-        switch(&irq, After::Requeue);
+        switch(&irq, After::Preempt);
     }
 }
 
