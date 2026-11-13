@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["boot/uefi", "crates/bootinfo", "crates/core", "crates/kernel", "crates/sched", "xtask"]
+members = ["boot/uefi", "crates/bootinfo", "crates/core", "crates/kernel", "crates/sched", "crates/sync", "xtask"]
 default-members = ["xtask"]
 
 [workspace.package]
@@ -13,6 +13,7 @@ publish = false
 kestrel-bootinfo = { path = "crates/bootinfo" }
 kestrel-core = { path = "crates/core" }
 kestrel-sched = { path = "crates/sched" }
+kestrel-sync = { path = "crates/sync" }
 
 [profile.dev]
 panic = "abort"

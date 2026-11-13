@@ -26,6 +26,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-sched",
+ "kestrel-sync",
 ]
 
 [[package]]
@@ -33,6 +34,14 @@ name = "kestrel-sched"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+]
+
+[[package]]
+name = "kestrel-sync"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-sched",
 ]
 
 [[package]]
