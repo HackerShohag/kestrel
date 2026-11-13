@@ -46,6 +46,7 @@ const TESTS: &[(&str, Test)] = &[
     ("condition variables: bounded queue", sync::condvar_queue),
     ("semaphore limits", sync::semaphore_limits),
     ("wait queue", sync::wait_queue),
+    ("channel between CPUs", sync::channel_between_cpus),
     (
         "user mode: syscalls, exceptions, demand mapping",
         user::syscalls_and_exceptions,

@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use kestrel_core::task::{self, Task};
 use kestrel_core::{cpu, time};
-use kestrel_sync::{Condvar, Mutex, RwLock, Semaphore, WaitQueue};
+use kestrel_sync::{Condvar, Mutex, RwLock, Semaphore, WaitQueue, channel};
 
 fn oom() -> String {
     String::from("out of memory")
@@ -323,5 +323,77 @@ pub fn wait_queue() -> Result<(), String> {
         "a condition that never holds was reported as met"
     );
     check!(!never.wake_one(), "an empty queue reported a waiter");
+    Ok(())
+}
+
+pub fn channel_between_cpus() -> Result<(), String> {
+    // A small ring between two CPUs, so that both sides have to block now
+    // and then. Everything must arrive, once, in order.
+    const COUNT: u64 = 20_000;
+    let (mut sender, mut receiver) = channel::spsc::<u64>(16);
+    let cpus = cpu::online_count();
+    let producer = kestrel_sched::spawn_on(0, "sender", move || {
+        for value in 0..COUNT {
+            if sender.send(value).is_err() {
+                return;
+            }
+        }
+        // Dropping the sender ends the stream.
+    })
+    .ok_or_else(oom)?;
+    let out_of_order = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(AtomicUsize::new(0));
+    let consumer = {
+        let (out_of_order, received) = (out_of_order.clone(), received.clone());
+        kestrel_sched::spawn_on(cpus - 1, "receiver", move || {
+            let mut expected = 0;
+            while let Some(value) = receiver.recv() {
+                if value != expected {
+                    out_of_order.fetch_add(1, Ordering::Relaxed);
+                }
+                expected = value + 1;
+                received.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .ok_or_else(oom)?
+    };
+    producer.join();
+    consumer.join();
+    check!(
+        received.load(Ordering::Relaxed) == COUNT as usize,
+        "{} of {} values arrived",
+        received.load(Ordering::Relaxed),
+        COUNT
+    );
+    check!(
+        out_of_order.load(Ordering::Relaxed) == 0,
+        "values arrived out of order"
+    );
+
+    // A sender whose receiver is gone gets its value back.
+    let (mut sender, receiver) = channel::spsc::<u32>(2);
+    drop(receiver);
+    check!(
+        sender.send(7) == Err(7),
+        "sending into a closed channel succeeded"
+    );
+    // Without blocking: full means the value comes back.
+    let (mut sender, mut receiver) = channel::spsc::<u32>(2);
+    check!(
+        sender.try_send(1).is_ok() && sender.try_send(2).is_ok(),
+        "an empty channel refused values"
+    );
+    check!(
+        sender.try_send(3) == Err(3),
+        "a full channel accepted a value"
+    );
+    check!(
+        receiver.try_recv() == Some(1) && receiver.try_recv() == Some(2),
+        "values came out wrong"
+    );
+    check!(
+        receiver.try_recv().is_none(),
+        "an empty channel produced a value"
+    );
     Ok(())
 }
