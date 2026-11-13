@@ -4,12 +4,15 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::bootinfo::{KERNEL_BASE, PHYS_MAP_BASE};
 use kestrel_core::mm::page_table::{PageSize, PteFlags};
 use kestrel_core::mm::{PAGE_SIZE, frame, kspace};
+use kestrel_core::task::{self, Task};
 use kestrel_core::{acpi, arch, boot, cpu, kprintln, time};
 
 type Test = fn() -> Result<(), String>;
@@ -23,6 +26,14 @@ const TESTS: &[(&str, Test)] = &[
     ("kernel address space layout", address_space),
     ("clock and timer tick", clock),
     ("every CPU is online", cpus_online),
+    (
+        "tasks run before a scheduling policy exists",
+        tasks_without_policy,
+    ),
+    ("scheduling policy registers", register_policy),
+    ("tasks run on other CPUs and can be joined", tasks_join),
+    ("park and unpark", park_unpark),
+    ("spinning tasks are preempted on every CPU", preemption),
 ];
 
 /// Run every test and return the number of failures.
@@ -240,6 +251,162 @@ fn cpus_online() -> Result<(), String> {
         cpu::current_id() == 0,
         "the self-test runs on CPU {}",
         cpu::current_id()
+    );
+    Ok(())
+}
+
+/// Yield until `done` holds or `timeout` has passed.
+fn wait_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
+    let start = time::now();
+    while !done() {
+        if time::now() - start > timeout {
+            return false;
+        }
+        task::yield_now();
+    }
+    true
+}
+
+fn tasks_without_policy() -> Result<(), String> {
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    let Some(child) = Task::spawn("early", Box::new(()), move || {
+        flag.store(true, Ordering::Release)
+    }) else {
+        return Err(String::from("out of memory"));
+    };
+    child.join();
+    check!(ran.load(Ordering::Acquire), "the task did not run");
+    check!(child.is_finished(), "the task is not finished after join");
+    Ok(())
+}
+
+fn register_policy() -> Result<(), String> {
+    check!(
+        kestrel_sched::init(),
+        "another policy was already registered"
+    );
+    check!(!kestrel_sched::init(), "the policy registered twice");
+    Ok(())
+}
+
+fn tasks_join() -> Result<(), String> {
+    const TASKS: usize = 32;
+    let sum = Arc::new(AtomicUsize::new(0));
+    let cpus_seen = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for i in 0..TASKS {
+        let sum = sum.clone();
+        let cpus_seen = cpus_seen.clone();
+        let Some(task) = kestrel_sched::spawn("worker", move || {
+            for _ in 0..100 {
+                sum.fetch_add(i, Ordering::Relaxed);
+                cpus_seen.fetch_or(1 << cpu::current_id(), Ordering::Relaxed);
+                task::yield_now();
+            }
+        }) else {
+            return Err(String::from("out of memory"));
+        };
+        tasks.push(task);
+    }
+    for task in &tasks {
+        task.join();
+    }
+    let expected = 100 * (TASKS * (TASKS - 1) / 2);
+    check!(
+        sum.load(Ordering::Relaxed) == expected,
+        "sum is {}",
+        sum.load(Ordering::Relaxed)
+    );
+    let seen = cpus_seen.load(Ordering::Relaxed).count_ones() as usize;
+    check!(
+        seen == cpu::online_count(),
+        "tasks ran on {} of {} CPUs",
+        seen,
+        cpu::online_count()
+    );
+    Ok(())
+}
+
+fn park_unpark() -> Result<(), String> {
+    // A token set before `park` makes it return at once.
+    Task::current().unpark();
+    task::park();
+
+    // Ping-pong: each side parks until the other has advanced the counter.
+    const ROUNDS: usize = 200;
+    let turn = Arc::new(AtomicUsize::new(0));
+    let main = Task::current();
+    let child_turn = turn.clone();
+    let Some(child) = kestrel_sched::spawn("pong", move || {
+        for round in 0..ROUNDS {
+            while child_turn.load(Ordering::Acquire) != 2 * round + 1 {
+                task::park();
+            }
+            child_turn.store(2 * round + 2, Ordering::Release);
+            main.unpark();
+        }
+    }) else {
+        return Err(String::from("out of memory"));
+    };
+    for round in 0..ROUNDS {
+        turn.store(2 * round + 1, Ordering::Release);
+        child.unpark();
+        while turn.load(Ordering::Acquire) != 2 * round + 2 {
+            task::park();
+        }
+    }
+    child.join();
+    check!(
+        turn.load(Ordering::Acquire) == 2 * ROUNDS,
+        "stopped at turn {}",
+        turn.load(Ordering::Acquire)
+    );
+    Ok(())
+}
+
+fn preemption() -> Result<(), String> {
+    // Two tasks per CPU that never yield. Each can only make progress if
+    // the timer takes the CPU away from the other one.
+    const PER_CPU: usize = 2;
+    let cpus = cpu::online_count();
+    let stop = Arc::new(AtomicBool::new(false));
+    let wrong_cpu = Arc::new(AtomicBool::new(false));
+    let mut spinners = Vec::new();
+    for index in 0..cpus * PER_CPU {
+        let target = index % cpus;
+        let count = Arc::new(AtomicUsize::new(0));
+        let (stop, wrong_cpu, counter) = (stop.clone(), wrong_cpu.clone(), count.clone());
+        let Some(task) = kestrel_sched::spawn_on(target, "spinner", move || {
+            while !stop.load(Ordering::Relaxed) {
+                counter.fetch_add(1, Ordering::Relaxed);
+                if cpu::current_id() != target {
+                    wrong_cpu.store(true, Ordering::Relaxed);
+                }
+                core::hint::spin_loop();
+            }
+        }) else {
+            return Err(String::from("out of memory"));
+        };
+        spinners.push((task, count));
+    }
+
+    let all_ran = wait_until(Duration::from_secs(10), || {
+        spinners
+            .iter()
+            .all(|(_, count)| count.load(Ordering::Relaxed) > 1000)
+    });
+    stop.store(true, Ordering::Relaxed);
+    for (task, _) in &spinners {
+        task.join();
+    }
+    check!(
+        all_ran,
+        "some spinning task made no progress: it was never scheduled"
+    );
+    check!(
+        !wrong_cpu.load(Ordering::Relaxed),
+        "a pinned task ran on another CPU"
     );
     Ok(())
 }
