@@ -2,11 +2,14 @@
 
 use core::arch::asm;
 
+pub(crate) mod apic;
 pub(crate) mod gdt;
 pub(crate) mod idt;
 pub(crate) mod io;
+pub(crate) mod ioapic;
 pub(crate) mod regs;
 pub(crate) mod serial;
+pub(crate) mod timer;
 pub mod trap;
 
 /// Stop this CPU for good.

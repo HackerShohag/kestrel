@@ -7,7 +7,8 @@ use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryRegion};
 
 use crate::mm::phys_to_virt;
 use crate::sync::Once;
-use crate::{arch, console, cpu, mm};
+use crate::sync::irq;
+use crate::{acpi, arch, console, cpu, mm, time};
 
 // The loader jumps here with a valid stack, interrupts off, and the address
 // of the boot info in `rdi`, which is passed through to `rust_entry`.
@@ -52,6 +53,11 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
 
     cpu::init_bsp();
     mm::init(info);
+    acpi::init();
+    init_interrupts();
+    time::init();
+    time::start_tick();
+    irq::enable();
 
     // SAFETY: `kernel_main!` defines this symbol as a safe Rust function
     // with exactly this signature.
@@ -59,6 +65,24 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
 
     crate::warn!("kernel main returned; halting");
     arch::halt_loop()
+}
+
+/// Bring up the interrupt controllers on the boot CPU.
+fn init_interrupts() {
+    let madt = acpi::madt();
+    arch::apic::init_bsp();
+    let apic_id = arch::apic::init_local();
+    arch::ioapic::init(madt);
+    let guard = crate::sync::IrqGuard::new();
+    cpu::local(&guard)
+        .apic_id
+        .store(apic_id, core::sync::atomic::Ordering::Release);
+    crate::info!(
+        "ACPI: {} CPUs, {} I/O APICs, boot CPU has APIC id {}",
+        madt.cpus.len(),
+        madt.io_apics.len(),
+        apic_id
+    );
 }
 
 /// The information handed over by the loader.

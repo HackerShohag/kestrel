@@ -232,6 +232,6 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
             "unhandled exception {}: {} (error code {:#x})\n{:#x?}",
             vector, EXCEPTION_NAMES[vector as usize], frame.error_code, frame
         ),
-        vector => crate::warn!("unexpected interrupt on vector {}", vector),
+        vector => crate::irq::handle(vector as u8),
     }
 }
