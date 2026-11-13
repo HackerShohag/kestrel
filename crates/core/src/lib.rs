@@ -16,6 +16,7 @@ extern crate alloc;
 
 pub use kestrel_bootinfo as bootinfo;
 
+pub mod acpi;
 pub mod mm;
 pub mod sync;
 
