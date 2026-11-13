@@ -6,16 +6,26 @@
 //! touches no lock.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kestrel_core::sync::spsc::{self as ring, Consumer, Producer};
 
 use crate::WaitQueue;
 
+/// What the two ends share besides the ring.
+///
+/// Each end announces its own departure in a flag *before* it wakes the
+/// other end. Looking at whether the ring's other handle still exists
+/// would not do: a handle is released only after the departing end's
+/// `Drop` has run, so the woken task could look too early, see the handle,
+/// and go back to sleep with nobody left to wake it.
 struct Wakers {
     /// The receiver waits here when the ring is empty.
     not_empty: WaitQueue,
     /// The sender waits here when the ring is full.
     not_full: WaitQueue,
+    sender_gone: AtomicBool,
+    receiver_gone: AtomicBool,
 }
 
 /// The sending end of a single-producer, single-consumer channel.
@@ -36,6 +46,8 @@ pub fn spsc<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let wakers = Arc::new(Wakers {
         not_empty: WaitQueue::new(),
         not_full: WaitQueue::new(),
+        sender_gone: AtomicBool::new(false),
+        receiver_gone: AtomicBool::new(false),
     });
     (
         Sender {
@@ -60,7 +72,7 @@ impl<T> Sender<T> {
         let mut value = Some(value);
         let Sender { producer, wakers } = self;
         let sent = wakers.not_full.wait_until(|| {
-            if producer.is_disconnected() {
+            if wakers.receiver_gone.load(Ordering::Acquire) {
                 return Some(false);
             }
             match producer.push(value.take()?) {
@@ -82,6 +94,7 @@ impl<T> Sender<T> {
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         // A receiver blocked on an empty channel has to notice.
+        self.wakers.sender_gone.store(true, Ordering::Release);
         self.wakers.not_empty.wake_all();
     }
 }
@@ -101,7 +114,7 @@ impl<T> Receiver<T> {
         let value = wakers.not_empty.wait_until(|| {
             // Checked before the pop: what the sender pushed before it
             // went away must still be delivered.
-            let disconnected = consumer.is_disconnected();
+            let disconnected = wakers.sender_gone.load(Ordering::Acquire);
             match consumer.pop() {
                 Some(value) => Some(Some(value)),
                 None if disconnected => Some(None),
@@ -116,6 +129,7 @@ impl<T> Receiver<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         // A sender blocked on a full channel has to notice.
+        self.wakers.receiver_gone.store(true, Ordering::Release);
         self.wakers.not_full.wake_all();
     }
 }
