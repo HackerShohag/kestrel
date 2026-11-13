@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! cargo xtask build [--release]
-//! cargo xtask run   [--release] [--smp N] [--mem MIB] [--kvm]
-//! cargo xtask test  [--release]
+//! cargo xtask run   [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
+//! cargo xtask test  [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask audit
 //! ```
 
@@ -32,6 +32,8 @@ struct Options {
     smp: u32,
     memory_mib: u32,
     kvm: bool,
+    /// QEMU CPU model, for example `max,-x2apic`.
+    cpu: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -43,7 +45,7 @@ fn main() -> ExitCode {
         "test" => test(&options),
         "audit" => audit::run(&workspace_root()),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|audit> [--release] [--smp N] [--mem MIB] [--kvm]");
+            println!("usage: cargo xtask <build|run|test|audit> [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -63,6 +65,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
         smp: 4,
         memory_mib: 512,
         kvm: false,
+        cpu: None,
     };
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
@@ -75,6 +78,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--kvm" => options.kvm = true,
             "--smp" => options.smp = number("--smp")?,
             "--mem" => options.memory_mib = number("--mem")?,
+            "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
@@ -208,10 +212,10 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
             "-no-reboot",
         ]);
     if options.kvm {
-        command.args(["-enable-kvm", "-cpu", "host"]);
-    } else {
-        command.args(["-cpu", "max"]);
+        command.arg("-enable-kvm");
     }
+    let default_cpu = if options.kvm { "host" } else { "max" };
+    command.args(["-cpu", options.cpu.as_deref().unwrap_or(default_cpu)]);
     Ok(command)
 }
 
