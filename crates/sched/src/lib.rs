@@ -30,6 +30,16 @@
 //! task from a CPU that has some waiting; that is the only time tasks are
 //! pulled across CPUs.
 //!
+//! # Core groups
+//!
+//! Tasks can be put into a [`CoreGroup`], which owns a set of CPUs that no
+//! other group uses. A control task ([`start_core_allocator`]) moves CPUs
+//! between groups as their load changes: a group whose tasks have to wait
+//! gets another CPU, a group that leaves CPUs unused gives them back, and a
+//! group below its guaranteed number takes CPUs from one above its own.
+//! This is the skeleton of a core allocator in the style of Caladan; the
+//! signals and the reaction time are deliberately simple.
+//!
 //! # Timer
 //!
 //! Tickless: a CPU's timer is armed only for the earliest sleeper it holds
@@ -102,6 +112,8 @@ impl Class {
 pub struct SchedAttr {
     class: Class,
     pinned: Option<usize>,
+    /// The core group the task belongs to, if any.
+    group: Option<Arc<CoreGroup>>,
     /// How far the task was behind (positive) or ahead of (negative) its
     /// fair share when it last left a CPU, in virtual nanoseconds.
     lag: AtomicI64,
@@ -112,10 +124,11 @@ pub struct SchedAttr {
 }
 
 impl SchedAttr {
-    fn new(class: Class, pinned: Option<usize>) -> Self {
+    fn new(class: Class, pinned: Option<usize>, group: Option<Arc<CoreGroup>>) -> Self {
         Self {
             class,
             pinned,
+            group,
             lag: AtomicI64::new(0),
             runtime: AtomicU64::new(0),
             last_cpu: AtomicUsize::new(usize::MAX),
@@ -125,6 +138,54 @@ impl SchedAttr {
 
 fn attr(task: &Task) -> Option<&SchedAttr> {
     task.data().downcast_ref::<SchedAttr>()
+}
+
+/// The core group of `task`, unless the task is pinned: pinning wins.
+fn group_of(task: &Task) -> Option<&Arc<CoreGroup>> {
+    attr(task)
+        .filter(|attr| attr.pinned.is_none())?
+        .group
+        .as_ref()
+}
+
+/// Whether `task` may run on CPU `index` as far as core groups go. A group
+/// that owns no CPU at the moment runs wherever there is room.
+fn allowed(task: &Task, index: usize) -> bool {
+    group_of(task).is_none_or(|group| {
+        let cpus = group.cpus.load(Ordering::Relaxed);
+        cpus == 0 || cpus & (1 << index) != 0
+    })
+}
+
+/// A set of tasks with CPUs of their own.
+pub struct CoreGroup {
+    id: usize,
+    /// CPUs the group can claim from groups that have more than theirs.
+    guaranteed: usize,
+    /// Most CPUs the group may hold.
+    limit: usize,
+    /// The CPUs the group owns, one bit per CPU index.
+    cpus: AtomicU64,
+    /// Tasks of the group waiting in run queues.
+    queued: AtomicUsize,
+    /// Tasks of the group running on a CPU.
+    running: AtomicUsize,
+    /// Consecutive control rounds in which tasks had to wait.
+    congested_rounds: AtomicUsize,
+    /// Consecutive control rounds in which owned CPUs went unused.
+    idle_rounds: AtomicUsize,
+}
+
+impl CoreGroup {
+    /// The CPUs the group owns right now, one bit per CPU index.
+    pub fn cpus(&self) -> u64 {
+        self.cpus.load(Ordering::Relaxed)
+    }
+
+    /// Number of CPUs the group owns right now.
+    pub fn core_count(&self) -> usize {
+        self.cpus().count_ones() as usize
+    }
 }
 
 /// Class of `task`; tasks that were not started through this crate are
@@ -284,6 +345,9 @@ impl PerCpu {
         let Some(running) = self.running.take() else {
             return;
         };
+        if let Some(group) = group_of(&running.task) {
+            group.running.fetch_sub(1, Ordering::Relaxed);
+        }
         let Some(attr) = attr(&running.task) else {
             return;
         };
@@ -315,6 +379,9 @@ impl PerCpu {
                 }
             }
             class @ Class::Fair { .. } => {
+                if let Some(group) = group_of(&task) {
+                    group.queued.fetch_add(1, Ordering::Relaxed);
+                }
                 let weight = class.weight();
                 let slice = virtual_slice(weight);
                 let clock = self.virtual_time(now);
@@ -370,6 +437,7 @@ impl PerCpu {
                 })
                 .map(|(index, _)| index)?;
             let entry = self.fair.swap_remove(best);
+            left_queue(&entry.task);
             let class = class_of(&entry.task);
             return Some(Running {
                 task: entry.task,
@@ -492,13 +560,18 @@ impl Policy {
         }
         // Back to where its cache is warm, if nothing is in the way there.
         let last = attr.map_or(usize::MAX, |attr| attr.last_cpu.load(Ordering::Relaxed));
-        if last < online && self.load[last].load(Ordering::Relaxed) == 0 {
+        if last < online && allowed(task, last) && self.load[last].load(Ordering::Relaxed) == 0 {
             return last;
         }
         let start = self.next_cpu.fetch_add(1, Ordering::Relaxed);
-        (0..online)
-            .map(|offset| (start + offset) % online)
-            .min_by_key(|&index| self.load[index].load(Ordering::Relaxed))
+        let least_loaded = |candidates: &dyn Fn(usize) -> bool| {
+            (0..online)
+                .map(|offset| (start + offset) % online)
+                .filter(|&index| candidates(index))
+                .min_by_key(|&index| self.load[index].load(Ordering::Relaxed))
+        };
+        least_loaded(&|index| allowed(task, index))
+            .or_else(|| least_loaded(&|_| true))
             .unwrap_or(0)
     }
 
@@ -518,9 +591,11 @@ impl Policy {
             .iter()
             .enumerate()
             .filter(|(_, entry)| attr(&entry.task).is_none_or(|attr| attr.pinned.is_none()))
+            .filter(|(_, entry)| allowed(&entry.task, thief))
             .max_by_key(|(_, entry)| entry.deadline)
             .map(|(index, _)| index)?;
         let entry = cpu.fair.swap_remove(index);
+        left_queue(&entry.task);
         if let Some(attr) = attr(&entry.task) {
             let slice = virtual_slice(entry.weight);
             attr.lag.store(
@@ -592,12 +667,23 @@ impl Scheduler for Policy {
         {
             let mut cpu = slot.lock();
             if current_continues && !cpu.worth_switching() {
-                // The running task carries on; its slice keeps counting.
+                // The running task carries on, unless its core group has
+                // lost this CPU: then it is charged now and the core is
+                // told (through `must_leave`) to take it off.
+                if cpu
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| !allowed(&running.task, index))
+                {
+                    cpu.account(now);
+                    self.update_load(index, &cpu);
+                }
                 return None;
             }
             cpu.account(now);
             if let Some(running) = cpu.take_next(now) {
                 let task = running.task.clone();
+                started(&task);
                 cpu.running = Some(running);
                 self.update_load(index, &cpu);
                 if let Some(attr) = attr(&task) {
@@ -614,6 +700,7 @@ impl Scheduler for Policy {
         let class = class_of(&task);
         let lag = attr(&task).map_or(0, |attr| attr.lag.load(Ordering::Relaxed));
         let vruntime = cpu.virtual_time(now) - lag;
+        started(&task);
         cpu.running = Some(Running {
             task: task.clone(),
             class,
@@ -627,12 +714,20 @@ impl Scheduler for Policy {
         Some(task)
     }
 
-    fn tick(&self, index: usize, _current: &Arc<Task>) -> bool {
+    fn tick(&self, index: usize, current: &Arc<Task>) -> bool {
         let Some(cpu) = self.cpus.get(index) else {
             return false;
         };
+        // A task whose core group no longer owns this CPU has to go.
+        if !allowed(current, index) {
+            return true;
+        }
         let cpu = cpu.lock();
         cpu.preempt_at().is_some_and(|at| at <= time::now())
+    }
+
+    fn must_leave(&self, index: usize, current: &Arc<Task>) -> bool {
+        !allowed(current, index)
     }
 }
 
@@ -663,6 +758,20 @@ impl TimerHandler for Policy {
     }
 }
 
+/// A fair task of a core group left a run queue.
+fn left_queue(task: &Task) {
+    if let Some(group) = group_of(task) {
+        group.queued.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A task of a core group was given a CPU.
+fn started(task: &Task) {
+    if let Some(group) = group_of(task) {
+        group.running.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 static POLICY: Policy = Policy::new();
 
 /// Register this policy with the core. Call once, early in kernel main.
@@ -679,7 +788,18 @@ pub fn spawn_with(
     cpu: Option<usize>,
     entry: impl FnOnce() + Send + 'static,
 ) -> Option<Arc<Task>> {
-    Task::spawn(name, Box::new(SchedAttr::new(class, cpu)), entry)
+    Task::spawn(name, Box::new(SchedAttr::new(class, cpu, None)), entry)
+}
+
+/// Start an ordinary task as a member of `group`. It runs only on CPUs the
+/// group owns. Returns `None` if out of memory.
+pub fn spawn_in(
+    group: &Arc<CoreGroup>,
+    name: &str,
+    entry: impl FnOnce() + Send + 'static,
+) -> Option<Arc<Task>> {
+    let attr = SchedAttr::new(Class::NORMAL, None, Some(group.clone()));
+    Task::spawn(name, Box::new(attr), entry)
 }
 
 /// Start an ordinary task that may run on any CPU. Returns `None` if out
@@ -744,4 +864,214 @@ pub fn park_timeout(timeout: Duration) -> bool {
 /// context and must not block.
 pub fn wake_at(deadline: Duration, waker: Waker) {
     POLICY.add_timer(deadline, Target::Waker(waker));
+}
+
+/// Control rounds a group must be short of CPUs before it gets another.
+const CONGESTED_ROUNDS: usize = 2;
+/// Control rounds a group must leave CPUs unused before it loses one.
+const IDLE_ROUNDS: usize = 5;
+
+/// Which group owns which CPU, and the control task's state.
+struct CoreAllocator {
+    groups: SpinLock<Vec<Arc<CoreGroup>>>,
+    /// Identifier of the group that owns each CPU, or 0.
+    owners: [AtomicUsize; MAX_CPUS],
+    next_id: AtomicUsize,
+    running: AtomicBool,
+}
+
+static ALLOCATOR: CoreAllocator = CoreAllocator {
+    groups: SpinLock::new(Vec::new()),
+    owners: [const { AtomicUsize::new(0) }; MAX_CPUS],
+    next_id: AtomicUsize::new(1),
+    running: AtomicBool::new(false),
+};
+
+impl CoreAllocator {
+    /// A CPU no group owns. The highest index first: CPU 0 runs the
+    /// control task and is handed out last.
+    fn free_cpu(&self) -> Option<usize> {
+        (0..cpu::online_count())
+            .rev()
+            .find(|&index| self.owners[index].load(Ordering::Relaxed) == 0)
+    }
+
+    fn grant(&self, group: &CoreGroup, index: usize) {
+        self.owners[index].store(group.id, Ordering::Relaxed);
+        group.cpus.fetch_or(1 << index, Ordering::Relaxed);
+        // The CPU may be idle: have it look for the group's waiting tasks.
+        cpu::kick(index);
+    }
+
+    fn revoke(&self, group: &CoreGroup, index: usize) {
+        group.cpus.fetch_and(!(1 << index), Ordering::Relaxed);
+        self.owners[index].store(0, Ordering::Relaxed);
+        // The group's tasks waiting on that CPU go back through placement,
+        // which now sends them elsewhere.
+        let now = time::now();
+        let mut moved = Vec::new();
+        {
+            let mut cpu = POLICY.cpus[index].lock();
+            let clock = cpu.virtual_time(now);
+            let mut position = 0;
+            while position < cpu.fair.len() {
+                if !group_of(&cpu.fair[position].task).is_some_and(|other| other.id == group.id) {
+                    position += 1;
+                    continue;
+                }
+                let entry = cpu.fair.swap_remove(position);
+                left_queue(&entry.task);
+                if let Some(attr) = attr(&entry.task) {
+                    let slice = virtual_slice(entry.weight);
+                    attr.lag.store(
+                        (clock - entry.vruntime).clamp(-slice, slice),
+                        Ordering::Relaxed,
+                    );
+                }
+                moved.push(entry.task);
+            }
+            POLICY.update_load(index, &cpu);
+        }
+        for task in moved {
+            POLICY.enqueue(task, Runnable::Woken);
+        }
+        // A task of the group that is running there is taken off by the
+        // interrupt: `tick` asks for its preemption and `must_leave`
+        // keeps it from carrying on.
+        cpu::kick(index);
+    }
+
+    /// A CPU of `group` that is not running one of its tasks.
+    fn unused_cpu(&self, group: &CoreGroup) -> Option<usize> {
+        let cpus = group.cpus();
+        (0..cpu::online_count())
+            .rev()
+            .filter(|index| cpus & (1 << index) != 0)
+            .find(|&index| {
+                let cpu = POLICY.cpus[index].lock();
+                !cpu.running.as_ref().is_some_and(|running| {
+                    group_of(&running.task).is_some_and(|other| other.id == group.id)
+                })
+            })
+    }
+
+    /// One control round: look at every group and move at most one CPU
+    /// per group.
+    fn rebalance(&self) {
+        let groups = self.groups.lock().clone();
+        let online = cpu::online_count();
+        for group in &groups {
+            let have = group.core_count();
+            let queued = group.queued.load(Ordering::Relaxed);
+            let running = group.running.load(Ordering::Relaxed);
+            // Waiting tasks, or work but no CPU of its own: short of CPUs.
+            if queued > 0 || (have == 0 && running > 0) {
+                group.idle_rounds.store(0, Ordering::Relaxed);
+                if group.congested_rounds.fetch_add(1, Ordering::Relaxed) + 1 < CONGESTED_ROUNDS {
+                    continue;
+                }
+                group.congested_rounds.store(0, Ordering::Relaxed);
+                if have >= group.limit.min(online) {
+                    continue;
+                }
+                if let Some(index) = self.free_cpu() {
+                    self.grant(group, index);
+                } else if have < group.guaranteed {
+                    // Nothing is free, but this group is owed a CPU: take
+                    // one from the group furthest above its own guarantee.
+                    let donor = groups
+                        .iter()
+                        .filter(|other| other.core_count() > other.guaranteed.max(1))
+                        .max_by_key(|other| other.core_count() - other.guaranteed);
+                    if let Some(donor) = donor
+                        && let Some(index) = self.unused_cpu(donor).or_else(|| {
+                            let cpus = donor.cpus();
+                            (0..online).rev().find(|index| cpus & (1 << index) != 0)
+                        })
+                    {
+                        self.revoke(donor, index);
+                        self.grant(group, index);
+                    }
+                }
+            } else if running < have {
+                group.congested_rounds.store(0, Ordering::Relaxed);
+                if group.idle_rounds.fetch_add(1, Ordering::Relaxed) + 1 < IDLE_ROUNDS {
+                    continue;
+                }
+                group.idle_rounds.store(0, Ordering::Relaxed);
+                // A group keeps one CPU so that its next task has a home.
+                if have > 1
+                    && let Some(index) = self.unused_cpu(group)
+                {
+                    self.revoke(group, index);
+                }
+            } else {
+                group.congested_rounds.store(0, Ordering::Relaxed);
+                group.idle_rounds.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Create a core group. It can always get `guaranteed` CPUs when it has
+/// work for them, taking them from groups above their own guarantee if
+/// need be, and never holds more than `limit`. It starts with one CPU if
+/// one is free.
+pub fn create_group(guaranteed: usize, limit: usize) -> Arc<CoreGroup> {
+    let group = Arc::new(CoreGroup {
+        id: ALLOCATOR.next_id.fetch_add(1, Ordering::Relaxed),
+        guaranteed,
+        limit: limit.max(1),
+        cpus: AtomicU64::new(0),
+        queued: AtomicUsize::new(0),
+        running: AtomicUsize::new(0),
+        congested_rounds: AtomicUsize::new(0),
+        idle_rounds: AtomicUsize::new(0),
+    });
+    let mut groups = ALLOCATOR.groups.lock();
+    if let Some(index) = ALLOCATOR.free_cpu() {
+        ALLOCATOR.owners[index].store(group.id, Ordering::Relaxed);
+        group.cpus.fetch_or(1 << index, Ordering::Relaxed);
+    }
+    groups.push(group.clone());
+    group
+}
+
+/// Dissolve a core group: its CPUs become free. Tasks still in the group
+/// then run wherever there is room.
+pub fn remove_group(group: &Arc<CoreGroup>) {
+    ALLOCATOR.groups.lock().retain(|other| other.id != group.id);
+    let cpus = group.cpus.swap(0, Ordering::Relaxed);
+    for index in (0..MAX_CPUS).filter(|index| cpus & (1 << index) != 0) {
+        ALLOCATOR.owners[index].store(0, Ordering::Relaxed);
+    }
+}
+
+/// Start the control task that moves CPUs between core groups, running a
+/// round every `interval`. It is a real-time task on CPU 0. Returns `false`
+/// if it is already running or could not be started.
+pub fn start_core_allocator(interval: Duration) -> bool {
+    if ALLOCATOR.running.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let class = Class::RealTime {
+        priority: MAX_PRIORITY,
+        round_robin: false,
+    };
+    let control = spawn_with("core allocator", class, Some(0), move || {
+        while ALLOCATOR.running.load(Ordering::Acquire) {
+            sleep(interval);
+            ALLOCATOR.rebalance();
+        }
+    });
+    if control.is_none() {
+        ALLOCATOR.running.store(false, Ordering::Release);
+    }
+    control.is_some()
+}
+
+/// Stop the control task after its current round. Groups keep the CPUs
+/// they own at that moment.
+pub fn stop_core_allocator() {
+    ALLOCATOR.running.store(false, Ordering::Release);
 }
