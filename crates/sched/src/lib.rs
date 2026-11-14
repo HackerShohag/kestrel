@@ -148,9 +148,21 @@ fn group_of(task: &Task) -> Option<&Arc<CoreGroup>> {
         .as_ref()
 }
 
-/// Whether `task` may run on CPU `index` as far as core groups go. A group
-/// that owns no CPU at the moment runs wherever there is room.
+/// CPUs set aside for a dedicated control task. Nothing that is free to
+/// move runs there.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `task` may run on CPU `index`. A pinned task may run where it
+/// is pinned, whatever else says. A free task stays off reserved CPUs and,
+/// if it belongs to a core group, on the group's CPUs; a group that owns no
+/// CPU at the moment runs wherever there is room.
 fn allowed(task: &Task, index: usize) -> bool {
+    if attr(task).is_some_and(|attr| attr.pinned.is_some()) {
+        return true;
+    }
+    if RESERVED.load(Ordering::Relaxed) & (1 << index) != 0 {
+        return false;
+    }
     group_of(task).is_none_or(|group| {
         let cpus = group.cpus.load(Ordering::Relaxed);
         cpus == 0 || cpus & (1 << index) != 0
@@ -570,8 +582,9 @@ impl Policy {
                 .filter(|&index| candidates(index))
                 .min_by_key(|&index| self.load[index].load(Ordering::Relaxed))
         };
+        let reserved = RESERVED.load(Ordering::Relaxed);
         least_loaded(&|index| allowed(task, index))
-            .or_else(|| least_loaded(&|_| true))
+            .or_else(|| least_loaded(&|index| reserved & (1 << index) == 0))
             .unwrap_or(0)
     }
 
@@ -605,6 +618,48 @@ impl Policy {
         }
         self.update_load(victim, &cpu);
         Some(entry.task)
+    }
+
+    /// Take the waiting fair and idle-class tasks that `leaving` selects
+    /// off CPU `index` and queue them again, so that placement finds them
+    /// a CPU they are allowed on.
+    fn move_away(&self, index: usize, leaving: &dyn Fn(&Task) -> bool) {
+        let now = time::now();
+        let mut moved = Vec::new();
+        {
+            let mut cpu = self.cpus[index].lock();
+            let clock = cpu.virtual_time(now);
+            let mut position = 0;
+            while position < cpu.fair.len() {
+                if !leaving(&cpu.fair[position].task) {
+                    position += 1;
+                    continue;
+                }
+                let entry = cpu.fair.swap_remove(position);
+                left_queue(&entry.task);
+                if let Some(attr) = attr(&entry.task) {
+                    let slice = virtual_slice(entry.weight);
+                    attr.lag.store(
+                        (clock - entry.vruntime).clamp(-slice, slice),
+                        Ordering::Relaxed,
+                    );
+                }
+                moved.push(entry.task);
+            }
+            let mut staying = VecDeque::new();
+            while let Some(task) = cpu.idle.pop_front() {
+                if leaving(&task) {
+                    moved.push(task);
+                } else {
+                    staying.push_back(task);
+                }
+            }
+            cpu.idle = staying;
+            self.update_load(index, &cpu);
+        }
+        for task in moved {
+            self.enqueue(task, Runnable::Woken);
+        }
     }
 
     /// Put a sleeper on the calling CPU's timer queue.
@@ -874,22 +929,34 @@ const IDLE_ROUNDS: usize = 5;
 /// Which group owns which CPU, and the control task's state.
 struct CoreAllocator {
     groups: SpinLock<Vec<Arc<CoreGroup>>>,
-    /// Identifier of the group that owns each CPU, or 0.
+    /// Identifier of the group that owns each CPU, 0 for none, or
+    /// `CONTROL_CORE` for the dedicated control CPU.
     owners: [AtomicUsize; MAX_CPUS],
     next_id: AtomicUsize,
     running: AtomicBool,
+    /// Counts starts, so that a control task that was told to stop does
+    /// not carry on when another one is started right after.
+    epoch: AtomicU64,
+    /// Control rounds completed since boot.
+    rounds: AtomicU64,
 }
+
+/// Owner mark of a CPU that runs nothing but the control task.
+const CONTROL_CORE: usize = usize::MAX;
 
 static ALLOCATOR: CoreAllocator = CoreAllocator {
     groups: SpinLock::new(Vec::new()),
     owners: [const { AtomicUsize::new(0) }; MAX_CPUS],
     next_id: AtomicUsize::new(1),
     running: AtomicBool::new(false),
+    epoch: AtomicU64::new(0),
+    rounds: AtomicU64::new(0),
 };
 
 impl CoreAllocator {
-    /// A CPU no group owns. The highest index first: CPU 0 runs the
-    /// control task and is handed out last.
+    /// A CPU nobody owns. The highest index first: CPU 0 takes the device
+    /// interrupts and, without a dedicated control CPU, runs the control
+    /// task, so it is handed out last.
     fn free_cpu(&self) -> Option<usize> {
         (0..cpu::online_count())
             .rev()
@@ -908,33 +975,9 @@ impl CoreAllocator {
         self.owners[index].store(0, Ordering::Relaxed);
         // The group's tasks waiting on that CPU go back through placement,
         // which now sends them elsewhere.
-        let now = time::now();
-        let mut moved = Vec::new();
-        {
-            let mut cpu = POLICY.cpus[index].lock();
-            let clock = cpu.virtual_time(now);
-            let mut position = 0;
-            while position < cpu.fair.len() {
-                if !group_of(&cpu.fair[position].task).is_some_and(|other| other.id == group.id) {
-                    position += 1;
-                    continue;
-                }
-                let entry = cpu.fair.swap_remove(position);
-                left_queue(&entry.task);
-                if let Some(attr) = attr(&entry.task) {
-                    let slice = virtual_slice(entry.weight);
-                    attr.lag.store(
-                        (clock - entry.vruntime).clamp(-slice, slice),
-                        Ordering::Relaxed,
-                    );
-                }
-                moved.push(entry.task);
-            }
-            POLICY.update_load(index, &cpu);
-        }
-        for task in moved {
-            POLICY.enqueue(task, Runnable::Woken);
-        }
+        POLICY.move_away(index, &|task| {
+            group_of(task).is_some_and(|other| other.id == group.id)
+        });
         // A task of the group that is running there is taken off by the
         // interrupt: `tick` asks for its preemption and `must_leave`
         // keeps it from carrying on.
@@ -1048,20 +1091,24 @@ pub fn remove_group(group: &Arc<CoreGroup>) {
 }
 
 /// Start the control task that moves CPUs between core groups, running a
-/// round every `interval`. It is a real-time task on CPU 0. Returns `false`
-/// if it is already running or could not be started.
+/// round every `interval`. It is a real-time task on CPU 0 that sleeps
+/// between rounds, so it shares that CPU with other work and cannot react
+/// faster than about a millisecond. Returns `false` if a control task is
+/// already running or this one could not be started.
 pub fn start_core_allocator(interval: Duration) -> bool {
     if ALLOCATOR.running.swap(true, Ordering::AcqRel) {
         return false;
     }
+    let epoch = ALLOCATOR.epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let class = Class::RealTime {
         priority: MAX_PRIORITY,
         round_robin: false,
     };
     let control = spawn_with("core allocator", class, Some(0), move || {
-        while ALLOCATOR.running.load(Ordering::Acquire) {
+        while ALLOCATOR.in_charge(epoch) {
             sleep(interval);
             ALLOCATOR.rebalance();
+            ALLOCATOR.rounds.fetch_add(1, Ordering::Relaxed);
         }
     });
     if control.is_none() {
@@ -1070,8 +1117,73 @@ pub fn start_core_allocator(interval: Duration) -> bool {
     control.is_some()
 }
 
+/// Start the control task on a CPU of its own. It never sleeps: it polls
+/// the clock and runs a round every `interval`, which can be as short as
+/// some microseconds. That CPU does nothing else from then on: tasks that
+/// are free to move are taken off it and kept off, and no core group can
+/// own it. A task pinned to it would starve, so pick a CPU nothing is
+/// pinned to.
+///
+/// Returns `false` if a control task is already running, if `control_cpu`
+/// is not an online CPU, if it is the only one, or if the task could not
+/// be started.
+pub fn start_dedicated_core_allocator(control_cpu: usize, interval: Duration) -> bool {
+    let online = cpu::online_count();
+    if control_cpu >= online || online < 2 || ALLOCATOR.running.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let epoch = ALLOCATOR.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let class = Class::RealTime {
+        priority: MAX_PRIORITY,
+        round_robin: false,
+    };
+    let control = spawn_with("core allocator", class, Some(control_cpu), move || {
+        let mut next = time::now() + interval;
+        while ALLOCATOR.in_charge(epoch) {
+            while time::now() < next {
+                core::hint::spin_loop();
+            }
+            // If a round ran long, do not try to catch up.
+            next = (next + interval).max(time::now());
+            ALLOCATOR.rebalance();
+            ALLOCATOR.rounds.fetch_add(1, Ordering::Relaxed);
+        }
+        RESERVED.fetch_and(!(1 << control_cpu), Ordering::Relaxed);
+        ALLOCATOR.owners[control_cpu].store(0, Ordering::Relaxed);
+    });
+    if control.is_none() {
+        ALLOCATOR.running.store(false, Ordering::Release);
+        return false;
+    }
+    // Clear the CPU: take it from a group that owns it, keep free tasks
+    // off it, and move away what is waiting or running there.
+    let owner = ALLOCATOR.owners[control_cpu].swap(CONTROL_CORE, Ordering::Relaxed);
+    if owner != 0 {
+        let groups = ALLOCATOR.groups.lock().clone();
+        if let Some(group) = groups.iter().find(|group| group.id == owner) {
+            group.cpus.fetch_and(!(1 << control_cpu), Ordering::Relaxed);
+        }
+    }
+    RESERVED.fetch_or(1 << control_cpu, Ordering::Relaxed);
+    POLICY.move_away(control_cpu, &|task| !allowed(task, control_cpu));
+    cpu::kick(control_cpu);
+    true
+}
+
+/// Control rounds completed since boot, by any control task.
+pub fn core_allocator_rounds() -> u64 {
+    ALLOCATOR.rounds.load(Ordering::Relaxed)
+}
+
 /// Stop the control task after its current round. Groups keep the CPUs
 /// they own at that moment.
 pub fn stop_core_allocator() {
     ALLOCATOR.running.store(false, Ordering::Release);
+}
+
+impl CoreAllocator {
+    /// Whether the control task started as number `epoch` should go on.
+    fn in_charge(&self, epoch: u64) -> bool {
+        self.running.load(Ordering::Acquire) && self.epoch.load(Ordering::Acquire) == epoch
+    }
 }
