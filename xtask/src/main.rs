@@ -8,6 +8,7 @@
 //! cargo xtask run   [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask test  [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask audit
+//! cargo xtask miri
 //! ```
 
 mod audit;
@@ -54,8 +55,9 @@ fn main() -> ExitCode {
         "run" => run(&options),
         "test" => test(&options),
         "audit" => audit::run(&workspace_root()),
+        "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|audit> [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]");
+            println!("usage: cargo xtask <build|run|test|audit|miri> [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -152,6 +154,33 @@ fn build(options: &Options) -> Result<PathBuf> {
     let image = target.join("esp.img");
     fat::write_image(&esp, &image)?;
     Ok(image)
+}
+
+/// Run the host tests of the trusted core under Miri, which checks the
+/// unsafe code in them for undefined behaviour. Needs the nightly toolchain
+/// with the `miri` component (`rustup toolchain install nightly --component
+/// miri`).
+fn miri() -> Result<()> {
+    let status = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args(["+nightly", "miri", "test", "--package", "kestrel-core"])
+        // The page-table and slab tests turn addresses back into pointers,
+        // as the kernel does with physical addresses. Miri allows that in
+        // this mode and still checks everything else.
+        .env("MIRIFLAGS", "-Zmiri-permissive-provenance")
+        // `cargo xtask` runs under the pinned stable toolchain; do not hand
+        // its settings on to the nightly one.
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO")
+        .env_remove("RUSTC")
+        .status()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if status.success() {
+        println!("xtask: miri found nothing");
+        Ok(())
+    } else {
+        Err("miri reported a problem (or the nightly toolchain with miri is not installed)".into())
+    }
 }
 
 /// Locate the OVMF firmware image and its variable store template.
