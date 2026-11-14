@@ -22,6 +22,46 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.11, Stage 2 complete
+
+The core allocator skeleton, and with it the execution model.
+
+Stage 2 exit gate: SMP stress tests pass in every configuration tried (1, 2,
+3, 4, 8 and 16 CPUs, TCG and KVM, debug and release, x2APIC and xAPIC); the
+pure-logic parts (buddy allocator, page tables, ACPI parser, SPSC ring, slab
+bookkeeping, lock, once cell) pass 28 host tests; and the hot paths take no
+cross-core lock: allocation and free use per-CPU caches, capability and RCU
+lookups are lock-free, channels and wait queues take no lock unless a side
+has to wait, and each CPU schedules from its own queue. The one part of the
+gate that is not met is running the pure-logic parts under Miri, which needs
+a nightly toolchain that is not installed.
+
+Added
+
+- **Core groups (`kestrel-sched`).** `create_group(guaranteed, limit)` makes a
+  group of tasks with CPUs of its own; `spawn_in` starts a task in one. A
+  group's tasks run only on its CPUs, and no two groups share a CPU.
+- **Core allocator.** `start_core_allocator(interval)` starts a real-time
+  control task that, every interval, gives a group whose tasks have to wait
+  another CPU, takes unused CPUs back from a group that leaves them idle, and
+  lets a group below its guaranteed number claim CPUs from a group above its
+  own, running tasks included.
+- **Eviction hook (core).** `Scheduler::must_leave` lets the policy take a
+  preempted task off a CPU even when nothing else waits there, which is what
+  moving a CPU to another group needs.
+- **Tests.** A busy group collects the free CPUs; when it goes idle and
+  another becomes busy the CPUs move; a group with a guarantee of two claims
+  its CPUs from a busy group, whose evicted tasks keep running elsewhere; no
+  task is found on a CPU its group does not own.
+
+Limits of the skeleton
+
+- The control task runs every millisecond on CPU 0, which it shares with other
+  work. The architecture's target of a decision every 5 to 10 microseconds
+  needs a dedicated, polling control core.
+- The congestion signal is "a task is waiting"; queueing delay is not
+  measured. Real-time and idle-class tasks are not confined to group CPUs.
+
 #### 2026-11-14: milestone 2.10
 
 Capabilities.

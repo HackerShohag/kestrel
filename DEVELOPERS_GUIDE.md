@@ -51,7 +51,8 @@ Driver translation is deliberately the last stage. Until then the kernel uses
 only devices that need no translated driver: the serial console, a RAM disk and
 loopback networking.
 
-**Stage 1 is complete.** Stage 2 is next; its milestones:
+**Stages 1 and 2 are complete.** Stage 3 (isolation domains and recovery) is
+next. The milestones of Stage 2 were:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -65,7 +66,7 @@ loopback networking.
 | 2.8 | TLB shootdown batching | done |
 | 2.9 | Lock-order checker in debug builds | done |
 | 2.10 | Capability tables | done |
-| 2.11 | Core allocator skeleton | todo |
+| 2.11 | Core allocator skeleton | done |
 
 Stage 1 milestones:
 
@@ -222,6 +223,9 @@ crate decides which task and when.
 
 - `spawn(name, f)` and `spawn_on(cpu, name, f)` start ordinary fair tasks;
   `spawn_with(name, class, cpu, f)` chooses class and pinning.
+- Core groups: `create_group(guaranteed, limit)` and `spawn_in(&group, ..)`
+  give a set of tasks CPUs of their own. `start_core_allocator(interval)` runs
+  the control task that moves CPUs between groups as their load changes.
 - `sleep`, `sleep_until`, `park_timeout`: a timer heap per CPU.
 - `runtime(task)`: CPU time used.
 - Time slice: 3 ms, only enforced when a task of the same class waits.
@@ -408,6 +412,9 @@ or write are atomics.
 - `pick_next` is told whether the current task carries on if nothing is
   picked. A task that yields only makes room for its own class or a higher
   one.
+- `must_leave` lets the policy take a preempted task off a CPU even when
+  nothing else waits there. The core allocator uses it when a CPU moves to
+  another group.
 - The timer is tickless once the policy has registered. A CPU's timer fires
   only for the earliest sleeper queued on that CPU and for the end of a time
   slice that another task is waiting for. A task alone on its CPU, in kernel
