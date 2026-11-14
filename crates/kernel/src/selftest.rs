@@ -55,6 +55,7 @@ const TESTS: &[(&str, Test)] = &[
     ("semaphore limits", sync::semaphore_limits),
     ("wait queue", sync::wait_queue),
     ("channel between CPUs", sync::channel_between_cpus),
+    ("lock-order checker", sync::lock_order_checker),
     (
         "RCU: readers never see freed values",
         rcu::readers_never_see_freed_values,

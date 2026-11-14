@@ -10,9 +10,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
+use kestrel_core::sync::lockdep;
 use kestrel_core::task::{self, Task};
 use kestrel_core::{cpu, time};
-use kestrel_sync::{Condvar, Mutex, RwLock, Semaphore, WaitQueue, channel};
+use kestrel_sync::{Condvar, Mutex, RwLock, Semaphore, SpinLock, WaitQueue, channel};
 
 fn oom() -> String {
     String::from("out of memory")
@@ -458,6 +459,71 @@ pub fn channel_between_cpus() -> Result<(), String> {
     check!(
         receiver.try_recv().is_none(),
         "an empty channel produced a value"
+    );
+    Ok(())
+}
+
+pub fn lock_order_checker() -> Result<(), String> {
+    if !lockdep::enabled() {
+        kestrel_core::kprintln!("        (release build: the lock-order checker is compiled out)");
+        return Ok(());
+    }
+    // Each lock is created on its own line, so each is its own class.
+    static FIRST: SpinLock<()> = SpinLock::new(());
+    static SECOND: SpinLock<()> = SpinLock::new(());
+    static OUTER: Mutex<()> = Mutex::new(());
+    static INNER: Mutex<()> = Mutex::new(());
+
+    // One order, used consistently, is fine however often it is repeated.
+    let clean = lockdep::violation_count();
+    for _ in 0..3 {
+        let _first = FIRST.lock();
+        let _second = SECOND.lock();
+    }
+    for _ in 0..3 {
+        let _outer = OUTER.lock();
+        let _inner = INNER.lock();
+    }
+    check!(
+        lockdep::violation_count() == clean,
+        "a consistent lock order was reported"
+    );
+
+    // From here on the test breaks the rules on purpose; report, do not
+    // panic. Nothing else runs in between: these locks are private.
+    lockdep::set_fatal(false);
+    let before = lockdep::violation_count();
+    {
+        let _second = SECOND.lock();
+        let _first = FIRST.lock();
+    }
+    let after_spin = lockdep::violation_count();
+    {
+        let _inner = INNER.lock();
+        let _outer = OUTER.lock();
+    }
+    let after_blocking = lockdep::violation_count();
+    {
+        let _first = FIRST.lock();
+        let _outer = OUTER.lock();
+    }
+    let after_mixed = lockdep::violation_count();
+    lockdep::set_fatal(true);
+
+    check!(
+        after_spin == before + 1,
+        "an inverted spin-lock order gave {} reports",
+        after_spin - before
+    );
+    check!(
+        after_blocking == after_spin + 1,
+        "an inverted mutex order gave {} reports",
+        after_blocking - after_spin
+    );
+    check!(
+        after_mixed == after_blocking + 1,
+        "a mutex taken under a spin lock gave {} reports",
+        after_mixed - after_blocking
     );
     Ok(())
 }
