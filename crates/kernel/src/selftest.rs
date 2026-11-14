@@ -51,6 +51,18 @@ const TESTS: &[(&str, Test)] = &[
     ("semaphore limits", sync::semaphore_limits),
     ("wait queue", sync::wait_queue),
     ("channel between CPUs", sync::channel_between_cpus),
+    (
+        "RCU: readers never see freed values",
+        rcu::readers_never_see_freed_values,
+    ),
+    (
+        "RCU: grace periods end with idle and busy CPUs",
+        rcu::grace_period_with_idle_and_busy_cpus,
+    ),
+    (
+        "a preemption guard holds the CPU",
+        rcu::preemption_guard_holds_the_cpu,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -116,6 +128,7 @@ macro_rules! check {
 mod classes;
 mod device;
 mod futures;
+mod rcu;
 mod sync;
 mod timing;
 mod user;
