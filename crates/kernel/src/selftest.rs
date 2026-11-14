@@ -73,6 +73,22 @@ const TESTS: &[(&str, Test)] = &[
         memory::allocation_storm,
     ),
     ("frames are recycled", memory::frames_are_recycled),
+    (
+        "capabilities: rights are enforced",
+        caps::rights_are_enforced,
+    ),
+    (
+        "capabilities: stale handles are refused",
+        caps::stale_handles_are_refused,
+    ),
+    (
+        "capabilities: granting needs the right",
+        caps::granting_needs_the_right,
+    ),
+    (
+        "capabilities: lookups during changes",
+        caps::lookups_during_changes,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -143,6 +159,7 @@ macro_rules! check {
     };
 }
 
+mod caps;
 mod classes;
 mod device;
 mod futures;
