@@ -49,6 +49,10 @@ const TESTS: &[(&str, Test)] = &[
     ("fair weights share the CPU", classes::weights_share_the_cpu),
     ("idle class runs last", classes::idle_class_runs_last),
     ("memory policy registers", memory::policy_registers),
+    (
+        "core groups: CPUs follow demand",
+        cores::cores_follow_demand,
+    ),
     ("mutex excludes", sync::mutex_excludes),
     ("read-write lock", sync::rwlock_readers_and_writers),
     ("condition variables: bounded queue", sync::condvar_queue),
@@ -161,6 +165,7 @@ macro_rules! check {
 
 mod caps;
 mod classes;
+mod cores;
 mod device;
 mod futures;
 mod memory;

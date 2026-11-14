@@ -108,9 +108,13 @@ pub fn allocation_storm() -> Result<(), String> {
         before,
         after
     );
-    // Nor may the heap keep growing: the caches recycle what was freed.
+    // Nor may the heap keep growing. It does not shrink to the same size
+    // every time: where freed objects end up (which CPU's cache, which
+    // slab) differs from run to run, and every CPU's caches can keep a few
+    // slabs partly used. So the allowance grows with the number of CPUs.
+    let allowance = 16 + 8 * cpu::online_count();
     check!(
-        after.heap_frames <= before.heap_frames + 16,
+        after.heap_frames <= before.heap_frames + allowance,
         "the heap grew from {} to {} frames repeating the same work",
         before.heap_frames,
         after.heap_frames
