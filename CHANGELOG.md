@@ -7,6 +7,34 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.6
+
+Read-copy-update.
+
+Added
+
+- **Preemption guards (core).** `task::PreemptGuard` keeps the calling task on
+  its CPU: it is not preempted (a preemption that comes due is carried out
+  when the last guard is dropped), `yield_now` does nothing, and blocking is a
+  fatal error.
+- **Quiescent states (core).** Every CPU counts the moments it was seen
+  outside all guards: context switches, passes through the idle task, and
+  interrupts that found the running task outside a guard.
+- **RCU (core).** `sync::rcu::Rcu<T>` is read with `read(&RcuGuard)`, which
+  returns a plain reference with no lock and no shared write, and replaced
+  with `replace`, which frees the old value after a grace period.
+  `synchronize()` waits for a grace period and interrupts CPUs that are
+  halted or run a single task without switching.
+- **Tests.** Readers on every CPU hold references across 300 replacements and
+  never see a freed or changing value; every old value is freed exactly once;
+  grace periods end with idle CPUs and a CPU that never switches; a task
+  holding a guard for several time slices is not preempted.
+
+Not done
+
+- Deferred reclamation without blocking (`call_rcu`) and batching of grace
+  periods. `replace` blocks its caller for one grace period per call.
+
 #### 2026-11-14: milestone 2.5
 
 Futures.

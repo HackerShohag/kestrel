@@ -55,7 +55,7 @@ loopback networking.
 | 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | done |
 | 2.4 | SPSC rings and cross-core message passing | done |
 | 2.5 | Per-core `async` executor | done |
-| 2.6 | RCU | todo |
+| 2.6 | RCU | done |
 | 2.7 | Per-core slab and frame caches; allocator policy outside the core | todo |
 | 2.8 | TLB shootdown batching | todo |
 | 2.9 | Lock-order checker in debug builds | todo |
@@ -171,7 +171,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `irq` | Interrupt vector layout and dispatch; `IrqLine`, a device interrupt delivered to a task |
 | `io` | `IoPort` and `IoMem`: claimed, checked access to device registers |
 | `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
-| `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, idle tasks |
+| `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks |
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
 | `arch::x86_64::idt` | IDT, shared by all CPUs |
 | `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
@@ -192,7 +192,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
-| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable) |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update |
 
 The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
@@ -436,6 +436,21 @@ loop {
 | `SpinLock` | spins, interrupts masked | short sections, anything shared with interrupt handlers | blocking while held |
 | `Mutex`, `RwLock` | blocks the task | long sections, sections that block | interrupt context; while holding a `SpinLock` |
 | `WaitQueue`, `Condvar`, `Semaphore` | blocks the task | waiting for a condition | same as `Mutex` |
+
+For data that is read constantly and replaced rarely (configuration, routing
+tables, lists of registered handlers) use `sync::rcu::Rcu<T>`:
+
+```rust
+let guard = RcuGuard::new();          // readers: no lock, no shared write
+let table = cell.read(&guard);        // &T, valid while `guard` lives
+// ...
+cell.replace(new_table);              // writers: publish, wait a grace period, free the old value
+```
+
+Inside an `RcuGuard` (or any `PreemptGuard`) the task must not block: no
+`Mutex`, no `sleep`, no `join`. Doing so is a kernel panic, because other
+code's memory safety depends on a guarded task staying on its CPU. Keep such
+sections short; interrupts still arrive, but other tasks wait for the CPU.
 
 To pass work between two tasks or CPUs prefer `kestrel_sync::channel::spsc`
 over a shared queue behind a lock: as long as neither side has to wait, a
