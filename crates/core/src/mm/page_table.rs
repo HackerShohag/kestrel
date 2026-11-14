@@ -372,23 +372,37 @@ mod tests {
     #[repr(C, align(4096))]
     struct Frame([u64; ENTRIES]);
 
-    /// Tables live in boxed frames; a "physical address" is the box address.
+    /// Tables live in heap frames; a "physical address" is the frame's
+    /// address. The frames are held as raw pointers, not boxes: the mapper
+    /// reaches them through addresses, and a pointer made from an address
+    /// may only do what the pointer the address came from could do. A
+    /// pointer taken through a shared borrow of a box could not write.
     #[derive(Default)]
     struct HostTables {
-        frames: Vec<Box<Frame>>,
+        frames: Vec<*mut Frame>,
         limit: Option<usize>,
     }
 
-    // SAFETY: every table is a live, zeroed, exclusively owned box, and the
-    // boxes are kept alive for as long as the mapper that owns this value.
+    impl Drop for HostTables {
+        fn drop(&mut self) {
+            for &frame in &self.frames {
+                // SAFETY: every entry came from `Box::into_raw` in
+                // `alloc_table` and is freed only here.
+                drop(unsafe { Box::from_raw(frame) });
+            }
+        }
+    }
+
+    // SAFETY: every table is a live, zeroed, exclusively owned allocation
+    // that is kept for as long as the mapper that owns this value.
     unsafe impl TableAccess for HostTables {
         fn alloc_table(&mut self) -> Option<usize> {
             if self.limit.is_some_and(|limit| self.frames.len() >= limit) {
                 return None;
             }
-            self.frames.push(Box::new(Frame([0; ENTRIES])));
-            let table: *const Frame = &**self.frames.last().unwrap();
-            Some(table as usize)
+            let frame = Box::into_raw(Box::new(Frame([0; ENTRIES])));
+            self.frames.push(frame);
+            Some(frame as usize)
         }
 
         fn table(&self, paddr: usize) -> *mut [u64; ENTRIES] {
@@ -550,10 +564,8 @@ mod tests {
 
     #[test]
     fn reports_out_of_memory() {
-        let tables = HostTables {
-            limit: Some(2),
-            ..Default::default()
-        };
+        let mut tables = HostTables::default();
+        tables.limit = Some(2);
         let mut mapper = Mapper::new(tables).unwrap();
         assert_eq!(
             mapper.map(0x1000, 0x2000, PageSize::Size4K, PteFlags::NONE),

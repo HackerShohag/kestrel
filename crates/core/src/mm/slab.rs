@@ -370,13 +370,18 @@ mod tests {
         assert_eq!(pages.out, 2);
         // They serve new requests without asking for pages.
         pages.limit = Some(2);
-        for _ in 0..2 * per_slab {
-            assert!(take(&mut depot, &mut pages).is_some());
-        }
+        let again: Vec<_> = (0..2 * per_slab)
+            .map(|_| take(&mut depot, &mut pages).unwrap())
+            .collect();
         assert!(
             take(&mut depot, &mut pages).is_none(),
             "a full depot found an object without a page"
         );
+        // With no spare allowed, everything goes back.
+        for object in again {
+            give(&mut depot, &mut pages, object, 0).unwrap();
+        }
+        assert_eq!(pages.out, 0);
     }
 
     #[test]
@@ -406,9 +411,9 @@ mod tests {
         // The slab is still intact: the freed object comes back, the other
         // one is still handed out.
         assert_eq!(take(&mut depot, &mut pages), Some(first));
-        assert_eq!(give(&mut depot, &mut pages, second, 1), Ok(()));
-        assert_eq!(give(&mut depot, &mut pages, first, 1), Ok(()));
-        assert_eq!(pages.out, 1);
+        assert_eq!(give(&mut depot, &mut pages, second, 0), Ok(()));
+        assert_eq!(give(&mut depot, &mut pages, first, 0), Ok(()));
+        assert_eq!(pages.out, 0);
     }
 
     #[test]
