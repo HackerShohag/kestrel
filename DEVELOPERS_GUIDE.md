@@ -64,7 +64,7 @@ loopback networking.
 | 2.7 | Per-core slab and frame caches; allocator policy outside the core | done |
 | 2.8 | TLB shootdown batching | done |
 | 2.9 | Lock-order checker in debug builds | done |
-| 2.10 | Capability tables | todo |
+| 2.10 | Capability tables | done |
 | 2.11 | Core allocator skeleton | todo |
 
 Stage 1 milestones:
@@ -139,6 +139,7 @@ rust-toolchain.toml     toolchain pin
 boot/uefi/              kestrel-boot: the UEFI loader
 crates/async/           kestrel-async: per-CPU executor for futures (safe Rust)
 crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
+crates/cap/             kestrel-cap: capabilities, handles to kernel objects with rights (safe Rust)
 crates/core/            kestrel-core: the trusted core
 crates/mem/             kestrel-mem: memory policy (safe Rust)
 crates/sched/           kestrel-sched: scheduling policy (safe Rust)
@@ -229,6 +230,25 @@ crate decides which task and when.
   main task) are treated as ordinary fair tasks.
 - Per-CPU state is behind one spin lock per CPU. The policy never holds two of
   them at once.
+
+### crates/cap (kestrel-cap)
+
+Capabilities, in safe Rust: how code outside the kernel will name kernel
+objects. A `Capability` pairs an object (`Arc<dyn Any + Send + Sync>`) with
+`Rights`; a `CapTable` maps `Handle`s to capabilities for one holder.
+
+```rust
+let table = CapTable::new();
+let handle = table.insert(Capability::new(Arc::new(vm), Rights::MAP | Rights::GRANT))?;
+let vm: Arc<VmSpace> = table.object(handle, Rights::MAP)?;       // checked: handle, rights, type
+let weaker = table.duplicate(handle, Rights::MAP)?;              // rights only ever shrink
+table.grant(handle, &other_table, Rights::MAP)?;                 // needs Rights::GRANT
+```
+
+A `Handle` is an index plus a use count of its slot, so a handle to a removed
+entry stays invalid even after the slot is reused. `Handle::from_raw` accepts
+any number; the table decides whether it names anything, which is what a
+system-call layer needs.
 
 ### crates/mem (kestrel-mem)
 

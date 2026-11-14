@@ -22,6 +22,33 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.10
+
+Capabilities.
+
+Added
+
+- **`kestrel-cap` (new crate, safe Rust).** A `Capability` is a reference to a
+  kernel object plus the `Rights` of its holder (read, write, execute, map,
+  grant). A `CapTable` maps integer `Handle`s to capabilities for one holder.
+  Rights can only be reduced when a capability is duplicated or granted;
+  granting to another table needs the grant right; a handle to a slot that
+  has been reused is refused.
+- Lookups take no lock: the table is read under RCU and replaced as a whole
+  by changes.
+- **Tests.** Rights are enforced and cannot be widened; made-up and stale
+  handles are refused; the table limit holds; granting needs the right and
+  drops it unless asked to keep it; an object lives exactly as long as some
+  entry names it; lookups on every CPU stay correct while a writer adds and
+  removes entries.
+
+Not done
+
+- Nothing uses the tables yet. The system-call layer of Stage 4 will keep one
+  per process and resolve file descriptors and object handles through it.
+- Every change waits for an RCU grace period. Deferred reclamation would make
+  changes cheap.
+
 #### 2026-11-14: milestone 2.9
 
 A lock-order checker for debug builds.
