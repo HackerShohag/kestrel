@@ -99,6 +99,14 @@ const TESTS: &[(&str, Test)] = &[
         "user mode: unmap reaches other CPUs",
         user::unmap_reaches_other_cpus,
     ),
+    (
+        "user mode: a range is unmapped with one flush",
+        user::unmap_range_is_one_flush,
+    ),
+    (
+        "user mode: the last handle frees the address space",
+        user::last_handle_frees_the_address_space,
+    ),
     ("devices: port claims", device::port_claims),
     (
         "devices: an interrupt line wakes a driver task",

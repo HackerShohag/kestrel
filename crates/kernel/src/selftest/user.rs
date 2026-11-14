@@ -491,9 +491,13 @@ pub fn vector_state_survives_preemption() -> Result<(), String> {
         .ok_or_else(oom)?;
         tasks.push(task);
     }
+    // The last task left on a CPU has nobody to be preempted by and would
+    // spin in user mode for ever.
+    let nudger = Nudger::start()?;
     for task in &tasks {
         task.join();
     }
+    nudger.stop();
     check!(
         finished.load(Ordering::Relaxed) == cpus * PER_CPU,
         "not every task finished"
@@ -576,5 +580,154 @@ pub fn unmap_reaches_other_cpus() -> Result<(), String> {
         fault.load(Ordering::Relaxed)
     );
     vm::leave_user_space();
+    Ok(())
+}
+
+pub fn unmap_range_is_one_flush() -> Result<(), String> {
+    // 256 pages are mapped and a reader on another CPU keeps touching the
+    // first. Removing them all at once must stop the reader and cost one
+    // flush request per CPU running the address space, not one per page.
+    const PAGES: usize = 256;
+    let before_frames = kestrel_mem::report().uncommitted_frames();
+    let vm = address_space()?;
+    for page in 0..PAGES {
+        let frame = UFrame::alloc_zeroed().ok_or_else(oom)?;
+        vm.map(DATA + page * PAGE_SIZE, frame, VmPerms::READ_WRITE)
+            .map_err(|e| alloc::format!("mapping page {page}: {e:?}"))?;
+    }
+    // A hole in the middle is skipped, not an error.
+    vm.unmap(DATA + 100 * PAGE_SIZE)
+        .map_err(|e| alloc::format!("{e:?}"))?;
+
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let fault = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_cpu = (cpu::current_id() + 1) % cpu::online_count();
+    let reader = {
+        let (vm, interrupts, fault, stop) =
+            (vm.clone(), interrupts.clone(), fault.clone(), stop.clone());
+        kestrel_sched::spawn_on(reader_cpu, "reader", move || {
+            let mut context = context(TOUCH);
+            while !stop.load(Ordering::Relaxed) {
+                match context.execute(&vm) {
+                    ReturnReason::Interrupted => {
+                        interrupts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ReturnReason::Exception { fault_address, .. } => {
+                        fault.store(fault_address as u64, Ordering::Relaxed);
+                        break;
+                    }
+                    ReturnReason::Syscall => break,
+                }
+            }
+            vm::leave_user_space();
+        })
+        .ok_or_else(oom)?
+    };
+    let nudger = Nudger::start()?;
+    let running = wait_until(Duration::from_secs(10), || {
+        interrupts.load(Ordering::Relaxed) >= 3
+    });
+
+    let requests = vm::flush_request_count();
+    let removed = vm.unmap_range(DATA, PAGES * PAGE_SIZE);
+    let requests = vm::flush_request_count() - requests;
+    let faulted = wait_until(Duration::from_secs(5), || {
+        fault.load(Ordering::Relaxed) != 0
+    });
+    stop.store(true, Ordering::Relaxed);
+    reader.join();
+    nudger.stop();
+
+    check!(running, "the reader never ran");
+    let removed = removed.map_err(|e| alloc::format!("unmap_range: {e:?}"))?;
+    check!(
+        removed.len() == PAGES - 1,
+        "{} frames came back",
+        removed.len()
+    );
+    check!(
+        faulted,
+        "the reader kept using a page after the range was unmapped"
+    );
+    // Only the reader's CPU runs this address space.
+    check!(
+        requests <= 1,
+        "{} flush requests for one unmap_range",
+        requests
+    );
+    check!(
+        vm.query(DATA).is_none() && vm.query(DATA + 255 * PAGE_SIZE).is_none(),
+        "pages are still mapped"
+    );
+    let mut byte = [0u8; 1];
+    check!(
+        vm.read_bytes(DATA, &mut byte) == Err(VmError::NotMapped),
+        "an unmapped page is still readable"
+    );
+    for (vaddr, len) in [
+        (DATA + 1, PAGE_SIZE),
+        (DATA, PAGE_SIZE + 1),
+        (USER_END - PAGE_SIZE, 2 * PAGE_SIZE),
+    ] {
+        let result = vm.unmap_range(vaddr, len).err();
+        check!(
+            result == Some(VmError::BadAddress),
+            "unmap_range({:#x}, {:#x}) gave {:?}",
+            vaddr,
+            len,
+            result
+        );
+    }
+    check!(
+        vm.unmap_range(DATA, PAGES * PAGE_SIZE)
+            .is_ok_and(|frames| frames.is_empty()),
+        "an empty range returned frames"
+    );
+
+    drop(removed);
+    drop(vm);
+    vm::leave_user_space();
+    let after_frames = kestrel_mem::report().uncommitted_frames();
+    check!(
+        after_frames == before_frames,
+        "{} frames leaked",
+        before_frames as isize - after_frames as isize
+    );
+    Ok(())
+}
+
+pub fn last_handle_frees_the_address_space() -> Result<(), String> {
+    // A task runs a program on another CPU and ends without leaving user
+    // space, so that CPU still has the address space loaded. Dropping the
+    // last handle must take it off that CPU and free everything at once.
+    let before = kestrel_mem::report().uncommitted_frames();
+    let vm = address_space()?;
+    let ran = Arc::new(AtomicBool::new(false));
+    let other_cpu = (cpu::current_id() + 1) % cpu::online_count();
+    let visitor = {
+        let (vm, ran) = (vm.clone(), ran.clone());
+        kestrel_sched::spawn_on(other_cpu, "visitor", move || {
+            let mut context = context(0);
+            ran.store(
+                run(&mut context, &vm) == ReturnReason::Syscall,
+                Ordering::Release,
+            );
+        })
+        .ok_or_else(oom)?
+    };
+    visitor.join();
+    check!(ran.load(Ordering::Acquire), "the program did not run");
+    let held = kestrel_mem::report().uncommitted_frames();
+    check!(held < before, "the address space uses no frames");
+
+    drop(visitor);
+    drop(vm);
+    let after = kestrel_mem::report().uncommitted_frames();
+    check!(
+        after == before,
+        "{} frames are still held after the last handle was dropped",
+        before as isize - after as isize
+    );
     Ok(())
 }
