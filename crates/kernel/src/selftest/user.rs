@@ -430,10 +430,9 @@ pub fn hostile_requests_are_refused() -> Result<(), String> {
 }
 
 pub fn address_spaces_are_freed() -> Result<(), String> {
-    use kestrel_core::mm::frame;
     // Warm up so that one-time allocations do not count as a leak.
     drop(address_space()?);
-    let before = frame::stats().free;
+    let before = kestrel_mem::report().uncommitted_frames();
     for _ in 0..8 {
         let vm = address_space()?;
         let mut context = context(0);
@@ -444,7 +443,7 @@ pub fn address_spaces_are_freed() -> Result<(), String> {
         // The CPU keeps the address space loaded until told otherwise.
         vm::leave_user_space();
     }
-    let after = frame::stats().free;
+    let after = kestrel_mem::report().uncommitted_frames();
     check!(
         after == before,
         "{} frames leaked",

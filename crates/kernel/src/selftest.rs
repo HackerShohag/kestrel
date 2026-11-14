@@ -48,6 +48,7 @@ const TESTS: &[(&str, Test)] = &[
     ("real-time priorities", classes::real_time_priorities),
     ("fair weights share the CPU", classes::weights_share_the_cpu),
     ("idle class runs last", classes::idle_class_runs_last),
+    ("memory policy registers", memory::policy_registers),
     ("mutex excludes", sync::mutex_excludes),
     ("read-write lock", sync::rwlock_readers_and_writers),
     ("condition variables: bounded queue", sync::condvar_queue),
@@ -66,6 +67,11 @@ const TESTS: &[(&str, Test)] = &[
         "a preemption guard holds the CPU",
         rcu::preemption_guard_holds_the_cpu,
     ),
+    (
+        "heap: allocation storm across CPUs",
+        memory::allocation_storm,
+    ),
+    ("frames are recycled", memory::frames_are_recycled),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -131,6 +137,7 @@ macro_rules! check {
 mod classes;
 mod device;
 mod futures;
+mod memory;
 mod rcu;
 mod sync;
 mod timing;

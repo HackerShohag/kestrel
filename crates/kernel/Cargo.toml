@@ -21,3 +21,4 @@ kestrel-core.workspace = true
 kestrel-sched.workspace = true
 kestrel-sync.workspace = true
 kestrel-async.workspace = true
+kestrel-mem.workspace = true
