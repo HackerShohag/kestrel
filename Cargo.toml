@@ -7,6 +7,7 @@ members = [
     "boot/uefi",
     "crates/async",
     "crates/bootinfo",
+    "crates/cap",
     "crates/core",
     "crates/kernel",
     "crates/mem",
@@ -26,6 +27,7 @@ publish = false
 [workspace.dependencies]
 kestrel-async = { path = "crates/async" }
 kestrel-bootinfo = { path = "crates/bootinfo" }
+kestrel-cap = { path = "crates/cap" }
 kestrel-core = { path = "crates/core" }
 kestrel-mem = { path = "crates/mem" }
 kestrel-sched = { path = "crates/sched" }
