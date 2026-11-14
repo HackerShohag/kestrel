@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+-->
+
 # Kestrel developer's guide
 
 Kestrel is a framekernel written in Rust for x86-64. This guide explains what

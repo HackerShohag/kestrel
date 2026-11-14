@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+-->
+
 # Changelog
 
 All notable changes to Kestrel, newest first. Entries are grouped by the

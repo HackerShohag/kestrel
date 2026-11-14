@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Local interrupt masking.
 //!
 //! On the host (unit tests) there are no interrupts and these are no-ops.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Source-level checks for the rules in the architecture spec:
 //!
 //! 1. every kernel crate except `kestrel-core` is `#![forbid(unsafe_code)]`

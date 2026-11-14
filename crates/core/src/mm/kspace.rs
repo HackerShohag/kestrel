@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! The kernel address space.
 //!
 //! Built once on the boot CPU to replace the loader's tables:

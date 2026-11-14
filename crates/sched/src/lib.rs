@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Scheduling policy for Kestrel.
 //!
 //! The trusted core provides the mechanism: tasks, context switching, a

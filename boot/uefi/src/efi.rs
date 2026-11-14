@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! The small part of the UEFI ABI the loader uses. Table layouts follow the
 //! UEFI specification; function slots the loader never calls are kept as
 //! `usize` placeholders so the offsets stay right.

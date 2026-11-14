@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Local APIC: interrupt acknowledgement, inter-processor interrupts and the
 //! per-CPU timer. Uses x2APIC (MSRs) when the CPU has it and xAPIC (MMIO
 //! through the direct map) otherwise.

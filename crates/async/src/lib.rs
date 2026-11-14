@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Futures on Kestrel: one executor per CPU.
 //!
 //! Each CPU has a worker task that polls the futures queued for it. A

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Read-copy-update: readers that never wait, writers that replace.
 //!
 //! An [`Rcu<T>`] holds a value that many readers look at and that is

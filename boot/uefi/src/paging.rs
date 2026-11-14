@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Boot page tables. The loader runs identity mapped, so a table's physical
 //! address is also the pointer used to edit it.
 //!

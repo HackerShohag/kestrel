@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! The boot heap behind `alloc`.
 //!
 //! Small requests are served from power-of-two size classes carved out of

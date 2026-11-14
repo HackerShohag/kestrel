@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! `kestrel-core`: the trusted core of the Kestrel framekernel.
 //!
 //! This is the only kernel crate that may contain `unsafe`. It provides

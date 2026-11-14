@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Kestrel UEFI loader.
 //!
 //! Runs as a UEFI application, loads `\kestrel\kernel.elf` from the volume it

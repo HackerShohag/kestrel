@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! User address spaces and the frames mapped into them.
 //!
 //! User memory is untyped: its contents can change at any moment, because

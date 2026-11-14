@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Boot protocol between the Kestrel loader and the kernel.
 //!
 //! The loader fills one [`BootInfo`] and passes its address (in the direct

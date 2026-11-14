@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Floating-point and vector register state of user programs.
 //!
 //! Kernel code is built without floating-point or vector instructions, so

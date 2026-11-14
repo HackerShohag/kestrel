@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Blocking synchronisation for kernel tasks, in safe Rust.
 //!
 //! The trusted core provides the two locks that need an unsafe cell

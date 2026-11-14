@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
 //! Trap entry: exceptions and interrupts.
 //!
 //! Every vector has a small stub that makes the stack uniform (the CPU pushes
