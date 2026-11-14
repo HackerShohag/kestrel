@@ -51,6 +51,13 @@ const TESTS: &[(&str, Test)] = &[
     ("semaphore limits", sync::semaphore_limits),
     ("wait queue", sync::wait_queue),
     ("channel between CPUs", sync::channel_between_cpus),
+    ("executors start", futures::executors_start),
+    ("thousands of futures on all CPUs", futures::many_futures),
+    ("async sleep", futures::async_sleep),
+    (
+        "a future is never polled twice at once",
+        futures::never_polled_twice_at_once,
+    ),
     (
         "user mode: syscalls, exceptions, demand mapping",
         user::syscalls_and_exceptions,
@@ -77,6 +84,10 @@ const TESTS: &[(&str, Test)] = &[
         device::interrupt_line_wakes_a_task,
     ),
     ("devices: memory-mapped registers", device::device_memory),
+    (
+        "devices: an interrupt wakes a future",
+        futures::interrupt_wakes_a_future,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -104,6 +115,7 @@ macro_rules! check {
 
 mod classes;
 mod device;
+mod futures;
 mod sync;
 mod timing;
 mod user;

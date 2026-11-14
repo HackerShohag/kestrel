@@ -16,3 +16,4 @@ bench = false
 kestrel-core.workspace = true
 kestrel-sched.workspace = true
 kestrel-sync.workspace = true
+kestrel-async.workspace = true
