@@ -5,6 +5,8 @@
 
 pub mod irq;
 #[cfg(target_os = "none")]
+pub mod lockdep;
+#[cfg(target_os = "none")]
 mod mutex;
 mod once;
 #[cfg(target_os = "none")]

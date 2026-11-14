@@ -71,10 +71,15 @@ pub struct Task {
     /// neither preempted nor allowed to block, so it stays on its CPU.
     /// Written by the task itself, read by interrupt handlers on its CPU.
     no_preempt: AtomicUsize,
+    /// The blocking locks the task holds, for the lock-order checker. Only
+    /// touched by the task itself, with interrupts masked.
+    #[cfg(debug_assertions)]
+    lock_stack: crate::sync::lockdep::LockStack,
 }
 
-// SAFETY: `saved_sp` is the only field without its own synchronisation. It
-// is written by `context_switch` on the CPU that suspends the task and read
+// SAFETY: two fields have no synchronisation of their own. The lock record
+// of debug builds is only touched by the task itself (`with_lock_stack`).
+// `saved_sp` is written by `context_switch` on the CPU that suspends the task and read
 // by the CPU that resumes it. The state machine orders the two: a task
 // becomes `RUNNABLE` (or `PARKED`, from which only `unpark` makes it
 // runnable) in `finish_switch`, after its context was saved, and a CPU
@@ -225,6 +230,8 @@ impl Task {
             fpu: Once::new(),
             fpu_loaded: AtomicBool::new(false),
             no_preempt: AtomicUsize::new(0),
+            #[cfg(debug_assertions)]
+            lock_stack: crate::sync::lockdep::LockStack::new(),
         }))
     }
 
@@ -539,6 +546,22 @@ pub(crate) fn preempt_if_needed() {
     let irq = IrqGuard::new();
     if cpu::local(&irq).need_resched.replace(false) {
         switch(&irq, After::Preempt);
+    }
+}
+
+/// Run `action` on the lock-order checker's record of the blocking locks
+/// held by the task running on `cpu`. Does nothing before tasking starts.
+#[cfg(debug_assertions)]
+pub(crate) fn with_lock_stack(
+    cpu: &CpuLocal,
+    action: impl FnOnce(&crate::sync::lockdep::LockStack),
+) {
+    let current = cpu.current.get();
+    if !current.is_null() {
+        // SAFETY: the slot holds a strong reference to the running task.
+        // Its lock record is only ever touched by that task, here, with
+        // interrupts masked (the caller holds an `IrqGuard` for `cpu`).
+        action(unsafe { &(*current).lock_stack });
     }
 }
 

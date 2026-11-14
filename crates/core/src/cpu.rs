@@ -69,10 +69,16 @@ pub(crate) struct CpuLocal {
     pub(crate) flush_requested: AtomicU64,
     /// Number of those requests that have been served.
     pub(crate) flush_done: AtomicU64,
+    /// Tops of the stacks for this CPU's fatal exceptions. Filled in by
+    /// the CPU that allocates the area, before this CPU starts.
+    ist_tops: Cell<[usize; 3]>,
     /// Free heap objects kept for this CPU.
     pub(crate) heap_cache: HeapCache,
     /// Free frames kept for this CPU.
     pub(crate) frame_cache: FrameCache,
+    /// The spin locks this CPU holds, for the lock-order checker.
+    #[cfg(debug_assertions)]
+    pub(crate) lock_stack: crate::sync::lockdep::LockStack,
 }
 
 /// Offset of [`CpuLocal::self_ptr`] from the `GS` base.
@@ -89,8 +95,8 @@ pub(crate) const OFFSET_TSS_RSP0: usize = offset_of!(CpuLocal, tables) + gdt::TS
 // SAFETY: the `Cell` and `UnsafeCell` fields are only accessed by the CPU
 // that owns the structure, with interrupts masked (enforced by `local`
 // requiring an `IrqGuard`) or from entry assembly that runs with interrupts
-// masked. The one exception is `idle`, which the boot CPU fills in before
-// the owning CPU is started. Everything else reachable from other CPUs is
+// masked. The exceptions are `idle` and `ist_tops`, which the boot CPU
+// fills in before the owning CPU is started. Everything else reachable from other CPUs is
 // atomic or immutable.
 unsafe impl Sync for CpuLocal {}
 
@@ -112,8 +118,11 @@ impl CpuLocal {
             active_vm: Cell::new(None),
             flush_requested: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),
+            ist_tops: Cell::new([0; 3]),
             heap_cache: HeapCache::new(),
             frame_cache: FrameCache::new(),
+            #[cfg(debug_assertions)]
+            lock_stack: crate::sync::lockdep::LockStack::new(),
         }
     }
 
@@ -159,6 +168,8 @@ pub(crate) fn init_bsp() {
     unsafe { install(&BSP, gdt::bsp_ist_tops()) };
     CPUS[0].store(ptr::from_ref(&BSP).cast_mut(), Ordering::Release);
     REGISTERED.store(1, Ordering::Release);
+    // From here on the checker can reach a per-CPU area.
+    crate::sync::lockdep::start();
 }
 
 /// Allocate the area for one more CPU. Returns `None` when out of memory or
@@ -168,7 +179,12 @@ pub(crate) fn allocate() -> Option<&'static CpuLocal> {
     if index >= MAX_CPUS {
         return None;
     }
+    // Everything the new CPU needs before its area is installed is
+    // prepared here, by a CPU that is fully set up. The new CPU must not
+    // allocate or take a lock until then: both rely on the per-CPU area.
+    let ist_tops = gdt::alloc_ist_tops()?;
     let cpu: &'static CpuLocal = Box::leak(Box::new(CpuLocal::new(index)));
+    cpu.ist_tops.set(ist_tops);
     CPUS[index].store(ptr::from_ref(cpu).cast_mut(), Ordering::Release);
     REGISTERED.store(index + 1, Ordering::Release);
     Some(cpu)
@@ -180,9 +196,9 @@ pub(crate) fn allocate() -> Option<&'static CpuLocal> {
 /// Must run once, on the new CPU itself, with interrupts masked, and `cpu`
 /// must come from [`allocate`] and be given to no other CPU.
 pub(crate) unsafe fn init_ap(cpu: &'static CpuLocal) {
-    let tops = gdt::alloc_ist_tops().expect("no memory for exception stacks");
-    // SAFETY: forwarded from the caller; the stacks were just allocated.
-    unsafe { install(cpu, tops) };
+    // SAFETY: forwarded from the caller; `allocate` reserved the stacks
+    // for this CPU.
+    unsafe { install(cpu, cpu.ist_tops.get()) };
 }
 
 /// Turn on the protection features this CPU supports: global pages,

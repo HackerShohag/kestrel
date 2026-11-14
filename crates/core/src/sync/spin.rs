@@ -16,6 +16,9 @@ use super::irq::{self, IrqState};
 /// the lock may be taken from interrupt handlers without self-deadlock.
 pub struct SpinLock<T: ?Sized> {
     locked: AtomicBool,
+    /// Where the lock was created, for the lock-order checker.
+    #[cfg(target_os = "none")]
+    class: super::lockdep::LockClass,
     value: UnsafeCell<T>,
 }
 
@@ -27,9 +30,12 @@ unsafe impl<T: ?Sized + Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
     /// Create an unlocked lock.
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            #[cfg(target_os = "none")]
+            class: super::lockdep::LockClass::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -53,6 +59,8 @@ impl<T: ?Sized> SpinLock<T> {
                 core::hint::spin_loop();
             }
         }
+        #[cfg(target_os = "none")]
+        super::lockdep::spin_acquired(&self.class);
         SpinLockGuard {
             lock: self,
             irq,
@@ -68,6 +76,8 @@ impl<T: ?Sized> SpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            #[cfg(target_os = "none")]
+            super::lockdep::spin_acquired(&self.class);
             Some(SpinLockGuard {
                 lock: self,
                 irq,
@@ -115,6 +125,8 @@ impl<T: ?Sized> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T: ?Sized> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
+        #[cfg(target_os = "none")]
+        super::lockdep::spin_released(&self.lock.class);
         self.lock.locked.store(false, Ordering::Release);
         irq::restore(self.irq);
     }

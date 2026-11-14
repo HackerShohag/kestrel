@@ -19,6 +19,7 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
 use super::SpinLock;
+use super::lockdep::{self, LockClass};
 use crate::task::{self, Task};
 
 type Waiters = VecDeque<Arc<Task>>;
@@ -42,7 +43,19 @@ struct MutexState {
 /// A mutual-exclusion lock that blocks waiting tasks.
 pub struct Mutex<T: ?Sized> {
     state: SpinLock<MutexState>,
+    /// Where the mutex was created, for the lock-order checker.
+    class: LockClass,
     value: UnsafeCell<T>,
+}
+
+/// The internal state lock of every mutex. Built in a function of its own
+/// so that all of them share one lock class, distinct from the class of
+/// the mutex they belong to.
+const fn mutex_state() -> SpinLock<MutexState> {
+    SpinLock::new(MutexState {
+        locked: false,
+        waiters: VecDeque::new(),
+    })
 }
 
 // SAFETY: the lock gives access to `T` to one task at a time, so sharing
@@ -53,12 +66,11 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {
     /// Create an unlocked mutex.
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
-            state: SpinLock::new(MutexState {
-                locked: false,
-                waiters: VecDeque::new(),
-            }),
+            state: mutex_state(),
+            class: LockClass::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -81,6 +93,8 @@ impl<T: ?Sized> Mutex<T> {
                 }
                 if !state.locked {
                     state.locked = true;
+                    drop(state);
+                    lockdep::blocking_acquired(&self.class, true);
                     return MutexGuard {
                         mutex: self,
                         _not_send: PhantomData,
@@ -100,6 +114,8 @@ impl<T: ?Sized> Mutex<T> {
             return None;
         }
         state.locked = true;
+        drop(state);
+        lockdep::blocking_acquired(&self.class, false);
         Some(MutexGuard {
             mutex: self,
             _not_send: PhantomData,
@@ -149,6 +165,7 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
+        lockdep::blocking_released(&self.mutex.class);
         let next = {
             let mut state = self.mutex.state.lock();
             state.locked = false;
@@ -173,7 +190,19 @@ struct RwState {
 /// blocks waiting tasks.
 pub struct RwLock<T: ?Sized> {
     state: SpinLock<RwState>,
+    /// Where the lock was created, for the lock-order checker.
+    class: LockClass,
     value: UnsafeCell<T>,
+}
+
+/// The internal state lock of every read-write lock; see `mutex_state`.
+const fn rw_state() -> SpinLock<RwState> {
+    SpinLock::new(RwState {
+        readers: 0,
+        writer: false,
+        writers_waiting: 0,
+        waiters: VecDeque::new(),
+    })
 }
 
 // SAFETY: a writer gets `&mut T` (needs `T: Send`), readers on several CPUs
@@ -184,14 +213,11 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 
 impl<T> RwLock<T> {
     /// Create an unlocked lock.
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
-            state: SpinLock::new(RwState {
-                readers: 0,
-                writer: false,
-                writers_waiting: 0,
-                waiters: VecDeque::new(),
-            }),
+            state: rw_state(),
+            class: LockClass::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -215,6 +241,8 @@ impl<T: ?Sized> RwLock<T> {
                 }
                 if !state.writer && state.writers_waiting == 0 {
                     state.readers += 1;
+                    drop(state);
+                    lockdep::blocking_acquired(&self.class, true);
                     return RwLockReadGuard {
                         lock: self,
                         _not_send: PhantomData,
@@ -239,6 +267,8 @@ impl<T: ?Sized> RwLock<T> {
                 if !state.writer && state.readers == 0 {
                     state.writer = true;
                     state.writers_waiting -= 1;
+                    drop(state);
+                    lockdep::blocking_acquired(&self.class, true);
                     return RwLockWriteGuard {
                         lock: self,
                         _not_send: PhantomData,
@@ -276,6 +306,7 @@ impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
 
 impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
     fn drop(&mut self) {
+        lockdep::blocking_released(&self.lock.class);
         let waiters = {
             let mut state = self.lock.state.lock();
             state.readers -= 1;
@@ -316,6 +347,7 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
 
 impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
     fn drop(&mut self) {
+        lockdep::blocking_released(&self.lock.class);
         let waiters = {
             let mut state = self.lock.state.lock();
             state.writer = false;
