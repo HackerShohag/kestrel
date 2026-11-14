@@ -21,6 +21,8 @@ use alloc::sync::Arc;
 use crate::arch::gdt::{self, CpuTables};
 use crate::arch::{apic, idt, regs};
 use crate::irq::VECTOR_RESCHEDULE;
+use crate::mm::frame::FrameCache;
+use crate::mm::heap::HeapCache;
 use crate::mm::vm::VmInner;
 use crate::sync::IrqGuard;
 use crate::task::{After, Task};
@@ -67,6 +69,10 @@ pub(crate) struct CpuLocal {
     pub(crate) flush_requested: AtomicU64,
     /// Number of those requests that have been served.
     pub(crate) flush_done: AtomicU64,
+    /// Free heap objects kept for this CPU.
+    pub(crate) heap_cache: HeapCache,
+    /// Free frames kept for this CPU.
+    pub(crate) frame_cache: FrameCache,
 }
 
 /// Offset of [`CpuLocal::self_ptr`] from the `GS` base.
@@ -106,6 +112,8 @@ impl CpuLocal {
             active_vm: Cell::new(None),
             flush_requested: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),
+            heap_cache: HeapCache::new(),
+            frame_cache: FrameCache::new(),
         }
     }
 

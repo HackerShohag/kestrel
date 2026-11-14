@@ -6,15 +6,19 @@
 
 pub mod buddy;
 pub mod page_table;
+mod slab;
 
 #[cfg(target_os = "none")]
 pub mod frame;
 #[cfg(target_os = "none")]
-mod heap;
+pub(crate) mod heap;
 #[cfg(target_os = "none")]
 pub mod kspace;
 #[cfg(target_os = "none")]
 pub mod vm;
+
+#[cfg(target_os = "none")]
+pub use heap::{HEAP_CACHE_MAX, HeapStats, MemoryPolicy, heap_stats, set_memory_policy};
 
 /// Size of a base page and of a physical frame.
 pub const PAGE_SIZE: usize = 4096;

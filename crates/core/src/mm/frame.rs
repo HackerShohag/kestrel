@@ -7,13 +7,16 @@
 //! array and guarantees that a frame is never handed out twice. Per-core
 //! caches and other policy sit on top of it, outside the core.
 
+use core::cell::UnsafeCell;
 use core::slice;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kestrel_bootinfo::{MemoryKind, MemoryRegion};
 
 use super::buddy::{Buddy, FrameMeta};
 use super::{PAGE_SIZE, align_down, align_up, phys_to_virt};
-use crate::sync::SpinLock;
+use crate::cpu::{self, CpuLocal};
+use crate::sync::{IrqGuard, SpinLock};
 
 pub use super::buddy::MAX_ORDER;
 
@@ -28,7 +31,7 @@ static POOL: SpinLock<Option<Buddy<'static>>> = SpinLock::new(None);
 pub struct FrameStats {
     /// Frames owned by the pool.
     pub total: usize,
-    /// Frames currently free.
+    /// Frames currently free: in the pool or in a CPU's cache.
     pub free: usize,
 }
 
@@ -84,12 +87,81 @@ pub(crate) fn init(regions: &[MemoryRegion], limit: usize) {
     *POOL.lock() = Some(buddy);
 }
 
+/// Most frames one CPU can cache.
+pub const FRAME_CACHE_MAX: usize = 64;
+
+/// One CPU's stack of free single frames, embedded in its per-CPU area.
+/// Single frames are by far the most common request (page tables, user
+/// pages, slabs); serving them here keeps CPUs off the pool's lock.
+pub(crate) struct FrameCache(UnsafeCell<FrameStack>);
+
+struct FrameStack {
+    len: usize,
+    frames: [usize; FRAME_CACHE_MAX],
+}
+
+impl FrameCache {
+    pub(crate) const fn new() -> Self {
+        Self(UnsafeCell::new(FrameStack {
+            len: 0,
+            frames: [0; FRAME_CACHE_MAX],
+        }))
+    }
+}
+
+/// How many frames a CPU keeps; set by the memory policy.
+static CACHE_CAPACITY: AtomicUsize = AtomicUsize::new(16);
+/// Frames sitting in CPU caches, for the statistics.
+static CACHED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_cache_capacity(capacity: usize) {
+    CACHE_CAPACITY.store(capacity.min(FRAME_CACHE_MAX), Ordering::Relaxed);
+}
+
+/// The calling CPU's frame stack.
+///
+/// # Safety
+/// The returned reference must be dropped before anything else can reach
+/// the cache: no call to [`alloc`] or [`free`] while it is alive.
+/// Interrupts are masked, as `_irq` proves, so nothing else runs on this
+/// CPU in between.
+#[allow(clippy::mut_from_ref)]
+unsafe fn stack<'a>(cpu: &'a CpuLocal, _irq: &'a IrqGuard) -> &'a mut FrameStack {
+    // SAFETY: only the owning CPU reaches its cache, and the caller keeps
+    // the borrow exclusive as described above.
+    unsafe { &mut *cpu.frame_cache.0.get() }
+}
+
 /// Allocate `2^order` contiguous frames and return the physical address of
 /// the first. The block is aligned to its own size. The memory is not zeroed.
 pub(crate) fn alloc(order: usize) -> Option<usize> {
+    if order != 0 {
+        let mut pool = POOL.lock();
+        return Some(pool.as_mut()?.alloc(order)? * PAGE_SIZE);
+    }
+    let irq = IrqGuard::new();
+    // SAFETY: the borrow lives to the end of the function; the pool below
+    // is the buddy allocator itself, not this function.
+    let cache = unsafe { stack(cpu::local(&irq), &irq) };
+    if cache.len > 0 {
+        cache.len -= 1;
+        CACHED.fetch_sub(1, Ordering::Relaxed);
+        return Some(cache.frames[cache.len]);
+    }
+    // Empty: one frame for the caller, and half a cache more for later.
+    let refill = CACHE_CAPACITY.load(Ordering::Relaxed) / 2;
     let mut pool = POOL.lock();
-    let frame = pool.as_mut()?.alloc(order)?;
-    Some(frame * PAGE_SIZE)
+    let pool = pool.as_mut()?;
+    let frame = pool.alloc(0)? * PAGE_SIZE;
+    while cache.len < refill {
+        let Some(extra) = pool.alloc(0) else {
+            break;
+        };
+        cache.frames[cache.len] = extra * PAGE_SIZE;
+        cache.len += 1;
+        CACHED.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(frame)
 }
 
 /// Like [`alloc`], with the memory zero-filled.
@@ -101,19 +173,47 @@ pub(crate) fn alloc_zeroed(order: usize) -> Option<usize> {
     Some(paddr)
 }
 
+fn free_to_pool(pool: &mut Buddy<'static>, paddr: usize, order: usize) {
+    if let Err(error) = pool.free(paddr / PAGE_SIZE, order) {
+        panic!("bad frame free of {paddr:#x} (order {order}): {error:?}");
+    }
+}
+
 /// Return a block to the pool.
 ///
 /// The pool checks that `paddr` is the start of a block that is currently
 /// allocated with this `order` and panics otherwise, so a wrong call cannot
-/// corrupt the pool.
+/// corrupt the pool. For single frames the check happens when the frame
+/// leaves the CPU's cache, which can be later.
 ///
 /// # Safety
 /// Nothing may use the block's memory after this call.
 pub(crate) unsafe fn free(paddr: usize, order: usize) {
+    if order != 0 {
+        let mut pool = POOL.lock();
+        let pool = pool.as_mut().expect("frame pool is not initialised");
+        free_to_pool(pool, paddr, order);
+        return;
+    }
+    let irq = IrqGuard::new();
+    let capacity = CACHE_CAPACITY.load(Ordering::Relaxed);
+    // SAFETY: the borrow lives to the end of the function; the pool below
+    // is the buddy allocator itself, not this function.
+    let cache = unsafe { stack(cpu::local(&irq), &irq) };
+    if cache.len < capacity {
+        cache.frames[cache.len] = paddr;
+        cache.len += 1;
+        CACHED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Full: this frame and half the cache go back to the pool.
     let mut pool = POOL.lock();
     let pool = pool.as_mut().expect("frame pool is not initialised");
-    if let Err(error) = pool.free(paddr / PAGE_SIZE, order) {
-        panic!("bad frame free of {paddr:#x} (order {order}): {error:?}");
+    free_to_pool(pool, paddr, 0);
+    while cache.len > capacity / 2 {
+        cache.len -= 1;
+        CACHED.fetch_sub(1, Ordering::Relaxed);
+        free_to_pool(pool, cache.frames[cache.len], 0);
     }
 }
 
@@ -123,7 +223,7 @@ pub fn stats() -> FrameStats {
     match pool.as_ref() {
         Some(pool) => FrameStats {
             total: pool.managed_frames(),
-            free: pool.free_frames(),
+            free: pool.free_frames() + CACHED.load(Ordering::Relaxed),
         },
         None => FrameStats { total: 0, free: 0 },
     }
