@@ -20,6 +20,36 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 - `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the
   header.
 
+### Follow-ups to Stage 2
+
+#### 2026-11-14: Miri, and a dedicated control CPU
+
+Closes the two gaps that the Stage 2 notes recorded.
+
+Added
+
+- **Miri.** `cargo xtask miri` runs the trusted core's host tests under Miri
+  (needs the nightly toolchain with the `miri` component). All 28 tests pass
+  with no undefined behaviour and no leak.
+- **Dedicated control CPU.** `start_dedicated_core_allocator(cpu, interval)`
+  gives the core allocator a CPU of its own. The control task polls the clock
+  instead of sleeping, so a round can be as short as some microseconds; free
+  tasks are taken off that CPU and kept off it, and no core group can own it.
+  `core_allocator_rounds()` counts control rounds.
+- **Tests.** The dedicated control task does well over a hundred rounds in
+  20 ms at a 20 µs interval; a busy group gets every other CPU quickly; no
+  task is found on the control CPU; the CPU is usable again after the control
+  task stops.
+
+Fixed
+
+- **Page-table test harness.** Found by Miri: the harness took its table
+  pointers through a shared borrow and later wrote through them, which is
+  undefined behaviour. The kernel's own table access (through the direct map)
+  was not affected. The harness now keeps raw pointers from `Box::into_raw`.
+- **Slab tests** ended with pages still held by their depot, which Miri
+  reports as leaks. They now return everything.
+
 ### Stage 3: isolation domains and recovery
 
 #### 2026-11-14: milestone 3.1

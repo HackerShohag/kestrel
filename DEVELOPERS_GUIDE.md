@@ -113,6 +113,7 @@ cargo xtask build     # build loader and kernel, assemble target/esp
 cargo xtask run       # boot in QEMU, serial console on the terminal
 cargo xtask test      # boot, run the in-kernel self-test, check the result
 cargo xtask audit     # check the unsafe rules and the core's size budget
+cargo xtask miri      # host tests under Miri (needs nightly + the miri component)
 cargo test -p kestrel-core   # host unit tests of the pure-logic modules
 ```
 
@@ -238,7 +239,10 @@ crate decides which task and when.
   `spawn_with(name, class, cpu, f)` chooses class and pinning.
 - Core groups: `create_group(guaranteed, limit)` and `spawn_in(&group, ..)`
   give a set of tasks CPUs of their own. `start_core_allocator(interval)` runs
-  the control task that moves CPUs between groups as their load changes.
+  the control task that moves CPUs between groups as their load changes; it
+  sleeps between rounds and shares CPU 0.
+  `start_dedicated_core_allocator(cpu, interval)` gives it a CPU of its own on
+  which it polls, for intervals down to microseconds.
 - `sleep`, `sleep_until`, `park_timeout`: a timer heap per CPU.
 - `runtime(task)`: CPU time used.
 - Time slice: 3 ms, only enforced when a task of the same class waits.
@@ -603,10 +607,22 @@ No external crates in the kernel or the loader, and no C code.
 | Host unit tests | `#[cfg(test)]` modules in `crates/core` | `cargo test -p kestrel-core` |
 | In-kernel self-test | `crates/kernel/src/selftest.rs` | `cargo xtask test` |
 | Rule audit | `xtask/src/audit.rs` | `cargo xtask audit` |
+| Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in
 `selftest.rs` (the `check!` macro returns an error with a formatted message)
 and add it to the `TESTS` table.
+
+Miri interprets the host tests and reports undefined behaviour in the unsafe
+code they exercise: out-of-bounds and use-after-free accesses, invalid values,
+data races, and violations of Rust's aliasing rules. It takes a few minutes.
+Run it after changing any `unsafe` code that has host tests. Install once with
+`rustup toolchain install nightly --component miri`; the kernel itself keeps
+building with the pinned stable toolchain.
+
+Test harnesses that hand out addresses of host memory must keep the memory as
+raw pointers from `Box::into_raw`, not as boxes they later borrow: a pointer
+rebuilt from an address may only do what the original pointer could.
 
 Writing host tests for code that edits page tables: use page-aligned stand-ins
 for frames (`#[repr(align(4096))]`), because entries keep only the page-aligned
