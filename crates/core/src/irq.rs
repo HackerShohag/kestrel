@@ -2,6 +2,7 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
 
 use crate::arch::{apic, ioapic};
 use crate::sync::SpinLock;
@@ -71,6 +72,14 @@ pub enum IrqError {
 
 const DEVICE_VECTORS: usize = (VECTOR_TIMER - VECTOR_DEVICE_BASE) as usize;
 
+/// Who to tell when an interrupt arrives.
+enum Waiter {
+    /// A task blocked in [`IrqLine::wait`].
+    Task(Arc<Task>),
+    /// A future polling [`IrqLine::poll_wait`].
+    Waker(Waker),
+}
+
 struct Line {
     vector: u8,
     /// Global system interrupt the line is wired to.
@@ -79,7 +88,7 @@ struct Line {
     /// Interrupts that arrived and were not collected yet.
     pending: AtomicU64,
     /// The task to wake when one arrives.
-    waiter: SpinLock<Option<Arc<Task>>>,
+    waiter: SpinLock<Option<Waiter>>,
 }
 
 static LINES: SpinLock<[Option<Arc<Line>>; DEVICE_VECTORS]> =
@@ -157,12 +166,34 @@ impl IrqLine {
             if self.line.level_triggered {
                 ioapic::set_masked(self.line.gsi, false);
             }
-            *self.line.waiter.lock() = Some(Task::current());
+            *self.line.waiter.lock() = Some(Waiter::Task(Task::current()));
             // An interrupt between the check above and the registration
             // found no waiter; look again before sleeping.
             if self.line.pending.load(Ordering::Acquire) == 0 {
                 task::park();
             }
+        }
+    }
+}
+
+impl IrqLine {
+    /// The asynchronous form of [`wait`](IrqLine::wait): ready with the
+    /// number of interrupts since the last call, or pending with the
+    /// context's waker registered to be called on the next interrupt.
+    pub fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u64> {
+        let count = self.take();
+        if count > 0 {
+            return Poll::Ready(count);
+        }
+        if self.line.level_triggered {
+            ioapic::set_masked(self.line.gsi, false);
+        }
+        *self.line.waiter.lock() = Some(Waiter::Waker(context.waker().clone()));
+        // An interrupt between the check above and the registration found
+        // no waiter; look again.
+        match self.take() {
+            0 => Poll::Pending,
+            count => Poll::Ready(count),
         }
     }
 }
@@ -188,7 +219,12 @@ fn handle_device(vector: u8) {
     }
     line.pending.fetch_add(1, Ordering::AcqRel);
     let waiter = line.waiter.lock().take();
-    if let Some(waiter) = waiter {
-        waiter.unpark();
+    match waiter {
+        Some(Waiter::Task(task)) => task.unpark(),
+        // A waker runs code from outside the core, in interrupt context.
+        // It can only do what safe code can do; if it blocks or takes long,
+        // that is a bug in its executor, not a memory-safety problem.
+        Some(Waiter::Waker(waker)) => waker.wake(),
+        None => {}
     }
 }
