@@ -10,6 +10,16 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ## Unreleased
 
+### Project
+
+#### 2026-11-14: license
+
+- The license is confirmed as `GPL-2.0-only`. `LICENSE` holds the full text.
+- Every source file, manifest, linker script and Markdown document carries an
+  SPDX identifier and a copyright line; the crates name their author.
+- `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the
+  header.
+
 ### Stage 2: execution model
 
 #### 2026-11-14: milestone 2.6

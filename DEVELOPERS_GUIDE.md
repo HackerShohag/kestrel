@@ -327,7 +327,8 @@ straight from the frame pool.
   comment starting within the 12 lines above it. Every `unsafe fn` documents its
   contract in a `# Safety` section.
 - `cargo xtask audit` checks all of this textually, plus the 20,000-line budget
-  (comment and blank lines are not counted).
+  (comment and blank lines are not counted) and the license header on every
+  file (section 11).
 
 ### Soundness of the core API
 
@@ -517,7 +518,18 @@ part of an address.
 
 ## 11. License
 
-The workspace is marked `GPL-2.0-only`. The architecture spec recommends that
-for the whole kernel because drivers translated from Linux are derivative works
-of GPLv2 code. The choice is to be confirmed before the first driver is
-translated.
+Kestrel is licensed under the GNU General Public License, version 2 only
+(`GPL-2.0-only`); the full text is in `LICENSE`. The architecture spec
+recommends this for the whole kernel because drivers translated from Linux are
+derivative works of GPLv2 code, and the project owner has confirmed it.
+
+Every source file, manifest and linker script starts with:
+
+```
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+```
+
+with the comment syntax of the file type (`#` in TOML, `/* */` in linker
+scripts, an HTML comment in Markdown). `cargo xtask audit` fails if a `.rs`,
+`.toml` or `.ld` file lacks the header, so add it when you create a file.
