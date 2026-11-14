@@ -7,7 +7,9 @@
 //!    and does not contain the `unsafe` keyword at all;
 //! 2. in `kestrel-core`, every `unsafe` block and `unsafe impl` is preceded
 //!    by a `SAFETY:` comment, and every `unsafe fn` states its contract;
-//! 3. `kestrel-core` stays under its line budget.
+//! 3. `kestrel-core` stays under its line budget;
+//! 4. every source, manifest and linker-script file starts with the license
+//!    identifier and a copyright line.
 //!
 //! The checks are textual. They complement the compiler, they do not
 //! replace it.
@@ -41,6 +43,8 @@ pub fn run(root: &Path) -> Result<(), String> {
             check_safe_crate(root, &dir, &files, &mut problems)?;
         }
     }
+
+    check_license_headers(root, &mut problems)?;
 
     println!("audit: kestrel-core has {core_lines} lines of code (budget {CORE_LINE_BUDGET})");
     if core_lines > CORE_LINE_BUDGET {
@@ -174,4 +178,55 @@ fn check_safety_comments(root: &Path, file: &Path, text: &str, problems: &mut Ve
             }
         }
     }
+}
+
+/// What every file has to say in its first lines.
+const LICENSE_LINE: &str = "SPDX-License-Identifier: GPL-2.0-only";
+const COPYRIGHT_MARK: &str = "Copyright (C)";
+/// The header must be within this many lines of the top.
+const HEADER_LINES: usize = 4;
+
+/// Every hand-written file below `root`: Rust sources, manifests and
+/// linker scripts. Build output and the lock file are generated.
+fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.is_dir() {
+                // `.cargo` holds configuration; other hidden directories and
+                // the build output are not sources.
+                if name != "target" && (!name.starts_with('.') || name == ".cargo") {
+                    pending.push(path);
+                }
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "rs" || ext == "toml" || ext == "ld")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
+    for file in licensed_files(root)? {
+        let text = read(&file)?;
+        let head: Vec<&str> = text.lines().take(HEADER_LINES).collect();
+        let has = |needle: &str| head.iter().any(|line| line.contains(needle));
+        if !has(LICENSE_LINE) || !has(COPYRIGHT_MARK) {
+            problems.push(format!(
+                "{}: missing the license header (`{LICENSE_LINE}` and a `{COPYRIGHT_MARK}` line)",
+                relative(root, &file)
+            ));
+        }
+    }
+    Ok(())
 }
