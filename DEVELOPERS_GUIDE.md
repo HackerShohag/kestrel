@@ -63,7 +63,7 @@ loopback networking.
 | 2.6 | RCU | done |
 | 2.7 | Per-core slab and frame caches; allocator policy outside the core | done |
 | 2.8 | TLB shootdown batching | done |
-| 2.9 | Lock-order checker in debug builds | todo |
+| 2.9 | Lock-order checker in debug builds | done |
 | 2.10 | Capability tables | todo |
 | 2.11 | Core allocator skeleton | todo |
 
@@ -199,7 +199,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | The heap behind `alloc`: per-CPU object caches over slabs, whole frames for large requests, the `MemoryPolicy` hook |
-| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update; `lockdep`, the lock-order checker of debug builds |
 
 The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
@@ -353,6 +353,14 @@ add a safe function to the core, ask what the most hostile safe caller could do
 with it. Acceptable outcomes are a panic, a deadlock or a resource leak. Memory
 corruption, a data race or running one task on two CPUs is not.
 
+### Starting a CPU
+
+A processor that has just been started has no per-CPU area yet. Until
+`cpu::init_ap` has installed it, that processor must not allocate, take a
+lock or print: all three reach the per-CPU area. Whatever it needs before that
+point (its exception stacks, its idle task's stack) is prepared by the boot
+CPU in `cpu::allocate` and `task::prepare_idle`.
+
 ### Per-CPU data
 
 `cpu::local(&IrqGuard)` is the only way to reach the calling CPU's `CpuLocal`.
@@ -482,6 +490,19 @@ sections short; interrupts still arrive, but other tasks wait for the CPU.
 To pass work between two tasks or CPUs prefer `kestrel_sync::channel::spsc`
 over a shared queue behind a lock: as long as neither side has to wait, a
 transfer takes no lock.
+
+Debug builds check lock order. If you see
+
+```
+*** KERNEL PANIC: lock checker: the lock created at A is taken while the one
+created at B is held, but they have also been taken in the opposite order
+```
+
+then two code paths take the same two kinds of lock in opposite orders, which
+can deadlock even though it did not this time. Fix the order; do not silence
+the checker. A lock's class is the source line of its `new` call, so locks
+created by one line (an array of per-CPU locks, one lock per object) share a
+class: two spin locks of one class must never be held together.
 
 Every blocking wait can wake up spuriously. Wait in a loop on the condition
 (`Condvar::wait_while`, `WaitQueue::wait_until` do that for you). A waiter

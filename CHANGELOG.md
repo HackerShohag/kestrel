@@ -22,6 +22,35 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.9
+
+A lock-order checker for debug builds.
+
+Added
+
+- **`sync::lockdep` (core).** Every `SpinLock`, `Mutex` and `RwLock` belongs to
+  a class, the source location where it was created. The checker records which
+  class was taken while which was held and reports the moment a new order
+  would close a cycle, naming both locations. One pass through each code path
+  is enough; the two orders never have to meet at run time. It also reports a
+  blocking lock taken while a spin lock is held, and two spin locks of one
+  class held at once.
+- A report is a panic by default. `lockdep::set_fatal(false)` switches to
+  report-and-count, for testing the checker.
+- Release builds contain none of it.
+- **Tests.** The whole self-test runs with the checker armed and finds no
+  violation in the kernel. A dedicated test takes locks in inverted orders on
+  purpose and checks that each of the three kinds is reported once.
+
+Fixed
+
+- **Boot order on application processors.** A new processor allocated its
+  exception stacks itself, taking a lock before its per-CPU area was
+  installed. Nothing depended on the per-CPU area in a lock before, so it
+  worked; the checker does, and exposed it. The boot CPU now prepares the
+  stacks before it starts the processor, and a new processor takes no lock
+  and allocates nothing until its area is installed.
+
 #### 2026-11-14: milestone 2.8
 
 Batched TLB shootdowns.
