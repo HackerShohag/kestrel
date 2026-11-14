@@ -11,8 +11,10 @@ use core::time::Duration;
 
 use kestrel_core::cpu;
 use kestrel_core::task::Task;
+use kestrel_core::time;
 use kestrel_sched::{
-    CoreGroup, create_group, remove_group, spawn_in, start_core_allocator, stop_core_allocator,
+    CoreGroup, core_allocator_rounds, create_group, remove_group, spawn_in, start_core_allocator,
+    start_dedicated_core_allocator, stop_core_allocator,
 };
 
 use super::wait_until;
@@ -204,4 +206,87 @@ fn run(cpus: usize) -> Result<(), String> {
     remove_group(&first);
     remove_group(&second);
     Ok(())
+}
+
+pub fn dedicated_control_core() -> Result<(), String> {
+    let cpus = cpu::online_count();
+    if cpus < 3 {
+        kestrel_core::kprintln!("        (needs 3 CPUs: one to control, two to hand out)");
+        return Ok(());
+    }
+    // The previous control task ends after its current round.
+    kestrel_sched::sleep(Duration::from_millis(5));
+    let control = cpus - 1;
+    check!(
+        !start_dedicated_core_allocator(cpus, Duration::from_micros(20)),
+        "a CPU that does not exist was accepted"
+    );
+    check!(
+        start_dedicated_core_allocator(control, Duration::from_micros(20)),
+        "the dedicated core allocator did not start"
+    );
+    let result = run_dedicated(cpus, control);
+    stop_core_allocator();
+    // The CPU is usable again once the control task has gone.
+    kestrel_sched::sleep(Duration::from_millis(5));
+    let back = kestrel_sched::spawn_on(control, "after", || {})
+        .ok_or_else(|| String::from("out of memory"))?;
+    check!(
+        wait_until(Duration::from_secs(10), || back.is_finished()),
+        "the control CPU did not come back"
+    );
+    result
+}
+
+fn run_dedicated(cpus: usize, control: usize) -> Result<(), String> {
+    // It polls instead of sleeping: far more rounds than a timer-driven
+    // task could do.
+    let rounds = core_allocator_rounds();
+    kestrel_sched::sleep(Duration::from_millis(20));
+    let rounds = core_allocator_rounds() - rounds;
+    check!(rounds >= 100, "only {} control rounds in 20 ms", rounds);
+
+    // A group with work gets every other CPU, and gets it quickly.
+    let group = create_group(1, cpus);
+    let stop = Arc::new(AtomicBool::new(false));
+    let members = spinners(&group, cpus - 1, &stop)?;
+    let start = time::now();
+    let grown = wait_until(Duration::from_secs(10), || group.core_count() == cpus - 1);
+    let took = time::now() - start;
+    let outcome = (|| {
+        check!(
+            grown,
+            "the group has {} of {} CPUs",
+            group.core_count(),
+            cpus - 1
+        );
+        check!(
+            took < Duration::from_millis(500),
+            "handing out {} CPUs took {:?}",
+            cpus - 1,
+            took
+        );
+        check!(
+            group.cpus() & (1 << control) == 0,
+            "the control CPU was handed out"
+        );
+        check!(all_progress(&members), "a member is not running");
+        check!(all_progress(&members), "a member stopped");
+        let on_control = members
+            .iter()
+            .filter(|member| member.cpu.load(Ordering::Relaxed) == control)
+            .count();
+        check!(
+            on_control == 0,
+            "{} tasks run on the control CPU",
+            on_control
+        );
+        Ok(())
+    })();
+    stop.store(true, Ordering::Relaxed);
+    for member in &members {
+        member.task.join();
+    }
+    remove_group(&group);
+    outcome
 }

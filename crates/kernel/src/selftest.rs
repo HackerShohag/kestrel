@@ -53,6 +53,10 @@ const TESTS: &[(&str, Test)] = &[
         "core groups: CPUs follow demand",
         cores::cores_follow_demand,
     ),
+    (
+        "core groups: a dedicated control CPU",
+        cores::dedicated_control_core,
+    ),
     ("mutex excludes", sync::mutex_excludes),
     ("read-write lock", sync::rwlock_readers_and_writers),
     ("condition variables: bounded queue", sync::condvar_queue),
