@@ -62,7 +62,7 @@ loopback networking.
 | 2.5 | Per-core `async` executor | done |
 | 2.6 | RCU | done |
 | 2.7 | Per-core slab and frame caches; allocator policy outside the core | done |
-| 2.8 | TLB shootdown batching | todo |
+| 2.8 | TLB shootdown batching | done |
 | 2.9 | Lock-order checker in debug builds | todo |
 | 2.10 | Capability tables | todo |
 | 2.11 | Core allocator skeleton | todo |
@@ -418,9 +418,14 @@ loop {
 - A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns
   the frame only after every CPU with the space loaded has flushed the page.
   Do not call `unmap` while holding a spin lock.
+- To remove many pages use `unmap_range`: it costs one round of flush requests
+  to the other CPUs for the whole range, where `unmap` in a loop costs one
+  round per page.
 - A CPU keeps the last user address space loaded until another one is
-  activated or `vm::leave_user_space()` is called; call that when a task is
-  done with user mode so the space can be freed.
+  activated, `vm::leave_user_space()` is called, or the last `VmSpace` handle
+  is dropped. Dropping the last handle takes the space off every CPU and
+  frees it; like `unmap`, that waits for other CPUs, so do not do it while
+  holding a spin lock.
 - The user program used by the self-test is hand-assembled; its source is in
   the comment at the top of `crates/kernel/src/selftest/user.rs`. To change it,
   assemble with GNU `as` (`.intel_syntax noprefix`), dump the bytes with

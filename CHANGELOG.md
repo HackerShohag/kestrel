@@ -22,6 +22,41 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.8
+
+Batched TLB shootdowns.
+
+Added
+
+- **`VmSpace::unmap_range`.** Removes every mapping in a range under one
+  hold of the table lock and then makes one round of flush requests, instead
+  of one round per page. Unmapped pages in the range are skipped. The frames
+  come back in address order, after every CPU with the space loaded has
+  flushed.
+- **Local flush choice.** Up to 32 pages are invalidated one by one on the
+  calling CPU; beyond that the whole user cache is dropped.
+- **`vm::flush_request_count()`.** Counts flush requests sent to other CPUs.
+- **Eviction on last handle.** A CPU keeps the last user address space loaded
+  until it loads another one, so a space could outlive all its `VmSpace`
+  handles for an unbounded time. Dropping the last handle now takes the space
+  off every CPU that still has it loaded and frees it at once.
+- **Tests.** 256 pages unmapped at once while a reader on another CPU uses
+  them: the reader faults, at most one flush request is sent, bad ranges are
+  refused, and no frame leaks. An address space left loaded on another CPU is
+  freed the moment its last handle is dropped.
+
+Fixed
+
+- The self-test for vector registers across preemption could hang: once the
+  other tasks on a CPU had finished, the last one was alone, was no longer
+  preempted, and spun in user mode for ever. It now runs with the helper that
+  interrupts the CPUs.
+
+Not done
+
+- Deferring flushes across several unmap calls (a gather object), and
+  per-address-space identifiers (PCID) to avoid full flushes on switches.
+
 #### 2026-11-14: milestone 2.7
 
 Per-CPU memory caches, with the tunable decisions outside the core.
