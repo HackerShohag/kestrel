@@ -148,6 +148,13 @@ pub trait Scheduler: Sync {
     /// A timer tick arrived on `cpu` while `current` was running. Return
     /// `true` to have `current` preempted.
     fn tick(&self, cpu: usize, current: &Arc<Task>) -> bool;
+    /// `current` is being preempted on `cpu` and nothing else is waiting
+    /// there. Return `true` if it must nevertheless stop running on this
+    /// CPU: it is then queued again (as preempted) and the CPU goes idle.
+    /// By default a preempted task with no competitor simply carries on.
+    fn must_leave(&self, _cpu: usize, _current: &Arc<Task>) -> bool {
+        false
+    }
 }
 
 static SCHEDULER: Once<&'static dyn Scheduler> = Once::new();
@@ -371,8 +378,15 @@ fn switch(irq: &IrqGuard, after: After) {
     let next = match pick(cpu.index(), continues) {
         Some(next) => next,
         None => match after {
-            After::Yield | After::Preempt | After::Idle => return,
-            After::Park | After::Exit => {
+            After::Yield | After::Idle => return,
+            After::Preempt
+                if !SCHEDULER.get().is_some_and(|scheduler| {
+                    scheduler.must_leave(cpu.index(), &current_of(cpu))
+                }) =>
+            {
+                return;
+            }
+            After::Preempt | After::Park | After::Exit => {
                 let idle = cpu.idle.get();
                 // SAFETY: the idle slot holds a strong reference that is
                 // never released, so the pointer is valid and a second
