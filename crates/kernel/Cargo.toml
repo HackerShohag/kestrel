@@ -23,3 +23,4 @@ kestrel-sync.workspace = true
 kestrel-async.workspace = true
 kestrel-mem.workspace = true
 kestrel-cap.workspace = true
+kestrel-domain.workspace = true

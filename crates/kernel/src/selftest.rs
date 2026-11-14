@@ -93,6 +93,16 @@ const TESTS: &[(&str, Test)] = &[
         "capabilities: lookups during changes",
         caps::lookups_during_changes,
     ),
+    ("recovery: a panic is caught", domains::a_panic_is_caught),
+    (
+        "recovery: nested and repeated faults",
+        domains::nested_and_repeated_faults,
+    ),
+    (
+        "recovery: what a fault leaves behind",
+        domains::what_a_fault_leaves_behind,
+    ),
+    ("domains contain faults", domains::domains_contain_faults),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -167,6 +177,7 @@ mod caps;
 mod classes;
 mod cores;
 mod device;
+mod domains;
 mod futures;
 mod memory;
 mod rcu;
