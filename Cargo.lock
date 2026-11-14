@@ -34,8 +34,16 @@ version = "0.1.0"
 dependencies = [
  "kestrel-async",
  "kestrel-core",
+ "kestrel-mem",
  "kestrel-sched",
  "kestrel-sync",
+]
+
+[[package]]
+name = "kestrel-mem"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
 ]
 
 [[package]]
