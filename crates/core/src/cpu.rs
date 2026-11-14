@@ -54,6 +54,10 @@ pub(crate) struct CpuLocal {
     pub(crate) switch_prev: Cell<Option<(Arc<Task>, After)>>,
     /// Set by the timer interrupt when the running task should be preempted.
     pub(crate) need_resched: Cell<bool>,
+    /// Counts the moments at which this CPU was seen outside every
+    /// critical section that forbids preemption: context switches, idle
+    /// passes, and interrupts that found the running task outside one.
+    pub(crate) quiescent: AtomicU64,
     /// The user address space loaded on this CPU, kept alive while it is.
     pub(crate) active_vm: Cell<Option<Arc<VmInner>>>,
     /// Number of translation-cache flushes other CPUs have asked for.
@@ -95,6 +99,7 @@ impl CpuLocal {
             idle: Cell::new(ptr::null()),
             switch_prev: Cell::new(None),
             need_resched: Cell::new(false),
+            quiescent: AtomicU64::new(0),
             active_vm: Cell::new(None),
             flush_requested: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),

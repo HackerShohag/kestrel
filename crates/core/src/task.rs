@@ -19,8 +19,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::mem::{self, ManuallyDrop};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::context::{context_switch, initial_stack_pointer};
 use crate::arch::fpu::{self, FpuState};
@@ -63,6 +64,10 @@ pub struct Task {
     /// Whether the CPU's floating-point registers hold this task's state.
     /// Only touched by the CPU the task is running on.
     fpu_loaded: AtomicBool,
+    /// Number of live [`PreemptGuard`]s. While it is not zero the task is
+    /// neither preempted nor allowed to block, so it stays on its CPU.
+    /// Written by the task itself, read by interrupt handlers on its CPU.
+    no_preempt: AtomicUsize,
 }
 
 // SAFETY: `saved_sp` is the only field without its own synchronisation. It
@@ -216,6 +221,7 @@ impl Task {
             idle,
             fpu: Once::new(),
             fpu_loaded: AtomicBool::new(false),
+            no_preempt: AtomicUsize::new(0),
         }))
     }
 
@@ -332,6 +338,25 @@ fn switch(irq: &IrqGuard, after: After) {
     let is_idle = unsafe { (*current).idle };
     let after = if is_idle { After::Idle } else { after };
 
+    // SAFETY: as above.
+    if unsafe { (*current).no_preempt.load(Ordering::Relaxed) } != 0 {
+        match after {
+            // Postponed until the last guard is dropped.
+            After::Preempt => {
+                cpu.need_resched.set(true);
+                return;
+            }
+            // Giving up the CPU is optional; inside a guard it is skipped.
+            After::Yield => return,
+            // Readers of RCU-protected data rely on a task inside a guard
+            // staying on its CPU. Letting it block would break that
+            // promise for memory safety, so it is a fatal error.
+            After::Park | After::Exit | After::Idle => {
+                panic!("a task tried to block while it held a preemption guard")
+            }
+        }
+    }
+
     let continues = matches!(after, After::Yield | After::Preempt);
     let next = match pick(cpu.index(), continues) {
         Some(next) => next,
@@ -370,6 +395,8 @@ fn switch(irq: &IrqGuard, after: After) {
     let previous = unsafe { Arc::from_raw(current) };
     cpu.current.set(Arc::into_raw(next));
     cpu.switch_prev.set(Some((previous, after)));
+    // The task being left holds no preemption guard (checked above).
+    cpu.quiescent.fetch_add(1, Ordering::SeqCst);
 
     // SAFETY: `next` was claimed by `pick` (its state went from runnable to
     // running under this CPU's hand) or is this CPU's own idle task, which
@@ -512,6 +539,80 @@ pub(crate) fn preempt_if_needed() {
     }
 }
 
+/// Record a quiescent state for the calling CPU if the task running on it
+/// holds no preemption guard. Called at the end of every interrupt, where
+/// "the task" is the interrupted one.
+pub(crate) fn note_quiescent() {
+    let irq = IrqGuard::new();
+    let cpu = cpu::local(&irq);
+    let current = cpu.current.get();
+    // SAFETY: a non-null slot holds a strong reference to the running task.
+    if current.is_null() || unsafe { (*current).no_preempt.load(Ordering::Relaxed) } == 0 {
+        cpu.quiescent.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// While one of these exists, the calling task is not preempted and stays
+/// on its CPU. Blocking while holding one is a fatal error; `yield_now`
+/// does nothing.
+///
+/// Interrupts still arrive. Use it for short sections only: other tasks
+/// waiting for the CPU are held up for as long as the guard lives.
+pub struct PreemptGuard {
+    // The count belongs to the task that created the guard.
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl PreemptGuard {
+    /// Forbid preemption of the calling task until the guard is dropped.
+    pub fn new() -> Self {
+        let irq = IrqGuard::new();
+        let current = cpu::local(&irq).current.get();
+        // Before tasking starts there is nothing that could preempt.
+        if !current.is_null() {
+            // SAFETY: the slot holds a strong reference to the running task.
+            unsafe { (*current).no_preempt.fetch_add(1, Ordering::SeqCst) };
+        }
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Whether the calling task holds a preemption guard.
+    pub fn held() -> bool {
+        let irq = IrqGuard::new();
+        let current = cpu::local(&irq).current.get();
+        // SAFETY: a non-null slot holds a strong reference to the running
+        // task.
+        !current.is_null() && unsafe { (*current).no_preempt.load(Ordering::Relaxed) } != 0
+    }
+}
+
+impl Default for PreemptGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PreemptGuard {
+    fn drop(&mut self) {
+        let last = {
+            let irq = IrqGuard::new();
+            let current = cpu::local(&irq).current.get();
+            // SAFETY: a non-null slot holds a strong reference to the
+            // running task, which is the task that created this guard: it
+            // could not have left its CPU or been replaced on it since.
+            !current.is_null()
+                && unsafe { (*current).no_preempt.fetch_sub(1, Ordering::SeqCst) } == 1
+        };
+        // A preemption that came due while the guard was held happens now,
+        // unless the caller has interrupts masked for its own reasons.
+        if last && irq::enabled() {
+            preempt_if_needed();
+        }
+    }
+}
+
 /// Body of every idle task: run whatever becomes runnable, sleep otherwise.
 fn idle_loop() -> ! {
     loop {
@@ -520,6 +621,7 @@ fn idle_loop() -> ! {
         let _ = irq::disable_save();
         {
             let irq = IrqGuard::new();
+            cpu::local(&irq).quiescent.fetch_add(1, Ordering::SeqCst);
             switch(&irq, After::Idle);
         }
         irq::enable_and_halt();

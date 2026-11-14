@@ -27,6 +27,11 @@ pub(crate) const VECTOR_SPURIOUS: u8 = 0xFF;
 
 /// Handle interrupt `vector`. Called from trap entry with interrupts masked.
 pub(crate) fn handle(vector: u8) {
+    dispatch(vector);
+    task::note_quiescent();
+}
+
+fn dispatch(vector: u8) {
     match vector {
         VECTOR_TIMER => {
             apic::end_of_interrupt();
