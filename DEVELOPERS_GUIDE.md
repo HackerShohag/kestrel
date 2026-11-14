@@ -51,8 +51,19 @@ Driver translation is deliberately the last stage. Until then the kernel uses
 only devices that need no translated driver: the serial console, a RAM disk and
 loopback networking.
 
-**Stages 1 and 2 are complete.** Stage 3 (isolation domains and recovery) is
-next. The milestones of Stage 2 were:
+**Stages 1 and 2 are complete; Stage 3 is in progress.** Its milestones:
+
+| # | Milestone | State |
+| --- | --- | --- |
+| 3.1 | Panic recovery without unwinding; domains that contain a fault | done |
+| 3.2 | Per-domain heaps: a faulted domain's memory is reclaimed | todo |
+| 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | todo |
+| 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | todo |
+| 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | todo |
+| 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
+| 3.7 | Tier 2: domains in their own address space | todo |
+
+The milestones of Stage 2 were:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -145,6 +156,7 @@ crates/core/            kestrel-core: the trusted core
 crates/mem/             kestrel-mem: memory policy (safe Rust)
 crates/sched/           kestrel-sched: scheduling policy (safe Rust)
 crates/sync/            kestrel-sync: wait queues, condition variables, semaphores (safe Rust)
+crates/domain/          kestrel-domain: isolation domains (safe Rust)
 crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
 xtask/                  build, run, test, audit
 ```
@@ -183,7 +195,7 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
 | `arch::x86_64::idt` | IDT, shared by all CPUs |
 | `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
-| `arch::x86_64::context` | `context_switch` and the first stack frame of a new task |
+| `arch::x86_64::context` | `context_switch` and the first stack frame of a new task; `gate_enter` and `gate_abort` for panic recovery |
 | `arch::x86_64::user` | `UserContext`, entry to ring 3, the `syscall` and trap return paths |
 | `arch::x86_64::fpu` | FPU/SSE/AVX enable, save and restore of user state |
 | `arch::x86_64::apic` | Local APIC: x2APIC or xAPIC, IPIs, timer |
@@ -192,8 +204,9 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `arch::x86_64::smp` | Trampoline and start-up of the other processors |
 | `arch::x86_64::io`, `regs`, `serial` | Port I/O; control registers, MSRs, CPUID, TSC; 16550 UART |
 | `console` | Console lock and the `kprint!`, `kprintln!`, `info!`, `warn!`, `error!` macros |
-| `panic` | Panic handler: print and stop |
+| `panic` | Panic handler: hand a recoverable panic to `recover`, otherwise print and stop |
 | `power` | Stop the machine and report a result to QEMU |
+| `recover` | `catch`: run a closure on its own stack and turn a panic in it into `Err(Fault)` |
 | `mm::buddy` | Buddy allocator over a safe metadata array (host-testable) |
 | `mm::page_table` | Four-level page-table editor, generic over how tables are reached (host-testable) |
 | `mm::frame` | The global frame pool built from the boot memory map, with a per-CPU cache of single frames |
@@ -253,6 +266,13 @@ A `Handle` is an index plus a use count of its slot, so a handle to a removed
 entry stays invalid even after the slot is reused. `Handle::from_raw` accepts
 any number; the table decides whether it names anything, which is what a
 system-call layer needs.
+
+### crates/domain (kestrel-domain)
+
+Isolation domains, in safe Rust: parts of the kernel whose failure must not
+take the rest down. `Domain::call(action)` runs code inside a domain. If it
+panics, the call returns `Err(DomainError::Fault(fault))`, the domain is marked
+faulted, and later calls return `Err(DomainError::Dead)` until `restart()`.
 
 ### crates/mem (kestrel-mem)
 
@@ -536,6 +556,27 @@ Every blocking wait can wake up spuriously. Wait in a loop on the condition
 that stops waiting without having been woken must take itself off the wait
 list, or a later wake-up is wasted on it; the existing primitives show the
 pattern.
+
+### Panics and recovery
+
+The kernel is built with `panic = "abort"`; nothing unwinds. A panic is
+recovered only inside `recover::catch` (which `Domain::call` uses), and only
+if interrupts were enabled when it happened. Recovery abandons the stack the
+panicking code ran on: no destructor on it ever runs.
+
+Consequences to design for:
+
+- Code that may be abandoned must own what it uses (`catch` requires
+  `'static`). Share state with it through locks or atomics only. A lock held
+  at the time of the fault stays locked, which is what keeps half-updated
+  data from being seen; plan for that lock never coming back.
+- Heap objects owned by the abandoned call are leaked, and so is its stack.
+- Never rely on a destructor for anything but releasing resources that are
+  safe to leak. In particular, a core type must not depend on a value pinned
+  on a stack being dropped before that stack goes away.
+- A panic in a spin-lock section, under an `IrqGuard` or in an interrupt
+  handler is fatal by design: abandoning those would leave the core's own
+  state inconsistent.
 
 ### Mechanism and policy
 

@@ -20,6 +20,37 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 - `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the
   header.
 
+### Stage 3: isolation domains and recovery
+
+#### 2026-11-14: milestone 3.1
+
+A panic no longer has to stop the kernel.
+
+Added
+
+- **Panic recovery (core).** `recover::catch(action)` runs a closure on a
+  stack of its own. If the closure panics, the panic handler switches back to
+  the caller, which gets `Err(Fault)` with the message and location. There is
+  no unwinding: the stack the closure ran on is abandoned and never used
+  again. The closure must be `'static`; a panic with interrupts masked (a
+  spin-lock section, an interrupt handler) is still fatal.
+- **`kestrel-domain` (new crate, safe Rust).** A `Domain` is a unit of fault
+  containment. `Domain::call` runs code inside it; a panic marks the domain
+  as faulted and returns `Err(DomainError::Fault)`, later calls are refused
+  with `DomainError::Dead` until `restart()`, and faults are counted per
+  domain.
+- **Tests.** A `panic!`, an out-of-bounds index and a failed `expect` are all
+  caught with their messages; nested calls; faults on every CPU at once; a
+  lock held by an abandoned call stays locked, its preemption guard is
+  released, and what it owned is leaked rather than freed; a faulted domain
+  refuses calls until restarted and does not affect another domain.
+
+What a fault costs for now
+
+- The abandoned call's stack (64 KiB) and heap objects are leaked, and
+  blocking locks it held stay locked. Giving a domain its own heap, so that
+  its memory comes back when it is restarted, is the next milestone.
+
 ### Stage 2: execution model
 
 #### 2026-11-14: milestone 2.11, Stage 2 complete
