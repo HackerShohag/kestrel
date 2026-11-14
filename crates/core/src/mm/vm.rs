@@ -11,7 +11,8 @@
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::kspace::{self, DirectMap};
 use super::page_table::{MapError, Mapper, PageSize, PteFlags};
@@ -165,6 +166,19 @@ pub(crate) struct VmInner {
     root: usize,
     /// CPUs that have this address space loaded, one bit per CPU index.
     active: AtomicU64,
+    /// Set when the last [`VmSpace`] handle is gone. CPUs that still have
+    /// the space loaded give it up when they see this.
+    retired: AtomicBool,
+}
+
+/// Shared by all [`VmSpace`] handles of one address space; its drop is the
+/// drop of the last handle.
+struct Handles(Arc<VmInner>);
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        retire(&self.0);
+    }
 }
 
 impl Drop for VmInner {
@@ -184,9 +198,15 @@ impl Drop for VmInner {
 }
 
 /// A user address space. Cloning yields another handle to the same space.
+///
+/// When the last handle is dropped the space is taken off every CPU that
+/// still has it loaded and its memory is freed. Like [`VmSpace::unmap`],
+/// that waits for other CPUs, so do not drop the last handle while holding
+/// a spin lock.
 #[derive(Clone)]
 pub struct VmSpace {
     inner: Arc<VmInner>,
+    _handles: Arc<Handles>,
 }
 
 impl VmSpace {
@@ -198,15 +218,18 @@ impl VmSpace {
         // `kspace::init`, so the copy stays accurate.
         unsafe { mapper.copy_upper_half_from(kspace::root()) };
         let root = mapper.root();
-        Some(VmSpace {
-            inner: Arc::new(VmInner {
-                tables: SpinLock::new(Tables {
-                    mapper: Some(mapper),
-                    frames: BTreeMap::new(),
-                }),
-                root,
-                active: AtomicU64::new(0),
+        let inner = Arc::new(VmInner {
+            tables: SpinLock::new(Tables {
+                mapper: Some(mapper),
+                frames: BTreeMap::new(),
             }),
+            root,
+            active: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
+        });
+        Some(VmSpace {
+            _handles: Arc::new(Handles(inner.clone())),
+            inner,
         })
     }
 
@@ -249,8 +272,48 @@ impl VmSpace {
                 .expect("every mapped page has a frame")
                 .0
         };
-        self.flush(vaddr);
+        self.flush(&[vaddr]);
         Ok(frame)
+    }
+
+    /// Remove every mapping in `len` bytes starting at `start` and return
+    /// the frames, in address order. Pages in the range that are not mapped
+    /// are skipped. When this returns, no CPU can reach any of the frames
+    /// through this address space any more.
+    ///
+    /// The whole range costs one round of flush requests to the other
+    /// CPUs, however many pages it holds; unmapping page by page costs one
+    /// round per page.
+    ///
+    /// Do not call this while holding a spin lock; see [`unmap`].
+    ///
+    /// [`unmap`]: VmSpace::unmap
+    pub fn unmap_range(&self, start: usize, len: usize) -> Result<Vec<UFrame>, VmError> {
+        Self::check_page(start)?;
+        let end = start
+            .checked_add(len)
+            .filter(|&end| len.is_multiple_of(PAGE_SIZE) && end <= USER_END)
+            .ok_or(VmError::BadAddress)?;
+        let mut pages = Vec::new();
+        let mut removed = Vec::new();
+        {
+            let mut tables = self.inner.tables.lock();
+            let Tables { mapper, frames } = &mut *tables;
+            let mapper = mapper.as_mut().expect("the address space is alive");
+            // Collect first: the map cannot be changed while it is walked.
+            pages.extend(frames.range(start..end).map(|(&vaddr, _)| vaddr));
+            for &vaddr in &pages {
+                mapper.unmap(vaddr, PageSize::Size4K)?;
+                let (frame, _) = frames
+                    .remove(&vaddr)
+                    .expect("every mapped page has a frame");
+                removed.push(frame);
+            }
+        }
+        if !pages.is_empty() {
+            self.flush(&pages);
+        }
+        Ok(removed)
     }
 
     /// The frame and permissions of the page at `vaddr`, if mapped.
@@ -321,9 +384,9 @@ impl VmSpace {
         }
     }
 
-    /// Remove the translation for `vaddr` from every CPU that has this
+    /// Remove the translations for `pages` from every CPU that has this
     /// address space loaded.
-    fn flush(&self, vaddr: usize) {
+    fn flush(&self, pages: &[usize]) {
         let irq = IrqGuard::new();
         let cpu = cpu::local(&irq);
         // The page-table write that precedes this call may still sit in
@@ -335,10 +398,29 @@ impl VmSpace {
         // entry.
         let active = self.inner.active.fetch_or(0, Ordering::SeqCst);
         if active & (1 << cpu.index()) != 0 {
-            arch::flush_page(vaddr);
+            // Page by page while that is cheaper than dropping everything.
+            if pages.len() <= LOCAL_FLUSH_LIMIT {
+                pages.iter().for_each(|&vaddr| arch::flush_page(vaddr));
+            } else {
+                arch::flush_all();
+            }
         }
         shoot_down(cpu, active & !(1 << cpu.index()));
     }
+}
+
+/// Up to this many pages are flushed one by one on the local CPU; beyond
+/// it, dropping the whole cache is cheaper.
+const LOCAL_FLUSH_LIMIT: usize = 32;
+
+/// Flush requests sent to other CPUs since boot.
+static FLUSH_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a CPU has been asked by another to flush its translation
+/// cache. One unmap operation costs one request per CPU that has the
+/// address space loaded.
+pub fn flush_request_count() -> u64 {
+    FLUSH_REQUESTS.load(Ordering::Relaxed)
 }
 
 /// Make every CPU in `targets` flush its translation cache and wait until
@@ -350,6 +432,7 @@ fn shoot_down(cpu: &CpuLocal, targets: u64) {
             continue;
         };
         wanted[index] = target.flush_requested.fetch_add(1, Ordering::SeqCst) + 1;
+        FLUSH_REQUESTS.fetch_add(1, Ordering::Relaxed);
         apic::send_ipi(target.apic_id.load(Ordering::Acquire), VECTOR_TLB_FLUSH);
     }
     for index in (0..cpu::MAX_CPUS).filter(|index| targets & (1 << index) != 0) {
@@ -366,12 +449,53 @@ fn shoot_down(cpu: &CpuLocal, targets: u64) {
     }
 }
 
+/// If the address space loaded on the calling CPU has lost its last handle,
+/// switch to the kernel's own address space and return the CPU's reference
+/// to it. No task can be in user mode in such a space: entering user mode
+/// borrows a handle.
+fn evict_if_retired(cpu: &CpuLocal) -> Option<Arc<VmInner>> {
+    let current = cpu.active_vm.take()?;
+    if !current.retired.load(Ordering::SeqCst) {
+        cpu.active_vm.set(Some(current));
+        return None;
+    }
+    // SAFETY: the kernel root maps everything the kernel uses.
+    unsafe { regs::write_cr3(kspace::root()) };
+    current
+        .active
+        .fetch_and(!(1 << cpu.index()), Ordering::SeqCst);
+    Some(current)
+}
+
+/// The last handle of `inner` is gone: take the space off every CPU that
+/// still has it loaded, so that its memory is freed now and not whenever
+/// those CPUs next load another address space.
+fn retire(inner: &Arc<VmInner>) {
+    inner.retired.store(true, Ordering::SeqCst);
+    let released = {
+        let irq = IrqGuard::new();
+        let cpu = cpu::local(&irq);
+        let released = evict_if_retired(cpu);
+        // The other CPUs do the same when they serve the flush request.
+        let active = inner.active.fetch_or(0, Ordering::SeqCst);
+        shoot_down(cpu, active & !(1 << cpu.index()));
+        released
+    };
+    // Freeing a whole address space can take a while; do it with the
+    // caller's interrupt state restored.
+    drop(released);
+}
+
 /// Serve the flush requests made to the calling CPU so far.
 pub(crate) fn handle_flush_request(cpu: &CpuLocal) {
     let requested = cpu.flush_requested.load(Ordering::SeqCst);
     if cpu.flush_done.load(Ordering::SeqCst) < requested {
+        let released = evict_if_retired(cpu);
         arch::flush_all();
         cpu.flush_done.fetch_max(requested, Ordering::SeqCst);
+        // Possibly the last reference: the space is freed here, with
+        // interrupts masked.
+        drop(released);
     }
 }
 
