@@ -54,7 +54,7 @@ loopback networking.
 | 2.2 | Blocking primitives: wait queue, mutex, condition variable, semaphore, read-write lock | done |
 | 2.3 | Scheduler classes: real-time FIFO/RR, EEVDF fair share, idle; stealing only when idle | done |
 | 2.4 | SPSC rings and cross-core message passing | done |
-| 2.5 | Per-core `async` executor | todo |
+| 2.5 | Per-core `async` executor | done |
 | 2.6 | RCU | todo |
 | 2.7 | Per-core slab and frame caches; allocator policy outside the core | todo |
 | 2.8 | TLB shootdown batching | todo |
@@ -132,6 +132,7 @@ Cargo.toml              workspace (edition 2024, panic = abort)
 rust-toolchain.toml     toolchain pin
 .cargo/config.toml      xtask alias; kernel code model flags
 boot/uefi/              kestrel-boot: the UEFI loader
+crates/async/           kestrel-async: per-CPU executor for futures (safe Rust)
 crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
 crates/core/            kestrel-core: the trusted core
 crates/sched/           kestrel-sched: scheduling policy (safe Rust)
@@ -229,6 +230,21 @@ Blocking synchronisation in safe Rust, built on the core's `Mutex`, `RwLock`,
 with a timed variant through `kestrel_sched::park_timeout`. `channel::spsc` is
 a blocking channel over the core's lock-free ring, for handing work from one
 CPU to another.
+
+### crates/async (kestrel-async)
+
+Futures, in safe Rust. `init()` starts one executor per CPU (a kernel task
+pinned to that CPU). `spawn(future)` queues a future on the calling CPU's
+executor and returns a `JoinHandle`; `block_on(future)` runs one on the calling
+task. Async forms of waiting: `yield_now`, `sleep`, `sleep_until`,
+`interrupt(&line)`.
+
+Rules for code inside a future:
+
+- Do not block the worker: no `Mutex::lock`, `kestrel_sched::sleep`,
+  `IrqLine::wait`, `Task::join` or `block_on`. Use the async forms.
+- A waker may be called from interrupt context. Wakers from this crate only
+  take spin locks and unpark a task, which is fine there.
 
 ### crates/kernel
 

@@ -7,6 +7,29 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.5
+
+Futures.
+
+Added
+
+- **`kestrel-async` (new crate, safe Rust).** One executor per CPU, each a
+  kernel task pinned to its CPU. `spawn` returns a `JoinHandle` that can be
+  awaited; `block_on` runs a future on the calling task. A future stays on its
+  executor; an executor with nothing to do takes one from another, and a
+  backlog wakes one idle executor. A per-future state machine guarantees that
+  a future is never polled by two workers at once and that a wake-up during a
+  poll causes one more poll.
+- **Async primitives.** `yield_now`, `sleep`, `sleep_until`, and `interrupt`
+  (wait for a device interrupt).
+- **Wakers in the scheduler and the core.** `kestrel_sched::wake_at` wakes a
+  `Waker` at a deadline; `IrqLine::poll_wait` registers a waker to be called
+  by the interrupt's top half.
+- **Tests.** 2,000 futures across the CPUs; 60 concurrent async sleeps that
+  are never early and overlap; a future woken from every CPU at once is never
+  polled concurrently; a future that drives the interval timer through its
+  interrupt.
+
 #### 2026-11-14: milestone 2.3
 
 Scheduling classes.
