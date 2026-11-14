@@ -152,6 +152,19 @@ mod checker {
             }
         }
 
+        /// Number of locks recorded as held.
+        pub(crate) fn len(&self) -> usize {
+            self.len.get()
+        }
+
+        /// Forget the locks taken after the record had `len` entries.
+        /// Used when the frames that hold them are abandoned.
+        pub(crate) fn truncate(&self, len: usize) {
+            if len < self.len.get() {
+                self.len.set(len);
+            }
+        }
+
         fn held(&self) -> ([u16; MAX_HELD], usize) {
             (self.ids.get(), self.len.get().min(MAX_HELD))
         }

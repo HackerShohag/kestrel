@@ -24,12 +24,13 @@ use core::any::Any;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::{self, ManuallyDrop};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::context::{context_switch, initial_stack_pointer};
 use crate::arch::fpu::{self, FpuState};
 use crate::cpu::{self, CpuLocal};
 use crate::mm::kspace::KStack;
+use crate::recover::Gate;
 use crate::sync::{IrqGuard, Once, SpinLock, irq};
 
 /// In a run queue (or about to be put into one), context saved.
@@ -71,6 +72,9 @@ pub struct Task {
     /// neither preempted nor allowed to block, so it stays on its CPU.
     /// Written by the task itself, read by interrupt handlers on its CPU.
     no_preempt: AtomicUsize,
+    /// The innermost `recover::catch` the task is inside, or null. Only
+    /// touched by the task itself.
+    gate: AtomicPtr<Gate>,
     /// The blocking locks the task holds, for the lock-order checker. Only
     /// touched by the task itself, with interrupts masked.
     #[cfg(debug_assertions)]
@@ -237,6 +241,7 @@ impl Task {
             fpu: Once::new(),
             fpu_loaded: AtomicBool::new(false),
             no_preempt: AtomicUsize::new(0),
+            gate: AtomicPtr::new(core::ptr::null_mut()),
             #[cfg(debug_assertions)]
             lock_stack: crate::sync::lockdep::LockStack::new(),
         }))
@@ -577,6 +582,61 @@ pub(crate) fn with_lock_stack(
         // interrupts masked (the caller holds an `IrqGuard` for `cpu`).
         action(unsafe { &(*current).lock_stack });
     }
+}
+
+/// What a recovery gate restores when the call it guards is abandoned.
+pub(crate) struct GateState {
+    previous: *mut Gate,
+    /// Preemption guards held when the gate was entered.
+    no_preempt: usize,
+    /// Blocking locks held when the gate was entered.
+    #[cfg(debug_assertions)]
+    locks: usize,
+}
+
+/// Make `gate` the innermost recovery gate of the calling task. Returns
+/// `None` before tasking starts.
+pub(crate) fn enter_gate(gate: *mut Gate) -> Option<GateState> {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return None;
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    let task = unsafe { &*current };
+    Some(GateState {
+        previous: task.gate.swap(gate, Ordering::Relaxed),
+        no_preempt: task.no_preempt.load(Ordering::Relaxed),
+        #[cfg(debug_assertions)]
+        locks: task.lock_stack.len(),
+    })
+}
+
+/// Undo [`enter_gate`]. After a fault, also forget the guards that were
+/// taken inside the abandoned call: their destructors will never run.
+pub(crate) fn leave_gate(state: GateState, faulted: bool) {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    // SAFETY: `enter_gate` returned a state, so a task is running, and it
+    // is the same task: a gate is entered and left by one task.
+    let task = unsafe { &*current };
+    task.gate.store(state.previous, Ordering::Relaxed);
+    if faulted {
+        task.no_preempt.store(state.no_preempt, Ordering::SeqCst);
+        #[cfg(debug_assertions)]
+        task.lock_stack.truncate(state.locks);
+    }
+}
+
+/// The innermost recovery gate of the calling task, or null.
+pub(crate) fn current_gate() -> *mut Gate {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    unsafe { (*current).gate.load(Ordering::Relaxed) }
 }
 
 /// Record a quiescent state for the calling CPU if the task running on it

@@ -3,8 +3,9 @@
 
 //! Kernel panic handling.
 //!
-//! For now every panic is fatal. Once isolation domains exist, a panic inside
-//! a domain is routed to the domain gate instead and becomes `DomainFault`.
+//! A panic inside [`crate::recover::catch`] ends that call with a fault,
+//! provided interrupts were enabled when it happened. Every other panic
+//! stops the kernel.
 
 use core::panic::PanicInfo;
 
@@ -13,6 +14,12 @@ use crate::sync::irq;
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // With interrupts masked the panicking code is in a spin-lock section,
+    // an `IrqGuard` section or an interrupt handler. Abandoning any of
+    // those would leave core state inconsistent, so such a panic is fatal.
+    if irq::enabled() {
+        crate::recover::abort_to_gate(info);
+    }
     let _ = irq::disable_save();
     crate::arch::apic::halt_other_cpus();
     crate::console::emergency_print(format_args!("\n*** KERNEL PANIC: {info}\n"));
