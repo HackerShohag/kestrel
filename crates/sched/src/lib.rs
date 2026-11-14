@@ -43,6 +43,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering as CmpOrdering;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use core::task::Waker;
 use core::time::Duration;
 
 use kestrel_core::cpu::{self, MAX_CPUS};
@@ -142,11 +143,19 @@ fn virtual_slice(weight: i64) -> i64 {
 
 /// A sleeping task and what became of its sleep.
 struct Sleeper {
-    task: Arc<Task>,
+    target: Target,
     /// Set when the deadline passed.
     expired: AtomicBool,
     /// Set by a sleeper that was woken early and no longer cares.
     cancelled: AtomicBool,
+}
+
+/// What a timer wakes when it expires.
+enum Target {
+    /// A task blocked in `park`.
+    Task(Arc<Task>),
+    /// A future, through its waker.
+    Waker(Waker),
 }
 
 struct Timer {
@@ -521,9 +530,9 @@ impl Policy {
     }
 
     /// Put a sleeper on the calling CPU's timer queue.
-    fn add_timer(&self, deadline: Duration) -> Arc<Sleeper> {
+    fn add_timer(&self, deadline: Duration, target: Target) -> Arc<Sleeper> {
         let sleeper = Arc::new(Sleeper {
-            task: Task::current(),
+            target,
             expired: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
         });
@@ -639,7 +648,10 @@ impl TimerHandler for Policy {
         for timer in due {
             timer.sleeper.expired.store(true, Ordering::Release);
             if !timer.sleeper.cancelled.load(Ordering::Acquire) {
-                timer.sleeper.task.unpark();
+                match &timer.sleeper.target {
+                    Target::Task(task) => task.unpark(),
+                    Target::Waker(waker) => waker.wake_by_ref(),
+                }
             }
         }
         // The core asks `tick` right after this and switches if a
@@ -697,7 +709,7 @@ pub fn sleep_until(deadline: Duration) {
     if time::now() >= deadline {
         return;
     }
-    let sleeper = POLICY.add_timer(deadline);
+    let sleeper = POLICY.add_timer(deadline, Target::Task(Task::current()));
     while !sleeper.expired.load(Ordering::Acquire) {
         task::park();
     }
@@ -714,7 +726,7 @@ pub fn sleep(duration: Duration) {
 /// Like [`task::park`] this can return `true` without a matching unpark;
 /// callers re-check their condition.
 pub fn park_timeout(timeout: Duration) -> bool {
-    let sleeper = POLICY.add_timer(time::now() + timeout);
+    let sleeper = POLICY.add_timer(time::now() + timeout, Target::Task(Task::current()));
     task::park();
     if sleeper.expired.load(Ordering::Acquire) {
         return false;
@@ -722,4 +734,11 @@ pub fn park_timeout(timeout: Duration) -> bool {
     // Woken early: the timer must not wake the task again later.
     sleeper.cancelled.store(true, Ordering::Release);
     true
+}
+
+/// Wake `waker` at `deadline`, a point in time as [`time::now`] counts it.
+/// This is the timer for futures; the waker is called from interrupt
+/// context and must not block.
+pub fn wake_at(deadline: Duration, waker: Waker) {
+    POLICY.add_timer(deadline, Target::Waker(waker));
 }
