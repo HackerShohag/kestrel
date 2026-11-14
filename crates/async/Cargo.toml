@@ -1,0 +1,15 @@
+[package]
+name = "kestrel-async"
+description = "Kestrel per-CPU executor for futures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+kestrel-core.workspace = true
+kestrel-sched.workspace = true
