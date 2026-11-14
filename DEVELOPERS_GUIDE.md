@@ -61,7 +61,7 @@ loopback networking.
 | 2.4 | SPSC rings and cross-core message passing | done |
 | 2.5 | Per-core `async` executor | done |
 | 2.6 | RCU | done |
-| 2.7 | Per-core slab and frame caches; allocator policy outside the core | todo |
+| 2.7 | Per-core slab and frame caches; allocator policy outside the core | done |
 | 2.8 | TLB shootdown batching | todo |
 | 2.9 | Lock-order checker in debug builds | todo |
 | 2.10 | Capability tables | todo |
@@ -140,6 +140,7 @@ boot/uefi/              kestrel-boot: the UEFI loader
 crates/async/           kestrel-async: per-CPU executor for futures (safe Rust)
 crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
 crates/core/            kestrel-core: the trusted core
+crates/mem/             kestrel-mem: memory policy (safe Rust)
 crates/sched/           kestrel-sched: scheduling policy (safe Rust)
 crates/sync/            kestrel-sync: wait queues, condition variables, semaphores (safe Rust)
 crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
@@ -193,10 +194,11 @@ boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 | `power` | Stop the machine and report a result to QEMU |
 | `mm::buddy` | Buddy allocator over a safe metadata array (host-testable) |
 | `mm::page_table` | Four-level page-table editor, generic over how tables are reached (host-testable) |
-| `mm::frame` | The global frame pool built from the boot memory map |
+| `mm::frame` | The global frame pool built from the boot memory map, with a per-CPU cache of single frames |
+| `mm::slab` | Slab bookkeeping: size classes, per-slab bitmaps, depots (host-testable) |
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
-| `mm::heap` | Boot heap behind `alloc` (size classes plus whole frames) |
+| `mm::heap` | The heap behind `alloc`: per-CPU object caches over slabs, whole frames for large requests, the `MemoryPolicy` hook |
 | `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update |
 
 The modules marked host-testable also compile for the host, so their unit tests
@@ -227,6 +229,14 @@ crate decides which task and when.
   main task) are treated as ordinary fair tasks.
 - Per-CPU state is behind one spin lock per CPU. The policy never holds two of
   them at once.
+
+### crates/mem (kestrel-mem)
+
+The memory policy, in safe Rust. It implements the core's `mm::MemoryPolicy`:
+how many free objects of each size a CPU caches, how many empty slabs the heap
+keeps, and how many free frames a CPU caches. `init()` registers it;
+`report()` returns the frame counters, and `report().uncommitted_frames()` is
+the figure to compare when looking for leaked frames.
 
 ### crates/sync (kestrel-sync)
 
@@ -313,9 +323,15 @@ Interrupt vectors:
 | `0xFF` | APIC spurious |
 
 The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its
-metadata array is carved out of the first usable region that fits it. The boot
-heap serves requests up to 2 KiB from power-of-two size classes and larger ones
-straight from the frame pool.
+metadata array is carved out of the first usable region that fits it. Single
+frames go through a per-CPU cache in front of the pool.
+
+The heap serves requests up to 2 KiB from slabs: a slab is one frame cut into
+equal objects of one of eight size classes, with a header that records which
+objects are handed out. Each class has a depot (all its slabs, behind a spin
+lock), and each CPU has a small cache of free objects per class in its per-CPU
+area. The usual allocation or free touches only that cache, with interrupts
+masked and without a lock. Larger requests take whole frames from the pool.
 
 ## 8. Rules
 

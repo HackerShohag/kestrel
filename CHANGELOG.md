@@ -22,6 +22,39 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Stage 2: execution model
 
+#### 2026-11-14: milestone 2.7
+
+Per-CPU memory caches, with the tunable decisions outside the core.
+
+Added
+
+- **Slab allocator (core).** The heap now cuts whole frames into equal
+  objects per size class (16 bytes to 2 KiB). Each slab records which of its
+  objects are handed out, so an object that is given back twice or at a wrong
+  address is refused instead of corrupting a free list. The bookkeeping is
+  pure logic with host tests.
+- **Per-CPU object caches (core).** Every CPU keeps free objects per size
+  class. Allocating and freeing normally touch only that cache, with
+  interrupts masked and no lock; a cache that runs empty or full exchanges
+  half a cache with the class's depot.
+- **Per-CPU frame cache (core).** Single frames, the most common request, are
+  served from a per-CPU stack in front of the buddy allocator.
+- **`kestrel-mem` (new crate, safe Rust).** The memory policy: cache sizes per
+  object size, how many empty slabs the heap keeps, the frame cache size. It
+  answers through the core's `MemoryPolicy` trait; the core clamps the
+  answers. `kestrel_mem::report()` returns the frame counters.
+- **Tests.** Five host tests for the slab bookkeeping. In the kernel: every CPU
+  allocates blocks of all sizes and the next CPU checks and frees them, twice,
+  with no damage, no leaked frame and no heap growth on the repeat; 5,000
+  single frames taken and returned with exact accounting.
+
+Changed
+
+- The previous heap (one global lock, free lists threaded through the objects)
+  is gone.
+- Leak checks in the self-test compare free frames plus heap frames, which
+  does not move when the heap merely grows or shrinks a slab.
+
 #### 2026-11-14: milestone 2.6
 
 Read-copy-update.
