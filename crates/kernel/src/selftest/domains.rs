@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kestrel_core::cpu;
 use kestrel_core::recover::catch;
+use kestrel_core::sync::SpinLock;
 use kestrel_core::task::{self, PreemptGuard};
 use kestrel_domain::{Domain, DomainError};
 use kestrel_sync::Mutex;
@@ -211,6 +212,360 @@ pub fn domains_contain_faults() -> Result<(), String> {
     check!(
         domain.fault_count() == 2 && other.fault_count() == 0,
         "faults were counted against the wrong domain"
+    );
+    Ok(())
+}
+
+/// Fill a good part of a megabyte with small and large blocks, check that
+/// they hold what was written, and return how many bytes were asked for.
+fn exercise_heap() -> usize {
+    let small: Vec<Vec<u8>> = (0..512)
+        .map(|index| alloc::vec![index as u8; 700])
+        .collect();
+    let large = alloc::vec![0xA5u8; 600 * 1024];
+    let text: String = (0..200).map(|index| alloc::format!("{index} ")).collect();
+    let intact = small
+        .iter()
+        .enumerate()
+        .all(|(index, block)| block.iter().all(|&byte| byte == index as u8))
+        && large.iter().all(|&byte| byte == 0xA5)
+        && text.ends_with("199 ");
+    assert!(intact, "memory from the domain heap lost its contents");
+    small.len() * 700 + large.len() + text.len()
+}
+
+pub fn a_faulted_domain_gives_its_memory_back() -> Result<(), String> {
+    const MIB: usize = 1 << 20;
+    let domain = Domain::new("hungry");
+    check!(
+        domain.memory().mapped_bytes == 0,
+        "a new domain already holds memory"
+    );
+
+    // Memory allocated inside comes from the domain's heap, not the
+    // kernel's, and blocks cross the boundary in both directions.
+    let from_outside = alloc::vec![3u8; 5000];
+    let outcome = domain.call(move || {
+        let asked = exercise_heap();
+        // Allocated outside, freed inside; allocated inside, freed outside.
+        drop(from_outside);
+        (asked, alloc::vec![4u8; 5000])
+    });
+    let Ok((asked, from_inside)) = outcome else {
+        return Err(String::from("a call that only allocates faulted"));
+    };
+    let memory = domain.memory();
+    check!(
+        memory.mapped_bytes >= asked && memory.mapped_bytes < 4 * MIB,
+        "{} bytes were asked for and the domain holds {}",
+        asked,
+        memory.mapped_bytes
+    );
+    check!(
+        (from_inside.as_ptr() as usize) >> 44 == 0xFFFFD,
+        "a block allocated inside is at {:p}, outside the domain heap area",
+        from_inside.as_ptr()
+    );
+    check!(
+        from_inside.iter().all(|&byte| byte == 4),
+        "a block handed out of the domain is damaged"
+    );
+    drop(from_inside);
+    // Everything was freed again; the pages stay with the domain.
+    let memory = domain.memory();
+    check!(
+        memory.used_bytes <= 64 * 1024 && memory.mapped_bytes >= asked,
+        "after freeing, {} bytes are in use of {} held",
+        memory.used_bytes,
+        memory.mapped_bytes
+    );
+
+    // One fault and restart first, so that page tables which are built
+    // once and kept do not count below.
+    let _ = domain.call(|| -> usize { panic!("warming up after {} bytes", exercise_heap()) });
+    domain.restart();
+
+    let before = kestrel_mem::report().uncommitted_frames();
+    let mut lowest = before;
+    for round in 0..12 {
+        let crash = domain.call(move || -> usize {
+            let asked = exercise_heap();
+            // Left behind on purpose: nothing will ever free these.
+            core::mem::forget(alloc::vec![round as u8; MIB]);
+            panic!("round {round} failed with {asked} bytes in use");
+        });
+        check!(
+            matches!(crash, Err(DomainError::Fault(_))),
+            "round {} did not fault",
+            round
+        );
+        // The heap went with the fault, not with the restart.
+        let memory = domain.memory();
+        check!(
+            !memory.alive && memory.mapped_bytes == 0,
+            "a faulted domain still holds {} bytes",
+            memory.mapped_bytes
+        );
+        lowest = lowest.min(kestrel_mem::report().uncommitted_frames());
+        domain.restart();
+        let alive = domain.call(exercise_heap);
+        check!(alive.is_ok(), "the restarted domain cannot allocate");
+        lowest = lowest.min(kestrel_mem::report().uncommitted_frames() + 1024);
+    }
+    drop(domain);
+    let after = kestrel_mem::report().uncommitted_frames();
+    // Twelve rounds of two megabytes each would be 6000 frames if they
+    // leaked. A handful may sit in per-CPU caches.
+    check!(
+        after + 16 >= before,
+        "{} frames did not come back after twelve faults",
+        before as isize - after as isize
+    );
+    check!(
+        lowest + 2048 >= before,
+        "memory piled up between restarts: {} frames at the lowest point",
+        before as isize - lowest as isize
+    );
+    Ok(())
+}
+
+pub fn a_pointer_into_a_dead_domain_faults() -> Result<(), String> {
+    // A domain smuggles a box out through a slot the kernel owns.
+    let slot: Arc<SpinLock<Option<Box<u64>>>> = Arc::new(SpinLock::new(None));
+    let domain = Domain::new("leaky");
+    let inside = slot.clone();
+    let stored = domain.call(move || {
+        let boxed = Box::new(0xC0FFEE_u64);
+        *inside.lock() = Some(boxed);
+    });
+    check!(stored.is_ok(), "the call faulted");
+
+    // While the domain lives, the box is as good as any.
+    let boxed = slot.lock().take();
+    let Some(boxed) = boxed else {
+        return Err(String::from("the box did not arrive"));
+    };
+    check!(*boxed == 0xC0FFEE, "the box holds {:#x}", *boxed);
+
+    // The domain dies. Its heap is gone, and the box with it.
+    let _ = domain.call(|| panic!("the end"));
+    check!(!domain.memory().alive, "the heap outlived the fault");
+
+    // Reading through the stale pointer is a fault of whoever does it,
+    // contained like any other, and not a read of somebody else's memory.
+    let outcome = catch(move || *boxed);
+    let Err(fault) = outcome else {
+        return Err(String::from(
+            "a pointer into a destroyed heap could be read",
+        ));
+    };
+    check!(
+        fault.message().contains("kernel fault at 0xffffd"),
+        "the fault says: {}",
+        fault.message()
+    );
+
+    // The same from inside another domain: that domain takes the fault.
+    let other = Domain::new("bystander");
+    let stale: Arc<SpinLock<Option<Vec<u32>>>> = Arc::new(SpinLock::new(None));
+    let inside = stale.clone();
+    domain.restart();
+    let stored = domain.call(move || {
+        let numbers = alloc::vec![7u32; 1000];
+        *inside.lock() = Some(numbers);
+    });
+    check!(stored.is_ok(), "the restarted domain faulted");
+    domain.restart();
+    let numbers = stale.lock().take();
+    let Some(numbers) = numbers else {
+        return Err(String::from("the vector did not arrive"));
+    };
+    let outcome = other.call(move || numbers.iter().sum::<u32>());
+    check!(
+        matches!(outcome, Err(DomainError::Fault(_))) && !other.is_alive(),
+        "a domain that used a stale pointer was not stopped"
+    );
+
+    // Nothing of this hurt the kernel or the first domain.
+    check!(
+        matches!(
+            domain.call(|| core::hint::black_box(alloc::vec![1u8; 100]).len()),
+            Ok(100)
+        ),
+        "the first domain does not work any more"
+    );
+    Ok(())
+}
+
+pub fn a_domain_cannot_take_all_memory() -> Result<(), String> {
+    const LIMIT: usize = 1 << 20;
+    let before = kestrel_mem::report().uncommitted_frames();
+    let domain = Domain::with_memory_limit("greedy", LIMIT);
+    let outcome = domain.call(|| {
+        let mut hoard = Vec::new();
+        for _ in 0..4096 {
+            hoard.push(alloc::vec![1u8; 16 * 1024]);
+        }
+        hoard.len()
+    });
+    let Err(DomainError::Fault(fault)) = outcome else {
+        return Err(String::from("a domain allocated far beyond its limit"));
+    };
+    check!(
+        fault.message().contains("allocation"),
+        "the fault says: {}",
+        fault.message()
+    );
+    drop(domain);
+    let after = kestrel_mem::report().uncommitted_frames();
+    check!(
+        after + 16 >= before,
+        "{} frames did not come back",
+        before as isize - after as isize
+    );
+
+    // Within the limit there is no problem, and a single request larger
+    // than the limit is refused without taking anything.
+    let domain = Domain::with_memory_limit("modest", LIMIT);
+    // `black_box` keeps the compiler from dropping an allocation whose
+    // contents nobody looks at.
+    let fits = domain.call(|| core::hint::black_box(alloc::vec![2u8; LIMIT / 2]).len());
+    check!(
+        matches!(fits, Ok(n) if n == LIMIT / 2),
+        "half the limit did not fit"
+    );
+    let too_much = domain.call(|| core::hint::black_box(alloc::vec![2u8; 2 * LIMIT]).len());
+    check!(
+        matches!(too_much, Err(DomainError::Fault(_))),
+        "twice the limit fitted"
+    );
+    check!(
+        domain.memory().limit_bytes == LIMIT,
+        "the limit is reported as {}",
+        domain.memory().limit_bytes
+    );
+    Ok(())
+}
+
+pub fn what_the_kernel_owns_survives_a_domain() -> Result<(), String> {
+    // A list the kernel owns grows while a domain appends to it. Growth
+    // happens under the list's spin lock, where allocations are always the
+    // kernel's, so the list must outlive the domain.
+    let list: Arc<SpinLock<Vec<u64>>> = Arc::new(SpinLock::new(Vec::new()));
+    let kept: Arc<SpinLock<Option<Box<[u8; 300]>>>> = Arc::new(SpinLock::new(None));
+    let domain = Domain::new("short-lived");
+    let (inside_list, inside_kept) = (list.clone(), kept.clone());
+    let crash = domain.call(move || {
+        for value in 0..5000u64 {
+            inside_list.lock().push(value);
+        }
+        // An object for the rest of the kernel, allocated on purpose from
+        // the kernel heap.
+        let object = kestrel_core::mm::in_kernel_heap(|| Box::new([9u8; 300]));
+        *inside_kept.lock() = Some(object);
+        // A task started from inside is the kernel's too.
+        let worker = kestrel_sched::spawn("from a domain", || {});
+        if let Some(worker) = worker {
+            worker.join();
+        }
+        panic!("done");
+    });
+    check!(crash.is_err(), "the call did not fault");
+    drop(domain);
+
+    let sum: u64 = list.lock().iter().sum();
+    check!(
+        list.lock().len() == 5000 && sum == 4999 * 5000 / 2,
+        "the kernel's list was damaged: {} entries, sum {}",
+        list.lock().len(),
+        sum
+    );
+    check!(
+        (list.lock().as_ptr() as usize) >> 44 != 0xFFFFD,
+        "the kernel's list lives in a domain heap"
+    );
+    let object = kept.lock().take();
+    check!(
+        object.is_some_and(|object| object.iter().all(|&byte| byte == 9)),
+        "an object from the kernel heap did not survive"
+    );
+    Ok(())
+}
+
+pub fn calls_in_flight_keep_their_heap() -> Result<(), String> {
+    // Every CPU works inside one domain, allocating all the time. One of
+    // the calls faults. The others are in the middle of using the heap:
+    // it has to last until the last of them has left, and then go.
+    let domain = Domain::new("busy");
+    let started = Arc::new(AtomicUsize::new(0));
+    let damaged = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let cpus = cpu::online_count();
+    let mut tasks = Vec::new();
+    for index in 0..cpus {
+        let (domain, started, damaged, refused) = (
+            domain.clone(),
+            started.clone(),
+            damaged.clone(),
+            refused.clone(),
+        );
+        let task = kestrel_sched::spawn_on(index, "caller", move || {
+            for round in 0..40 {
+                let counter = started.clone();
+                let outcome = domain.call(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let blocks: Vec<Vec<u64>> = (0..64)
+                        .map(|block| alloc::vec![(index * 1000 + block) as u64; 200])
+                        .collect();
+                    task::yield_now();
+                    if index == 0 && round == 10 {
+                        panic!("one caller fails");
+                    }
+                    blocks.iter().enumerate().all(|(block, values)| {
+                        values
+                            .iter()
+                            .all(|&value| value == (index * 1000 + block) as u64)
+                    })
+                });
+                match outcome {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        damaged.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(DomainError::Dead) => {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(DomainError::Fault(_)) => break,
+                }
+            }
+        })
+        .ok_or_else(|| String::from("out of memory"))?;
+        tasks.push(task);
+    }
+    for task in &tasks {
+        task.join();
+    }
+    check!(
+        damaged.load(Ordering::Relaxed) == 0,
+        "{} calls found their memory changed under them",
+        damaged.load(Ordering::Relaxed)
+    );
+    check!(
+        domain.fault_count() == 1 && !domain.is_alive(),
+        "the domain counted {} faults",
+        domain.fault_count()
+    );
+    check!(
+        cpus == 1 || refused.load(Ordering::Relaxed) > 0,
+        "no caller was turned away after the fault"
+    );
+    // Everybody has left: the heap is gone.
+    let memory = domain.memory();
+    check!(
+        !memory.alive && memory.mapped_bytes == 0,
+        "the heap of a faulted domain with no call inside holds {} bytes",
+        memory.mapped_bytes
     );
     Ok(())
 }

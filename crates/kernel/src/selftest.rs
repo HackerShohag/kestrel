@@ -107,6 +107,26 @@ const TESTS: &[(&str, Test)] = &[
         domains::what_a_fault_leaves_behind,
     ),
     ("domains contain faults", domains::domains_contain_faults),
+    (
+        "domains: a fault gives the memory back",
+        domains::a_faulted_domain_gives_its_memory_back,
+    ),
+    (
+        "domains: a pointer into a dead domain faults",
+        domains::a_pointer_into_a_dead_domain_faults,
+    ),
+    (
+        "domains: a memory limit holds",
+        domains::a_domain_cannot_take_all_memory,
+    ),
+    (
+        "domains: what the kernel owns survives",
+        domains::what_the_kernel_owns_survives_a_domain,
+    ),
+    (
+        "domains: calls in flight keep their heap",
+        domains::calls_in_flight_keep_their_heap,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
