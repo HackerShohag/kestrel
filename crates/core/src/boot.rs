@@ -7,6 +7,7 @@ use core::{slice, str};
 
 use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryRegion};
 
+use crate::fdt::Fdt;
 use crate::mm::phys_to_virt;
 use crate::sync::Once;
 use crate::{arch, console, cpu, mm, task, time};
@@ -83,6 +84,23 @@ pub fn memory_regions() -> &'static [MemoryRegion] {
             info.memory_map_count as usize,
         )
     }
+}
+
+/// The device tree that describes the machine, on machines that have one.
+pub fn device_tree() -> Option<Fdt<'static>> {
+    let info = boot_info();
+    if info.dtb == 0 {
+        return None;
+    }
+    // SAFETY: as for `memory_regions`: `dtb_len` bytes in `LOADER` memory
+    // that is never reused. The parser treats the bytes as untrusted.
+    let blob = unsafe {
+        slice::from_raw_parts(
+            phys_to_virt(info.dtb as usize) as *const u8,
+            info.dtb_len as usize,
+        )
+    };
+    Fdt::new(blob)
 }
 
 /// The kernel command line, or an empty string.

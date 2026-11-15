@@ -19,7 +19,7 @@
 pub const BOOT_MAGIC: u64 = 0x4B45_5354_5245_4C31;
 
 /// Bumped whenever [`BootInfo`] changes layout.
-pub const BOOT_VERSION: u64 = 1;
+pub const BOOT_VERSION: u64 = 2;
 
 /// Start of the direct map of physical memory.
 pub const PHYS_MAP_BASE: u64 = 0xFFFF_8000_0000_0000;
@@ -110,4 +110,9 @@ pub struct BootInfo {
     pub boot_stack: u64,
     /// Size of the boot stack in bytes.
     pub boot_stack_len: u64,
+    /// Physical address of the device tree blob that describes the
+    /// machine, or 0 on machines described by ACPI.
+    pub dtb: u64,
+    /// Length of the device tree blob in bytes.
+    pub dtb_len: u64,
 }

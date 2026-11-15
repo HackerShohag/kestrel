@@ -402,6 +402,8 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
             cmdline_len: cmdline.as_ref().map_or(0, |d| d.len() as u64),
             boot_stack: stack as u64,
             boot_stack_len: (BOOT_STACK_PAGES * PAGE) as u64,
+            dtb: 0,
+            dtb_len: 0,
         });
     }
 
