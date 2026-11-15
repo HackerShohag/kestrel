@@ -14,6 +14,9 @@
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
+// A host build that is not a test build is the build tooling using the
+// parsers; much of the rest then has no caller.
+#![cfg_attr(not(any(test, target_os = "none")), allow(dead_code))]
 
 extern crate alloc;
 

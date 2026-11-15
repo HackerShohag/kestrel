@@ -9,3 +9,8 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+# For checking a board's device tree with the kernel's own parser. Only the
+# host-buildable part of the core is used.
+[dependencies]
+kestrel-core.workspace = true

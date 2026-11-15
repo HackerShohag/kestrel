@@ -8,6 +8,7 @@
 //! cargo xtask run   [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask test  [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask crash [--arch ARCH] [--release] [--kvm]
+//! cargo xtask bootimg [--board NAME] [--release] [--cmdline TEXT]
 //! cargo xtask audit
 //! cargo xtask miri
 //! ```
@@ -17,11 +18,15 @@
 //! (`crash=KIND` on the command line) and checks that each ends in a
 //! panic report and a failure status.
 //!
+//! `bootimg` packages the AArch64 kernel for a real machine, one of the
+//! boards in `boards/`: so far `oneplus-enchilada`, the OnePlus 6.
+//!
 //! `ARCH` is `x86_64` (the default) or `aarch64`. The x86-64 kernel boots
 //! through its UEFI loader on QEMU's `q35` machine; the AArch64 kernel is
 //! a flat image that QEMU's `virt` machine loads directly.
 
 mod audit;
+mod board;
 mod fat;
 mod image;
 
@@ -108,6 +113,8 @@ struct Options {
     cpu: Option<String>,
     /// The kernel command line.
     cmdline: Option<String>,
+    /// The machine to package a boot image for.
+    board: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -118,10 +125,11 @@ fn main() -> ExitCode {
         "run" => run(&options),
         "test" => test(&options),
         "crash" => crash(options),
+        "bootimg" => bootimg(options),
         "audit" => audit::run(&workspace_root()),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|crash|audit|miri> [--arch x86_64|aarch64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT]");
+            println!("usage: cargo xtask <build|run|test|crash|bootimg|audit|miri> [--arch x86_64|aarch64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT] [--board NAME]");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -144,6 +152,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
         kvm: false,
         cpu: None,
         cmdline: None,
+        board: None,
     };
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
@@ -158,6 +167,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--mem" => options.memory_mib = number("--mem")?,
             "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
             "--cmdline" => options.cmdline = Some(args.next().ok_or("--cmdline needs text")?),
+            "--board" => options.board = Some(args.next().ok_or("--board needs a name")?),
             "--arch" => {
                 options.arch = match args.next().as_deref() {
                     Some("x86_64") => Arch::X86_64,
@@ -529,5 +539,35 @@ fn crash(mut options: Options) -> Result<()> {
     options.cmdline = None;
     build(&options)?;
     println!("xtask: every crash was contained");
+    Ok(())
+}
+
+/// Build the AArch64 kernel and package it the way a board's boot loader
+/// wants it.
+fn bootimg(mut options: Options) -> Result<()> {
+    let name = options.board.as_deref().unwrap_or(board::BOARDS[0].name);
+    let board = board::BOARDS
+        .iter()
+        .find(|board| board.name == name)
+        .ok_or_else(|| {
+            let known: Vec<&str> = board::BOARDS.iter().map(|board| board.name).collect();
+            format!("unknown board `{name}`; known boards: {}", known.join(", "))
+        })?;
+    options.arch = Arch::Aarch64;
+    let cmdline = options.cmdline.clone().unwrap_or(board.cmdline.into());
+    // The command line travels in the boot image, not in the kernel.
+    options.cmdline = None;
+    let kernel = build(&options)?;
+    let image = board::package(&workspace_root(), board, &kernel, &cmdline)?;
+    println!("xtask: boot image for {}: {}", board.name, image.display());
+    println!("xtask: command line: {cmdline:?}");
+    println!(
+        "xtask: to try it without writing anything to the phone: fastboot boot {}",
+        image.display()
+    );
+    println!(
+        "xtask: read boards/{}/README.md first; this has not run on the hardware yet",
+        board.name
+    );
     Ok(())
 }
