@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-fbcon"
+description = "Kestrel text console on a framebuffer the boot loader left running"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+# Only the framebuffer driver needs the core. The font and the text layout
+# are plain logic, which is what the host tests build.
+[target.'cfg(target_os = "none")'.dependencies]
+kestrel-core.workspace = true

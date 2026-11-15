@@ -24,3 +24,4 @@ kestrel-async.workspace = true
 kestrel-mem.workspace = true
 kestrel-cap.workspace = true
 kestrel-domain.workspace = true
+kestrel-fbcon.workspace = true

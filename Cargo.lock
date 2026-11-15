@@ -43,6 +43,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-fbcon"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+]
+
+[[package]]
 name = "kestrel-kernel"
 version = "0.1.0"
 dependencies = [
@@ -50,6 +57,7 @@ dependencies = [
  "kestrel-cap",
  "kestrel-core",
  "kestrel-domain",
+ "kestrel-fbcon",
  "kestrel-mem",
  "kestrel-sched",
  "kestrel-sync",

@@ -10,6 +10,7 @@ members = [
     "crates/cap",
     "crates/core",
     "crates/domain",
+    "crates/fbcon",
     "crates/kernel",
     "crates/mem",
     "crates/sched",
@@ -31,6 +32,7 @@ kestrel-bootinfo = { path = "crates/bootinfo" }
 kestrel-cap = { path = "crates/cap" }
 kestrel-core = { path = "crates/core" }
 kestrel-domain = { path = "crates/domain" }
+kestrel-fbcon = { path = "crates/fbcon" }
 kestrel-mem = { path = "crates/mem" }
 kestrel-sched = { path = "crates/sched" }
 kestrel-sync = { path = "crates/sync" }

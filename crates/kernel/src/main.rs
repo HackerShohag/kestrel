@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use kestrel_core::bootinfo::MemoryKind;
 use kestrel_core::power::{self, ExitCode};
-use kestrel_core::{boot, info, kprintln, mm};
+use kestrel_core::{boot, info, kprintln, mm, warn};
 
 kestrel_core::kernel_main!(main);
 
@@ -29,6 +29,13 @@ fn main() {
         "x86-64"
     };
     info!("Kestrel {} on {}", env!("CARGO_PKG_VERSION"), architecture);
+    // A machine with a screen and no serial port shows its console there,
+    // from the first line of the boot.
+    match kestrel_fbcon::init() {
+        Ok((columns, rows)) => info!("console on the framebuffer: {columns} by {rows} characters"),
+        Err(kestrel_fbcon::Error::NoDevice) => {}
+        Err(error) => warn!("no console on the framebuffer: {error:?}"),
+    }
     report_memory();
 
     // A deliberate crash, asked for on the command line, shows that the
