@@ -568,6 +568,38 @@ impl<A: TableAccess, F: EntryFormat> RawMapper<A, F> {
         Ok(F::address(entry))
     }
 
+    /// If the lowest-level table that covers `vaddr` exists and maps
+    /// nothing, unlink it from its parent and return its physical address.
+    ///
+    /// The table is the caller's to free, but not at once: a CPU that is
+    /// walking the tables may still be looking at it. Free it after every
+    /// CPU that can use this address space has flushed its translation
+    /// cache.
+    pub fn detach_empty_table(&mut self, vaddr: usize) -> Option<usize> {
+        if !canonical(vaddr) {
+            return None;
+        }
+        let mut table = self.root;
+        for level in (3..=4).rev() {
+            let entry = self.read(table, index(vaddr, level));
+            if !F::is_present(entry) || F::is_leaf(entry, level) {
+                return None;
+            }
+            table = F::address(entry);
+        }
+        let slot = index(vaddr, 2);
+        let entry = self.read(table, slot);
+        if !F::is_present(entry) || F::is_leaf(entry, 2) {
+            return None;
+        }
+        let lowest = F::address(entry);
+        if (0..ENTRIES).any(|index| self.read(lowest, index) != 0) {
+            return None;
+        }
+        self.write(table, slot, 0);
+        Some(lowest)
+    }
+
     /// Look up the mapping that covers `vaddr`.
     pub fn translate(&self, vaddr: usize) -> Option<Translation> {
         if !canonical(vaddr) {
@@ -642,6 +674,47 @@ mod tests {
     }
 
     const RW: PteFlags = PteFlags(PteFlags::WRITABLE.0 | PteFlags::NO_EXECUTE.0);
+
+    #[test]
+    fn an_empty_lowest_table_can_be_detached() {
+        let mut mapper = Mapper::new(HostTables::default()).unwrap();
+        let base = 0xFFFF_D000_0020_0000;
+        // Nothing there yet.
+        assert_eq!(mapper.detach_empty_table(base), None);
+        mapper.map(base, 0x7000, PageSize::Size4K, RW).unwrap();
+        mapper
+            .map(base + 0x5000, 0x8000, PageSize::Size4K, RW)
+            .unwrap();
+        // A neighbour under another lowest-level table.
+        mapper
+            .map(base + 0x20_0000, 0x9000, PageSize::Size4K, RW)
+            .unwrap();
+        let tables = mapper.access.frames.len();
+
+        // In use: stays.
+        assert_eq!(mapper.detach_empty_table(base), None);
+        mapper.unmap(base, PageSize::Size4K).unwrap();
+        assert_eq!(mapper.detach_empty_table(base + 0x1000), None);
+        mapper.unmap(base + 0x5000, PageSize::Size4K).unwrap();
+
+        // Empty: goes, once.
+        let detached = mapper.detach_empty_table(base + 0x1F_F000).unwrap();
+        assert!(mapper.access.frames.contains(&(detached as *mut Frame)));
+        assert_eq!(mapper.detach_empty_table(base), None);
+        assert!(mapper.translate(base).is_none());
+        assert_eq!(mapper.translate(base + 0x20_0000).unwrap().paddr, 0x9000);
+
+        // Mapping there again builds a new table.
+        mapper.map(base, 0xA000, PageSize::Size4K, RW).unwrap();
+        assert_eq!(mapper.access.frames.len(), tables + 1);
+        assert_eq!(mapper.translate(base).unwrap().paddr, 0xA000);
+
+        // A large page is not a table.
+        let large = 0xFFFF_D000_4000_0000;
+        mapper.map(large, 0x20_0000, PageSize::Size2M, RW).unwrap();
+        assert_eq!(mapper.detach_empty_table(large), None);
+        assert_eq!(mapper.detach_empty_table(0x0000_9000_0000_0000), None);
+    }
 
     #[test]
     fn map_translate_unmap_4k() {
