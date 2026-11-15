@@ -7,11 +7,15 @@
 //! cargo xtask build [--arch ARCH] [--release]
 //! cargo xtask run   [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask test  [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
+//! cargo xtask crash [--arch ARCH] [--release] [--kvm]
 //! cargo xtask audit
 //! cargo xtask miri
 //! ```
 //!
 //! `run` and `test` also take `--cmdline TEXT`, the kernel command line.
+//! `crash` boots the kernel once for every deliberate crash it knows
+//! (`crash=KIND` on the command line) and checks that each ends in a
+//! panic report and a failure status.
 //!
 //! `ARCH` is `x86_64` (the default) or `aarch64`. The x86-64 kernel boots
 //! through its UEFI loader on QEMU's `q35` machine; the AArch64 kernel is
@@ -30,8 +34,17 @@ use std::{env, fs, thread};
 
 const LOADER_TARGET: &str = "x86_64-unknown-uefi";
 
-/// `ExitCode::Success` in `kestrel_core::power`.
+/// `ExitCode::Success` and `ExitCode::Failure` in `kestrel_core::power`.
 const KERNEL_SUCCESS: i32 = 0x10;
+const KERNEL_FAILURE: i32 = 0x11;
+const PANIC_MARKER: &str = "KERNEL PANIC";
+/// The crashes the kernel can be asked for, and what its report must
+/// mention (one of the phrases; the architectures name the exception that
+/// a stack overflow ends in differently).
+const CRASHES: &[(&str, &[&str])] = &[
+    ("panic", &["crash requested"]),
+    ("stack-overflow", &["double fault", "stack overflow"]),
+];
 
 /// The architecture to build and run for.
 #[derive(Clone, Copy, PartialEq)]
@@ -104,10 +117,11 @@ fn main() -> ExitCode {
         "build" => build(&options).map(|_| ()),
         "run" => run(&options),
         "test" => test(&options),
+        "crash" => crash(options),
         "audit" => audit::run(&workspace_root()),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|audit|miri> [--arch x86_64|aarch64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT]");
+            println!("usage: cargo xtask <build|run|test|crash|audit|miri> [--arch x86_64|aarch64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT]");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -473,4 +487,47 @@ fn test(options: &Options) -> Result<()> {
     Err(format!(
         "the firmware stalled {FIRMWARE_ATTEMPTS} times in a row"
     ))
+}
+
+/// Boot the kernel once for each deliberate crash and require that it
+/// reports a panic and stops with the failure status. A kernel that
+/// hangs, resets or carries on has lost its last line of defence.
+fn crash(mut options: Options) -> Result<()> {
+    let failure = options.arch.qemu_status(KERNEL_FAILURE);
+    for (kind, phrases) in CRASHES {
+        options.cmdline = Some(format!("crash={kind}"));
+        let image = build(&options)?;
+        let mut attempts = 0;
+        let (status, output) = loop {
+            attempts += 1;
+            match boot_once(&options, &image)? {
+                Boot::Exited(status, output) => break (status, output),
+                Boot::FirmwareStalled if attempts < FIRMWARE_ATTEMPTS => continue,
+                Boot::FirmwareStalled => return Err("the firmware keeps stalling".into()),
+                Boot::TimedOut => {
+                    return Err(format!("`crash={kind}` hung instead of panicking"));
+                }
+            }
+        };
+        let report = output
+            .split_once(PANIC_MARKER)
+            .map(|(_, report)| report)
+            .ok_or_else(|| format!("`crash={kind}` ended without a panic report ({status})"))?;
+        if !phrases.iter().any(|phrase| report.contains(phrase)) {
+            return Err(format!(
+                "the panic report for `crash={kind}` mentions none of {phrases:?}"
+            ));
+        }
+        if status.code() != Some(failure) {
+            return Err(format!(
+                "`crash={kind}`: qemu exited with {status}, expected status {failure}"
+            ));
+        }
+        println!("\nxtask: `crash={kind}` ended in a panic report, as it should");
+    }
+    // Leave no crash request behind in the boot image.
+    options.cmdline = None;
+    build(&options)?;
+    println!("xtask: every crash was contained");
+    Ok(())
 }

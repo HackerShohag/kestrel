@@ -29,6 +29,16 @@ fn main() {
     info!("Kestrel {} on {}", env!("CARGO_PKG_VERSION"), architecture);
     report_memory();
 
+    // A deliberate crash, asked for on the command line, shows that the
+    // kernel's last line of defence works: it must end in a panic message
+    // and a failure status, never in silence or a reset.
+    if let Some(kind) = boot::cmdline()
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("crash="))
+    {
+        crash(kind);
+    }
+
     let failures = selftest::run();
     if failures == 0 {
         kprintln!("KESTREL-SELFTEST: PASS");
@@ -36,6 +46,26 @@ fn main() {
     } else {
         kprintln!("KESTREL-SELFTEST: FAIL ({} failed)", failures);
         power::exit(ExitCode::Failure)
+    }
+}
+
+/// Bring the kernel down in the way `kind` names.
+fn crash(kind: &str) -> ! {
+    /// Recursion without an end, using a good piece of stack per call.
+    #[inline(never)]
+    #[allow(unconditional_recursion)]
+    fn descend(depth: u64) -> u64 {
+        let frame = core::hint::black_box([depth; 32]);
+        descend(depth + 1) + frame[7]
+    }
+
+    match kind {
+        "stack-overflow" => {
+            info!("crash: running off the kernel stack");
+            let depth = descend(0);
+            panic!("the recursion ended at depth {depth}");
+        }
+        _ => panic!("crash requested on the command line: {kind}"),
     }
 }
 
