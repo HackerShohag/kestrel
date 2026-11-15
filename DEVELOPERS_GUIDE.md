@@ -63,6 +63,20 @@ loopback networking.
 | 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
 | 3.7 | Tier 2: domains in their own address space | todo |
 
+**Two architectures.** The kernel runs on x86-64 (QEMU `q35`, UEFI) and on
+AArch64 (QEMU `virt`; a boot image for the OnePlus 6 phone is built but has
+not run on the hardware yet). The port was done between milestones 3.1 and
+3.2:
+
+| # | Step | State |
+| --- | --- | --- |
+| P.1 | Everything x86-specific behind `crates/core/src/arch/x86_64`; the interface is listed in `arch/mod.rs` | done |
+| P.2 | Page-table entry format per architecture | done |
+| P.3 | Flattened device tree parser | done |
+| P.4 | AArch64 on QEMU `virt`: boot as an arm64 `Image`, MMU, vectors, PL011, GICv3, generic timer, SMP through PSCI | done |
+| P.5 | AArch64 user mode (EL0), FP/SIMD state, the whole self-test passing | done |
+| P.6 | OnePlus 6: framebuffer console, device tree, Android boot image | built; untested on the phone |
+
 The milestones of Stage 2 were:
 
 | # | Milestone | State |
@@ -97,12 +111,15 @@ Stage 1 milestones:
 ## 3. Prerequisites
 
 - Rust stable through `rustup`. `rust-toolchain.toml` pins the channel and
-  installs the two bare-metal targets (`x86_64-unknown-none`,
-  `x86_64-unknown-uefi`) and the components on first use.
-- `qemu-system-x86_64`.
+  installs the bare-metal targets (`x86_64-unknown-none`,
+  `x86_64-unknown-uefi`, `aarch64-unknown-none-softfloat`) and the components
+  on first use.
+- `qemu-system-x86_64`, and `qemu-system-aarch64` for the AArch64 kernel.
 - OVMF firmware. Searched in the usual distribution paths (Arch:
   `edk2-ovmf`). Override with `KESTREL_OVMF_CODE` and `KESTREL_OVMF_VARS`.
 - Optional: access to `/dev/kvm` for `--kvm`.
+- Optional, for `cargo xtask bootimg` only: `dtc`, `gzip` and the Android
+  `mkbootimg`.
 
 No other dependency. The kernel and the loader use no external crates.
 
@@ -112,14 +129,25 @@ No other dependency. The kernel and the loader use no external crates.
 cargo xtask build     # build loader and kernel, assemble target/esp
 cargo xtask run       # boot in QEMU, serial console on the terminal
 cargo xtask test      # boot, run the in-kernel self-test, check the result
+cargo xtask crash     # boot with deliberate crashes; each must end in a panic report
+cargo xtask bootimg   # package the AArch64 kernel for a real machine (boards/)
 cargo xtask audit     # check the unsafe rules and the core's size budget
 cargo xtask miri      # host tests under Miri (needs nightly + the miri component)
-cargo test -p kestrel-core   # host unit tests of the pure-logic modules
+cargo test -p kestrel-core    # host unit tests of the pure-logic modules
+cargo test -p kestrel-fbcon   # host unit tests of the font and the text layout
 ```
 
-Options for `build`, `run` and `test`: `--release`, `--smp N` (default 4),
-`--mem MIB` (default 512), `--kvm`, `--cpu MODEL` (QEMU CPU model; for example
-`--cpu max,-x2apic` exercises the xAPIC code path).
+Options for `build`, `run`, `test` and `crash`: `--arch x86_64|aarch64`
+(default `x86_64`), `--release`, `--smp N` (default 4), `--mem MIB` (default
+512), `--kvm`, `--cpu MODEL` (QEMU CPU model; for example `--cpu max,-x2apic`
+exercises the xAPIC code path, `--arch aarch64 --cpu cortex-a72` a CPU
+without the newer protection features), `--cmdline TEXT` (the kernel command
+line).
+
+The kernel understands two command-line options: `crash=panic` or
+`crash=stack-overflow` brings it down on purpose (that is what `xtask crash`
+uses), and `reboot=SECONDS` makes it restart the machine that long after the
+self-test instead of stopping.
 
 How the pieces fit:
 
@@ -136,12 +164,21 @@ How the pieces fit:
   writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33;
   `0x11` (status 35) on failure or panic. `xtask` requires both the line
   `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
+- With `--arch aarch64` there is no loader. `build` compiles the kernel for
+  `aarch64-unknown-none-softfloat` and turns the ELF file into a flat image
+  (`xtask/src/image.rs`), `target/aarch64-unknown-none-softfloat/<profile>/kestrel.img`,
+  which starts with the header of a Linux arm64 `Image`. QEMU's `virt` machine
+  (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The
+  kernel ends the run through semihosting, so QEMU's exit status is the
+  kernel's code itself: 16 for success, 17 for failure.
+- `bootimg` is described in `boards/oneplus-enchilada/README.md`.
 - OVMF under KVM sometimes hangs before it boots anything. `test` notices when
   the loader's first line has not appeared after 20 seconds, says so, and boots
   again (up to six times). Such a stall says nothing about the kernel.
 
 Before every commit: `cargo fmt --all`, the host tests, the audit, and
-`cargo xtask test`.
+`cargo xtask test` for both architectures. After touching trap entry, stacks
+or the panic path, also `cargo xtask crash` for both.
 
 ## 5. Repository layout
 
@@ -149,7 +186,8 @@ Before every commit: `cargo fmt --all`, the host tests, the audit, and
 Cargo.toml              workspace (edition 2024, panic = abort)
 rust-toolchain.toml     toolchain pin
 .cargo/config.toml      xtask alias; kernel code model flags
-boot/uefi/              kestrel-boot: the UEFI loader
+boards/                 real machines: a device tree source and notes per board
+boot/uefi/              kestrel-boot: the UEFI loader (x86-64 only)
 crates/async/           kestrel-async: per-CPU executor for futures (safe Rust)
 crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
 crates/cap/             kestrel-cap: capabilities, handles to kernel objects with rights (safe Rust)
@@ -158,8 +196,9 @@ crates/mem/             kestrel-mem: memory policy (safe Rust)
 crates/sched/           kestrel-sched: scheduling policy (safe Rust)
 crates/sync/            kestrel-sync: wait queues, condition variables, semaphores (safe Rust)
 crates/domain/          kestrel-domain: isolation domains (safe Rust)
+crates/fbcon/           kestrel-fbcon: text console on a framebuffer (safe Rust)
 crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
-xtask/                  build, run, test, audit
+xtask/                  build, run, test, crash, bootimg, audit
 ```
 
 ### boot/uefi (the loader)
@@ -178,38 +217,52 @@ A freestanding UEFI application. It is not part of the kernel and may use
 ### crates/bootinfo
 
 `BootInfo` is a `#[repr(C)]` struct of `u64` fields holding physical addresses:
-memory map, kernel image location, ACPI RSDP, optional initrd and command line,
-boot stack. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
+memory map, kernel image location, ACPI RSDP or device tree blob, optional
+initrd and command line, boot stack. On x86-64 the loader fills it in; on
+AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 `KERNEL_BASE = 0xFFFF_FFFF_8000_0000`.
 
 ### crates/core (kestrel-core)
 
 | Module | Role |
 | --- | --- |
-| `boot` | `_start`, `rust_entry`, access to `BootInfo`, memory map, command line |
-| `cpu` | Per-CPU areas (`CpuLocal`), CPU protection features, CPU counts |
-| `acpi` | Table discovery and the MADT parser (host-testable) |
-| `irq` | Interrupt vector layout and dispatch; `IrqLine`, a device interrupt delivered to a task |
-| `io` | `IoPort` and `IoMem`: claimed, checked access to device registers |
+| `boot` | `rust_entry`, access to `BootInfo`, memory map, command line, device tree |
+| `cpu` | Per-CPU areas (`CpuLocal`), CPU counts |
+| `acpi` | Table discovery and the MADT parser (host-testable; used on x86-64) |
+| `fdt` | Flattened device tree parser, and the boot memory map built from a tree (host-testable; used on AArch64) |
+| `irq` | Interrupt classification and dispatch; `IrqLine`, a device interrupt delivered to a task |
+| `io` | `IoPort` (x86-64) and `IoMem`: claimed, checked access to device registers |
 | `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
 | `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks |
+| `arch` | The interface every architecture provides; the list is the module documentation of `arch/mod.rs` |
+| `arch::x86_64::boot` | `_start`, platform bring-up (ACPI, APICs) |
+| `arch::x86_64::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features |
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
 | `arch::x86_64::idt` | IDT, shared by all CPUs |
 | `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
 | `arch::x86_64::context` | `context_switch` and the first stack frame of a new task; `gate_enter` and `gate_abort` for panic recovery |
 | `arch::x86_64::user` | `UserContext`, entry to ring 3, the `syscall` and trap return paths |
 | `arch::x86_64::fpu` | FPU/SSE/AVX enable, save and restore of user state |
-| `arch::x86_64::apic` | Local APIC: x2APIC or xAPIC, IPIs, timer |
-| `arch::x86_64::ioapic` | I/O APIC routing |
+| `arch::x86_64::intc`, `apic`, `ioapic` | Interrupt vectors; local APIC (x2APIC or xAPIC), IPIs, timer; I/O APIC routing |
 | `arch::x86_64::timer` | Clock calibration against the PIT |
 | `arch::x86_64::smp` | Trampoline and start-up of the other processors |
 | `arch::x86_64::io`, `regs`, `serial` | Port I/O; control registers, MSRs, CPUID, TSC; 16550 UART |
-| `console` | Console lock and the `kprint!`, `kprintln!`, `info!`, `warn!`, `error!` macros |
+| `arch::aarch64::boot` | The arm64 image header and entry assembly (EL2 to EL1, entry page tables, MMU on); builds `BootInfo` from the device tree; platform bring-up |
+| `arch::aarch64::cpu` | The per-CPU pointer (`TPIDR_EL1`), the exception stack, privileged-access-never |
+| `arch::aarch64::trap` | Exception vectors, `TrapFrame`, dispatch |
+| `arch::aarch64::context` | `context_switch`, `gate_enter`, `gate_abort` |
+| `arch::aarch64::user` | `UserContext`, entry to EL0 and the way back |
+| `arch::aarch64::fpu` | Save and restore of the vector registers |
+| `arch::aarch64::intc` | GIC version 3: distributor, redistributors, CPU interface |
+| `arch::aarch64::timer` | The generic (virtual) timer |
+| `arch::aarch64::smp` | PSCI: starting the other processors, restarting the machine |
+| `arch::aarch64::regs`, `serial` | System registers; PL011 UART found through the device tree |
+| `console` | Console lock, the `kprint!`, `kprintln!`, `info!`, `warn!`, `error!` macros, and `set_sink` for a second output such as a framebuffer |
 | `panic` | Panic handler: hand a recoverable panic to `recover`, otherwise print and stop |
-| `power` | Stop the machine and report a result to QEMU |
+| `power` | Stop the machine and report a result to QEMU; restart the machine |
 | `recover` | `catch`: run a closure on its own stack and turn a panic in it into `Err(Fault)` |
 | `mm::buddy` | Buddy allocator over a safe metadata array (host-testable) |
-| `mm::page_table` | Four-level page-table editor, generic over how tables are reached (host-testable) |
+| `mm::page_table` | Four-level page-table editor, generic over how tables are reached and over the entry format (`X86_64`, `AArch64`) (host-testable) |
 | `mm::frame` | The global frame pool built from the boot memory map, with a per-CPU cache of single frames |
 | `mm::slab` | Slab bookkeeping: size classes, per-slab bitmaps, depots (host-testable) |
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
@@ -309,13 +362,42 @@ Rules for code inside a future:
 - A waker may be called from interrupt context. Wakers from this crate only
   take spin locks and unpark a task, which is fine there.
 
+### crates/fbcon (kestrel-fbcon)
+
+The kernel console on a `simple-framebuffer`: the display a boot loader left
+on, described in the device tree. `font.rs` is a 5 by 9 bitmap font kept as
+readable art; `text.rs` lays text out on any `Surface` (wrapping to the top at
+the bottom of the screen instead of scrolling) and has host tests;
+`simplefb.rs` claims the framebuffer's memory with `IoMem` and registers the
+console with `console::set_sink`. The core replays what was printed before, so
+the screen shows the boot from its first line.
+
 ### crates/kernel
 
 The composition root. `main.rs` declares the entry with
-`kestrel_core::kernel_main!(main)`, prints a banner and the memory report, runs
-`selftest.rs`, and reports the result. No `unsafe`.
+`kestrel_core::kernel_main!(main)`, deals with what the boot loader left
+running (`board.rs`), starts the framebuffer console if there is a
+framebuffer, prints a banner and the memory report, runs `selftest.rs`, and
+reports the result. No `unsafe`.
+
+The self-test is the same on every architecture. What differs lives in
+`selftest/user/<arch>.rs` (the machine code of the user test program and the
+names of its registers) and `selftest/device/<arch>.rs` (the devices at hand:
+the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
+
+### xtask
+
+| File | Role |
+| --- | --- |
+| `main.rs` | Commands, QEMU invocations, the boot test and its retries |
+| `audit.rs` | The unsafe rules, the core's size budget, license headers |
+| `fat.rs` | FAT32 image writer for the EFI system partition |
+| `image.rs` | ELF to flat arm64 `Image` |
+| `board.rs` | Boot images for real machines, and the check of a board's device tree with the kernel's own parser |
 
 ## 6. Boot flow
+
+On x86-64:
 
 1. Firmware starts `BOOTX64.EFI`.
 2. The loader reads `\kestrel\kernel.elf`, copies its segments into one
@@ -345,6 +427,27 @@ The composition root. `main.rs` declares the entry with
    interrupts and runs the kernel's `main` on a guarded stack. The other CPUs
    are already running their idle tasks.
 
+On AArch64 there is no loader of our own; steps 1 to 3 are replaced by:
+
+1. A boot loader (QEMU's `-kernel`, or a phone's) loads the flat image at a
+   2 MiB boundary plus `0x80000` and jumps to its first byte with the MMU off
+   and the address of a device tree in `x0`.
+2. The entry assembly (`arch/aarch64/boot.rs`) drops from EL2 to EL1 if it was
+   entered in EL2, clears `.bss`, and builds entry page tables: the image at
+   its link address, a direct map of the low 512 GiB, and an identity mapping
+   needed only while the MMU comes on. It turns the MMU on and jumps to the
+   link address.
+3. `early_entry` finds the console in the device tree, builds the memory map
+   from the tree (`fdt::memory_map`: RAM minus reserved memory minus the image,
+   the tree and an initial RAM disk), fills a `BootInfo`, and calls
+   `rust_entry`.
+
+From there the flow is the one above, with the device tree in place of ACPI,
+the GIC in place of the APICs, the clock rate read from a register instead of
+measured, and the other processors started by a PSCI call to the firmware:
+each enters `secondary_start`, goes through the same entry tables to the
+kernel's own, and continues in `secondary_entry`.
+
 ## 7. Memory layout
 
 | Virtual range | Content |
@@ -354,10 +457,18 @@ The composition root. `main.rs` declares the entry with
 | `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) and device memory |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
 
-Physical memory below 1 MiB is never given to the frame pool. Pages `0x8000` to
+On AArch64 the kernel image starts at `0xFFFF_FFFF_8008_0000`, and the two
+halves of the address space have separate tables (`TTBR0_EL1` for user space,
+`TTBR1_EL1` for the kernel), so a user address space carries no kernel
+entries. The direct map there covers RAM only: device registers lie between
+the RAM ranges and are reached through mappings in the kernel virtual area.
+Reserved memory is not mapped either, which is why a driver can claim a
+framebuffer in reserved memory as a device.
+
+On x86-64, physical memory below 1 MiB is never given to the frame pool. Pages `0x8000` to
 `0xBFFF` hold the processor start-up trampoline and its temporary page tables.
 
-Interrupt vectors:
+Interrupt vectors on x86-64:
 
 | Vectors | Use |
 | --- | --- |
@@ -369,6 +480,11 @@ Interrupt vectors:
 | `0xF2` | TLB flush |
 | `0xF3` | Halt |
 | `0xFF` | APIC spurious |
+
+On AArch64 interrupts are identified by their number in the GIC: 0, 1 and 2
+are the software interrupts for reschedule, TLB flush and halt; 27 is the
+virtual timer; 32 and up are device lines (`IrqLine::spi(n)` is number
+`32 + n`).
 
 The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its
 metadata array is carved out of the first usable region that fits it. Single
@@ -469,11 +585,21 @@ loop {
 }
 ```
 
-- `execute` validates the context first. A kernel or non-canonical `rip`, `rsp`
+The example uses the x86-64 register names. `UserContext` and the fields of
+`ReturnReason::Exception` are the architecture's own, but what every
+architecture has is also reachable by name: `pc`/`set_pc`,
+`stack_pointer`/`set_stack_pointer`, `syscall_number`, `syscall_arguments`,
+`set_syscall_result`, and `ReturnReason::memory_fault()`, which gives the
+faulting address when the exception was a bad memory access.
+
+- On x86-64 `execute` validates the context first. A kernel or non-canonical `rip`, `rsp`
   or segment base is reported as a general-protection exception without
-  entering user mode; `rflags` is masked to the bits a program may own.
+  entering user mode; `rflags` is masked to the bits a program may own. On
+  AArch64 no register value can harm the kernel (a bad program counter is an
+  exception in EL0 like any other); only the processor state is reduced to
+  the condition flags.
 - User memory is untyped. The core never forms a Rust reference to it; it copies
-  bytes through the direct map with an opaque `rep movsb`.
+  bytes through the direct map with an opaque copy in assembly.
 - A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns
   the frame only after every CPU with the space loaded has flushed the page.
   Do not call `unmap` while holding a spin lock.
@@ -485,9 +611,11 @@ loop {
   is dropped. Dropping the last handle takes the space off every CPU and
   frees it; like `unmap`, that waits for other CPUs, so do not do it while
   holding a spin lock.
-- The user program used by the self-test is hand-assembled; its source is in
-  the comment at the top of `crates/kernel/src/selftest/user.rs`. To change it,
-  assemble with GNU `as` (`.intel_syntax noprefix`), dump the bytes with
+- The user program used by the self-test is machine code in a byte array, one
+  per architecture; its source is in the comment at the top of
+  `crates/kernel/src/selftest/user/<arch>.rs`. To change it, assemble (GNU
+  `as` with `.intel_syntax noprefix` for x86-64, `clang
+  --target=aarch64-none-elf -c` for AArch64), dump the bytes with
   `objcopy -O binary`, and update the label offsets from `nm`.
 
 ### Devices
@@ -503,6 +631,10 @@ loop {
     // service the device
 }
 ```
+
+On AArch64 there are no ports; a device's registers are claimed with
+`IoMem` at the address its device tree node gives (`boot::device_tree()`),
+and its interrupt with `IrqLine::spi(number, level_triggered)`.
 
 - Claims are exclusive and released on drop. The core refuses ranges it uses
   itself and ranges that could break the memory model; see `RESERVED_PORTS`
@@ -588,9 +720,36 @@ If a piece of code makes a decision (which task runs next, which frame to hand
 out, when to flush), it is policy and belongs in a safe crate. The core offers
 the operation and validates its arguments.
 
+### Architectures
+
+- Code that depends on the processor or the machine lives in
+  `crates/core/src/arch/<arch>/` and nowhere else. The generic core calls it
+  through the names listed in `arch/mod.rs`, which every architecture
+  provides. The few things that exist on one architecture only (`IoPort` and
+  `IrqLine::isa` on x86-64, `IrqLine::spi` on AArch64) are compiled for it
+  alone.
+- Safe crates do not ask which architecture they run on, with two exceptions
+  in the self-test: the machine code of the user test program and the devices
+  used by the device tests.
+- Before the MMU is on (the AArch64 entry code), use position-independent
+  instructions only and read no data another processor may have written:
+  caches are off and its writes may not have reached memory.
+- On AArch64 a page-table change is followed by `arch::publish_tables()`
+  before the mapping is used, and code written into a frame by
+  `arch::sync_instruction_cache()` before it is executed. `mm::kspace` and
+  `mm::vm` do both; new code that edits tables has to as well. On x86-64
+  the two functions are empty.
+- Machines are described to the kernel by firmware tables: ACPI on x86-64, a
+  device tree on AArch64. A new machine is a new device tree (see `boards/`),
+  not new kernel code, as long as its interrupt controller, timer and console
+  are ones the core knows. What a boot loader leaves running and has to be
+  undone goes into `crates/kernel/src/board.rs`.
+
 ### Dependencies
 
-No external crates in the kernel or the loader, and no C code.
+No external crates in the kernel or the loader, and no C code. `xtask` uses
+the host build of `kestrel-core` to check device trees with the kernel's own
+parser; it has no other dependency.
 
 ### Style
 
@@ -604,14 +763,23 @@ No external crates in the kernel or the loader, and no C code.
 
 | Kind | Where | Runs with |
 | --- | --- | --- |
-| Host unit tests | `#[cfg(test)]` modules in `crates/core` | `cargo test -p kestrel-core` |
-| In-kernel self-test | `crates/kernel/src/selftest.rs` | `cargo xtask test` |
+| Host unit tests | `#[cfg(test)]` modules in `crates/core` and `crates/fbcon` | `cargo test -p kestrel-core`, `cargo test -p kestrel-fbcon` |
+| In-kernel self-test | `crates/kernel/src/selftest.rs` | `cargo xtask test`, `cargo xtask test --arch aarch64` |
+| Deliberate crashes | `crash()` in `crates/kernel/src/main.rs` | `cargo xtask crash`, `cargo xtask crash --arch aarch64` |
+| Board device tree | `check()` in `xtask/src/board.rs` | `cargo xtask bootimg` |
 | Rule audit | `xtask/src/audit.rs` | `cargo xtask audit` |
 | Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in
 `selftest.rs` (the `check!` macro returns an error with a formatted message)
-and add it to the `TESTS` table.
+and add it to the `TESTS` table. A test must pass on both architectures; if
+it needs machine code or a particular device, put that part into the
+per-architecture files next to `user.rs` and `device.rs`.
+
+`cargo xtask crash` is the test for what cannot be tested from inside: the
+guard page below every kernel stack and the stacks that fatal exceptions run
+on. It boots the kernel once per kind of crash and requires a panic report and
+the failure status. A kernel that hangs, resets or carries on fails it.
 
 Miri interprets the host tests and reports undefined behaviour in the unsafe
 code they exercise: out-of-bounds and use-after-free accesses, invalid values,
@@ -630,7 +798,9 @@ part of an address.
 
 ## 10. Debugging
 
-- Everything the kernel prints goes to COM1; `cargo xtask run` shows it.
+- Everything the kernel prints goes to the serial port (COM1, or the PL011 on
+  AArch64); `cargo xtask run` shows it. With a framebuffer console it goes to
+  the screen as well.
 - A kernel panic prints `*** KERNEL PANIC: ...`, including the register dump for
   CPU exceptions, and stops QEMU with the failure status.
 - To attach GDB, run QEMU by hand with `-s -S` added to the command line that
@@ -641,6 +811,12 @@ part of an address.
   and is the quickest way to find a triple fault.
 - `llvm-objdump -d target/x86_64-unknown-none/debug/kestrel` to read the code at
   a faulting `rip`.
+- For AArch64 the same applies with `qemu-system-aarch64` (see `qemu_aarch64()`)
+  and `target/aarch64-unknown-none-softfloat/debug/kestrel`. To look at what the
+  framebuffer console draws without a phone: dump the `virt` machine's device
+  tree (`-machine virt,gic-version=3,dumpdtb=virt.dtb`), add a reserved-memory
+  node and a `simple-framebuffer` node over a piece of RAM, boot with `-dtb`,
+  and save that memory from the QEMU monitor with `pmemsave`.
 
 ## 11. License
 

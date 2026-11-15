@@ -20,6 +20,77 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 - `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the
   header.
 
+### A second architecture: AArch64, and a phone
+
+#### 2026-11-15: the port, steps P.1 to P.6
+
+Kestrel now runs on two architectures. On AArch64 it passes the same
+self-test as on x86-64, on QEMU's `virt` machine with 1 to 16 CPUs. A boot
+image for the OnePlus 6 is built and checked on the host; **it has not run on
+the phone yet**.
+
+Added
+
+- **Architecture interface.** Everything specific to x86-64 moved behind
+  `crates/core/src/arch/x86_64`; the functions and types every architecture
+  provides are listed in `arch/mod.rs`. Page tables take their entry encoding
+  from the architecture (`EntryFormat`, with `X86_64` and `AArch64`).
+- **Device trees.** `fdt` reads a flattened device tree in place, without
+  allocating, and builds the boot memory map from one (RAM minus reserved
+  memory minus what the boot loader loaded). `boot::device_tree()` gives the
+  tree to drivers. `BootInfo` carries the blob (version 2).
+- **AArch64** (`arch/aarch64`): boot as a Linux arm64 `Image` with the entry
+  code doing the loader's work (EL2 to EL1, entry page tables, memory map from
+  the device tree); PL011 console; GIC version 3; the generic timer; PSCI to
+  start the other processors and to restart the machine; exception vectors
+  with a per-CPU stack for synchronous exceptions; user mode in EL0 with
+  separate tables for the user half; vector-register state; privileged access
+  never where the CPU has it.
+- **`cargo xtask --arch aarch64`** builds the kernel, turns the ELF file into
+  a flat image and boots it on `qemu-system-aarch64`. `--cmdline TEXT` sets
+  the kernel command line on both architectures.
+- **Deliberate crashes.** `crash=panic` and `crash=stack-overflow` on the
+  command line, and `cargo xtask crash`, which requires each to end in a panic
+  report and the failure status. This tests the guard pages of kernel stacks
+  and the stacks fatal exceptions run on, on both architectures.
+- **A second console output.** `console::set_sink` lets safe code receive
+  everything the kernel prints, panic reports included, starting with a replay
+  of what was printed since boot.
+- **`kestrel-fbcon`**, a safe crate: the console on a `simple-framebuffer`,
+  with a 5 by 9 bitmap font drawn for the kernel and text layout that has
+  host tests.
+- **`power::reset()`** and the `reboot=SECONDS` command-line option.
+- **OnePlus 6 board** (`boards/oneplus-enchilada`): a device tree with what
+  the kernel uses, and `cargo xtask bootimg`, which packages the kernel as an
+  Android boot image for `fastboot boot` after checking the tree with the
+  kernel's own parser. The kernel stops a watchdog the boot loader left
+  running (`crates/kernel/src/board.rs`).
+- **Tests.** The user-mode and device self-tests run on both architectures,
+  with the machine code and the devices in per-architecture files; on QEMU's
+  `virt` the device is the PL031 clock, whose level-triggered alarm exercises
+  the mask-until-serviced path of `IrqLine`. Host tests: the memory map built
+  from a device tree; the font and the text layout.
+
+Changed
+
+- The direct map is built from 2 MiB pages with 4 KiB pages at the ragged
+  ends of a range, and on AArch64 covers RAM only.
+- `UserContext` has accessors for what every architecture has (program
+  counter, stack pointer, system call number, arguments, result), and
+  `ReturnReason::memory_fault()` reports a bad memory access without naming
+  an exception vector.
+- The classification of interrupts (`Interrupt`) moved from the architecture
+  to `irq`. `IrqLine::spi` names a line the way device trees do.
+- `xtask` depends on the host build of `kestrel-core`.
+
+Known limits on AArch64
+
+- System errors (SError) stay masked. There are no address-space identifiers:
+  the user half of the translation cache is flushed on every address-space
+  switch. Addresses in the device tree are not translated through `ranges`,
+  which is fine while device nodes sit under the root.
+- No serial console on the phone, on purpose; see the board's README.
+
 ### Follow-ups to Stage 2
 
 #### 2026-11-14: Miri, and a dedicated control CPU
