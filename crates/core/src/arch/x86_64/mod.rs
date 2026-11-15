@@ -6,10 +6,13 @@
 use core::arch::asm;
 
 pub(crate) mod apic;
+pub(crate) mod boot;
 pub(crate) mod context;
+pub(crate) mod cpu;
 pub(crate) mod fpu;
 pub(crate) mod gdt;
 pub(crate) mod idt;
+pub(crate) mod intc;
 pub(crate) mod io;
 pub(crate) mod ioapic;
 pub(crate) mod regs;
@@ -18,6 +21,88 @@ pub(crate) mod smp;
 pub(crate) mod timer;
 pub mod trap;
 pub mod user;
+
+pub(crate) use boot::{init_platform, platform_cpu_count};
+
+/// Physical memory below this address is never handed to the frame pool:
+/// firmware data lives there, and starting the other CPUs needs pages of it.
+pub(crate) const LOW_MEMORY_RESERVED: usize = 0x10_0000;
+
+/// One set of page tables translates both halves of the address space, so
+/// every user address space has to carry the kernel's half.
+pub(crate) const USER_SHARES_KERNEL_TABLES: bool = true;
+
+/// Mask interrupts on this CPU and say whether they were enabled.
+pub(crate) fn irq_disable_save() -> bool {
+    let flags: u64;
+    // SAFETY: reads RFLAGS through the stack and clears IF; masking
+    // interrupts cannot violate memory safety.
+    unsafe { asm!("pushfq", "pop {flags}", "cli", flags = out(reg) flags) }
+    flags & 0x200 != 0
+}
+
+/// Enable interrupts on this CPU.
+pub(crate) fn irq_enable() {
+    // SAFETY: the caller is at a point where being interrupted is fine;
+    // enabling interrupts touches no memory.
+    unsafe { asm!("sti", options(nomem, nostack)) }
+}
+
+/// Whether interrupts are enabled on this CPU.
+pub(crate) fn irq_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: reads RFLAGS through the stack; no other effect.
+    unsafe { asm!("pushfq", "pop {flags}", flags = out(reg) flags) }
+    flags & 0x200 != 0
+}
+
+/// Enable interrupts and halt until the next one arrives. The two steps
+/// are one uninterruptible sequence, so an interrupt that became pending
+/// just before cannot be slept through.
+pub(crate) fn irq_enable_and_wait() {
+    // SAFETY: `sti` takes effect after the following instruction, so the
+    // CPU enters `hlt` with the wake-up already armed. No memory is touched.
+    unsafe { asm!("sti", "hlt", options(nomem, nostack)) }
+}
+
+/// Make the tables rooted at physical address `root` the kernel's.
+///
+/// # Safety
+/// The tables must map the kernel image, the direct map and the current
+/// stack at the addresses in use.
+pub(crate) unsafe fn set_kernel_root(root: usize) {
+    // SAFETY: forwarded from the caller.
+    unsafe { regs::write_cr3(root) }
+}
+
+/// Load the user address space whose top-level table is at `root`.
+///
+/// # Safety
+/// The tables must also map the kernel's half exactly as the kernel's own
+/// tables do.
+pub(crate) unsafe fn set_user_root(root: usize) {
+    // SAFETY: forwarded from the caller.
+    unsafe { regs::write_cr3(root) }
+}
+
+/// Go back to the kernel's own tables: no user address space is loaded.
+///
+/// # Safety
+/// Nothing may be using user addresses on this CPU.
+pub(crate) unsafe fn clear_user_root() {
+    // SAFETY: the kernel's tables map everything the kernel uses.
+    unsafe { regs::write_cr3(crate::mm::kspace::root()) }
+}
+
+/// Stop the machine. Under QEMU with the `isa-debug-exit` device this ends
+/// the emulator with a status derived from `code`; on real hardware the
+/// port write does nothing and the CPU halts.
+pub(crate) fn exit(code: u32) -> ! {
+    // SAFETY: port 0xF4 is QEMU's debug-exit device when present and is
+    // unassigned otherwise; the write cannot affect memory safety.
+    unsafe { io::outl(0xF4, code) };
+    halt_loop()
+}
 
 /// Stop this CPU for good.
 pub fn halt_loop() -> ! {

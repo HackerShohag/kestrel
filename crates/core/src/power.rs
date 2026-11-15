@@ -16,12 +16,8 @@ pub enum ExitCode {
 
 /// Stop the machine.
 ///
-/// Under QEMU with the `isa-debug-exit` device this ends the emulator with a
-/// status derived from `code`. On real hardware the port write does nothing
-/// and the CPU halts.
+/// Under QEMU this ends the emulator with a status derived from `code`. On
+/// real hardware, where there is nobody to report to, the CPU halts.
 pub fn exit(code: ExitCode) -> ! {
-    // SAFETY: port 0xF4 is QEMU's debug-exit device when present and is
-    // unassigned otherwise; the write cannot affect memory safety.
-    unsafe { arch::io::outl(0xF4, code as u32) };
-    arch::halt_loop()
+    arch::exit(code as u32)
 }

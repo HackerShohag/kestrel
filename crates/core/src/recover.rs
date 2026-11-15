@@ -130,7 +130,7 @@ pub(crate) struct Gate {
     report: Option<Report>,
 }
 
-extern "sysv64" fn trampoline<B: FnMut()>(body: *mut u8) {
+extern "C" fn trampoline<B: FnMut()>(body: *mut u8) {
     // SAFETY: `run_on` passes a pointer to a live `B` that nothing else
     // uses while this call runs.
     unsafe { (*body.cast::<B>())() }

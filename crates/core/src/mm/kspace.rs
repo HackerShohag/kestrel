@@ -21,7 +21,7 @@ use kestrel_bootinfo::BootInfo;
 
 use super::page_table::{ENTRIES, Mapper, PageSize, PteFlags, TableAccess, Translation};
 use super::{PAGE_SIZE, frame, phys_to_virt};
-use crate::arch::regs;
+use crate::arch;
 use crate::sync::SpinLock;
 
 unsafe extern "C" {
@@ -137,7 +137,7 @@ pub(crate) fn init(info: &BootInfo) {
     // SAFETY: the new tables map the kernel image at the addresses it is
     // running from and the whole direct map, which holds the current stack,
     // the boot info and the frame metadata, all at unchanged addresses.
-    unsafe { regs::write_cr3(mapper.root()) };
+    unsafe { arch::set_kernel_root(mapper.root()) };
     *KERNEL.lock() = Some(mapper);
 }
 

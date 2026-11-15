@@ -17,9 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::kspace::{self, DirectMap};
 use super::page_table::{MapError, Mapper, PageSize, PteFlags};
 use super::{PAGE_SIZE, frame, phys_to_virt};
-use crate::arch::{self, apic, regs};
+use crate::arch::{self, intc};
 use crate::cpu::{self, CpuLocal};
-use crate::irq::VECTOR_TLB_FLUSH;
 use crate::sync::{IrqGuard, SpinLock};
 
 /// First address above user space. The last page below the canonical hole
@@ -213,10 +212,12 @@ impl VmSpace {
     /// Create an empty address space that shares the kernel half.
     pub fn new() -> Option<VmSpace> {
         let mut mapper = Mapper::new(DirectMap)?;
-        // SAFETY: the kernel root is a valid top-level table inside the
-        // direct map. Its upper-half entries are never changed after
-        // `kspace::init`, so the copy stays accurate.
-        unsafe { mapper.copy_upper_half_from(kspace::root()) };
+        if arch::USER_SHARES_KERNEL_TABLES {
+            // SAFETY: the kernel root is a valid top-level table inside
+            // the direct map. Its upper-half entries are never changed
+            // after `kspace::init`, so the copy stays accurate.
+            unsafe { mapper.copy_upper_half_from(kspace::root()) };
+        }
         let root = mapper.root();
         let inner = Arc::new(VmInner {
             tables: SpinLock::new(Tables {
@@ -377,7 +378,7 @@ impl VmSpace {
         self.inner.active.fetch_or(bit, Ordering::SeqCst);
         // SAFETY: the tables share the kernel half, so everything the
         // kernel is using stays mapped at the same addresses.
-        unsafe { regs::write_cr3(self.inner.root) };
+        unsafe { arch::set_user_root(self.inner.root) };
         cpu.active_vm.set(Some(self.inner.clone()));
         if let Some(previous) = current {
             previous.active.fetch_and(!bit, Ordering::SeqCst);
@@ -433,7 +434,7 @@ fn shoot_down(cpu: &CpuLocal, targets: u64) {
         };
         wanted[index] = target.flush_requested.fetch_add(1, Ordering::SeqCst) + 1;
         FLUSH_REQUESTS.fetch_add(1, Ordering::Relaxed);
-        apic::send_ipi(target.apic_id.load(Ordering::Acquire), VECTOR_TLB_FLUSH);
+        intc::send_ipi(target.hw_id.load(Ordering::Acquire), intc::TLB_FLUSH);
     }
     for index in (0..cpu::MAX_CPUS).filter(|index| targets & (1 << index) != 0) {
         let Some(target) = cpu::get(index) else {
@@ -459,8 +460,8 @@ fn evict_if_retired(cpu: &CpuLocal) -> Option<Arc<VmInner>> {
         cpu.active_vm.set(Some(current));
         return None;
     }
-    // SAFETY: the kernel root maps everything the kernel uses.
-    unsafe { regs::write_cr3(kspace::root()) };
+    // SAFETY: the kernel's own tables map everything the kernel uses.
+    unsafe { arch::clear_user_root() };
     current
         .active
         .fetch_and(!(1 << cpu.index()), Ordering::SeqCst);
@@ -508,8 +509,8 @@ pub fn leave_user_space() {
         let cpu = cpu::local(&irq);
         let previous = cpu.active_vm.take();
         if let Some(previous) = &previous {
-            // SAFETY: the kernel root maps everything the kernel uses.
-            unsafe { regs::write_cr3(kspace::root()) };
+            // SAFETY: the kernel's own tables map everything the kernel uses.
+            unsafe { arch::clear_user_root() };
             previous
                 .active
                 .fetch_and(!(1 << cpu.index()), Ordering::SeqCst);

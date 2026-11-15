@@ -55,7 +55,7 @@ const INITIAL_FRAME: usize = 64;
 /// # Safety
 /// `top` must be the 16-byte-aligned top of a mapped, writable stack that
 /// nothing else is using.
-pub(crate) unsafe fn initial_stack_pointer(top: usize, entry: extern "sysv64" fn() -> !) -> usize {
+pub(crate) unsafe fn initial_stack_pointer(top: usize, entry: extern "C" fn() -> !) -> usize {
     let frame = (top - INITIAL_FRAME) as *mut usize;
     // SAFETY: the frame lies inside the stack the caller owns.
     unsafe {
@@ -131,7 +131,7 @@ unsafe extern "sysv64" {
     pub(crate) fn gate_enter(
         save: *mut usize,
         stack_top: usize,
-        entry: extern "sysv64" fn(*mut u8),
+        entry: extern "C" fn(*mut u8),
         data: *mut u8,
     ) -> u64;
 

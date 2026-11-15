@@ -236,7 +236,11 @@ impl<'a> Node<'a> {
     /// Property `name` as a sequence of 32-bit cells.
     pub fn cells(&self, name: &str) -> impl Iterator<Item = u32> + use<'a> {
         let value = self.property(name).unwrap_or(&[]);
-        value.chunks_exact(4).filter_map(|cell| be32(cell, 0))
+        value
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|cell| u32::from_be_bytes(*cell))
     }
 
     /// Whether the node's `compatible` list contains `name`.
@@ -297,8 +301,8 @@ impl<'a> Node<'a> {
         let (address_cells, size_cells) = (self.address_cells as usize, self.size_cells as usize);
         let value = self.property("reg").unwrap_or(&[]);
         let number = |cells: &[u8]| {
-            cells.chunks_exact(4).fold(0u64, |sum, cell| {
-                sum << 32 | be32(cell, 0).unwrap_or(0) as u64
+            cells.as_chunks::<4>().0.iter().fold(0u64, |sum, cell| {
+                sum << 32 | u32::from_be_bytes(*cell) as u64
             })
         };
         // Cell counts above two do not occur for addresses the kernel uses.

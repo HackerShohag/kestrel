@@ -16,7 +16,7 @@ use kestrel_core::bootinfo::{KERNEL_BASE, PHYS_MAP_BASE};
 use kestrel_core::mm::page_table::{PageSize, PteFlags};
 use kestrel_core::mm::{PAGE_SIZE, frame, kspace};
 use kestrel_core::task::{self, Task};
-use kestrel_core::{acpi, arch, boot, cpu, kprintln, time};
+use kestrel_core::{arch, boot, cpu, kprintln, time};
 
 type Test = fn() -> Result<(), String>;
 
@@ -369,7 +369,7 @@ fn clock() -> Result<(), String> {
 }
 
 fn cpus_online() -> Result<(), String> {
-    let listed = acpi::madt().cpus.len();
+    let listed = cpu::present_count();
     check!(listed >= 1, "the firmware lists no CPU");
     check!(
         cpu::online_count() == listed,

@@ -17,10 +17,10 @@ use alloc::vec::Vec;
 
 use kestrel_bootinfo::MemoryKind;
 
-use crate::arch::io;
+use crate::arch::intc;
+use crate::boot;
 use crate::mm::{PAGE_SIZE, align_down, align_up, kspace};
 use crate::sync::SpinLock;
-use crate::{acpi, boot};
 
 /// Why a range could not be claimed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,125 +35,139 @@ pub enum IoError {
     OutOfMemory,
 }
 
-/// Port ranges (first, last) that are never handed out.
-const RESERVED_PORTS: &[(u16, u16)] = &[
-    // ISA DMA controllers and page registers: they write to memory.
-    (0x00, 0x1F),
-    (0x80, 0x8F),
-    (0xC0, 0xDF),
-    // Interrupt controllers, driven by the core.
-    (0x20, 0x21),
-    (0xA0, 0xA1),
-    // Keyboard controller and system control port A: both can switch off
-    // address line 20 and reset the machine.
-    (0x60, 0x60),
-    (0x64, 0x64),
-    (0x92, 0x92),
-    // Firmware command port: enters system-management mode.
-    (0xB2, 0xB3),
-    // The console.
-    (0x3F8, 0x3FF),
-    // PCI configuration access and the reset control register.
-    (0xCF8, 0xCFF),
-    // Test-harness exit device.
-    (0xF4, 0xF7),
-];
+/// I/O ports exist on x86 only.
+#[cfg(target_arch = "x86_64")]
+mod ports {
+    use alloc::vec::Vec;
 
-static PORT_CLAIMS: SpinLock<Vec<(u16, u16)>> = SpinLock::new(Vec::new());
+    use super::IoError;
+    use crate::arch::io;
+    use crate::sync::SpinLock;
+
+    /// Port ranges (first, last) that are never handed out.
+    const RESERVED_PORTS: &[(u16, u16)] = &[
+        // ISA DMA controllers and page registers: they write to memory.
+        (0x00, 0x1F),
+        (0x80, 0x8F),
+        (0xC0, 0xDF),
+        // Interrupt controllers, driven by the core.
+        (0x20, 0x21),
+        (0xA0, 0xA1),
+        // Keyboard controller and system control port A: both can switch off
+        // address line 20 and reset the machine.
+        (0x60, 0x60),
+        (0x64, 0x64),
+        (0x92, 0x92),
+        // Firmware command port: enters system-management mode.
+        (0xB2, 0xB3),
+        // The console.
+        (0x3F8, 0x3FF),
+        // PCI configuration access and the reset control register.
+        (0xCF8, 0xCFF),
+        // Test-harness exit device.
+        (0xF4, 0xF7),
+    ];
+
+    static PORT_CLAIMS: SpinLock<Vec<(u16, u16)>> = SpinLock::new(Vec::new());
+
+    fn overlaps<T: PartialOrd>(first: T, last: T, other_first: T, other_last: T) -> bool {
+        first <= other_last && other_first <= last
+    }
+
+    /// A claimed range of I/O ports. Dropping the handle releases the range.
+    pub struct IoPort {
+        base: u16,
+        len: u16,
+    }
+
+    impl IoPort {
+        /// Claim `len` ports starting at `base`.
+        pub fn claim(base: u16, len: u16) -> Result<IoPort, IoError> {
+            let last = len
+                .checked_sub(1)
+                .and_then(|span| base.checked_add(span))
+                .ok_or(IoError::BadRange)?;
+            if RESERVED_PORTS
+                .iter()
+                .any(|&(first, end)| overlaps(base, last, first, end))
+            {
+                return Err(IoError::Reserved);
+            }
+            let mut claims = PORT_CLAIMS.lock();
+            if claims
+                .iter()
+                .any(|&(first, end)| overlaps(base, last, first, end))
+            {
+                return Err(IoError::Busy);
+            }
+            claims.push((base, last));
+            Ok(IoPort { base, len })
+        }
+
+        /// First port of the range.
+        pub fn base(&self) -> u16 {
+            self.base
+        }
+
+        /// The port at `offset`, after checking that an access of `width` bytes
+        /// stays inside the range. Panics otherwise, like slice indexing.
+        fn port(&self, offset: u16, width: u16) -> u16 {
+            assert!(
+                offset.checked_add(width).is_some_and(|end| end <= self.len),
+                "port offset {offset} is outside the claimed range"
+            );
+            self.base + offset
+        }
+
+        /// Read a byte from the port at `offset`.
+        pub fn read8(&self, offset: u16) -> u8 {
+            // SAFETY: the port belongs to this handle's range, which excludes
+            // every port whose use could break memory safety.
+            unsafe { io::inb(self.port(offset, 1)) }
+        }
+
+        /// Read a 16-bit value from the port at `offset`.
+        pub fn read16(&self, offset: u16) -> u16 {
+            // SAFETY: as in `read8`.
+            unsafe { io::inw(self.port(offset, 2)) }
+        }
+
+        /// Read a 32-bit value from the port at `offset`.
+        pub fn read32(&self, offset: u16) -> u32 {
+            // SAFETY: as in `read8`.
+            unsafe { io::inl(self.port(offset, 4)) }
+        }
+
+        /// Write a byte to the port at `offset`.
+        pub fn write8(&self, offset: u16, value: u8) {
+            // SAFETY: as in `read8`.
+            unsafe { io::outb(self.port(offset, 1), value) }
+        }
+
+        /// Write a 16-bit value to the port at `offset`.
+        pub fn write16(&self, offset: u16, value: u16) {
+            // SAFETY: as in `read8`.
+            unsafe { io::outw(self.port(offset, 2), value) }
+        }
+
+        /// Write a 32-bit value to the port at `offset`.
+        pub fn write32(&self, offset: u16, value: u32) {
+            // SAFETY: as in `read8`.
+            unsafe { io::outl(self.port(offset, 4), value) }
+        }
+    }
+
+    impl Drop for IoPort {
+        fn drop(&mut self) {
+            PORT_CLAIMS.lock().retain(|&(first, _)| first != self.base);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub use ports::IoPort;
+
 static MEMORY_CLAIMS: SpinLock<Vec<(usize, usize)>> = SpinLock::new(Vec::new());
-
-fn overlaps<T: PartialOrd>(first: T, last: T, other_first: T, other_last: T) -> bool {
-    first <= other_last && other_first <= last
-}
-
-/// A claimed range of I/O ports. Dropping the handle releases the range.
-pub struct IoPort {
-    base: u16,
-    len: u16,
-}
-
-impl IoPort {
-    /// Claim `len` ports starting at `base`.
-    pub fn claim(base: u16, len: u16) -> Result<IoPort, IoError> {
-        let last = len
-            .checked_sub(1)
-            .and_then(|span| base.checked_add(span))
-            .ok_or(IoError::BadRange)?;
-        if RESERVED_PORTS
-            .iter()
-            .any(|&(first, end)| overlaps(base, last, first, end))
-        {
-            return Err(IoError::Reserved);
-        }
-        let mut claims = PORT_CLAIMS.lock();
-        if claims
-            .iter()
-            .any(|&(first, end)| overlaps(base, last, first, end))
-        {
-            return Err(IoError::Busy);
-        }
-        claims.push((base, last));
-        Ok(IoPort { base, len })
-    }
-
-    /// First port of the range.
-    pub fn base(&self) -> u16 {
-        self.base
-    }
-
-    /// The port at `offset`, after checking that an access of `width` bytes
-    /// stays inside the range. Panics otherwise, like slice indexing.
-    fn port(&self, offset: u16, width: u16) -> u16 {
-        assert!(
-            offset.checked_add(width).is_some_and(|end| end <= self.len),
-            "port offset {offset} is outside the claimed range"
-        );
-        self.base + offset
-    }
-
-    /// Read a byte from the port at `offset`.
-    pub fn read8(&self, offset: u16) -> u8 {
-        // SAFETY: the port belongs to this handle's range, which excludes
-        // every port whose use could break memory safety.
-        unsafe { io::inb(self.port(offset, 1)) }
-    }
-
-    /// Read a 16-bit value from the port at `offset`.
-    pub fn read16(&self, offset: u16) -> u16 {
-        // SAFETY: as in `read8`.
-        unsafe { io::inw(self.port(offset, 2)) }
-    }
-
-    /// Read a 32-bit value from the port at `offset`.
-    pub fn read32(&self, offset: u16) -> u32 {
-        // SAFETY: as in `read8`.
-        unsafe { io::inl(self.port(offset, 4)) }
-    }
-
-    /// Write a byte to the port at `offset`.
-    pub fn write8(&self, offset: u16, value: u8) {
-        // SAFETY: as in `read8`.
-        unsafe { io::outb(self.port(offset, 1), value) }
-    }
-
-    /// Write a 16-bit value to the port at `offset`.
-    pub fn write16(&self, offset: u16, value: u16) {
-        // SAFETY: as in `read8`.
-        unsafe { io::outw(self.port(offset, 2), value) }
-    }
-
-    /// Write a 32-bit value to the port at `offset`.
-    pub fn write32(&self, offset: u16, value: u32) {
-        // SAFETY: as in `read8`.
-        unsafe { io::outl(self.port(offset, 4), value) }
-    }
-}
-
-impl Drop for IoPort {
-    fn drop(&mut self) {
-        PORT_CLAIMS.lock().retain(|&(first, _)| first != self.base);
-    }
-}
 
 /// Whether physical range `start..end` may hold device registers: it must
 /// not touch RAM in any state, nor the interrupt controllers.
@@ -164,13 +178,7 @@ fn is_device_memory(start: usize, end: usize) -> bool {
             && (region.start as usize) < end
             && start < region.end() as usize
     });
-    let madt = acpi::madt();
-    let controllers =
-        core::iter::once(madt.local_apic).chain(madt.io_apics.iter().map(|entry| entry.address));
-    let core_owned = controllers
-        .map(|address| address as usize)
-        .any(|page| page < end && start < page + PAGE_SIZE);
-    !ram && !core_owned
+    !ram && !intc::owns_memory(start, end)
 }
 
 /// A claimed range of memory-mapped device registers. Dropping the handle

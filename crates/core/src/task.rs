@@ -481,7 +481,7 @@ fn finish_switch(irq: &IrqGuard) {
 
 /// First code of every task, entered from `context_switch` with interrupts
 /// masked.
-extern "sysv64" fn task_entry() -> ! {
+extern "C" fn task_entry() -> ! {
     let entry = {
         let irq = IrqGuard::new();
         finish_switch(&irq);

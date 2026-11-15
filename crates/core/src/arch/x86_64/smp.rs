@@ -194,7 +194,7 @@ fn start_cpu(apic_id: u32) -> bool {
     let Some(cpu) = cpu::allocate() else {
         return false;
     };
-    cpu.apic_id.store(apic_id, Ordering::Release);
+    cpu.hw_id.store(apic_id as u64, Ordering::Release);
     // The processor starts on the stack of its idle task.
     let Some(stack_top) = task::prepare_idle(cpu) else {
         return false;
@@ -228,7 +228,7 @@ fn start_cpu(apic_id: u32) -> bool {
 }
 
 /// Start every processor listed by the firmware other than the caller.
-pub(crate) fn boot_aps() {
+pub(crate) fn boot_secondaries() {
     let boot_apic_id = apic::id();
     let others = acpi::madt()
         .cpus
@@ -256,7 +256,7 @@ extern "sysv64" fn ap_entry(cpu: &'static CpuLocal) -> ! {
     // stack at the addresses in use, and the trampoline already enabled
     // no-execute support, which those tables rely on.
     unsafe { regs::write_cr3(kspace::root()) };
-    cpu::enable_protections();
+    super::cpu::enable_protections();
     // SAFETY: this is the processor `cpu` was allocated for, running once,
     // with interrupts masked.
     unsafe { cpu::init_ap(cpu) };
@@ -264,7 +264,7 @@ extern "sysv64" fn ap_entry(cpu: &'static CpuLocal) -> ! {
 
     let apic_id = apic::init_local();
     assert!(
-        apic_id == cpu.apic_id.load(Ordering::Acquire),
+        apic_id as u64 == cpu.hw_id.load(Ordering::Acquire),
         "processor started with an unexpected APIC id"
     );
     time::start_tick();

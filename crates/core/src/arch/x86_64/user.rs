@@ -217,9 +217,9 @@ trap_from_user:
     mov eax, 1
     ret
 "#,
-    kernel_rsp = const cpu::OFFSET_KERNEL_RSP,
-    user_rsp = const cpu::OFFSET_USER_RSP,
-    tss_rsp0 = const cpu::OFFSET_TSS_RSP0,
+    kernel_rsp = const super::cpu::OFFSET_KERNEL_RSP,
+    user_rsp = const super::cpu::OFFSET_USER_RSP,
+    tss_rsp0 = const super::cpu::OFFSET_TSS_RSP0,
     user_ss = const gdt::USER_DATA as usize | 3,
     user_cs = const gdt::USER_CODE as usize | 3,
     rip = const offset_of!(UserContext, rip),
@@ -329,7 +329,7 @@ impl UserContext {
                 },
             }
         } else {
-            crate::irq::handle(self.trap_vector as u8);
+            crate::irq::handle(self.trap_vector as u32);
             ReturnReason::Interrupted
         };
         task::preempt_if_needed();

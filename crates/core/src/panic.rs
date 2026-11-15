@@ -21,7 +21,7 @@ fn panic(info: &PanicInfo) -> ! {
         crate::recover::abort_to_gate(info);
     }
     let _ = irq::disable_save();
-    crate::arch::apic::halt_other_cpus();
+    crate::arch::intc::stop_other_cpus();
     crate::console::emergency_print(format_args!("\n*** KERNEL PANIC: {info}\n"));
     power::exit(ExitCode::Failure)
 }

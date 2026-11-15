@@ -7,8 +7,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use super::intc;
 use super::{io, regs};
-use crate::irq::{VECTOR_SPURIOUS, VECTOR_TIMER};
 use crate::mm::phys_to_virt;
 
 const REG_ID: u32 = 0x20;
@@ -77,8 +77,8 @@ fn disable_legacy_pic() {
     unsafe {
         io::outb(0x20, 0x11);
         io::outb(0xA0, 0x11);
-        io::outb(0x21, crate::irq::VECTOR_LEGACY_BASE);
-        io::outb(0xA1, crate::irq::VECTOR_LEGACY_BASE + 8);
+        io::outb(0x21, intc::LEGACY_BASE as u8);
+        io::outb(0xA1, intc::LEGACY_BASE as u8 + 8);
         io::outb(0x21, 4);
         io::outb(0xA1, 2);
         io::outb(0x21, 1);
@@ -124,7 +124,7 @@ pub(crate) fn init_local() -> u32 {
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_LVT_LINT0, LVT_MASKED);
     write(REG_LVT_ERROR, LVT_MASKED);
-    write(REG_SPURIOUS, SPURIOUS_ENABLE | VECTOR_SPURIOUS as u32);
+    write(REG_SPURIOUS, SPURIOUS_ENABLE | intc::SPURIOUS);
     READY.store(true, Ordering::Release);
     id()
 }
@@ -181,7 +181,7 @@ pub(crate) fn send_ipi_all_but_self(vector: u8) {
 /// point of boot.
 pub(crate) fn halt_other_cpus() {
     if READY.load(Ordering::Acquire) {
-        send_ipi_all_but_self(crate::irq::VECTOR_HALT);
+        send_ipi_all_but_self(intc::HALT as u8);
     }
 }
 
@@ -209,18 +209,18 @@ pub(crate) fn timer_elapsed() -> u32 {
     u32::MAX - read(REG_TIMER_CURRENT)
 }
 
-/// Raise [`VECTOR_TIMER`] on the calling CPU every `period` timer ticks.
+/// Raise the timer interrupt on the calling CPU every `period` timer ticks.
 pub(crate) fn timer_start_periodic(period: u32) {
     write(REG_TIMER_DIVIDE, TIMER_DIVIDE_16);
-    write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | VECTOR_TIMER as u32);
+    write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | intc::TIMER);
     write(REG_TIMER_INITIAL, period.max(1));
 }
 
-/// Raise [`VECTOR_TIMER`] on the calling CPU once, `delay` timer ticks from
+/// Raise the timer interrupt on the calling CPU once, `delay` timer ticks from
 /// now. Replaces whatever the timer was doing.
 pub(crate) fn timer_start_oneshot(delay: u32) {
     write(REG_TIMER_DIVIDE, TIMER_DIVIDE_16);
-    write(REG_LVT_TIMER, VECTOR_TIMER as u32);
+    write(REG_LVT_TIMER, intc::TIMER);
     write(REG_TIMER_INITIAL, delay.max(1));
 }
 

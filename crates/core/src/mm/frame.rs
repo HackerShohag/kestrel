@@ -22,7 +22,7 @@ pub use super::buddy::MAX_ORDER;
 
 /// Memory below 1 MiB is left alone: firmware data lives there and the
 /// application-processor trampoline will need a page of it.
-const LOW_RESERVED: usize = 0x10_0000;
+const LOW_RESERVED: usize = crate::arch::LOW_MEMORY_RESERVED;
 
 static POOL: SpinLock<Option<Buddy<'static>>> = SpinLock::new(None);
 

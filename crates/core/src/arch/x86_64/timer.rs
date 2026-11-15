@@ -11,16 +11,16 @@ const PIT_HZ: u64 = 1_193_182;
 const WINDOW: u64 = PIT_HZ / 100;
 
 /// Measured clock rates.
-pub(crate) struct Calibration {
+pub(crate) struct Rates {
     /// Time-stamp counter increments per second.
-    pub(crate) tsc_hz: u64,
+    pub(crate) counter_hz: u64,
     /// Local APIC timer decrements per second, after its divider.
-    pub(crate) apic_timer_hz: u64,
+    pub(crate) timer_hz: u64,
 }
 
 /// Measure the TSC and the local APIC timer against PIT channel 2.
 /// Interrupts must be masked.
-pub(crate) fn calibrate() -> Calibration {
+pub(crate) fn init() -> Rates {
     // SAFETY: ports 0x42, 0x43 and 0x61 are the PIT's channel 2 and its gate
     // on every PC. Channel 2 drives only the speaker, which is kept off.
     let (tsc, apic_ticks) = unsafe {
@@ -38,8 +38,29 @@ pub(crate) fn calibrate() -> Calibration {
         }
         (regs::rdtsc() - start, apic::timer_elapsed())
     };
-    Calibration {
-        tsc_hz: tsc * PIT_HZ / WINDOW,
-        apic_timer_hz: apic_ticks as u64 * PIT_HZ / WINDOW,
+    Rates {
+        counter_hz: tsc * PIT_HZ / WINDOW,
+        timer_hz: apic_ticks as u64 * PIT_HZ / WINDOW,
     }
+}
+
+/// The free-running counter behind the clock: the time-stamp counter.
+pub(crate) fn counter() -> u64 {
+    regs::rdtsc()
+}
+
+/// Interrupt the calling CPU every `period` timer ticks.
+pub(crate) fn start_periodic(period: u64) {
+    apic::timer_start_periodic(period.min(u32::MAX as u64) as u32);
+}
+
+/// Interrupt the calling CPU once, `delay` timer ticks from now. A delay
+/// beyond the timer's range fires early.
+pub(crate) fn start_oneshot(delay: u64) {
+    apic::timer_start_oneshot(delay.min(u32::MAX as u64) as u32);
+}
+
+/// Stop the calling CPU's timer.
+pub(crate) fn stop() {
+    apic::timer_stop();
 }

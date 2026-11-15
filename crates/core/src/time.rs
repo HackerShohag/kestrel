@@ -11,7 +11,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
-use crate::arch::{apic, regs, timer};
+use crate::arch::timer;
 use crate::cpu;
 use crate::sync::{IrqGuard, Once};
 
@@ -19,39 +19,40 @@ use crate::sync::{IrqGuard, Once};
 /// registered.
 pub const TICK_HZ: u64 = 250;
 
-/// TSC value when the clock was started.
-static TSC_START: AtomicU64 = AtomicU64::new(0);
-/// Nanoseconds per TSC increment as a 32.32 fixed-point number.
-static NANOS_PER_TSC: AtomicU64 = AtomicU64::new(0);
-/// Local APIC timer decrements per second.
+/// Value of the free-running counter when the clock was started.
+static COUNTER_START: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds per counter increment as a 32.32 fixed-point number.
+static NANOS_PER_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Decrements of the interrupt timer per second.
 static TIMER_HZ: AtomicU64 = AtomicU64::new(0);
 /// Timer interrupts taken, summed over all CPUs.
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Calibrate the clocks. Runs once on the boot CPU with interrupts masked.
+/// Find out how fast the clocks run. Runs once on the boot CPU with
+/// interrupts masked.
 pub(crate) fn init() {
-    let calibration = timer::calibrate();
+    let rates = timer::init();
     assert!(
-        calibration.tsc_hz > 0 && calibration.apic_timer_hz > 0,
-        "clock calibration failed"
+        rates.counter_hz > 0 && rates.timer_hz > 0,
+        "the clocks could not be measured"
     );
-    TSC_START.store(regs::rdtsc(), Ordering::Relaxed);
-    NANOS_PER_TSC.store(
-        ((1_000_000_000u128 << 32) / calibration.tsc_hz as u128) as u64,
+    COUNTER_START.store(timer::counter(), Ordering::Relaxed);
+    NANOS_PER_COUNT.store(
+        ((1_000_000_000u128 << 32) / rates.counter_hz as u128) as u64,
         Ordering::Relaxed,
     );
-    TIMER_HZ.store(calibration.apic_timer_hz, Ordering::Relaxed);
+    TIMER_HZ.store(rates.timer_hz, Ordering::Relaxed);
     crate::info!(
-        "clocks: TSC {} MHz, APIC timer {} MHz, tick {} Hz",
-        calibration.tsc_hz / 1_000_000,
-        calibration.apic_timer_hz / 1_000_000,
+        "clocks: counter {} MHz, timer {} MHz, tick {} Hz",
+        rates.counter_hz / 1_000_000,
+        rates.timer_hz / 1_000_000,
         TICK_HZ
     );
 }
 
 /// Start the periodic tick on the calling CPU.
 pub(crate) fn start_tick() {
-    apic::timer_start_periodic((TIMER_HZ.load(Ordering::Relaxed) / TICK_HZ) as u32);
+    timer::start_periodic(TIMER_HZ.load(Ordering::Relaxed) / TICK_HZ);
 }
 
 /// Decides when each CPU's timer fires. Implemented by the scheduling
@@ -83,13 +84,13 @@ pub fn set_timer_handler(handler: &'static dyn TimerHandler) -> bool {
 /// Program the calling CPU's timer. Interrupts must be masked.
 fn program(deadline: Option<Duration>) {
     match deadline {
-        None => apic::timer_stop(),
+        None => timer::stop(),
         Some(deadline) => {
             let delay = deadline.saturating_sub(now()).as_nanos();
             let ticks = delay * TIMER_HZ.load(Ordering::Relaxed) as u128 / 1_000_000_000;
             // A delay beyond the counter's range fires early; the handler
             // then finds nothing due and asks again.
-            apic::timer_start_oneshot(ticks.min(u32::MAX as u128) as u32);
+            timer::start_oneshot(ticks.min(u64::MAX as u128) as u64);
         }
     }
 }
@@ -119,8 +120,8 @@ pub(crate) fn on_event(timer: bool) {
 
 /// Time since the clock was started during boot.
 pub fn now() -> Duration {
-    let elapsed = regs::rdtsc().wrapping_sub(TSC_START.load(Ordering::Relaxed));
-    let nanos = (elapsed as u128 * NANOS_PER_TSC.load(Ordering::Relaxed) as u128) >> 32;
+    let elapsed = timer::counter().wrapping_sub(COUNTER_START.load(Ordering::Relaxed));
+    let nanos = (elapsed as u128 * NANOS_PER_COUNT.load(Ordering::Relaxed) as u128) >> 32;
     Duration::from_nanos(nanos as u64)
 }
 

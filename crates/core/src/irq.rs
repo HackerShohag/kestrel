@@ -1,68 +1,55 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! Interrupt vectors, their dispatch, and device interrupt lines.
+//! Interrupt dispatch and device interrupt lines.
+//!
+//! The architecture's entry code calls [`handle`] with the number of the
+//! interrupt it took (a vector on x86-64, an interrupt identifier on
+//! AArch64). What that number means is the architecture's business
+//! (`arch::intc::classify`); what to do about it is decided here.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use crate::arch::{apic, ioapic};
+use crate::arch::intc::{self, Interrupt};
+use crate::cpu;
 use crate::sync::SpinLock;
 use crate::task::{self, Task};
-use crate::{acpi, cpu};
 
-/// First vector of the remapped legacy interrupt controllers. Their lines
-/// are masked; only spurious interrupts can arrive here.
-pub(crate) const VECTOR_LEGACY_BASE: u8 = 32;
-/// First vector available to devices.
-pub(crate) const VECTOR_DEVICE_BASE: u8 = 48;
-/// Local APIC timer.
-pub(crate) const VECTOR_TIMER: u8 = 0xF0;
-/// Wakes a halted CPU so that it looks at its run queue.
-pub(crate) const VECTOR_RESCHEDULE: u8 = 0xF1;
-/// Asks a CPU to flush its translation cache.
-pub(crate) const VECTOR_TLB_FLUSH: u8 = 0xF2;
-/// Stops a CPU for good; sent on panic.
-pub(crate) const VECTOR_HALT: u8 = 0xF3;
-/// Local APIC spurious interrupt.
-pub(crate) const VECTOR_SPURIOUS: u8 = 0xFF;
-
-/// Handle interrupt `vector`. Called from trap entry with interrupts masked.
-pub(crate) fn handle(vector: u8) {
-    dispatch(vector);
+/// Handle interrupt `id`. Called from trap entry with interrupts masked.
+pub(crate) fn handle(id: u32) {
+    dispatch(id);
     task::note_quiescent();
 }
 
-fn dispatch(vector: u8) {
-    match vector {
-        VECTOR_TIMER => {
-            apic::end_of_interrupt();
+fn dispatch(id: u32) {
+    match intc::classify(id) {
+        Interrupt::Timer => {
+            intc::end_of_interrupt(id);
             crate::time::on_event(true);
             crate::task::on_tick();
         }
         // Another CPU queued work for this one: let the policy look.
-        VECTOR_RESCHEDULE => {
-            apic::end_of_interrupt();
+        Interrupt::Reschedule => {
+            intc::end_of_interrupt(id);
             crate::time::on_event(false);
             crate::task::on_tick();
         }
-        VECTOR_TLB_FLUSH => {
+        Interrupt::TlbFlush => {
             let irq = crate::sync::IrqGuard::new();
-            crate::mm::vm::handle_flush_request(crate::cpu::local(&irq));
-            apic::end_of_interrupt();
+            crate::mm::vm::handle_flush_request(cpu::local(&irq));
+            intc::end_of_interrupt(id);
         }
-        VECTOR_HALT => crate::arch::halt_loop(),
-        // Spurious interrupts are not acknowledged.
-        VECTOR_SPURIOUS => {}
-        VECTOR_LEGACY_BASE..VECTOR_DEVICE_BASE => {}
-        VECTOR_DEVICE_BASE..VECTOR_TIMER => {
-            handle_device(vector);
-            apic::end_of_interrupt();
+        Interrupt::Halt => crate::arch::halt_loop(),
+        Interrupt::Spurious => {}
+        Interrupt::Device(slot) => {
+            handle_device(slot);
+            intc::end_of_interrupt(id);
         }
-        _ => {
-            crate::warn!("unexpected interrupt on vector {}", vector);
-            apic::end_of_interrupt();
+        Interrupt::Unknown => {
+            crate::warn!("unexpected interrupt {}", id);
+            intc::end_of_interrupt(id);
         }
     }
 }
@@ -72,13 +59,11 @@ fn dispatch(vector: u8) {
 pub enum IrqError {
     /// Somebody already holds the line.
     Busy,
-    /// Every device vector is in use.
+    /// Every slot for device lines is in use.
     NoVector,
     /// No interrupt controller serves the line.
     NoController,
 }
-
-const DEVICE_VECTORS: usize = (VECTOR_TIMER - VECTOR_DEVICE_BASE) as usize;
 
 /// Who to tell when an interrupt arrives.
 enum Waiter {
@@ -89,9 +74,11 @@ enum Waiter {
 }
 
 struct Line {
-    vector: u8,
-    /// Global system interrupt the line is wired to.
-    gsi: u32,
+    /// The line's place in the table, which is how the architecture
+    /// reports its interrupts.
+    slot: usize,
+    /// The line as the interrupt controller numbers it.
+    source: u32,
     level_triggered: bool,
     /// Interrupts that arrived and were not collected yet.
     pending: AtomicU64,
@@ -99,28 +86,26 @@ struct Line {
     waiter: SpinLock<Option<Waiter>>,
 }
 
-static LINES: SpinLock<[Option<Arc<Line>>; DEVICE_VECTORS]> =
-    SpinLock::new([const { None }; DEVICE_VECTORS]);
+static LINES: SpinLock<[Option<Arc<Line>>; intc::DEVICE_LINES]> =
+    SpinLock::new([const { None }; intc::DEVICE_LINES]);
 
 /// A device interrupt line, delivered to a task.
 ///
 /// The interrupt handler itself stays in the core and does the minimum:
 /// count the interrupt and wake the task blocked in [`IrqLine::wait`]. The
 /// driver's work happens in that task, in safe code. Dropping the handle
-/// masks the line and frees its vector.
+/// masks the line and frees its slot.
 pub struct IrqLine {
     line: Arc<Line>,
 }
 
 impl IrqLine {
-    /// Take the legacy (ISA) interrupt line `irq`, routed as the firmware
-    /// tables describe.
-    pub fn isa(irq: u8) -> Result<IrqLine, IrqError> {
-        let route = acpi::madt().isa_route(irq);
+    /// Register a line and route it to the boot CPU.
+    fn claim(source: u32, level_triggered: bool, active_low: bool) -> Result<IrqLine, IrqError> {
         let boot_cpu = cpu::get(0).expect("the boot CPU exists");
         let line = {
             let mut lines = LINES.lock();
-            if lines.iter().flatten().any(|line| line.gsi == route.gsi) {
+            if lines.iter().flatten().any(|line| line.source == source) {
                 return Err(IrqError::Busy);
             }
             let slot = lines
@@ -128,9 +113,9 @@ impl IrqLine {
                 .position(Option::is_none)
                 .ok_or(IrqError::NoVector)?;
             let line = Arc::new(Line {
-                vector: VECTOR_DEVICE_BASE + slot as u8,
-                gsi: route.gsi,
-                level_triggered: route.level_triggered(),
+                slot,
+                source,
+                level_triggered,
                 pending: AtomicU64::new(0),
                 waiter: SpinLock::new(None),
             });
@@ -139,20 +124,28 @@ impl IrqLine {
         };
         // Registered first, routed second: an interrupt can arrive as soon
         // as the line is unmasked.
-        let routed = ioapic::route(
-            line.gsi,
-            line.vector,
-            boot_cpu.apic_id.load(Ordering::Acquire),
+        let routed = intc::route(
+            line.source,
+            line.slot,
+            boot_cpu.hw_id.load(Ordering::Acquire),
             line.level_triggered,
-            route.active_low(),
+            active_low,
         );
         let handle = IrqLine { line };
         if !routed {
             // Dropping the handle unregisters the line again.
             return Err(IrqError::NoController);
         }
-        ioapic::set_masked(handle.line.gsi, false);
+        intc::set_line_masked(handle.line.source, false);
         Ok(handle)
+    }
+
+    /// Take the legacy (ISA) interrupt line `irq`, routed as the firmware
+    /// tables describe.
+    #[cfg(target_arch = "x86_64")]
+    pub fn isa(irq: u8) -> Result<IrqLine, IrqError> {
+        let route = intc::isa_route(irq);
+        Self::claim(route.source, route.level_triggered, route.active_low)
     }
 
     /// Collect the interrupts that arrived since the last call, without
@@ -172,7 +165,7 @@ impl IrqLine {
             // A level-triggered line was masked when it fired; the driver
             // has dealt with the device by the time it waits again.
             if self.line.level_triggered {
-                ioapic::set_masked(self.line.gsi, false);
+                intc::set_line_masked(self.line.source, false);
             }
             *self.line.waiter.lock() = Some(Waiter::Task(Task::current()));
             // An interrupt between the check above and the registration
@@ -194,7 +187,7 @@ impl IrqLine {
             return Poll::Ready(count);
         }
         if self.line.level_triggered {
-            ioapic::set_masked(self.line.gsi, false);
+            intc::set_line_masked(self.line.source, false);
         }
         *self.line.waiter.lock() = Some(Waiter::Waker(context.waker().clone()));
         // An interrupt between the check above and the registration found
@@ -208,22 +201,22 @@ impl IrqLine {
 
 impl Drop for IrqLine {
     fn drop(&mut self) {
-        ioapic::set_masked(self.line.gsi, true);
-        LINES.lock()[(self.line.vector - VECTOR_DEVICE_BASE) as usize] = None;
+        intc::set_line_masked(self.line.source, true);
+        LINES.lock()[self.line.slot] = None;
     }
 }
 
 /// Top half of a device interrupt.
-fn handle_device(vector: u8) {
-    let line = LINES.lock()[(vector - VECTOR_DEVICE_BASE) as usize].clone();
+fn handle_device(slot: usize) {
+    let line = LINES.lock().get(slot).cloned().flatten();
     let Some(line) = line else {
-        crate::warn!("interrupt on unclaimed vector {}", vector);
+        crate::warn!("interrupt on unclaimed device line slot {}", slot);
         return;
     };
     // A level-triggered line stays asserted until the driver has serviced
     // the device; mask it so that it does not fire again right away.
     if line.level_triggered {
-        ioapic::set_masked(line.gsi, true);
+        intc::set_line_masked(line.source, true);
     }
     line.pending.fetch_add(1, Ordering::AcqRel);
     let waiter = line.waiter.lock().take();

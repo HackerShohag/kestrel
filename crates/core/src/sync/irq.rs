@@ -15,22 +15,14 @@ pub struct IrqState(
 /// Disable interrupts on this CPU and return the previous state.
 #[cfg(target_os = "none")]
 pub fn disable_save() -> IrqState {
-    let flags: u64;
-    // SAFETY: reads RFLAGS through the stack and clears IF; masking
-    // interrupts cannot violate memory safety.
-    unsafe {
-        core::arch::asm!("pushfq", "pop {flags}", "cli", flags = out(reg) flags);
-    }
-    IrqState(flags & 0x200 != 0)
+    IrqState(crate::arch::irq_disable_save())
 }
 
 /// Put interrupts back the way [`disable_save`] found them.
 #[cfg(target_os = "none")]
 pub fn restore(state: IrqState) {
     if state.0 {
-        // SAFETY: interrupts were enabled when the matching `disable_save`
-        // ran, so the caller was already prepared to be interrupted here.
-        unsafe { core::arch::asm!("sti", options(nomem, nostack)) }
+        crate::arch::irq_enable();
     }
 }
 
@@ -47,28 +39,20 @@ pub fn restore(_state: IrqState) {}
 /// Enable interrupts on this CPU.
 #[cfg(target_os = "none")]
 pub(crate) fn enable() {
-    // SAFETY: the caller is core code at a point where being interrupted is
-    // fine; enabling interrupts touches no memory.
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) }
+    crate::arch::irq_enable();
 }
 
-/// Enable interrupts and halt until the next one arrives. The two steps are
-/// one uninterruptible sequence, so an interrupt that became pending just
-/// before cannot be slept through.
+/// Enable interrupts and wait for the next one. An interrupt that became
+/// pending just before cannot be slept through.
 #[cfg(target_os = "none")]
 pub(crate) fn enable_and_halt() {
-    // SAFETY: `sti` takes effect after the following instruction, so the
-    // CPU enters `hlt` with the wake-up already armed. No memory is touched.
-    unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) }
+    crate::arch::irq_enable_and_wait();
 }
 
 /// Whether interrupts are enabled on this CPU.
 #[cfg(target_os = "none")]
 pub fn enabled() -> bool {
-    let flags: u64;
-    // SAFETY: reads RFLAGS through the stack; no other effect.
-    unsafe { core::arch::asm!("pushfq", "pop {flags}", flags = out(reg) flags) }
-    flags & 0x200 != 0
+    crate::arch::irq_enabled()
 }
 
 /// Whether interrupts are enabled on this CPU.

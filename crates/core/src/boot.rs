@@ -3,29 +3,13 @@
 
 //! Kernel entry and boot-time information.
 
-use core::arch::global_asm;
 use core::{slice, str};
 
 use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryRegion};
 
 use crate::mm::phys_to_virt;
 use crate::sync::Once;
-use crate::{acpi, arch, console, cpu, mm, task, time};
-
-// The loader jumps here with a valid stack, interrupts off, and the address
-// of the boot info in `rdi`, which is passed through to `rust_entry`.
-global_asm!(
-    r#"
-.section .text.entry, "ax"
-.global _start
-_start:
-    xor ebp, ebp
-    call {entry}
-    ud2
-.text
-"#,
-    entry = sym rust_entry,
-);
+use crate::{arch, console, cpu, mm, task, time};
 
 unsafe extern "Rust" {
     /// Defined by the kernel binary through `kernel_main!`.
@@ -34,7 +18,9 @@ unsafe extern "Rust" {
 
 static BOOT_INFO: Once<BootInfo> = Once::new();
 
-extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
+/// First Rust code of the kernel. The architecture's entry code calls it on
+/// the boot CPU with interrupts masked, a stack, and the boot information.
+pub(crate) extern "C" fn rust_entry(info: *const BootInfo) -> ! {
     console::init();
     crate::kprintln!();
     crate::info!(
@@ -55,21 +41,18 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
 
     cpu::init_bsp();
     mm::init(info);
-    cpu::enable_protections();
-    arch::fpu::init_cpu();
-    acpi::init();
-    init_interrupts();
+    arch::init_platform();
     time::init();
     time::start_tick();
     {
         let guard = crate::sync::IrqGuard::new();
         cpu::mark_online(cpu::local(&guard));
     }
-    arch::smp::boot_aps();
+    arch::smp::boot_secondaries();
     crate::info!(
         "{} of {} CPUs online",
         cpu::online_count(),
-        acpi::madt().cpus.len()
+        cpu::present_count()
     );
 
     // Kernel main runs as the first task, on a guarded stack.
@@ -79,24 +62,6 @@ extern "sysv64" fn rust_entry(info: *const BootInfo) -> ! {
         unsafe { __kestrel_main() };
         crate::warn!("kernel main returned");
     })
-}
-
-/// Bring up the interrupt controllers on the boot CPU.
-fn init_interrupts() {
-    let madt = acpi::madt();
-    arch::apic::init_bsp();
-    let apic_id = arch::apic::init_local();
-    arch::ioapic::init(madt);
-    let guard = crate::sync::IrqGuard::new();
-    cpu::local(&guard)
-        .apic_id
-        .store(apic_id, core::sync::atomic::Ordering::Release);
-    crate::info!(
-        "ACPI: {} CPUs, {} I/O APICs, boot CPU has APIC id {}",
-        madt.cpus.len(),
-        madt.io_apics.len(),
-        apic_id
-    );
 }
 
 /// The information handed over by the loader.
