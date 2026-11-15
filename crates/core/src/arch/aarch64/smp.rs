@@ -19,6 +19,8 @@ use crate::{task, time};
 
 /// PSCI function: start a processor (64-bit calling convention).
 const CPU_ON: u64 = 0xC400_0003;
+/// PSCI function: restart the machine.
+const SYSTEM_RESET: u64 = 0x8400_0009;
 
 /// Physical address of the kernel's top-level table, for `secondary_start`.
 pub(crate) static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -64,6 +66,27 @@ unsafe fn firmware_call(conduit: Conduit, function: u64, a: u64, b: u64, c: u64)
         }
     }
     result
+}
+
+/// How the device tree says the firmware is called, if it has the power
+/// interface at all.
+fn conduit() -> Option<Conduit> {
+    let tree = crate::boot::device_tree()?;
+    match tree.find("/psci")?.string("method")? {
+        "smc" => Some(Conduit::Smc),
+        "hvc" => Some(Conduit::Hvc),
+        _ => None,
+    }
+}
+
+/// Ask the firmware to restart the machine. Returns if it cannot be
+/// asked or does not comply.
+pub(crate) fn reset_machine() {
+    if let Some(conduit) = conduit() {
+        // SAFETY: the conduit comes from the device tree. A restart ends
+        // everything; the caller wants exactly that.
+        unsafe { firmware_call(conduit, SYSTEM_RESET, 0, 0, 0) };
+    }
 }
 
 fn spin_until(limit: Duration, done: impl Fn() -> bool) -> bool {
@@ -126,13 +149,9 @@ pub(crate) fn boot_secondaries() {
     if others.peek().is_none() {
         return;
     }
-    let conduit = match tree.find("/psci").and_then(|node| node.string("method")) {
-        Some("smc") => Conduit::Smc,
-        Some("hvc") => Conduit::Hvc,
-        _ => {
-            crate::warn!("no firmware interface for starting processors; running on one CPU");
-            return;
-        }
+    let Some(conduit) = conduit() else {
+        crate::warn!("no firmware interface for starting processors; running on one CPU");
+        return;
     };
     for id in others {
         if !start_cpu(conduit, id) {

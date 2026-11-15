@@ -116,6 +116,16 @@ pub(crate) fn exit(code: u32) -> ! {
     halt_loop()
 }
 
+/// Restart the machine through the reset control register of the
+/// chipset. If the machine has none the CPU halts.
+pub(crate) fn reset() -> ! {
+    // SAFETY: port 0xCF9 is the reset control register on every chipset
+    // the kernel runs on; writing "full reset" to it restarts the
+    // machine, which is what the caller wants.
+    unsafe { io::outb(0xCF9, 0x06) };
+    halt_loop()
+}
+
 /// Stop this CPU for good.
 pub fn halt_loop() -> ! {
     loop {

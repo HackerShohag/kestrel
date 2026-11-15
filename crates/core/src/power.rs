@@ -14,6 +14,14 @@ pub enum ExitCode {
     Failure = 0x11,
 }
 
+/// Restart the machine, as if its reset button had been pressed. Where
+/// the firmware offers no way to do that, the CPU halts.
+pub fn reset() -> ! {
+    let _ = crate::sync::irq::disable_save();
+    arch::intc::stop_other_cpus();
+    arch::reset()
+}
+
 /// Stop the machine.
 ///
 /// Under QEMU this ends the emulator with a status derived from `code`. On

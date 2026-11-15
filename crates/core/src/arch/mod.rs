@@ -8,7 +8,7 @@
 //! core uses only what is listed here, and every architecture provides all
 //! of it under the same names:
 //!
-//! - **CPU**: `halt_loop`, `breakpoint`, `exit`.
+//! - **CPU**: `halt_loop`, `breakpoint`, `exit`, `reset`.
 //! - **Interrupt masking**: `irq_disable_save`, `irq_enable`, `irq_enabled`,
 //!   `irq_enable_and_wait`.
 //! - **Per-CPU area** (`cpu`): `ArchCpu`, `init_boot_early`, `prepare`,

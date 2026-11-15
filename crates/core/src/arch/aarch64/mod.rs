@@ -217,6 +217,13 @@ pub(crate) fn exit(code: u32) -> ! {
     halt_loop()
 }
 
+/// Restart the machine through the firmware. If that is not possible the
+/// CPU halts.
+pub(crate) fn reset() -> ! {
+    smp::reset_machine();
+    halt_loop()
+}
+
 /// Stop this CPU for good.
 pub fn halt_loop() -> ! {
     loop {

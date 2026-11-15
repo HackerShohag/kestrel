@@ -14,6 +14,8 @@ extern crate alloc;
 
 mod selftest;
 
+use core::time::Duration;
+
 use kestrel_core::bootinfo::MemoryKind;
 use kestrel_core::power::{self, ExitCode};
 use kestrel_core::{boot, info, kprintln, mm};
@@ -32,21 +34,35 @@ fn main() {
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message
     // and a failure status, never in silence or a reset.
-    if let Some(kind) = boot::cmdline()
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("crash="))
-    {
+    if let Some(kind) = option("crash=") {
         crash(kind);
     }
 
     let failures = selftest::run();
-    if failures == 0 {
+    let code = if failures == 0 {
         kprintln!("KESTREL-SELFTEST: PASS");
-        power::exit(ExitCode::Success)
+        ExitCode::Success
     } else {
         kprintln!("KESTREL-SELFTEST: FAIL ({} failed)", failures);
-        power::exit(ExitCode::Failure)
+        ExitCode::Failure
+    };
+
+    // On a machine with nobody to report an exit status to, restarting
+    // after a known delay is a sign of life that needs no console at all.
+    if let Some(seconds) = option("reboot=").and_then(|text| text.parse::<u64>().ok()) {
+        kprintln!("restarting in {} s", seconds);
+        kestrel_sched::sleep(Duration::from_secs(seconds));
+        power::reset()
     }
+    power::exit(code)
+}
+
+/// The value of the command-line option that starts with `name`, as in
+/// `name=value`.
+fn option(name: &str) -> Option<&'static str> {
+    boot::cmdline()
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(name))
 }
 
 /// Bring the kernel down in the way `kind` names.
