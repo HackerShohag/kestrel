@@ -13,10 +13,25 @@
 //! system plus the core's ability to abandon a panicking call. It costs a
 //! stack switch per call and no change of address space or privilege.
 //!
-//! What a fault leaves behind (see `kestrel_core::recover`): memory owned
-//! by the abandoned call is leaked, and locks it held stay locked. Domains
-//! should therefore keep their state to themselves and exchange owned
-//! values with the outside, not share locked state with it.
+//! Each incarnation of a domain has a heap of its own
+//! (`kestrel_core::mm::DomainHeap`): what code allocates while it is inside
+//! the domain comes from there. When the domain faults, the whole heap is
+//! thrown away, without running a destructor, and its memory is back in
+//! the system at once. A restart begins with an empty heap.
+//!
+//! That has a consequence for what a domain gives out. A value that points
+//! into the domain's heap (a `Box`, a `Vec`, a `String` made inside) is
+//! good for as long as that incarnation lives and not a moment longer.
+//! Using it afterwards is not memory corruption: the address leads
+//! nowhere, so the access is a kernel fault, which ends the caller's
+//! domain call if it is in one and the kernel otherwise. Until the exchange
+//! heap exists, pass plain values out of a domain and copy what must
+//! outlive it.
+//!
+//! What a fault still leaves behind (see `kestrel_core::recover`): locks
+//! the abandoned call held stay locked. Domains should therefore keep
+//! their state to themselves and exchange owned values with the outside,
+//! not share locked state with it.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -25,10 +40,17 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use kestrel_core::mm::{DomainHeap, in_kernel_heap};
 use kestrel_core::recover::{self, Fault};
 use kestrel_core::sync::SpinLock;
+
+pub use kestrel_core::mm::DomainHeapStats as DomainMemory;
+
+/// How much memory a domain may hold unless it is created with a limit of
+/// its own.
+pub const DEFAULT_MEMORY_LIMIT: usize = 64 << 20;
 
 /// Why a call into a domain did not produce a result.
 #[derive(Debug)]
@@ -40,6 +62,57 @@ pub enum DomainError {
     Fault(Fault),
 }
 
+/// One life of a domain, from its creation or a restart to its fault or
+/// the next restart.
+struct Incarnation {
+    heap: DomainHeap,
+    /// Calls that are inside.
+    calls: AtomicUsize,
+    /// Set when the incarnation is over. Its heap is destroyed as soon as
+    /// no call is inside any more.
+    over: AtomicBool,
+}
+
+impl Incarnation {
+    fn new(limit: usize) -> Arc<Incarnation> {
+        // The record outlives the heap it describes: it is the kernel's.
+        in_kernel_heap(|| {
+            Arc::new(Incarnation {
+                heap: DomainHeap::new(limit),
+                calls: AtomicUsize::new(0),
+                over: AtomicBool::new(false),
+            })
+        })
+    }
+
+    /// Count a call in. Refused once the incarnation is over.
+    fn enter(&self) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.over.load(Ordering::SeqCst) {
+            self.leave();
+            return false;
+        }
+        true
+    }
+
+    /// Count a call out, and take the heap down if that was the last call
+    /// of an incarnation that is over.
+    fn leave(&self) {
+        if self.calls.fetch_sub(1, Ordering::SeqCst) == 1 && self.over.load(Ordering::SeqCst) {
+            self.heap.destroy();
+        }
+    }
+
+    /// End the incarnation. Its heap goes now if nobody is inside, and
+    /// with the last call to leave otherwise.
+    fn end(&self) {
+        self.over.store(true, Ordering::SeqCst);
+        if self.calls.load(Ordering::SeqCst) == 0 {
+            self.heap.destroy();
+        }
+    }
+}
+
 /// A unit of fault containment.
 pub struct Domain {
     name: String,
@@ -49,17 +122,31 @@ pub struct Domain {
     generation: AtomicU64,
     faults: AtomicU64,
     last_fault: SpinLock<Option<String>>,
+    memory_limit: usize,
+    current: SpinLock<Arc<Incarnation>>,
 }
 
 impl Domain {
-    /// Create a domain. It starts alive.
+    /// Create a domain. It starts alive, with an empty heap that may grow
+    /// to [`DEFAULT_MEMORY_LIMIT`].
     pub fn new(name: &str) -> Arc<Domain> {
-        Arc::new(Domain {
-            name: String::from(name),
-            alive: AtomicBool::new(true),
-            generation: AtomicU64::new(0),
-            faults: AtomicU64::new(0),
-            last_fault: SpinLock::new(None),
+        Self::with_memory_limit(name, DEFAULT_MEMORY_LIMIT)
+    }
+
+    /// Create a domain whose heap may hold at most `limit` bytes. A call
+    /// that needs more than that faults.
+    pub fn with_memory_limit(name: &str, limit: usize) -> Arc<Domain> {
+        // A domain is the kernel's object, whoever creates it.
+        in_kernel_heap(|| {
+            Arc::new(Domain {
+                name: String::from(name),
+                alive: AtomicBool::new(true),
+                generation: AtomicU64::new(0),
+                faults: AtomicU64::new(0),
+                last_fault: SpinLock::new(None),
+                memory_limit: limit,
+                current: SpinLock::new(Incarnation::new(limit)),
+            })
         })
     }
 
@@ -88,27 +175,51 @@ impl Domain {
         self.last_fault.lock().clone()
     }
 
-    /// Run `action` inside the domain.
+    /// Memory use of the current incarnation's heap.
+    pub fn memory(&self) -> DomainMemory {
+        let incarnation = self.current.lock().clone();
+        incarnation.heap.stats()
+    }
+
+    /// Run `action` inside the domain: on a stack of its own, allocating
+    /// from the domain's heap.
     ///
     /// `action` must own what it uses (`'static`): a call that is abandoned
     /// halfway must not leave borrowed data of the caller half-updated.
+    /// What it returns must not point into the domain's heap if it is to
+    /// be used after the domain's next fault or restart.
     pub fn call<R>(&self, action: impl FnOnce() -> R + 'static) -> Result<R, DomainError> {
         if !self.is_alive() {
             return Err(DomainError::Dead);
         }
-        recover::catch(action).map_err(|fault| {
-            // Calls already running elsewhere carry on; new ones are
-            // refused from here until a restart.
+        let incarnation = self.current.lock().clone();
+        if !incarnation.enter() {
+            return Err(DomainError::Dead);
+        }
+        let inside = incarnation.clone();
+        let outcome = recover::catch(move || inside.heap.run(action));
+        if let Err(fault) = &outcome {
+            // Calls already running elsewhere carry on, in a heap that
+            // lasts until the last of them leaves; new ones are refused
+            // from here until a restart.
             self.alive.store(false, Ordering::Release);
+            incarnation.over.store(true, Ordering::SeqCst);
             self.faults.fetch_add(1, Ordering::AcqRel);
-            *self.last_fault.lock() = Some(String::from(fault.message()));
-            DomainError::Fault(fault)
-        })
+            let message = in_kernel_heap(|| String::from(fault.message()));
+            *self.last_fault.lock() = Some(message);
+        }
+        incarnation.leave();
+        outcome.map_err(DomainError::Fault)
     }
 
-    /// Accept calls again, as a new incarnation of the domain. Whoever
-    /// calls this is responsible for having rebuilt the domain's state.
+    /// Accept calls again, as a new incarnation of the domain with an
+    /// empty heap. Whoever calls this is responsible for having rebuilt
+    /// the domain's state. Everything the previous incarnation allocated
+    /// is gone, or goes when the last call still inside it leaves.
     pub fn restart(&self) -> u64 {
+        let fresh = Incarnation::new(self.memory_limit);
+        let previous = core::mem::replace(&mut *self.current.lock(), fresh);
+        previous.end();
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.alive.store(true, Ordering::Release);
         generation
