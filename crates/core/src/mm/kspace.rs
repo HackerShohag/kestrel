@@ -66,6 +66,14 @@ const DEVICE_FLAGS: PteFlags = PteFlags::WRITABLE
     .union(PteFlags::NO_EXECUTE)
     .union(PteFlags::NO_CACHE);
 
+/// Start of the area that domain heaps take their addresses from. An
+/// address in it is handed out once and never again, which is what makes
+/// a pointer that outlives its heap harmless: it leads nowhere.
+pub(crate) const DOMAIN_AREA_BASE: usize = 0xFFFF_D000_0000_0000;
+/// Top-level table entries the area spans; each covers 512 GiB.
+const DOMAIN_AREA_SLOTS: usize = 8;
+pub(crate) const DOMAIN_AREA_END: usize = DOMAIN_AREA_BASE + DOMAIN_AREA_SLOTS * (1 << 39);
+
 /// Next unused address in the virtual area. Addresses are never reused.
 static VIRT_NEXT: AtomicUsize = AtomicUsize::new(VIRT_AREA_BASE);
 /// Physical address of the kernel's top-level table.
@@ -158,9 +166,12 @@ pub(crate) fn init(info: &BootInfo) {
         PteFlags::WRITABLE | PteFlags::NO_EXECUTE,
     );
 
-    mapper
-        .ensure_top_level(VIRT_AREA_BASE)
-        .expect("no memory for the kernel virtual area");
+    let slots = (0..DOMAIN_AREA_SLOTS).map(|slot| DOMAIN_AREA_BASE + slot * (1 << 39));
+    for vaddr in core::iter::once(VIRT_AREA_BASE).chain(slots) {
+        mapper
+            .ensure_top_level(vaddr)
+            .expect("no memory for the kernel virtual area");
+    }
     ROOT.store(mapper.root(), Ordering::Release);
 
     // A console with memory-mapped registers has been reached through the
@@ -251,6 +262,30 @@ impl KStack {
     }
 }
 
+impl KStack {
+    /// Take the stack out of the address space for good: its memory goes
+    /// back to the frame pool and its addresses are never used again. For
+    /// a stack whose frames were abandoned, so that whatever still points
+    /// into it faults instead of reading what is left there.
+    ///
+    /// Waits for other CPUs: do not call it with a spin lock held.
+    pub(crate) fn retire(self) {
+        let base = self.base;
+        core::mem::forget(self);
+        let first = unmap_page(base);
+        for page in 1..1 << STACK_ORDER {
+            unmap_page(base + page * PAGE_SIZE);
+        }
+        super::vm::flush_kernel();
+        if let Some(paddr) = first {
+            // SAFETY: the stack's frames were allocated as one block of
+            // this order starting at the first page's frame. They are no
+            // longer mapped and no CPU has a translation for them.
+            unsafe { frame::free(paddr, STACK_ORDER) };
+        }
+    }
+}
+
 impl Drop for KStack {
     fn drop(&mut self) {
         STACK_CACHE.lock().push(self.base);
@@ -269,4 +304,32 @@ pub(crate) fn map_device(paddr: usize, len: usize) -> Option<usize> {
         .ok()?;
     arch::publish_tables();
     Some(vaddr)
+}
+
+/// Map the frame at `paddr` at `vaddr` as ordinary kernel data. Returns
+/// `false` if there is no memory for page tables or the page is mapped
+/// already.
+pub(crate) fn map_page(vaddr: usize, paddr: usize) -> bool {
+    let flags = PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE;
+    let mapped = KERNEL
+        .lock()
+        .as_mut()
+        .is_some_and(|mapper| mapper.map(vaddr, paddr, PageSize::Size4K, flags).is_ok());
+    if mapped {
+        arch::publish_tables();
+    }
+    mapped
+}
+
+/// Remove the 4 KiB mapping at `vaddr` and return the frame it pointed
+/// to. CPUs may still have the translation cached: the caller flushes
+/// (`vm::flush_kernel`) before the frame is used for anything else.
+pub(crate) fn unmap_page(vaddr: usize) -> Option<usize> {
+    KERNEL.lock().as_mut()?.unmap(vaddr, PageSize::Size4K).ok()
+}
+
+/// If the lowest-level page table that covers `vaddr` maps nothing any
+/// more, unlink it and return its frame, to be freed after a flush.
+pub(crate) fn detach_empty_table(vaddr: usize) -> Option<usize> {
+    KERNEL.lock().as_mut()?.detach_empty_table(vaddr)
 }

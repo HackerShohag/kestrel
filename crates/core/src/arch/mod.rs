@@ -25,7 +25,7 @@
 //!   `start_oneshot`, `stop`.
 //! - **Switching** (`context`): `context_switch`, `initial_stack_pointer`,
 //!   `gate_enter`, `gate_abort`.
-//! - **Memory**: `copy_bytes`, `flush_page`, `flush_all`, `set_kernel_root`,
+//! - **Memory**: `copy_bytes`, `flush_page`, `flush_all`, `flush_kernel_all`, `set_kernel_root`,
 //!   `set_user_root`, `clear_user_root`, `publish_tables`,
 //!   `sync_instruction_cache`, `USER_SHARES_KERNEL_TABLES`, `DIRECT_MAP_RAM_ONLY`, and the page-table
 //!   entry format in `mm::page_table`.

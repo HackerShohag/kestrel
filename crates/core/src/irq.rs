@@ -125,6 +125,8 @@ impl IrqLine {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(IrqError::NoVector)?;
+            // Allocated under the table's lock, hence from the kernel
+            // heap: the line outlives whoever claims it from a domain.
             let line = Arc::new(Line {
                 slot,
                 source,

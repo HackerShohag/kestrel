@@ -114,7 +114,10 @@ impl UFrame {
     /// Allocate a zero-filled frame.
     pub fn alloc_zeroed() -> Option<UFrame> {
         let paddr = frame::alloc_zeroed(0)?;
-        Some(UFrame(Arc::new(FrameOwner { paddr })))
+        // Address spaces keep frames alive: the record is the kernel's.
+        Some(UFrame(super::in_kernel_heap(|| {
+            Arc::new(FrameOwner { paddr })
+        })))
     }
 
     /// Physical address of the frame.
@@ -219,19 +222,23 @@ impl VmSpace {
             unsafe { mapper.copy_upper_half_from(kspace::root()) };
         }
         let root = mapper.root();
-        let inner = Arc::new(VmInner {
-            tables: SpinLock::new(Tables {
-                mapper: Some(mapper),
-                frames: BTreeMap::new(),
-            }),
-            root,
-            active: AtomicU64::new(0),
-            retired: AtomicBool::new(false),
-        });
-        Some(VmSpace {
-            _handles: Arc::new(Handles(inner.clone())),
-            inner,
-        })
+        // CPUs keep an address space loaded after its creator is gone:
+        // the record is the kernel's.
+        Some(super::in_kernel_heap(|| {
+            let inner = Arc::new(VmInner {
+                tables: SpinLock::new(Tables {
+                    mapper: Some(mapper),
+                    frames: BTreeMap::new(),
+                }),
+                root,
+                active: AtomicU64::new(0),
+                retired: AtomicBool::new(false),
+            });
+            VmSpace {
+                _handles: Arc::new(Handles(inner.clone())),
+                inner,
+            }
+        }))
     }
 
     fn check_page(vaddr: usize) -> Result<(), VmError> {
@@ -458,6 +465,38 @@ fn shoot_down(cpu: &CpuLocal, targets: u64) {
     }
 }
 
+/// Number of the latest flush of kernel translations asked for.
+static KERNEL_FLUSH: AtomicU64 = AtomicU64::new(0);
+
+/// Do the flush of kernel translations on the calling CPU if one was
+/// asked for since its last.
+fn serve_kernel_flush(cpu: &CpuLocal) {
+    let wanted = KERNEL_FLUSH.load(Ordering::SeqCst);
+    if cpu.kernel_flush_seen.load(Ordering::Relaxed) < wanted {
+        arch::flush_kernel_all();
+        cpu.kernel_flush_seen.store(wanted, Ordering::Relaxed);
+    }
+}
+
+/// Make every CPU forget its cached translations of kernel pages, and
+/// return when all have. Call it after removing kernel mappings and
+/// before giving their frames to anybody else.
+///
+/// Kernel pages are mapped global, so the flushes that follow an unmap in
+/// a user address space leave them alone; this is the heavy kind. Like
+/// those, it waits for other CPUs: do not call it with a spin lock held.
+pub(crate) fn flush_kernel() {
+    let irq = IrqGuard::new();
+    let cpu = cpu::local(&irq);
+    KERNEL_FLUSH.fetch_add(1, Ordering::SeqCst);
+    serve_kernel_flush(cpu);
+    let others = (0..cpu::count())
+        .filter(|&index| index != cpu.index())
+        .filter(|&index| cpu::get(index).is_some_and(|other| other.online.load(Ordering::Acquire)))
+        .fold(0u64, |set, index| set | 1 << index);
+    shoot_down(cpu, others);
+}
+
 /// If the address space loaded on the calling CPU has lost its last handle,
 /// switch to the kernel's own address space and return the CPU's reference
 /// to it. No task can be in user mode in such a space: entering user mode
@@ -501,6 +540,7 @@ pub(crate) fn handle_flush_request(cpu: &CpuLocal) {
     if cpu.flush_done.load(Ordering::SeqCst) < requested {
         let released = evict_if_retired(cpu);
         arch::flush_all();
+        serve_kernel_flush(cpu);
         cpu.flush_done.fetch_max(requested, Ordering::SeqCst);
         // Possibly the last reference: the space is freed here, with
         // interrupts masked.

@@ -294,6 +294,21 @@ pub(crate) fn flush_all() {
     }
 }
 
+/// Drop every cached translation on this CPU, those of kernel pages
+/// included.
+pub(crate) fn flush_kernel_all() {
+    // SAFETY: as in `flush_page`.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 /// Raise a breakpoint exception. The trap handler counts it and returns.
 pub fn breakpoint() {
     // SAFETY: `trap::exception_dispatch` handles the exception and

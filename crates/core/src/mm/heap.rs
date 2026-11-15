@@ -20,7 +20,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::slab::{CLASSES, Depot, class_for, object_size};
-use super::{PAGE_SIZE, frame, phys_to_virt, virt_to_phys};
+use super::{PAGE_SIZE, domain_heap, frame, phys_to_virt, virt_to_phys};
 use crate::cpu::{self, CpuLocal};
 use crate::sync::{IrqGuard, Once, SpinLock};
 
@@ -185,6 +185,11 @@ unsafe impl GlobalAlloc for KernelHeap {
     // SAFETY: the contract is `GlobalAlloc::alloc`'s: `layout` has non-zero
     // size.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // A task inside an isolation domain allocates from the domain's
+        // heap.
+        if let Some(heap) = domain_heap::current() {
+            return heap.alloc(layout);
+        }
         let Some(class) = class_for(layout) else {
             return match frame::alloc(frame_order(layout)) {
                 Some(paddr) => phys_to_virt(paddr) as *mut u8,
@@ -228,6 +233,14 @@ unsafe impl GlobalAlloc for KernelHeap {
     // SAFETY: the contract is `GlobalAlloc::dealloc`'s: `pointer` came from
     // `alloc` with this same `layout` and is not used afterwards.
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // Where a block goes back to is decided by where it is, not by
+        // who frees it.
+        if domain_heap::contains(pointer) {
+            // SAFETY: the caller guarantees the block came from `alloc`
+            // with this layout; its address says from which domain heap.
+            unsafe { domain_heap::free(pointer, layout) };
+            return;
+        }
         let Some(class) = class_for(layout) else {
             // SAFETY: the caller guarantees the block came from `alloc`
             // with this layout, hence from the frame pool with this order,

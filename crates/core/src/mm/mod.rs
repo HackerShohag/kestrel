@@ -6,8 +6,11 @@
 
 pub mod buddy;
 pub mod page_table;
+mod pages;
 mod slab;
 
+#[cfg(target_os = "none")]
+pub(crate) mod domain_heap;
 #[cfg(target_os = "none")]
 pub mod frame;
 #[cfg(target_os = "none")]
@@ -17,6 +20,8 @@ pub mod kspace;
 #[cfg(target_os = "none")]
 pub mod vm;
 
+#[cfg(target_os = "none")]
+pub use domain_heap::{DomainHeap, DomainHeapStats, in_kernel_heap};
 #[cfg(target_os = "none")]
 pub use heap::{HEAP_CACHE_MAX, HeapStats, MemoryPolicy, heap_stats, set_memory_policy};
 

@@ -6,9 +6,14 @@
 //! The kernel is built with `panic = "abort"`: there is no unwinding. A
 //! panic is nevertheless not always the end. [`catch`] runs a closure on a
 //! stack of its own, and if the closure panics, the panic handler switches
-//! back to the caller of `catch`, which gets `Err(Fault)`. The stack the
-//! closure was running on is left exactly as it was and is never touched
-//! again, like the stack of a thread that never runs again.
+//! back to the caller of `catch`, which gets `Err(Fault)`. The frames the
+//! closure had on that stack are never resumed, like those of a thread that
+//! never runs again; the stack itself is taken out of the address space.
+//!
+//! A memory fault in kernel mode is treated the same way when it happens
+//! inside a `catch` with interrupts enabled: touching memory that is not
+//! there (a pointer into a domain heap that has been destroyed, say) ends
+//! the call that did it, not the kernel.
 //!
 //! Why that is sound without running any destructor:
 //!
@@ -22,17 +27,16 @@
 //!   spin-lock critical section, every `IrqGuard` section and every
 //!   interrupt handler, where being abandoned would leave core state
 //!   inconsistent.
-//! - The abandoned stack is never reused. Values pinned on it stay where
-//!   they are for ever.
+//! - The addresses of the abandoned stack are never used again. Its memory
+//!   is unmapped and freed, so whatever still points into it faults
+//!   instead of reading what is left there.
 //!
-//! The price of a fault is what those frames owned: their heap objects and
-//! the stack itself are leaked, and locks they held stay held. Isolation
-//! domains are built on this primitive and add the accounting needed to
-//! get the memory back.
+//! The price of a fault is what those frames owned: locks they held stay
+//! held, and their heap objects are leaked unless they came from a domain
+//! heap (`mm::DomainHeap`), which is thrown away whole.
 
 use alloc::string::String;
 use core::fmt::{self, Write};
-use core::mem;
 use core::panic::PanicInfo;
 use core::str;
 
@@ -159,8 +163,8 @@ unsafe fn run_on<B: FnMut()>(gate: &mut Gate, stack_top: usize, body: &mut B) ->
 
 /// Run `action` and return its result, or a [`Fault`] if it panicked.
 ///
-/// After a fault, everything the abandoned call owned is leaked and every
-/// blocking lock it held stays locked for good. See the module
+/// After a fault, what the abandoned call owned on the kernel heap is
+/// leaked and every blocking lock it held stays locked for good. See the module
 /// documentation for what that means and why it is sound.
 ///
 /// A panic while interrupts are masked, including one while a spin lock is
@@ -195,7 +199,7 @@ pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
     task::leave_gate(state, faulted);
 
     if faulted {
-        mem::forget(stack);
+        stack.retire();
         // Back on the caller's stack, in an ordinary context: allocating
         // is fine again.
         return Err(Fault::new(
@@ -230,4 +234,29 @@ pub(crate) fn abort_to_gate(info: &PanicInfo) {
     // call, which is still in progress on this task. Abandoning the frames
     // above it is what `catch` is for; its own safety argument covers it.
     unsafe { gate_abort(gate.saved_sp) }
+}
+
+/// Where a kernel-mode memory fault of the calling task continues if it
+/// is to end the task's innermost [`catch`]: the address of a function
+/// that takes the faulting address and panics. `None` if the task is not
+/// inside a `catch`, in which case the fault is fatal.
+///
+/// The trap handler calls this only for faults taken with interrupts
+/// enabled. It then returns to the function instead of the faulting
+/// instruction, on the same stack. From there on it is an ordinary panic:
+/// the frames of the faulting code are abandoned, which `catch` allows at
+/// any point (see the module documentation).
+pub(crate) fn landing_for_fault() -> Option<usize> {
+    let gate = task::current_gate();
+    // SAFETY: as in `abort_to_gate`: a non-null gate of the running task
+    // is alive and touched by this task only.
+    if gate.is_null() || unsafe { (*gate).aborting } {
+        return None;
+    }
+    Some(fault_landing as extern "C" fn(usize) -> ! as usize)
+}
+
+/// See [`landing_for_fault`].
+extern "C" fn fault_landing(address: usize) -> ! {
+    panic!("kernel fault at {address:#x}: there is no memory there, or it may not be used this way")
 }

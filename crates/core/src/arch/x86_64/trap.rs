@@ -220,6 +220,8 @@ const EXCEPTION_NAMES: [&str; 32] = [
     "reserved",
 ];
 
+/// The interrupt flag in a saved `RFLAGS`.
+const RFLAGS_INTERRUPTS: u64 = 1 << 9;
 const BREAKPOINT: u64 = 3;
 const PAGE_FAULT: u64 = 14;
 
@@ -229,12 +231,25 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
-        PAGE_FAULT => panic!(
-            "page fault at {:#x} (error code {:#x})\n{:#x?}",
-            regs::read_cr2(),
-            frame.error_code,
-            frame
-        ),
+        PAGE_FAULT => {
+            let address = regs::read_cr2();
+            // A fault in code that ran with interrupts enabled, inside a
+            // recovery gate, is that call's fault: continue in a function
+            // that panics there. It gets the address as its argument and a
+            // stack pointer as if it had been called.
+            let recoverable = frame.rflags & RFLAGS_INTERRUPTS != 0;
+            match crate::recover::landing_for_fault() {
+                Some(landing) if recoverable => {
+                    frame.rdi = address as u64;
+                    frame.rip = landing as u64;
+                    frame.rsp = (frame.rsp & !0xF) - 8;
+                }
+                _ => panic!(
+                    "page fault at {:#x} (error code {:#x})\n{:#x?}",
+                    address, frame.error_code, frame
+                ),
+            }
+        }
         vector @ 0..32 => panic!(
             "unhandled exception {}: {} (error code {:#x})\n{:#x?}",
             vector, EXCEPTION_NAMES[vector as usize], frame.error_code, frame

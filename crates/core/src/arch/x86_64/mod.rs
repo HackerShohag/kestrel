@@ -166,6 +166,18 @@ pub(crate) fn flush_all() {
     unsafe { regs::write_cr3(regs::read_cr3()) }
 }
 
+/// Drop every cached translation on this CPU, those of kernel pages
+/// included.
+pub(crate) fn flush_kernel_all() {
+    let cr4 = regs::read_cr4();
+    // SAFETY: switching global pages off and on again empties the whole
+    // translation cache and changes nothing else; the bit was on.
+    unsafe {
+        regs::write_cr4(cr4 & !regs::CR4_GLOBAL_PAGES);
+        regs::write_cr4(cr4);
+    }
+}
+
 /// Raise a breakpoint exception. The trap handler counts it and returns.
 pub fn breakpoint() {
     // SAFETY: vector 3 is handled by `trap::trap_dispatch`, which returns to

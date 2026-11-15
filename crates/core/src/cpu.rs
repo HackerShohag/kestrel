@@ -60,6 +60,9 @@ pub(crate) struct CpuLocal {
     pub(crate) flush_requested: AtomicU64,
     /// Number of those requests that have been served.
     pub(crate) flush_done: AtomicU64,
+    /// The last flush of kernel translations this CPU has done, as
+    /// `mm::vm` numbers them.
+    pub(crate) kernel_flush_seen: AtomicU64,
     /// Free heap objects kept for this CPU.
     pub(crate) heap_cache: HeapCache,
     /// Free frames kept for this CPU.
@@ -97,6 +100,7 @@ impl CpuLocal {
             active_vm: Cell::new(None),
             flush_requested: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),
+            kernel_flush_seen: AtomicU64::new(0),
             heap_cache: HeapCache::new(),
             frame_cache: FrameCache::new(),
             #[cfg(debug_assertions)]

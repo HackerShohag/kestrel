@@ -207,6 +207,8 @@ pub(crate) const fn exception_class(syndrome: u64) -> u8 {
     ((syndrome >> 26) & 0x3F) as u8
 }
 
+/// The interrupt mask bit in a saved processor state.
+const PSTATE_IRQ_MASKED: u64 = 1 << 7;
 const CLASS_INSTRUCTION_ABORT: u8 = 0x21;
 const CLASS_DATA_ABORT: u8 = 0x25;
 const CLASS_BREAKPOINT: u8 = 0x3C;
@@ -230,23 +232,39 @@ extern "C" fn exception_dispatch(frame: &mut TrapFrame, kind: u64) {
             // instruction itself.
             frame.pc += 4;
         }
-        CLASS_DATA_ABORT => {
+        class @ (CLASS_DATA_ABORT | CLASS_INSTRUCTION_ABORT) => {
             // Every kernel stack has an unmapped page below it. A fault
             // right at the stack pointer means the stack ran into it.
-            let cause = if address.abs_diff(frame.sp) < 2 * crate::mm::PAGE_SIZE as u64 {
-                "kernel stack overflow: "
-            } else {
-                ""
-            };
-            panic!(
-                "{}data abort at {:#x} (syndrome {:#x})\n{:#x?}",
-                cause, address, syndrome, frame
-            )
+            let overflow = class == CLASS_DATA_ABORT
+                && address.abs_diff(frame.sp) < 2 * crate::mm::PAGE_SIZE as u64;
+            // Any other fault in code that ran with interrupts enabled,
+            // inside a recovery gate, is that call's fault: continue in a
+            // function that panics there, with the address as its
+            // argument.
+            let recoverable = !overflow && frame.pstate & PSTATE_IRQ_MASKED == 0;
+            match crate::recover::landing_for_fault() {
+                Some(landing) if recoverable => {
+                    frame.x[0] = address;
+                    frame.pc = landing as u64;
+                }
+                _ => panic!(
+                    "{}{} abort at {:#x} (syndrome {:#x})\n{:#x?}",
+                    if overflow {
+                        "kernel stack overflow: "
+                    } else {
+                        ""
+                    },
+                    if class == CLASS_DATA_ABORT {
+                        "data"
+                    } else {
+                        "instruction"
+                    },
+                    address,
+                    syndrome,
+                    frame
+                ),
+            }
         }
-        CLASS_INSTRUCTION_ABORT => panic!(
-            "instruction abort at {:#x} (syndrome {:#x})\n{:#x?}",
-            address, syndrome, frame
-        ),
         class => panic!(
             "unhandled exception class {:#x} (syndrome {:#x}, address {:#x})\n{:#x?}",
             class, syndrome, address, frame

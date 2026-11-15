@@ -29,6 +29,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize
 use crate::arch::context::{context_switch, initial_stack_pointer};
 use crate::arch::fpu::{self, FpuState};
 use crate::cpu::{self, CpuLocal};
+use crate::mm::domain_heap::Inner as DomainHeapInner;
 use crate::mm::kspace::KStack;
 use crate::recover::Gate;
 use crate::sync::{IrqGuard, Once, SpinLock, irq};
@@ -75,6 +76,9 @@ pub struct Task {
     /// The innermost `recover::catch` the task is inside, or null. Only
     /// touched by the task itself.
     gate: AtomicPtr<Gate>,
+    /// The domain heap the task allocates from, or null for the kernel
+    /// heap. Only touched by the task itself.
+    heap: AtomicPtr<DomainHeapInner>,
     /// The blocking locks the task holds, for the lock-order checker. Only
     /// touched by the task itself, with interrupts masked.
     #[cfg(debug_assertions)]
@@ -227,6 +231,20 @@ impl Task {
         // SAFETY: the stack was just created, so nothing else uses it, and
         // its top is page aligned.
         let saved_sp = unsafe { initial_stack_pointer(stack.top(), task_entry) };
+        // The scheduler and other tasks hold on to a task: it is the
+        // kernel's object even when a domain asked for it.
+        crate::mm::in_kernel_heap(|| Self::build(name, data, entry, idle, state, stack, saved_sp))
+    }
+
+    fn build(
+        name: &str,
+        data: Box<dyn Any + Send + Sync>,
+        entry: Option<Entry>,
+        idle: bool,
+        state: u8,
+        stack: KStack,
+        saved_sp: usize,
+    ) -> Option<Arc<Task>> {
         Some(Arc::new(Task {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name: String::from(name),
@@ -242,6 +260,7 @@ impl Task {
             fpu_loaded: AtomicBool::new(false),
             no_preempt: AtomicUsize::new(0),
             gate: AtomicPtr::new(core::ptr::null_mut()),
+            heap: AtomicPtr::new(core::ptr::null_mut()),
             #[cfg(debug_assertions)]
             lock_stack: crate::sync::lockdep::LockStack::new(),
         }))
@@ -589,6 +608,8 @@ pub(crate) struct GateState {
     previous: *mut Gate,
     /// Preemption guards held when the gate was entered.
     no_preempt: usize,
+    /// The heap the task allocated from when the gate was entered.
+    heap: *mut DomainHeapInner,
     /// Blocking locks held when the gate was entered.
     #[cfg(debug_assertions)]
     locks: usize,
@@ -607,6 +628,7 @@ pub(crate) fn enter_gate(gate: *mut Gate) -> Option<GateState> {
     Some(GateState {
         previous: task.gate.swap(gate, Ordering::Relaxed),
         no_preempt: task.no_preempt.load(Ordering::Relaxed),
+        heap: task.heap.load(Ordering::Relaxed),
         #[cfg(debug_assertions)]
         locks: task.lock_stack.len(),
     })
@@ -623,6 +645,9 @@ pub(crate) fn leave_gate(state: GateState, faulted: bool) {
     task.gate.store(state.previous, Ordering::Relaxed);
     if faulted {
         task.no_preempt.store(state.no_preempt, Ordering::SeqCst);
+        // The frames that had switched heaps are gone; whoever keeps the
+        // heap of that moment alive is further down the stack.
+        task.heap.store(state.heap, Ordering::Relaxed);
         #[cfg(debug_assertions)]
         task.lock_stack.truncate(state.locks);
     }
@@ -637,6 +662,32 @@ pub(crate) fn current_gate() -> *mut Gate {
     }
     // SAFETY: the slot holds a strong reference to the running task.
     unsafe { (*current).gate.load(Ordering::Relaxed) }
+}
+
+/// The domain heap the calling task allocates from, or null: the kernel
+/// heap, also before tasking starts.
+pub(crate) fn current_heap() -> *const DomainHeapInner {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    unsafe { (*current).heap.load(Ordering::Relaxed) }
+}
+
+/// Make `heap` the heap the calling task allocates from (null for the
+/// kernel heap) and return the one it was. The caller keeps `heap` alive
+/// until it has put the old one back. Before tasking starts this does
+/// nothing.
+pub(crate) fn swap_heap(heap: *const DomainHeapInner) -> *const DomainHeapInner {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    unsafe { (*current).heap.swap(heap.cast_mut(), Ordering::Relaxed) }
 }
 
 /// Record a quiescent state for the calling CPU if the task running on it
