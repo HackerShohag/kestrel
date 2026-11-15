@@ -4,15 +4,22 @@
 //! Build, run, test and audit tooling for Kestrel.
 //!
 //! ```text
-//! cargo xtask build [--release]
-//! cargo xtask run   [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
-//! cargo xtask test  [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
+//! cargo xtask build [--arch ARCH] [--release]
+//! cargo xtask run   [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
+//! cargo xtask test  [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
 //! cargo xtask audit
 //! cargo xtask miri
 //! ```
+//!
+//! `run` and `test` also take `--cmdline TEXT`, the kernel command line.
+//!
+//! `ARCH` is `x86_64` (the default) or `aarch64`. The x86-64 kernel boots
+//! through its UEFI loader on QEMU's `q35` machine; the AArch64 kernel is
+//! a flat image that QEMU's `virt` machine loads directly.
 
 mod audit;
 mod fat;
+mod image;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,12 +28,52 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const LOADER_TARGET: &str = "x86_64-unknown-uefi";
 
-/// QEMU exit status for `ExitCode::Success` in `kestrel_core::power`:
-/// the debug-exit device reports `(value << 1) | 1`.
-const QEMU_SUCCESS: i32 = (0x10 << 1) | 1;
+/// `ExitCode::Success` in `kestrel_core::power`.
+const KERNEL_SUCCESS: i32 = 0x10;
+
+/// The architecture to build and run for.
+#[derive(Clone, Copy, PartialEq)]
+enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    fn kernel_target(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64-unknown-none",
+            Arch::Aarch64 => "aarch64-unknown-none-softfloat",
+        }
+    }
+
+    fn qemu(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "qemu-system-x86_64",
+            Arch::Aarch64 => "qemu-system-aarch64",
+        }
+    }
+
+    /// QEMU's exit status when the kernel stops with `code`. The x86 debug
+    /// exit device reports `(code << 1) | 1`; an ARM semihosting exit
+    /// passes the code through.
+    fn qemu_status(self, code: i32) -> i32 {
+        match self {
+            Arch::X86_64 => (code << 1) | 1,
+            Arch::Aarch64 => code,
+        }
+    }
+
+    /// A line that shows the machine got as far as running our code: the
+    /// loader's first line, or the kernel's where there is no loader.
+    fn started_marker(self) -> &'static str {
+        match self {
+            Arch::X86_64 => LOADER_MARKER,
+            Arch::Aarch64 => "kestrel-core: entered",
+        }
+    }
+}
 const PASS_MARKER: &str = "KESTREL-SELFTEST: PASS";
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// First line the loader prints.
@@ -39,12 +86,15 @@ const FIRMWARE_ATTEMPTS: u32 = 6;
 type Result<T> = std::result::Result<T, String>;
 
 struct Options {
+    arch: Arch,
     release: bool,
     smp: u32,
     memory_mib: u32,
     kvm: bool,
     /// QEMU CPU model, for example `max,-x2apic`.
     cpu: Option<String>,
+    /// The kernel command line.
+    cmdline: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -57,7 +107,7 @@ fn main() -> ExitCode {
         "audit" => audit::run(&workspace_root()),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|audit|miri> [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]");
+            println!("usage: cargo xtask <build|run|test|audit|miri> [--arch x86_64|aarch64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT]");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -73,11 +123,13 @@ fn main() -> ExitCode {
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut options = Options {
+        arch: Arch::X86_64,
         release: false,
         smp: 4,
         memory_mib: 512,
         kvm: false,
         cpu: None,
+        cmdline: None,
     };
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
@@ -91,8 +143,19 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--smp" => options.smp = number("--smp")?,
             "--mem" => options.memory_mib = number("--mem")?,
             "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
+            "--cmdline" => options.cmdline = Some(args.next().ok_or("--cmdline needs text")?),
+            "--arch" => {
+                options.arch = match args.next().as_deref() {
+                    Some("x86_64") => Arch::X86_64,
+                    Some("aarch64") => Arch::Aarch64,
+                    _ => return Err("--arch needs `x86_64` or `aarch64`".into()),
+                }
+            }
             other => return Err(format!("unknown option `{other}`")),
         }
+    }
+    if options.kvm && options.arch == Arch::Aarch64 && !cfg!(target_arch = "aarch64") {
+        return Err("--kvm needs a host of the same architecture as the kernel".into());
     }
     Ok(options)
 }
@@ -123,15 +186,24 @@ fn cargo_build(package: &str, target: &str, release: bool) -> Result<()> {
     }
 }
 
-/// Build the loader and the kernel and write them into a FAT32 image of an
-/// EFI system partition. Returns the path of the image.
+/// Build what QEMU boots and return its path. For x86-64 that is a FAT32
+/// image of an EFI system partition with the loader and the kernel; for
+/// AArch64 it is the kernel as a flat image.
 fn build(options: &Options) -> Result<PathBuf> {
-    cargo_build("kestrel-kernel", KERNEL_TARGET, options.release)?;
-    cargo_build("kestrel-boot", LOADER_TARGET, options.release)?;
+    let kernel_target = options.arch.kernel_target();
+    cargo_build("kestrel-kernel", kernel_target, options.release)?;
 
     let root = workspace_root();
     let profile = if options.release { "release" } else { "debug" };
     let target = root.join("target");
+    let kernel = target.join(kernel_target).join(profile).join("kestrel");
+    if options.arch == Arch::Aarch64 {
+        let flat = kernel.with_file_name("kestrel.img");
+        image::write(&kernel, &flat)?;
+        return Ok(flat);
+    }
+
+    cargo_build("kestrel-boot", LOADER_TARGET, options.release)?;
     let esp = target.join("esp");
     let copy = |from: PathBuf, to: PathBuf| -> Result<()> {
         fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -146,10 +218,15 @@ fn build(options: &Options) -> Result<PathBuf> {
             .join("kestrel-boot.efi"),
         esp.join("EFI/BOOT/BOOTX64.EFI"),
     )?;
-    copy(
-        target.join(KERNEL_TARGET).join(profile).join("kestrel"),
-        esp.join("kestrel/kernel.elf"),
-    )?;
+    copy(kernel, esp.join("kestrel/kernel.elf"))?;
+    // The loader reads the command line from a file next to the kernel.
+    let cmdline = esp.join("kestrel/cmdline");
+    match &options.cmdline {
+        Some(text) => fs::write(&cmdline, text).map_err(|e| e.to_string())?,
+        None => {
+            let _ = fs::remove_file(&cmdline);
+        }
+    }
     // The firmware boots from a FAT32 image of that directory.
     let image = target.join("esp.img");
     fat::write_image(&esp, &image)?;
@@ -220,7 +297,41 @@ fn find_ovmf() -> Result<(PathBuf, PathBuf)> {
         })
 }
 
+/// QEMU's `virt` machine with a version 3 interrupt controller, loading
+/// the kernel image itself. Semihosting is how the kernel ends the run.
+fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
+    let mut command = Command::new(Arch::Aarch64.qemu());
+    command
+        .args(["-machine", "virt,gic-version=3"])
+        .args(["-smp", &options.smp.to_string()])
+        .args(["-m", &format!("{}M", options.memory_mib)])
+        .arg("-kernel")
+        .arg(kernel)
+        .args([
+            "-serial",
+            "stdio",
+            "-display",
+            "none",
+            "-net",
+            "none",
+            "-no-reboot",
+            "-semihosting",
+        ]);
+    if let Some(cmdline) = &options.cmdline {
+        command.args(["-append", cmdline]);
+    }
+    if options.kvm {
+        command.arg("-enable-kvm");
+    }
+    let default_cpu = if options.kvm { "host" } else { "max" };
+    command.args(["-cpu", options.cpu.as_deref().unwrap_or(default_cpu)]);
+    command
+}
+
 fn qemu(options: &Options, esp: &Path) -> Result<Command> {
+    if options.arch == Arch::Aarch64 {
+        return Ok(qemu_aarch64(options, esp));
+    }
     let (code, vars_template) = find_ovmf()?;
     // The firmware writes to its variable store, so it gets a private copy.
     let vars = workspace_root().join("target/OVMF_VARS.fd");
@@ -262,7 +373,7 @@ fn run(options: &Options) -> Result<()> {
     let esp = build(options)?;
     let status = qemu(options, &esp)?
         .status()
-        .map_err(|e| format!("cannot run qemu-system-x86_64: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", options.arch.qemu()))?;
     println!("xtask: qemu exited with {status}");
     Ok(())
 }
@@ -283,7 +394,7 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot run qemu-system-x86_64: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", options.arch.qemu()))?;
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -310,7 +421,7 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break Ok(status);
         }
-        loader_seen = loader_seen || text(&output).contains(LOADER_MARKER);
+        loader_seen = loader_seen || text(&output).contains(options.arch.started_marker());
         if !loader_seen && started.elapsed() > FIRMWARE_TIMEOUT {
             break Err(Boot::FirmwareStalled);
         }
@@ -348,9 +459,10 @@ fn test(options: &Options) -> Result<()> {
                         "the kernel did not print `{PASS_MARKER}` ({status})"
                     ));
                 }
-                if status.code() != Some(QEMU_SUCCESS) {
+                let success = options.arch.qemu_status(KERNEL_SUCCESS);
+                if status.code() != Some(success) {
                     return Err(format!(
-                        "qemu exited with {status}, expected status {QEMU_SUCCESS}"
+                        "qemu exited with {status}, expected status {success}"
                     ));
                 }
                 println!("xtask: self-test passed");
