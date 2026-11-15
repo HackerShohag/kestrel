@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+mod board;
 mod selftest;
 
 use core::time::Duration;
@@ -28,6 +29,7 @@ fn main() {
     } else {
         "x86-64"
     };
+    board::init();
     info!("Kestrel {} on {}", env!("CARGO_PKG_VERSION"), architecture);
     // A machine with a screen and no serial port shows its console there,
     // from the first line of the boot.
