@@ -15,6 +15,8 @@
 
 use core::str;
 
+use kestrel_bootinfo::{MemoryKind, MemoryRegion};
+
 const MAGIC: u32 = 0xD00D_FEED;
 const BEGIN_NODE: u32 = 1;
 const END_NODE: u32 = 2;
@@ -319,6 +321,131 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Collects ranges of RAM and what they are used for into a memory map.
+struct MapBuilder<'a> {
+    regions: &'a mut [MemoryRegion],
+    count: usize,
+}
+
+impl MapBuilder<'_> {
+    fn push(&mut self, start: u64, end: u64, kind: MemoryKind) -> Option<()> {
+        *self.regions.get_mut(self.count)? = MemoryRegion {
+            start,
+            len: end - start,
+            kind,
+            reserved: 0,
+        };
+        self.count += 1;
+        Some(())
+    }
+
+    /// Add `len` bytes of free RAM at `start`, trimmed to whole pages. A
+    /// range that overlaps one already added is ignored.
+    fn add_ram(&mut self, start: u64, len: u64) -> Option<()> {
+        let end = start.saturating_add(len) & !PAGE_MASK;
+        let start = start.checked_add(PAGE_MASK)? & !PAGE_MASK;
+        let overlaps = self.regions[..self.count]
+            .iter()
+            .any(|region| region.start < end && start < region.end());
+        if start >= end || overlaps {
+            return Some(());
+        }
+        self.push(start, end, MemoryKind::USABLE)
+    }
+
+    /// Give the RAM inside `len` bytes at `start`, widened to whole
+    /// pages, the use `kind`.
+    fn mark(&mut self, start: u64, len: u64, kind: MemoryKind) -> Option<()> {
+        let end = start.saturating_add(len).saturating_add(PAGE_MASK) & !PAGE_MASK;
+        let start = start & !PAGE_MASK;
+        // Pieces split off below are appended; they lie outside the range
+        // and are skipped when the loop reaches them.
+        let mut index = 0;
+        while index < self.count {
+            let region = self.regions[index];
+            index += 1;
+            if region.kind == kind || region.end() <= start || end <= region.start {
+                continue;
+            }
+            let (from, to) = (region.start.max(start), region.end().min(end));
+            self.regions[index - 1] = MemoryRegion {
+                start: from,
+                len: to - from,
+                kind,
+                reserved: 0,
+            };
+            if region.start < from {
+                self.push(region.start, from, region.kind)?;
+            }
+            if to < region.end() {
+                self.push(to, region.end(), region.kind)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Sort the map and merge neighbours of the same kind. Returns the
+    /// number of regions.
+    fn finish(self) -> usize {
+        let regions = &mut self.regions[..self.count];
+        regions.sort_unstable_by_key(|region| region.start);
+        let mut kept = 0;
+        for index in 0..regions.len() {
+            let region = regions[index];
+            if kept > 0
+                && regions[kept - 1].kind == region.kind
+                && regions[kept - 1].end() == region.start
+            {
+                regions[kept - 1].len += region.len;
+            } else {
+                regions[kept] = region;
+                kept += 1;
+            }
+        }
+        kept
+    }
+}
+
+const PAGE_MASK: u64 = crate::mm::PAGE_SIZE as u64 - 1;
+
+/// Build the boot memory map from a device tree: the RAM its `memory`
+/// nodes list is usable, except what the tree reserves (the reservation
+/// block and the `/reserved-memory` nodes with a fixed place) and except
+/// the ranges in `loaded`, (start, length) pairs that hold what the boot
+/// loader put into memory. Empty pairs are skipped.
+///
+/// The map is written to `regions`, sorted and without overlaps. Returns
+/// the number of entries, or `None` if `regions` is too small.
+pub fn memory_map(
+    tree: &Fdt<'_>,
+    loaded: &[(u64, u64)],
+    regions: &mut [MemoryRegion],
+) -> Option<usize> {
+    let mut map = MapBuilder { regions, count: 0 };
+    let root = tree.root()?;
+    let memory = root
+        .children()
+        .filter(|node| node.string("device_type") == Some("memory") && node.is_enabled());
+    for (start, len) in memory.flat_map(|node| node.reg()) {
+        map.add_ram(start, len)?;
+    }
+    for (start, len) in tree.reservations() {
+        map.mark(start, len, MemoryKind::RESERVED)?;
+    }
+    let reserved = tree.find("/reserved-memory");
+    for (start, len) in reserved
+        .iter()
+        .flat_map(|node| node.children())
+        .flat_map(|node| node.reg())
+    {
+        map.mark(start, len, MemoryKind::RESERVED)?;
+    }
+    for &(start, len) in loaded.iter().filter(|(_, len)| *len > 0) {
+        map.mark(start, len, MemoryKind::LOADER)?;
+    }
+    Some(map.finish())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -569,5 +696,79 @@ pub(crate) mod tests {
                 let _ = fdt.reservations().take(1000).count();
             }
         }
+    }
+
+    #[test]
+    fn builds_a_memory_map() {
+        let mut tree = Builder::default();
+        tree.reserve(0x4010_0000, 0x1000);
+        tree.begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2]);
+        tree.begin("memory@40000000")
+            .text("device_type", "memory")
+            .cells(
+                "reg",
+                &[
+                    0,
+                    0x4000_0000,
+                    0,
+                    0x1000_0000,
+                    0,
+                    0x8000_0000,
+                    0,
+                    0x100_0800,
+                ],
+            )
+            .end();
+        tree.begin("reserved-memory")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2]);
+        // Straddles the end of the first bank, and one byte into a page.
+        tree.begin("firmware@4ff00000")
+            .cells("reg", &[0, 0x4FF0_0000, 0, 0x20_0000])
+            .end();
+        tree.begin("framebuffer@80001000")
+            .cells("reg", &[0, 0x8000_1000, 0, 1])
+            .end();
+        // No fixed place: nothing to reserve.
+        tree.begin("pool").cells("size", &[0, 0x10_0000]).end();
+        tree.end();
+        tree.end();
+        let blob = tree.finish();
+        let tree = Fdt::new(&blob).unwrap();
+
+        let mut regions = [MemoryRegion {
+            start: 0,
+            len: 0,
+            kind: MemoryKind::RESERVED,
+            reserved: 0,
+        }; 16];
+        let loaded = [(0x4008_0000, 0x12_3456), (0, 0), (0x4800_0000, 0x2000)];
+        let count = memory_map(&tree, &loaded, &mut regions).unwrap();
+        let map: Vec<(u64, u64, MemoryKind)> = regions[..count]
+            .iter()
+            .map(|region| (region.start, region.end(), region.kind))
+            .collect();
+        assert_eq!(
+            map,
+            [
+                (0x4000_0000, 0x4008_0000, MemoryKind::USABLE),
+                // The page the reservation block names lies inside the
+                // image, and the image wins.
+                (0x4008_0000, 0x401A_4000, MemoryKind::LOADER),
+                (0x401A_4000, 0x4800_0000, MemoryKind::USABLE),
+                (0x4800_0000, 0x4800_2000, MemoryKind::LOADER),
+                (0x4800_2000, 0x4FF0_0000, MemoryKind::USABLE),
+                (0x4FF0_0000, 0x5000_0000, MemoryKind::RESERVED),
+                (0x8000_0000, 0x8000_1000, MemoryKind::USABLE),
+                (0x8000_1000, 0x8000_2000, MemoryKind::RESERVED),
+                // The second bank ends in the middle of a page.
+                (0x8000_2000, 0x8100_0000, MemoryKind::USABLE),
+            ]
+        );
+
+        // Too little room is reported, not overrun.
+        assert!(memory_map(&tree, &loaded, &mut regions[..3]).is_none());
     }
 }
