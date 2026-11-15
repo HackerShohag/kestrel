@@ -3,45 +3,9 @@
 
 //! Self-tests that run code in user mode.
 //!
-//! The user program is machine code assembled by hand from this source
-//! (GNU `as`, Intel syntax). The offsets of its labels are the constants
-//! below.
-//!
-//! ```text
-//! start:      mov eax, 1
-//!             mov edi, 0x1234
-//!             mov esi, 0x5678
-//!             syscall
-//!             mov rdi, rax
-//!             mov eax, 2
-//!             syscall
-//!             movabs rax, 0x1122334455667788
-//!             push rax
-//!             pop rdi
-//!             mov eax, 3
-//!             syscall
-//!             movq xmm0, rdi
-//!             pxor xmm1, xmm1
-//!             paddq xmm1, xmm0
-//!             movq rdi, xmm1
-//!             mov eax, 4
-//!             syscall
-//! fault:      mov rax, [0x7000000]
-//! halt:       hlt
-//!             mov eax, 5
-//!             syscall
-//! spin:       jmp spin
-//!             .balign 16
-//! fpu_start:  movq xmm0, rdi
-//! fpu_spin:   jmp fpu_spin
-//! fpu_report: movq rdi, xmm0
-//!             mov eax, 6
-//!             syscall
-//!             jmp $
-//!             .balign 16
-//! touch:      mov rax, [0x7000000]
-//!             jmp touch
-//! ```
+//! The user program is machine code, different for each architecture; it
+//! lives in `user/<architecture>.rs` together with the names of the
+//! registers it uses. The tests here are the same for all of them.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -57,28 +21,14 @@ use kestrel_core::task::Task;
 
 use super::wait_until;
 
-#[rustfmt::skip]
-const PROGRAM: [u8; 138] = [
-    0xB8, 0x01, 0x00, 0x00, 0x00, 0xBF, 0x34, 0x12, 0x00, 0x00, 0xBE, 0x78,
-    0x56, 0x00, 0x00, 0x0F, 0x05, 0x48, 0x89, 0xC7, 0xB8, 0x02, 0x00, 0x00,
-    0x00, 0x0F, 0x05, 0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
-    0x11, 0x50, 0x5F, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x66, 0x48,
-    0x0F, 0x6E, 0xC7, 0x66, 0x0F, 0xEF, 0xC9, 0x66, 0x0F, 0xD4, 0xC8, 0x66,
-    0x48, 0x0F, 0x7E, 0xCF, 0xB8, 0x04, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x48,
-    0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x07, 0xF4, 0xB8, 0x05, 0x00, 0x00,
-    0x00, 0x0F, 0x05, 0xEB, 0xFE, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
-    0x66, 0x48, 0x0F, 0x6E, 0xC7, 0xEB, 0xFE, 0x66, 0x48, 0x0F, 0x7E, 0xC7,
-    0xB8, 0x06, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xEB, 0xFE, 0x66, 0x66, 0x2E,
-    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x04, 0x25,
-    0x00, 0x00, 0x00, 0x07, 0xEB, 0xF6,
-];
+#[cfg_attr(target_arch = "x86_64", path = "user/x86_64.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "user/aarch64.rs")]
+mod machine;
 
-const FAULT: u64 = 0x47;
-const HALT: u64 = 0x4F;
-const SPIN: u64 = 0x57;
-const FPU_START: u64 = 0x60;
-const FPU_REPORT: u64 = 0x67;
-const TOUCH: u64 = 0x80;
+use machine::{
+    FAULT, FPU_REPORT, FPU_START, PRIVILEGED, PRIVILEGED_LEN, PROGRAM, SPIN, TOUCH, loaded,
+    reported, set_input,
+};
 
 /// Where the program is mapped.
 const CODE: u64 = 0x40_0000;
@@ -86,11 +36,6 @@ const CODE: u64 = 0x40_0000;
 const STACK_TOP: u64 = 0x80_0000;
 /// The address the program reads at `fault` and `touch`.
 const DATA: usize = 0x700_0000;
-
-const PAGE_FAULT: u8 = 14;
-const GENERAL_PROTECTION: u8 = 13;
-/// Page-fault error code of a user-mode read of a page that is not present.
-const USER_READ_NOT_PRESENT: u64 = 0b100;
 
 fn oom() -> String {
     String::from("out of memory")
@@ -146,8 +91,8 @@ impl Nudger {
 
 fn context(entry: u64) -> UserContext {
     let mut context = UserContext::new();
-    context.rip = CODE + entry;
-    context.rsp = STACK_TOP;
+    context.set_pc(CODE + entry);
+    context.set_stack_pointer(STACK_TOP);
     context
 }
 
@@ -172,44 +117,45 @@ pub fn syscalls_and_exceptions() -> Result<(), String> {
         "first return was {:?}",
         reason
     );
+    let arguments = context.syscall_arguments();
     check!(
-        (context.rax, context.rdi, context.rsi) == (1, 0x1234, 0x5678),
-        "syscall 1 arrived as rax={:#x} rdi={:#x} rsi={:#x}",
-        context.rax,
-        context.rdi,
-        context.rsi
+        (context.syscall_number(), arguments[0], arguments[1]) == (1, 0x1234, 0x5678),
+        "syscall 1 arrived as number={:#x} arguments={:#x}, {:#x}",
+        context.syscall_number(),
+        arguments[0],
+        arguments[1]
     );
-    context.rax = 0xABCD;
+    context.set_syscall_result(0xABCD);
 
     // The program passes the return value back.
     let reason = run(&mut context, &vm);
     check!(
-        reason == ReturnReason::Syscall && context.rax == 2,
+        reason == ReturnReason::Syscall && context.syscall_number() == 2,
         "second return was {:?}",
         reason
     );
     check!(
-        context.rdi == 0xABCD,
+        reported(&context) == 0xABCD,
         "the return value came back as {:#x}",
-        context.rdi
+        reported(&context)
     );
 
     // Push and pop: the user stack works, and the kernel can read it.
     let reason = run(&mut context, &vm);
     check!(
-        reason == ReturnReason::Syscall && context.rax == 3,
+        reason == ReturnReason::Syscall && context.syscall_number() == 3,
         "third return was {:?}",
         reason
     );
     check!(
-        context.rdi == 0x1122_3344_5566_7788,
+        reported(&context) == 0x1122_3344_5566_7788,
         "the popped value is {:#x}",
-        context.rdi
+        reported(&context)
     );
     check!(
-        context.rsp == STACK_TOP,
+        context.stack_pointer() == STACK_TOP,
         "the stack pointer is {:#x}",
-        context.rsp
+        context.stack_pointer()
     );
     let mut pushed = [0u8; 8];
     vm.read_bytes(STACK_TOP as usize - 8, &mut pushed)
@@ -223,28 +169,27 @@ pub fn syscalls_and_exceptions() -> Result<(), String> {
     // A round trip through the vector registers.
     let reason = run(&mut context, &vm);
     check!(
-        reason == ReturnReason::Syscall && context.rax == 4,
+        reason == ReturnReason::Syscall && context.syscall_number() == 4,
         "fourth return was {:?}",
         reason
     );
     check!(
-        context.rdi == 0x1122_3344_5566_7788,
+        reported(&context) == 0x1122_3344_5566_7788,
         "the vector registers returned {:#x}",
-        context.rdi
+        reported(&context)
     );
 
     // A read of an unmapped page is reported with its address.
     let reason = run(&mut context, &vm);
-    let expected = ReturnReason::Exception {
-        vector: PAGE_FAULT,
-        error_code: USER_READ_NOT_PRESENT,
-        fault_address: DATA,
-    };
-    check!(reason == expected, "the unmapped read gave {:?}", reason);
     check!(
-        context.rip == CODE + FAULT,
+        machine::is_unmapped_read(reason, DATA) && reason.memory_fault() == Some(DATA),
+        "the unmapped read gave {:?}",
+        reason
+    );
+    check!(
+        context.pc() == CODE + FAULT,
         "the fault is reported at {:#x}",
-        context.rip
+        context.pc()
     );
 
     // Map the page and resume: the same instruction now succeeds.
@@ -257,31 +202,25 @@ pub fn syscalls_and_exceptions() -> Result<(), String> {
     // The privileged instruction after it faults.
     let reason = run(&mut context, &vm);
     check!(
-        matches!(
-            reason,
-            ReturnReason::Exception {
-                vector: GENERAL_PROTECTION,
-                ..
-            }
-        ),
-        "`hlt` in user mode gave {:?}",
+        machine::is_privilege_fault(reason) && reason.memory_fault().is_none(),
+        "a privileged instruction in user mode gave {:?}",
         reason
     );
     check!(
-        context.rip == CODE + HALT,
+        context.pc() == CODE + PRIVILEGED,
         "the fault is reported at {:#x}",
-        context.rip
+        context.pc()
     );
     check!(
-        context.rax == 0xFEED_F00D,
+        loaded(&context) == 0xFEED_F00D,
         "the demand-mapped page read as {:#x}",
-        context.rax
+        loaded(&context)
     );
-    context.rip += 1;
+    context.set_pc(context.pc() + PRIVILEGED_LEN);
 
     let reason = run(&mut context, &vm);
     check!(
-        reason == ReturnReason::Syscall && context.rax == 5,
+        reason == ReturnReason::Syscall && context.syscall_number() == 5,
         "fifth return was {:?}",
         reason
     );
@@ -296,18 +235,18 @@ pub fn syscalls_and_exceptions() -> Result<(), String> {
         reason
     );
     check!(
-        context.rip == CODE + SPIN,
+        context.pc() == CODE + SPIN,
         "interrupted at {:#x}",
-        context.rip
+        context.pc()
     );
 
     // Unmapping takes effect at once.
     vm.unmap(DATA)
         .map_err(|e| alloc::format!("unmapping: {e:?}"))?;
-    context.rip = CODE + FAULT;
+    context.set_pc(CODE + FAULT);
     let reason = run(&mut context, &vm);
     check!(
-        reason == expected,
+        machine::is_unmapped_read(reason, DATA),
         "after unmapping, the read gave {:?}",
         reason
     );
@@ -318,50 +257,7 @@ pub fn syscalls_and_exceptions() -> Result<(), String> {
 
 pub fn hostile_requests_are_refused() -> Result<(), String> {
     let vm = address_space()?;
-    let refused = |context: &mut UserContext| {
-        matches!(
-            context.execute(&vm),
-            ReturnReason::Exception {
-                vector: GENERAL_PROTECTION,
-                ..
-            }
-        )
-    };
-
-    // Contexts the CPU must never be asked to enter.
-    let mut kernel_rip = context(0);
-    kernel_rip.rip = hostile_requests_are_refused as *const () as u64;
-    check!(
-        refused(&mut kernel_rip),
-        "a kernel instruction pointer was accepted"
-    );
-    let mut bad_rip = context(0);
-    bad_rip.rip = 0x0000_8000_0000_0000;
-    check!(
-        refused(&mut bad_rip),
-        "a non-canonical instruction pointer was accepted"
-    );
-    let mut bad_rsp = context(0);
-    bad_rsp.rsp = 0x8000_0000_0000_0000;
-    check!(
-        refused(&mut bad_rsp),
-        "a non-canonical stack pointer was accepted"
-    );
-    let mut bad_fs = context(0);
-    bad_fs.fs_base = 0x0000_8000_0000_0000;
-    check!(refused(&mut bad_fs), "a non-canonical FS base was accepted");
-
-    // Privileged flag bits are dropped: with the I/O privilege level a
-    // program could mask interrupts.
-    let mut flags = context(0);
-    flags.rflags = 0x3000;
-    let _ = run(&mut flags, &vm);
-    check!(
-        flags.rflags & 0x3000 == 0,
-        "IOPL survived: rflags={:#x}",
-        flags.rflags
-    );
-    check!(flags.rflags & 0x200 != 0, "interrupts are off in user mode");
+    machine::hostile_contexts(&vm)?;
 
     // Mapping requests outside user space or off a page boundary.
     let frame = UFrame::alloc_zeroed().ok_or_else(oom)?;
@@ -468,17 +364,19 @@ pub fn vector_state_survives_preemption() -> Result<(), String> {
         let value = 0xA5A5_0000_0000_0000 | index as u64;
         let task = kestrel_sched::spawn_on(index % cpus, "fpu", move || {
             let mut context = context(FPU_START);
-            context.rdi = value;
+            set_input(&mut context, value);
             let mut interrupts = 0;
             let ok = loop {
                 match context.execute(&vm) {
                     ReturnReason::Interrupted => {
                         interrupts += 1;
                         if interrupts == INTERRUPTS {
-                            context.rip = CODE + FPU_REPORT;
+                            context.set_pc(CODE + FPU_REPORT);
                         }
                     }
-                    ReturnReason::Syscall => break context.rax == 6 && context.rdi == value,
+                    ReturnReason::Syscall => {
+                        break context.syscall_number() == 6 && reported(&context) == value;
+                    }
                     ReturnReason::Exception { .. } => break false,
                 }
             };
@@ -533,15 +431,12 @@ pub fn unmap_reaches_other_cpus() -> Result<(), String> {
                     ReturnReason::Interrupted => {
                         interrupts.fetch_add(1, Ordering::Relaxed);
                     }
-                    ReturnReason::Exception {
-                        vector: PAGE_FAULT,
-                        fault_address,
-                        ..
-                    } => {
-                        fault.store(fault_address as u64, Ordering::Relaxed);
+                    reason => {
+                        if let Some(address) = reason.memory_fault() {
+                            fault.store(address as u64, Ordering::Relaxed);
+                        }
                         break;
                     }
-                    _ => break,
                 }
             }
             vm::leave_user_space();
@@ -613,11 +508,12 @@ pub fn unmap_range_is_one_flush() -> Result<(), String> {
                     ReturnReason::Interrupted => {
                         interrupts.fetch_add(1, Ordering::Relaxed);
                     }
-                    ReturnReason::Exception { fault_address, .. } => {
-                        fault.store(fault_address as u64, Ordering::Relaxed);
+                    reason => {
+                        if let Some(address) = reason.memory_fault() {
+                            fault.store(address as u64, Ordering::Relaxed);
+                        }
                         break;
                     }
-                    ReturnReason::Syscall => break,
                 }
             }
             vm::leave_user_space();

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! Self-tests for device access from safe code: port and memory handles and
-//! interrupt lines.
+//! Self-tests for device access from safe code on a PC: port and memory
+//! handles and interrupt lines, with the interval timer and the HPET as
+//! the devices.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
+use kestrel_async::{block_on, interrupt, spawn};
 use kestrel_core::io::{IoError, IoMem, IoPort};
 use kestrel_core::irq::{IrqError, IrqLine};
 use kestrel_core::{acpi, boot, kprintln, time};
@@ -203,5 +205,32 @@ pub fn device_memory() -> Result<(), String> {
         IoMem::claim(base as usize, 0x400).is_ok(),
         "a released range stayed busy"
     );
+    Ok(())
+}
+
+pub fn interrupt_wakes_a_future() -> Result<(), String> {
+    // The interval timer again, this time driven by a future.
+    const WANTED: u64 = 40;
+    let ports = IoPort::claim(0x40, 4).map_err(|e| alloc::format!("claiming the timer: {e:?}"))?;
+    let line = IrqLine::isa(0).map_err(|e| alloc::format!("taking interrupt line 0: {e:?}"))?;
+    let handle = spawn(async move {
+        let divisor = (1_193_182u32 / 1000) as u16;
+        ports.write8(3, 0x34);
+        ports.write8(0, divisor as u8);
+        ports.write8(0, (divisor >> 8) as u8);
+        let mut seen = 0;
+        while seen < WANTED {
+            seen += interrupt(&line).await;
+        }
+        seen
+    });
+    let finished = wait_until(Duration::from_secs(10), || handle.is_finished());
+    check!(
+        finished,
+        "the future did not see {} interrupts in 10 s",
+        WANTED
+    );
+    let seen = block_on(handle);
+    check!(seen >= WANTED, "the future counted {} interrupts", seen);
     Ok(())
 }

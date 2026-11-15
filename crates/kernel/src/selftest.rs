@@ -142,6 +142,7 @@ const TESTS: &[(&str, Test)] = &[
         "user mode: the last handle frees the address space",
         user::last_handle_frees_the_address_space,
     ),
+    #[cfg(target_arch = "x86_64")]
     ("devices: port claims", device::port_claims),
     (
         "devices: an interrupt line wakes a driver task",
@@ -150,7 +151,7 @@ const TESTS: &[(&str, Test)] = &[
     ("devices: memory-mapped registers", device::device_memory),
     (
         "devices: an interrupt wakes a future",
-        futures::interrupt_wakes_a_future,
+        device::interrupt_wakes_a_future,
     ),
 ];
 
@@ -180,6 +181,8 @@ macro_rules! check {
 mod caps;
 mod classes;
 mod cores;
+#[cfg_attr(target_arch = "x86_64", path = "selftest/device/x86_64.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "selftest/device/aarch64.rs")]
 mod device;
 mod domains;
 mod futures;

@@ -21,7 +21,12 @@ use kestrel_core::{boot, info, kprintln, mm};
 kestrel_core::kernel_main!(main);
 
 fn main() {
-    info!("Kestrel {} on x86-64", env!("CARGO_PKG_VERSION"));
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "AArch64"
+    } else {
+        "x86-64"
+    };
+    info!("Kestrel {} on {}", env!("CARGO_PKG_VERSION"), architecture);
     report_memory();
 
     let failures = selftest::run();

@@ -12,9 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
-use kestrel_async::{block_on, interrupt, sleep, spawn, yield_now};
-use kestrel_core::io::IoPort;
-use kestrel_core::irq::IrqLine;
+use kestrel_async::{block_on, sleep, spawn, yield_now};
 use kestrel_core::sync::SpinLock;
 use kestrel_core::{cpu, time};
 
@@ -169,32 +167,5 @@ pub fn never_polled_twice_at_once() -> Result<(), String> {
         "the future was polled concurrently {} times",
         overlaps.load(Ordering::Relaxed)
     );
-    Ok(())
-}
-
-pub fn interrupt_wakes_a_future() -> Result<(), String> {
-    // The interval timer again, this time driven by a future.
-    const WANTED: u64 = 40;
-    let ports = IoPort::claim(0x40, 4).map_err(|e| alloc::format!("claiming the timer: {e:?}"))?;
-    let line = IrqLine::isa(0).map_err(|e| alloc::format!("taking interrupt line 0: {e:?}"))?;
-    let handle = spawn(async move {
-        let divisor = (1_193_182u32 / 1000) as u16;
-        ports.write8(3, 0x34);
-        ports.write8(0, divisor as u8);
-        ports.write8(0, (divisor >> 8) as u8);
-        let mut seen = 0;
-        while seen < WANTED {
-            seen += interrupt(&line).await;
-        }
-        seen
-    });
-    let finished = wait_until(Duration::from_secs(10), || handle.is_finished());
-    check!(
-        finished,
-        "the future did not see {} interrupts in 10 s",
-        WANTED
-    );
-    let seen = block_on(handle);
-    check!(seen >= WANTED, "the future counted {} interrupts", seen);
     Ok(())
 }
