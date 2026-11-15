@@ -12,10 +12,23 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use crate::arch::intc::{self, Interrupt};
+use crate::arch::intc;
 use crate::cpu;
 use crate::sync::SpinLock;
 use crate::task::{self, Task};
+
+/// What an interrupt is, as the architecture classifies it.
+pub(crate) enum Interrupt {
+    Timer,
+    Reschedule,
+    TlbFlush,
+    Halt,
+    /// A device line, by its slot in the line table.
+    Device(usize),
+    /// Nothing to do and nothing to acknowledge.
+    Spurious,
+    Unknown,
+}
 
 /// Handle interrupt `id`. Called from trap entry with interrupts masked.
 pub(crate) fn handle(id: u32) {
@@ -146,6 +159,18 @@ impl IrqLine {
     pub fn isa(irq: u8) -> Result<IrqLine, IrqError> {
         let route = intc::isa_route(irq);
         Self::claim(route.source, route.level_triggered, route.active_low)
+    }
+
+    /// Take shared peripheral interrupt `number` of the interrupt
+    /// controller, as device trees count them (the first one is 0).
+    #[cfg(target_arch = "aarch64")]
+    pub fn spi(number: u32, level_triggered: bool) -> Result<IrqLine, IrqError> {
+        /// Identifiers below this belong to the CPUs themselves.
+        const SHARED_BASE: u32 = 32;
+        let source = number
+            .checked_add(SHARED_BASE)
+            .ok_or(IrqError::NoController)?;
+        Self::claim(source, level_triggered, false)
     }
 
     /// Collect the interrupts that arrived since the last call, without

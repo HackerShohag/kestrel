@@ -9,6 +9,7 @@
 
 use super::{apic, ioapic};
 use crate::acpi;
+use crate::irq::Interrupt;
 use crate::mm::PAGE_SIZE;
 
 /// First vector of the remapped legacy interrupt controllers. Their lines
@@ -29,19 +30,6 @@ pub(crate) const SPURIOUS: u32 = 0xFF;
 
 /// Number of device lines that can be in use at once.
 pub(crate) const DEVICE_LINES: usize = (TIMER - DEVICE_BASE) as usize;
-
-/// What an interrupt is, to the generic dispatcher.
-pub(crate) enum Interrupt {
-    Timer,
-    Reschedule,
-    TlbFlush,
-    Halt,
-    /// A device line, by its slot in the line table.
-    Device(usize),
-    /// Nothing to do and nothing to acknowledge.
-    Spurious,
-    Unknown,
-}
 
 /// Classify the interrupt on vector `id`.
 pub(crate) fn classify(id: u32) -> Interrupt {

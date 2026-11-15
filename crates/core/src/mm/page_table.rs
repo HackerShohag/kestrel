@@ -48,6 +48,11 @@ impl PteFlags {
         self.0 & other.0 == other.0
     }
 
+    /// The flags of `self` and `other` together, usable in constants.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     const fn has(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }

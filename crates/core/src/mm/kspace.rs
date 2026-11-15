@@ -17,10 +17,10 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use kestrel_bootinfo::BootInfo;
+use kestrel_bootinfo::{BootInfo, MemoryKind};
 
 use super::page_table::{ENTRIES, Mapper, PageSize, PteFlags, TableAccess, Translation};
-use super::{PAGE_SIZE, frame, phys_to_virt};
+use super::{PAGE_SIZE, align_down, align_up, frame, phys_to_virt};
 use crate::arch;
 use crate::sync::SpinLock;
 
@@ -60,6 +60,12 @@ const GIB: usize = 1 << 30;
 const VIRT_AREA_BASE: usize = 0xFFFF_C000_0000_0000;
 const VIRT_AREA_END: usize = VIRT_AREA_BASE + (1 << 39);
 
+/// How device registers are mapped: uncached, never executable.
+const DEVICE_FLAGS: PteFlags = PteFlags::WRITABLE
+    .union(PteFlags::GLOBAL)
+    .union(PteFlags::NO_EXECUTE)
+    .union(PteFlags::NO_CACHE);
+
 /// Next unused address in the virtual area. Addresses are never reused.
 static VIRT_NEXT: AtomicUsize = AtomicUsize::new(VIRT_AREA_BASE);
 /// Physical address of the kernel's top-level table.
@@ -84,20 +90,43 @@ fn map_image(
         .expect("mapping the kernel image");
 }
 
+/// Map physical range `start..end` into the direct map, with 2 MiB pages
+/// where the range allows and 4 KiB pages at its ragged ends.
+fn map_direct(mapper: &mut Mapper<DirectMap>, start: usize, end: usize) {
+    const LARGE: usize = 2 << 20;
+    let flags = PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE;
+    let large_start = align_up(start, LARGE).min(end);
+    let large_end = align_down(end, LARGE).max(large_start);
+    let pieces = [
+        (start, large_start, PageSize::Size4K),
+        (large_start, large_end, PageSize::Size2M),
+        (large_end, end, PageSize::Size4K),
+    ];
+    for (from, to, size) in pieces {
+        if from < to {
+            mapper
+                .map_range(phys_to_virt(from), from, to - from, size, flags)
+                .expect("mapping physical memory");
+        }
+    }
+}
+
 /// Build the kernel address space and switch to it.
 pub(crate) fn init(info: &BootInfo) {
     let mut mapper = Mapper::new(DirectMap).expect("no memory for the kernel page table");
 
     assert!((info.phys_map_len as usize).is_multiple_of(GIB));
-    mapper
-        .map_range(
-            info.phys_map_base as usize,
-            0,
-            info.phys_map_len as usize,
-            PageSize::Size2M,
-            PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE,
-        )
-        .expect("mapping physical memory");
+    if arch::DIRECT_MAP_RAM_ONLY {
+        let ram = crate::boot::memory_regions().iter().filter(|region| {
+            region.kind == MemoryKind::USABLE || region.kind == MemoryKind::LOADER
+        });
+        for region in ram {
+            let end = (region.end() as usize).min(info.phys_map_len as usize);
+            map_direct(&mut mapper, region.start as usize, end);
+        }
+    } else {
+        map_direct(&mut mapper, 0, info.phys_map_len as usize);
+    }
 
     // SAFETY: the linker script defines these symbols; only their addresses
     // are taken, the bytes behind them are never read through these names.
@@ -134,10 +163,24 @@ pub(crate) fn init(info: &BootInfo) {
         .expect("no memory for the kernel virtual area");
     ROOT.store(mapper.root(), Ordering::Release);
 
+    // A console with memory-mapped registers has been reached through the
+    // loader's tables so far; give it a place in these.
+    let console = arch::serial::device().map(|paddr| {
+        let vaddr = alloc_virt(1).expect("the kernel virtual area is empty");
+        mapper
+            .map_range(vaddr, paddr, PAGE_SIZE, PageSize::Size4K, DEVICE_FLAGS)
+            .expect("mapping the console");
+        vaddr
+    });
+
     // SAFETY: the new tables map the kernel image at the addresses it is
     // running from and the whole direct map, which holds the current stack,
     // the boot info and the frame metadata, all at unchanged addresses.
     unsafe { arch::set_kernel_root(mapper.root()) };
+    // Nothing may be printed between the switch and this.
+    if let Some(vaddr) = console {
+        arch::serial::relocate(vaddr);
+    }
     *KERNEL.lock() = Some(mapper);
 }
 
@@ -198,6 +241,7 @@ impl KStack {
             // be mapped there.
             return None;
         }
+        arch::publish_tables();
         Some(Self { base })
     }
 
@@ -221,13 +265,8 @@ pub(crate) fn map_device(paddr: usize, len: usize) -> Option<usize> {
     KERNEL
         .lock()
         .as_mut()?
-        .map_range(
-            vaddr,
-            paddr,
-            len,
-            PageSize::Size4K,
-            PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE | PteFlags::NO_CACHE,
-        )
+        .map_range(vaddr, paddr, len, PageSize::Size4K, DEVICE_FLAGS)
         .ok()?;
+    arch::publish_tables();
     Some(vaddr)
 }

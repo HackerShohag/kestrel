@@ -9,6 +9,15 @@ use super::io::{inb, outb};
 
 const COM1: u16 = 0x3F8;
 
+/// The console is reached through I/O ports: there are no registers the
+/// kernel address space would have to map.
+pub(crate) fn device() -> Option<usize> {
+    None
+}
+
+/// Nothing to do: see [`device`].
+pub(crate) fn relocate(_vaddr: usize) {}
+
 /// The COM1 serial port. The type holds no state, so a second instance (as
 /// the panic path creates) only risks interleaved output.
 pub(crate) struct Serial;

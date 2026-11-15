@@ -32,6 +32,18 @@ pub(crate) const LOW_MEMORY_RESERVED: usize = 0x10_0000;
 /// every user address space has to carry the kernel's half.
 pub(crate) const USER_SHARES_KERNEL_TABLES: bool = true;
 
+/// The direct map covers all of the physical address space the firmware
+/// reported, RAM or not: firmware tables are read through it.
+pub(crate) const DIRECT_MAP_RAM_ONLY: bool = false;
+
+/// Make sure that page-table entries written so far are seen by the next
+/// instructions. On x86-64 they always are.
+pub(crate) fn publish_tables() {}
+
+/// Make sure that instructions written to `len` bytes at `vaddr` are the
+/// ones executed from now on. On x86-64 they always are.
+pub(crate) fn sync_instruction_cache(_vaddr: usize, _len: usize) {}
+
 /// Mask interrupts on this CPU and say whether they were enabled.
 pub(crate) fn irq_disable_save() -> bool {
     let flags: u64;

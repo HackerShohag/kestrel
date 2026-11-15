@@ -188,7 +188,7 @@ pub fn discover<'a>(rsdp: u64, read: impl Fn(u64, usize) -> Option<&'a [u8]>) ->
     tables
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 mod machine {
     use alloc::vec::Vec;
     use core::slice;
@@ -253,9 +253,9 @@ mod machine {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(crate) use machine::init;
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use machine::{madt, table};
 
 #[cfg(test)]

@@ -15,7 +15,8 @@
 //!   `install`, `local_ptr`.
 //! - **Platform**: `init_platform`, `platform_cpu_count`, `smp::
 //!   boot_secondaries`, `LOW_MEMORY_RESERVED`.
-//! - **Console**: `serial::Serial`.
+//! - **Console**: `serial::Serial`, and `serial::device` with
+//!   `serial::relocate` for a console whose registers are memory mapped.
 //! - **Interrupt controller** (`intc`): `classify`, `end_of_interrupt`,
 //!   `send_ipi`, `stop_other_cpus`, `route`, `set_line_masked`,
 //!   `owns_memory`, the identifiers `RESCHEDULE` and `TLB_FLUSH`, and
@@ -25,14 +26,23 @@
 //! - **Switching** (`context`): `context_switch`, `initial_stack_pointer`,
 //!   `gate_enter`, `gate_abort`.
 //! - **Memory**: `copy_bytes`, `flush_page`, `flush_all`, `set_kernel_root`,
-//!   `set_user_root`, `clear_user_root`, `USER_SHARES_KERNEL_TABLES`, and the
-//!   page-table entry format in `mm::page_table`.
-//! - **User mode** (`user`): `UserContext`, `ReturnReason`.
+//!   `set_user_root`, `clear_user_root`, `publish_tables`,
+//!   `sync_instruction_cache`, `USER_SHARES_KERNEL_TABLES`, `DIRECT_MAP_RAM_ONLY`, and the page-table
+//!   entry format in `mm::page_table`.
+//! - **User mode** (`user`): `UserContext`, `ReturnReason`. The register
+//!   names are the architecture's; `UserContext` has accessors for what
+//!   every architecture has (program counter, stack pointer, system call
+//!   number, arguments and result).
 //! - **Floating point** (`fpu`): `FpuState`, `save`, `restore`.
 //!
 //! Some things exist on one architecture only and are compiled for it
 //! alone: I/O ports and legacy interrupt lines on x86-64, the device tree
 //! on AArch64.
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::*;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;

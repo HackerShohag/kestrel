@@ -96,6 +96,21 @@ pub enum ReturnReason {
     Interrupted,
 }
 
+impl ReturnReason {
+    /// If the program touched memory it may not touch in that way, the
+    /// address it touched.
+    pub fn memory_fault(&self) -> Option<usize> {
+        match *self {
+            ReturnReason::Exception {
+                vector: PAGE_FAULT,
+                fault_address,
+                ..
+            } => Some(fault_address),
+            _ => None,
+        }
+    }
+}
+
 // See the module documentation. `trap_from_user` is jumped to from
 // `trap_common` with the stack holding: vector, error code, rip, cs, rflags,
 // rsp, ss, and above them the context pointer pushed by `user_enter`.
@@ -273,6 +288,42 @@ impl UserContext {
             rflags: RFLAGS_INTERRUPTS | RFLAGS_RESERVED_ONE,
             ..Self::default()
         }
+    }
+
+    /// Address of the next instruction.
+    pub fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    /// Set the address of the next instruction.
+    pub fn set_pc(&mut self, pc: u64) {
+        self.rip = pc;
+    }
+
+    /// The stack pointer.
+    pub fn stack_pointer(&self) -> u64 {
+        self.rsp
+    }
+
+    /// Set the stack pointer.
+    pub fn set_stack_pointer(&mut self, sp: u64) {
+        self.rsp = sp;
+    }
+
+    /// The system call number, by the architecture's convention (`rax`).
+    pub fn syscall_number(&self) -> u64 {
+        self.rax
+    }
+
+    /// The system call arguments, by the architecture's convention
+    /// (`rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`).
+    pub fn syscall_arguments(&self) -> [u64; 6] {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+
+    /// Set what the system call returns (`rax`).
+    pub fn set_syscall_result(&mut self, value: u64) {
+        self.rax = value;
     }
 
     /// Run the program in address space `vm` until it comes back to the

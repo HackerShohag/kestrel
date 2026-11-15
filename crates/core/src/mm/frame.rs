@@ -40,6 +40,8 @@ fn usable_span(region: &MemoryRegion, limit: usize) -> Option<(usize, usize)> {
     if region.kind != MemoryKind::USABLE {
         return None;
     }
+    // The reserved amount is zero on some architectures.
+    #[allow(clippy::unnecessary_min_or_max)]
     let start = align_up((region.start as usize).max(LOW_RESERVED), PAGE_SIZE);
     let end = align_down((region.end() as usize).min(limit), PAGE_SIZE);
     (start < end).then_some((start, end))

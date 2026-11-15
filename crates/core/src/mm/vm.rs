@@ -247,9 +247,14 @@ impl VmSpace {
         let mut tables = self.inner.tables.lock();
         let Tables { mapper, frames } = &mut *tables;
         let mapper = mapper.as_mut().expect("the address space is alive");
+        if perms.execute {
+            // What the frame holds now is what the program must execute.
+            arch::sync_instruction_cache(phys_to_virt(frame.paddr()), PAGE_SIZE);
+        }
         mapper.map(vaddr, frame.paddr(), PageSize::Size4K, perms.flags())?;
         frames.insert(vaddr, (frame, perms));
         // A page that was not present is not cached anywhere: no flush.
+        arch::publish_tables();
         Ok(())
     }
 
@@ -357,6 +362,9 @@ impl VmSpace {
                 return Err(VmError::NotWritable);
             }
             frame.write_bytes(offset, &data[done..done + len])?;
+            if perms.execute {
+                arch::sync_instruction_cache(phys_to_virt(frame.paddr()) + offset, len);
+            }
             done += len;
         }
         Ok(())
