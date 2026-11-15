@@ -3,11 +3,14 @@
 
 # Kestrel on the OnePlus 6
 
-**Status: built and checked on the host, never run on the phone.** Everything
-below the boot loader hand-over is the same code that passes the self-test on
-QEMU's `virt` machine. What is specific to the phone (the device tree, the
-boot image, the screen) has only been checked as far as that is possible
-without the hardware. Expect to iterate.
+**Status: the phone's boot loader does not start the image yet; the kernel
+has never run on the phone.** Everything below the boot loader hand-over is
+the same code that passes the self-test on QEMU's `virt` machine. What is
+specific to the phone (the device tree, the boot image, the screen) has only
+been checked as far as that is possible without the hardware.
+
+**Read "First attempt on a phone" below before trying it.** A boot attempt
+that the boot loader refuses is not free of side effects.
 
 ## What it does
 
@@ -15,8 +18,9 @@ The kernel boots, starts all eight CPUs, shows its console on the screen,
 runs the self-test (well under a minute), prints `KESTREL-SELFTEST: PASS` or
 `FAIL`, and restarts the phone two minutes later.
 
-Nothing is written to the phone. `fastboot boot` loads the image into RAM and
-starts it; after the restart the phone boots what it booted before.
+`fastboot boot` loads the image into RAM and starts it; no partition is
+written. But see below: when the boot loader refuses an image, it can change
+which slot the phone boots from.
 
 ## What you need
 
@@ -56,6 +60,41 @@ The console starts again at the top when it reaches the bottom of the screen
 instead of scrolling. The newest text is the block that ends above the blank
 line.
 
+## First attempt on a phone (2026-11-15)
+
+Tried on a OnePlus 6 with Ubuntu Touch installed, boot loader unlocked.
+
+- `fastboot boot` answers `OKAY`, and the phone stays in fastboot mode. The
+  boot loader loaded the image and then declined to start it. The kernel
+  never ran.
+- The same happens, from a freshly restarted boot loader, with the boot
+  image a mainline-kernel distribution publishes for this phone. So the
+  refusal is not about Kestrel's image. That image and ours are packed the
+  same way and carry the same identifiers.
+- The likely reason: the phone still has the `dtbo` partition of its
+  Android-style system. While that partition holds a valid overlay, the boot
+  loader merges it into whatever device tree the boot image brings, and a
+  tree without the labels the overlay refers to cannot be merged. This is
+  why the install instructions of mainline distributions for this phone
+  have the user erase `dtbo`, which in turn stops an Android-style system
+  from booting until `dtbo` is written back.
+- **Side effect.** After a refused boot attempt this boot loader can mark
+  the active slot as unbootable and switch to the other slot. The phone then
+  restarts into fastboot instead of its system. Nothing is lost; the slot
+  flags are put back with `fastboot set_active a` (or `b`: whichever
+  `fastboot getvar current-slot` showed before the attempt). Note the
+  current slot before trying, and avoid further attempts until the device
+  tree question is settled.
+
+Ways forward, none of them tried yet:
+
+1. Make Kestrel's tree mergeable: read the phone's `dtbo` partition (from
+   the installed system, as root), list the labels its overlays refer to,
+   and give the tree a `__symbols__` node that has them all, pointing at a
+   node the kernel ignores. Nothing on the phone changes.
+2. Erase `dtbo`, as the mainline distributions do, after saving a copy to
+   write back later.
+
 ## What could go wrong
 
 These are the things that could not be verified without the phone.
@@ -68,10 +107,10 @@ These are the things that could not be verified without the phone.
   stay. The timed restart exists for that case.
 - **The boot loader's device tree handling.** It picks the tree by
   `qcom,msm-id` and `qcom,board-id`, fills in the memory size and the command
-  line, and may try to apply the overlay from the phone's `dtbo` partition,
-  which was made for Android's tree. If it rejects the image for that reason
-  it says so on the fastboot screen. Do not erase partitions to get around it
-  without a backup; the installed system needs them.
+  line, and applies the overlay from the phone's `dtbo` partition if there is
+  one. That is where the first attempt ended; see above. Do not erase
+  partitions to get around it without a backup; the installed system needs
+  them.
 - **Where the kernel is loaded.** The entry code needs the image at a 2 MiB
   boundary plus `0x80000`, which is what the image header asks for and what
   this boot loader does for Linux. Anywhere else, it stops at once.

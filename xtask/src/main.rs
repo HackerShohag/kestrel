@@ -561,12 +561,10 @@ fn bootimg(mut options: Options) -> Result<()> {
     let image = board::package(&workspace_root(), board, &kernel, &cmdline)?;
     println!("xtask: boot image for {}: {}", board.name, image.display());
     println!("xtask: command line: {cmdline:?}");
+    println!("xtask: to try it: fastboot boot {}", image.display());
     println!(
-        "xtask: to try it without writing anything to the phone: fastboot boot {}",
-        image.display()
-    );
-    println!(
-        "xtask: read boards/{}/README.md first; this has not run on the hardware yet",
+        "xtask: read boards/{}/README.md first: the phone's boot loader does not start \
+         this image yet, and a refused attempt can change the phone's active slot",
         board.name
     );
     Ok(())
