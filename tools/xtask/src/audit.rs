@@ -35,7 +35,12 @@ const CORE: &str = "kernel/core";
 /// Workspace members that are not part of the kernel image: the UEFI
 /// loader talks to firmware, the build tooling runs on the host, and the
 /// programs under `usr/` run at user privilege, trusted with nothing.
-const NOT_KERNEL: &[&str] = &["arch/x86/boot/uefi", "tools/xtask", "usr/selftest"];
+const NOT_KERNEL: &[&str] = &[
+    "arch/x86/boot/uefi",
+    "tools/xtask",
+    "usr/selftest",
+    "usr/linux-test",
+];
 
 /// The member directories listed in the workspace manifest.
 fn workspace_members(root: &Path) -> Result<Vec<String>, String> {
