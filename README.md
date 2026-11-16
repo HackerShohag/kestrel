@@ -32,9 +32,9 @@ The tree follows the layout of the Linux source tree.
 | Directory | What is in it |
 | --- | --- |
 | `arch/<arch>/kernel/` | The trusted core's code for one architecture: entry, traps, interrupt controller, timer, context switch, user mode |
-| `arch/<arch>/kernel.ld` | Linker script of the kernel image |
-| `arch/x86_64/boot/uefi/` | The UEFI loader |
-| `arch/aarch64/boot/dts/` | Device trees of real machines, with notes per board |
+| `arch/<arch>/kernel/kestrel.lds` | Linker script of the kernel image |
+| `arch/x86/boot/uefi/` | The UEFI loader |
+| `arch/arm64/boot/dts/` | Device trees of real machines, with notes per board |
 | `arch/<arch>/selftest/` | The parts of the self-test that are machine code or need a particular device |
 | `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only place with `unsafe` |
 | `kernel/sched/`, `sync/`, `async/`, `cap/`, `domain/` | Scheduling policy, blocking primitives, the async executor, capabilities, isolation domains |
@@ -51,7 +51,7 @@ The tree follows the layout of the Linux source tree.
   building and testing, the boot flow, the memory layout, and the rules every
   change has to follow.
 - `Documentation/CHANGELOG.md`: what has been built, milestone by milestone.
-- `arch/aarch64/boot/dts/oneplus-enchilada/README.md`: running it on the phone.
+- `Documentation/arch/arm64/oneplus-enchilada.md`: running it on the phone.
 
 ## License
 

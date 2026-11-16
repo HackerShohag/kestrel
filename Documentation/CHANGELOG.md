@@ -22,6 +22,20 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Project
 
+#### 2026-11-16: architecture directories named as in Linux
+
+| Was | Is |
+| --- | --- |
+| `arch/aarch64/` | `arch/arm64/` |
+| `arch/x86_64/` | `arch/x86/` |
+| `arch/<arch>/kernel.ld` | `arch/<arch>/kernel/kestrel.lds` |
+| `arch/aarch64/boot/dts/oneplus-enchilada/kestrel.dts` | `arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.dts` |
+| `.../oneplus-enchilada/overlay-labels.txt` | `arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.overlay-labels` |
+| `.../oneplus-enchilada/README.md` | `Documentation/arch/arm64/oneplus-enchilada.md` |
+
+Rust's names for the targets (`x86_64`, `aarch64`) are unchanged where Rust
+uses them; `cargo xtask --arch` takes either name.
+
 #### 2026-11-16: source layout
 
 The tree is laid out like the Linux source tree. Nothing but paths changed;

@@ -5,8 +5,8 @@
 //!
 //! Everything that depends on the processor architecture or the machine
 //! is kept apart from the rest of the core, in `arch/<architecture>/kernel/`
-//! at the top of the source tree, next to the architecture's linker script
-//! and boot files. Those files are part of this crate all the same (they
+//! at the top of the source tree (`arch/x86` and `arch/arm64`, the names
+//! Linux uses), next to the architecture's boot files. Those files are part of this crate all the same (they
 //! are where most of its `unsafe` is) and are pulled in below. The rest of
 //! the core uses only what is listed here, and every architecture provides
 //! all of it under the same names:
@@ -43,13 +43,13 @@
 //! on AArch64.
 
 #[cfg(target_arch = "aarch64")]
-#[path = "../../../arch/aarch64/kernel/mod.rs"]
-mod aarch64;
+#[path = "../../../arch/arm64/kernel/mod.rs"]
+mod arm64;
 #[cfg(target_arch = "aarch64")]
-pub use aarch64::*;
+pub use arm64::*;
 
 #[cfg(target_arch = "x86_64")]
-#[path = "../../../arch/x86_64/kernel/mod.rs"]
-mod x86_64;
+#[path = "../../../arch/x86/kernel/mod.rs"]
+mod x86;
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::*;
+pub use x86::*;

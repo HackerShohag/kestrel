@@ -74,7 +74,7 @@ in fastboot mode. A plain mainline-style tree fails this way, which is why
 mainline distributions for this phone have their users erase `dtbo`.
 
 Kestrel's image does not need that. `cargo xtask bootimg` adds a
-`__symbols__` node with every label in `overlay-labels.txt`, all resolving to
+`__symbols__` node with every label in `sdm845-oneplus-enchilada.overlay-labels`, all resolving to
 one node, `kestrel,overlay-sink`, that the kernel never looks at. The overlay
 merges, everything it adds or changes lands in that node, and the nodes the
 kernel reads stay as they were. The list holds the 246 labels that the
@@ -128,9 +128,9 @@ console.
 
 ## Files
 
-- `kestrel.dts`: the device tree. Only what the kernel uses.
-- `overlay-labels.txt`: the labels the phone's overlays refer to.
+- `sdm845-oneplus-enchilada.dts`: the device tree. Only what the kernel uses.
+- `sdm845-oneplus-enchilada.overlay-labels`: the labels the phone's overlays refer to.
 - `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
 - `drivers/fbcon`: the console on the framebuffer.
-- `arch/aarch64/kernel`: everything else the phone has in common
+- `arch/arm64/kernel`: everything else the phone has in common
   with QEMU's `virt` machine.

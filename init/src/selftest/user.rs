@@ -21,11 +21,8 @@ use kestrel_core::task::Task;
 
 use super::wait_until;
 
-#[cfg_attr(target_arch = "x86_64", path = "../../../arch/x86_64/selftest/user.rs")]
-#[cfg_attr(
-    target_arch = "aarch64",
-    path = "../../../arch/aarch64/selftest/user.rs"
-)]
+#[cfg_attr(target_arch = "x86_64", path = "../../../arch/x86/selftest/user.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "../../../arch/arm64/selftest/user.rs")]
 mod machine;
 
 use machine::{

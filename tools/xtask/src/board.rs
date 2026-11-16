@@ -3,7 +3,7 @@
 
 //! Boot images for real machines.
 //!
-//! A board is a device tree source in `arch/aarch64/boot/dts/<name>/` and the way its
+//! A board is a device tree source in `arch/arm64/boot/dts/<vendor>/` and the way its
 //! boot loader wants a kernel packaged. For a phone that is an Android
 //! boot image: the kernel compressed with gzip, the device tree appended
 //! to it, wrapped by `mkbootimg` with the load offsets the boot loader
@@ -25,6 +25,10 @@ type Result<T> = std::result::Result<T, String>;
 /// How a board's boot loader wants its kernel.
 pub struct Board {
     pub name: &'static str,
+    /// The device tree source, under `arch/arm64/boot/dts/`, without its
+    /// `.dts`. A file of the same name ending in `.overlay-labels` lists
+    /// the labels the boot loader's overlay refers to, if there is one.
+    dts: &'static str,
     /// What the root of its device tree must be compatible with.
     compatible: &'static str,
     cpus: usize,
@@ -48,6 +52,7 @@ pub struct Board {
 
 pub const BOARDS: &[Board] = &[Board {
     name: "oneplus-enchilada",
+    dts: "qcom/sdm845-oneplus-enchilada",
     compatible: "oneplus,enchilada",
     cpus: 8,
     ram_base: 0x8000_0000,
@@ -267,10 +272,9 @@ fn check_overlay_sink(blob: &[u8], labels: &[String]) -> Result<()> {
 /// Name of the node that takes in what a boot loader's overlay adds.
 const OVERLAY_SINK: &str = "kestrel,overlay-sink";
 
-/// The labels in a board's `overlay-labels.txt`, if it has one: one per
-/// line, `#` starts a comment.
-fn overlay_labels(directory: &Path) -> Result<Vec<String>> {
-    let path = directory.join("overlay-labels.txt");
+/// The labels in the file at `path`, if there is one: one per line, `#`
+/// starts a comment.
+fn overlay_labels(path: &Path) -> Result<Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -315,15 +319,13 @@ fn overlay_sink(labels: &[String]) -> String {
 /// Package the flat kernel image at `kernel` for `board`. Returns the
 /// path of the boot image.
 pub fn package(root: &Path, board: &Board, kernel: &Path, cmdline: &str) -> Result<PathBuf> {
-    let source = root
-        .join("arch/aarch64/boot/dts")
-        .join(board.name)
-        .join("kestrel.dts");
+    let base = root.join("arch/arm64/boot/dts").join(board.dts);
+    let source = base.with_extension("dts");
     let out = root.join("target/boards").join(board.name);
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let path = |name: &str| out.join(name);
 
-    let labels = overlay_labels(source.parent().expect("the source is in a directory"))?;
+    let labels = overlay_labels(&base.with_extension("overlay-labels"))?;
     let mut text = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
     if !labels.is_empty() {
         text.push_str(&overlay_sink(&labels));

@@ -4,7 +4,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "arch/x86_64/boot/uefi",
+    "arch/x86/boot/uefi",
     "drivers/fbcon",
     "init",
     "kernel/async",

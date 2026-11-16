@@ -19,10 +19,11 @@
 //! panic report and a failure status.
 //!
 //! `bootimg` packages the AArch64 kernel for a real machine, one of the
-//! boards in `arch/aarch64/boot/dts/`: so far `oneplus-enchilada`, the
+//! boards with a device tree in `arch/arm64/boot/dts/`: so far `oneplus-enchilada`, the
 //! OnePlus 6.
 //!
-//! `ARCH` is `x86_64` (the default) or `aarch64`. The x86-64 kernel boots
+//! `ARCH` is `x86` (the default) or `arm64`, the names Linux uses;
+//! `x86_64` and `aarch64` are accepted too. The x86-64 kernel boots
 //! through its UEFI loader on QEMU's `q35` machine; the AArch64 kernel is
 //! a flat image that QEMU's `virt` machine loads directly.
 
@@ -130,7 +131,7 @@ fn main() -> ExitCode {
         "audit" => audit::run(&workspace_root()),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|crash|bootimg|audit|miri> [--arch x86_64|aarch64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT] [--board NAME]");
+            println!("usage: cargo xtask <build|run|test|crash|bootimg|audit|miri> [--arch x86|arm64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT] [--board NAME]");
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -171,9 +172,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--board" => options.board = Some(args.next().ok_or("--board needs a name")?),
             "--arch" => {
                 options.arch = match args.next().as_deref() {
-                    Some("x86_64") => Arch::X86_64,
-                    Some("aarch64") => Arch::Aarch64,
-                    _ => return Err("--arch needs `x86_64` or `aarch64`".into()),
+                    Some("x86" | "x86_64") => Arch::X86_64,
+                    Some("arm64" | "aarch64") => Arch::Aarch64,
+                    _ => return Err("--arch needs `x86` or `arm64`".into()),
                 }
             }
             other => return Err(format!("unknown option `{other}`")),
@@ -565,7 +566,7 @@ fn bootimg(mut options: Options) -> Result<()> {
     println!("xtask: command line: {cmdline:?}");
     println!("xtask: to try it: fastboot boot {}", image.display());
     println!(
-        "xtask: read arch/aarch64/boot/dts/{}/README.md first: a boot attempt that the boot loader \
+        "xtask: read Documentation/arch/arm64/{}.md first: a boot attempt that the boot loader \
          refuses can change the phone's active slot",
         board.name
     );

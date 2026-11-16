@@ -70,7 +70,7 @@ runs on that phone as well). The port was done between milestones 3.1 and
 
 | # | Step | State |
 | --- | --- | --- |
-| P.1 | Everything x86-specific behind `arch/x86_64/kernel`; the interface is listed in `kernel/core/src/arch.rs` | done |
+| P.1 | Everything x86-specific behind `arch/x86/kernel`; the interface is listed in `kernel/core/src/arch.rs` | done |
 | P.2 | Page-table entry format per architecture | done |
 | P.3 | Flattened device tree parser | done |
 | P.4 | AArch64 on QEMU `virt`: boot as an arm64 `Image`, MMU, vectors, PL011, GICv3, generic timer, SMP through PSCI | done |
@@ -130,7 +130,7 @@ cargo xtask build     # build loader and kernel, assemble target/esp
 cargo xtask run       # boot in QEMU, serial console on the terminal
 cargo xtask test      # boot, run the in-kernel self-test, check the result
 cargo xtask crash     # boot with deliberate crashes; each must end in a panic report
-cargo xtask bootimg   # package the AArch64 kernel for a real machine (arch/aarch64/boot/dts/)
+cargo xtask bootimg   # package the AArch64 kernel for a real machine (arch/arm64/boot/dts/)
 cargo xtask audit     # check the unsafe rules and the core's size budget
 cargo xtask miri      # host tests under Miri (needs nightly + the miri component)
 cargo test -p kestrel-core    # host unit tests of the pure-logic modules
@@ -171,7 +171,7 @@ How the pieces fit:
   (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The
   kernel ends the run through semihosting, so QEMU's exit status is the
   kernel's code itself: 16 for success, 17 for failure.
-- `bootimg` is described in `arch/aarch64/boot/dts/oneplus-enchilada/README.md`,
+- `bootimg` is described in `Documentation/arch/arm64/oneplus-enchilada.md`,
   together with what to expect on the phone.
 - OVMF under KVM sometimes hangs before it boots anything. `test` notices when
   the loader's first line has not appeared after 20 seconds, says so, and boots
@@ -233,7 +233,7 @@ Two things differ from Linux and are worth knowing:
 - **The memory mechanism is in the core** (`kernel/core/src/mm/`), because it
   is unsafe by nature. `mm/` at the top holds the policy on top of it.
 
-### arch/x86_64/boot/uefi (the loader)
+### arch/x86/boot/uefi (the loader)
 
 A freestanding UEFI application. It is not part of the kernel and may use
 `unsafe` (it talks to firmware).
@@ -478,7 +478,7 @@ On AArch64 there is no loader of our own; steps 1 to 3 are replaced by:
 1. A boot loader (QEMU's `-kernel`, or a phone's) loads the flat image at a
    2 MiB boundary plus `0x80000` and jumps to its first byte with the MMU off
    and the address of a device tree in `x0`.
-2. The entry assembly (`arch/aarch64/kernel/boot.rs`) drops from EL2 to EL1 if it was
+2. The entry assembly (`arch/arm64/kernel/boot.rs`) drops from EL2 to EL1 if it was
    entered in EL2, clears `.bss`, and builds entry page tables: the image at
    its link address, a direct map of the low 512 GiB, and an identity mapping
    needed only while the MMU comes on. It turns the MMU on and jumps to the
@@ -872,7 +872,7 @@ the operation and validates its arguments.
   `mm::vm` do both; new code that edits tables has to as well. On x86-64
   the two functions are empty.
 - Machines are described to the kernel by firmware tables: ACPI on x86-64, a
-  device tree on AArch64. A new machine is a new device tree (see `arch/aarch64/boot/dts/`),
+  device tree on AArch64. A new machine is a new device tree (see `arch/arm64/boot/dts/`),
   not new kernel code, as long as its interrupt controller, timer and console
   are ones the core knows. What a boot loader leaves running and has to be
   undone goes into `init/src/board.rs`.
