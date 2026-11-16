@@ -327,6 +327,12 @@ impl UserContext {
         self.rax = value;
     }
 
+    /// Set the registers that carry system call arguments, for a system
+    /// call that hands values back in them.
+    pub fn set_syscall_arguments(&mut self, values: [u64; 6]) {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = values;
+    }
+
     /// Run the program in address space `vm` until it comes back to the
     /// kernel, and say why it did.
     ///

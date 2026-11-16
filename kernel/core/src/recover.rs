@@ -60,7 +60,10 @@ pub struct Fault {
 }
 
 impl Fault {
-    fn new(message: &str) -> Fault {
+    /// A fault with `message`, for code that contains failures of its own
+    /// kind (a user-mode domain that took an exception, say) and reports
+    /// them the way a recovered panic is reported.
+    pub fn new(message: &str) -> Fault {
         let mut text = String::new();
         // The fault may itself be about memory running out: if there is
         // none for the message, report the fault without one.

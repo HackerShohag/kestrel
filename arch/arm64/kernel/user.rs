@@ -258,6 +258,13 @@ impl UserContext {
         self.x[0] = value;
     }
 
+    /// Set the registers that carry system call arguments, for a system
+    /// call that hands values back in them. On this architecture the
+    /// first of them is also the result register.
+    pub fn set_syscall_arguments(&mut self, values: [u64; 6]) {
+        self.x[..6].copy_from_slice(&values);
+    }
+
     /// Run the program in address space `vm` until it comes back to the
     /// kernel, and say why it did.
     ///
