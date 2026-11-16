@@ -127,6 +127,30 @@ const TESTS: &[(&str, Test)] = &[
         "domains: calls in flight keep their heap",
         domains::calls_in_flight_keep_their_heap,
     ),
+    (
+        "exchange heap: values, handles, reuse",
+        exchange::values_live_on_the_exchange_heap,
+    ),
+    (
+        "exchange heap: a value crosses without being copied",
+        exchange::a_value_crosses_without_being_copied,
+    ),
+    (
+        "exchange heap: a domain's values die with it",
+        exchange::a_domains_values_die_with_it,
+    ),
+    (
+        "exchange heap: a stale handle is refused",
+        exchange::a_stale_handle_is_refused,
+    ),
+    (
+        "exchange heap: a value in use is not pulled away",
+        exchange::a_value_in_use_is_not_pulled_away,
+    ),
+    (
+        "exchange heap: all CPUs at once",
+        exchange::exchange_values_from_every_cpu,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -208,6 +232,7 @@ mod cores;
 )]
 mod device;
 mod domains;
+mod exchange;
 mod futures;
 mod memory;
 mod rcu;
