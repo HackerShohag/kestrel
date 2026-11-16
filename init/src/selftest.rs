@@ -168,6 +168,22 @@ const TESTS: &[(&str, Test)] = &[
         "interfaces: callers on every CPU take turns",
         interfaces::callers_on_every_cpu_take_turns,
     ),
+    (
+        "supervision: a hung call is stopped",
+        supervision::a_hung_call_is_stopped,
+    ),
+    (
+        "supervision: restarts, and giving up",
+        supervision::a_supervisor_restarts_and_gives_up,
+    ),
+    (
+        "supervision: device claims end with their domain",
+        device::claims_end_with_their_domain,
+    ),
+    (
+        "supervision: every injected fault is recovered",
+        supervision::every_injected_fault_is_recovered,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -251,6 +267,7 @@ mod futures;
 mod interfaces;
 mod memory;
 mod rcu;
+mod supervision;
 mod sync;
 mod timing;
 mod user;

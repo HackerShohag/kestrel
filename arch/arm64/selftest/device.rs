@@ -216,3 +216,66 @@ pub fn interrupt_wakes_a_future() -> Result<(), String> {
     check!(seen >= 1, "the future counted {} interrupts", seen);
     Ok(())
 }
+
+pub fn claims_end_with_their_domain() -> Result<(), String> {
+    use kestrel_core::sync::SpinLock;
+    use kestrel_domain::Domain;
+
+    let Some(clock) = find_clock() else {
+        return no_clock();
+    };
+    let (registers, interrupt, level) = (clock.registers, clock.interrupt, clock.level_triggered);
+    // A driver claims the clock's registers and interrupt line, and
+    // smuggles the register handle out to the kernel.
+    let smuggled: Arc<SpinLock<Option<Arc<IoMem>>>> = Arc::new(SpinLock::new(None));
+    let domain = Domain::new("clock driver");
+    let inside = smuggled.clone();
+    let claimed = domain.call(move || {
+        let (Ok(memory), Ok(line)) = (
+            IoMem::claim(registers, 0x1000),
+            IrqLine::spi(interrupt, level),
+        ) else {
+            return false;
+        };
+        core::mem::forget(line);
+        *inside.lock() = Some(kestrel_core::mm::in_kernel_heap(|| Arc::new(memory)));
+        true
+    });
+    check!(
+        matches!(claimed, Ok(true)),
+        "the driver could not claim its device"
+    );
+    check!(
+        IoMem::claim(registers, 0x1000).err() == Some(IoError::Busy)
+            && IrqLine::spi(interrupt, level).err() == Some(IrqError::Busy),
+        "the driver's claims are not held"
+    );
+
+    // The driver fails: its claims go with it.
+    let _ = domain.call(|| panic!("the driver fails"));
+    let memory = IoMem::claim(registers, 0x1000);
+    let line = IrqLine::spi(interrupt, level);
+    check!(
+        memory.is_ok() && line.is_ok(),
+        "the device stayed claimed after its driver ended: {:?} {:?}",
+        memory.as_ref().err(),
+        line.as_ref().err()
+    );
+
+    // The handle that got out is dead, and dropping it does not release
+    // the new driver's claim.
+    let stale = smuggled.lock().take().ok_or("the handle did not get out")?;
+    let probe = stale.clone();
+    let used = kestrel_core::recover::catch(move || probe.read32(DATA));
+    check!(
+        used.is_err_and(|fault| fault.message().contains("revoked")),
+        "a revoked register handle still worked"
+    );
+    drop(stale);
+    check!(
+        IoMem::claim(registers, 0x1000).err() == Some(IoError::Busy),
+        "dropping a revoked handle released somebody else's claim"
+    );
+    drop((memory, line));
+    Ok(())
+}

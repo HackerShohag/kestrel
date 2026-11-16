@@ -235,3 +235,59 @@ pub fn interrupt_wakes_a_future() -> Result<(), String> {
     check!(seen >= WANTED, "the future counted {} interrupts", seen);
     Ok(())
 }
+
+pub fn claims_end_with_their_domain() -> Result<(), String> {
+    use kestrel_core::sync::SpinLock;
+    use kestrel_domain::Domain;
+
+    // A driver claims the interval timer's ports and interrupt line, and
+    // smuggles the port handle out to the kernel.
+    let smuggled: Arc<SpinLock<Option<Arc<IoPort>>>> = Arc::new(SpinLock::new(None));
+    let domain = Domain::new("timer driver");
+    let inside = smuggled.clone();
+    let claimed = domain.call(move || {
+        let (Ok(ports), Ok(line)) = (IoPort::claim(PIT_BASE, 4), IrqLine::isa(0)) else {
+            return false;
+        };
+        core::mem::forget(line);
+        *inside.lock() = Some(kestrel_core::mm::in_kernel_heap(|| Arc::new(ports)));
+        true
+    });
+    check!(
+        matches!(claimed, Ok(true)),
+        "the driver could not claim its device"
+    );
+    check!(
+        IoPort::claim(PIT_BASE, 4).err() == Some(IoError::Busy)
+            && IrqLine::isa(0).err() == Some(IrqError::Busy),
+        "the driver's claims are not held"
+    );
+
+    // The driver fails: its claims go with it.
+    let _ = domain.call(|| panic!("the driver fails"));
+    let ports = IoPort::claim(PIT_BASE, 4);
+    let line = IrqLine::isa(0);
+    check!(
+        ports.is_ok() && line.is_ok(),
+        "the device stayed claimed after its driver ended: {:?} {:?}",
+        ports.as_ref().err(),
+        line.as_ref().err()
+    );
+
+    // The handle that got out is dead, and dropping it does not release
+    // the new driver's claim.
+    let stale = smuggled.lock().take().ok_or("the handle did not get out")?;
+    let probe = stale.clone();
+    let used = kestrel_core::recover::catch(move || probe.read8(0));
+    check!(
+        used.is_err_and(|fault| fault.message().contains("revoked")),
+        "a revoked port handle still worked"
+    );
+    drop(stale);
+    check!(
+        IoPort::claim(PIT_BASE, 4).err() == Some(IoError::Busy),
+        "dropping a revoked handle released somebody else's claim"
+    );
+    drop((ports, line));
+    Ok(())
+}
