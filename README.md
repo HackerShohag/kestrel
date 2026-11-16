@@ -1,0 +1,58 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com> -->
+
+# Kestrel
+
+Kestrel is a framekernel written in Rust. All `unsafe` code is in one small
+crate, the trusted core, which provides mechanism only; everything else
+(scheduling, memory policy, isolation domains, drivers) is safe Rust on top of
+it. It runs on x86-64 and on AArch64, in QEMU and on a OnePlus 6 phone.
+
+It is being built in five stages. Stages 1 and 2 (the core, and the execution
+model: scheduler, async executor, allocators, RCU, capabilities) are done;
+Stage 3 (isolation domains and recovery from faults) is in progress.
+
+## Try it
+
+You need Rust through `rustup` and QEMU (`qemu-system-x86_64` with OVMF
+firmware, `qemu-system-aarch64`). The toolchain and targets are pinned in
+`rust-toolchain.toml` and install themselves on first use.
+
+```
+cargo xtask test                  # boot on x86-64 and run the self-test
+cargo xtask test --arch aarch64   # the same on AArch64
+cargo xtask run                   # boot with the console on the terminal
+cargo xtask bootimg               # boot image for the OnePlus 6
+```
+
+## Where things are
+
+The tree follows the layout of the Linux source tree.
+
+| Directory | What is in it |
+| --- | --- |
+| `arch/<arch>/kernel/` | The trusted core's code for one architecture: entry, traps, interrupt controller, timer, context switch, user mode |
+| `arch/<arch>/kernel.ld` | Linker script of the kernel image |
+| `arch/x86_64/boot/uefi/` | The UEFI loader |
+| `arch/aarch64/boot/dts/` | Device trees of real machines, with notes per board |
+| `arch/<arch>/selftest/` | The parts of the self-test that are machine code or need a particular device |
+| `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only place with `unsafe` |
+| `kernel/sched/`, `sync/`, `async/`, `cap/`, `domain/` | Scheduling policy, blocking primitives, the async executor, capabilities, isolation domains |
+| `mm/` | Memory policy |
+| `drivers/` | Drivers; so far the console on a framebuffer |
+| `init/` | The kernel image: `main` and the self-test |
+| `lib/` | Shared definitions; the loader-to-kernel protocol |
+| `tools/xtask/` | Build, run, test and audit tooling (`cargo xtask ...`) |
+| `Documentation/` | The developer's guide and the changelog |
+
+## Read next
+
+- `Documentation/DEVELOPERS_GUIDE.md`: what a framekernel is, the roadmap,
+  building and testing, the boot flow, the memory layout, and the rules every
+  change has to follow.
+- `Documentation/CHANGELOG.md`: what has been built, milestone by milestone.
+- `arch/aarch64/boot/dts/oneplus-enchilada/README.md`: running it on the phone.
+
+## License
+
+GPL-2.0-only; see `LICENSE`.

@@ -4,20 +4,20 @@
 [workspace]
 resolver = "3"
 members = [
-    "boot/uefi",
-    "crates/async",
-    "crates/bootinfo",
-    "crates/cap",
-    "crates/core",
-    "crates/domain",
-    "crates/fbcon",
-    "crates/kernel",
-    "crates/mem",
-    "crates/sched",
-    "crates/sync",
-    "xtask",
+    "arch/x86_64/boot/uefi",
+    "drivers/fbcon",
+    "init",
+    "kernel/async",
+    "kernel/cap",
+    "kernel/core",
+    "kernel/domain",
+    "kernel/sched",
+    "kernel/sync",
+    "lib/bootinfo",
+    "mm",
+    "tools/xtask",
 ]
-default-members = ["xtask"]
+default-members = ["tools/xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,15 +27,15 @@ authors = ["Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>"]
 publish = false
 
 [workspace.dependencies]
-kestrel-async = { path = "crates/async" }
-kestrel-bootinfo = { path = "crates/bootinfo" }
-kestrel-cap = { path = "crates/cap" }
-kestrel-core = { path = "crates/core" }
-kestrel-domain = { path = "crates/domain" }
-kestrel-fbcon = { path = "crates/fbcon" }
-kestrel-mem = { path = "crates/mem" }
-kestrel-sched = { path = "crates/sched" }
-kestrel-sync = { path = "crates/sync" }
+kestrel-async = { path = "kernel/async" }
+kestrel-bootinfo = { path = "lib/bootinfo" }
+kestrel-cap = { path = "kernel/cap" }
+kestrel-core = { path = "kernel/core" }
+kestrel-domain = { path = "kernel/domain" }
+kestrel-fbcon = { path = "drivers/fbcon" }
+kestrel-mem = { path = "mm" }
+kestrel-sched = { path = "kernel/sched" }
+kestrel-sync = { path = "kernel/sync" }
 
 [profile.dev]
 panic = "abort"

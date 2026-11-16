@@ -105,7 +105,7 @@ use `fastboot reboot bootloader` between attempts.
   boundary plus `0x80000`, which is what the image header asks for and what
   this boot loader does.
 - **The watchdog.** If the boot loader leaves it running the kernel stops it
-  (`crates/kernel/src/board.rs`). Whether it was running has not been looked
+  (`init/src/board.rs`). Whether it was running has not been looked
   at; the kernel ran for more than two minutes undisturbed either way.
 
 ## No serial console
@@ -130,7 +130,7 @@ console.
 
 - `kestrel.dts`: the device tree. Only what the kernel uses.
 - `overlay-labels.txt`: the labels the phone's overlays refer to.
-- `xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
-- `crates/fbcon`: the console on the framebuffer.
-- `crates/core/src/arch/aarch64`: everything else the phone has in common
+- `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
+- `drivers/fbcon`: the console on the framebuffer.
+- `arch/aarch64/kernel`: everything else the phone has in common
   with QEMU's `virt` machine.

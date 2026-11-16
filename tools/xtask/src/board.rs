@@ -3,7 +3,7 @@
 
 //! Boot images for real machines.
 //!
-//! A board is a device tree source in `boards/<name>/` and the way its
+//! A board is a device tree source in `arch/aarch64/boot/dts/<name>/` and the way its
 //! boot loader wants a kernel packaged. For a phone that is an Android
 //! boot image: the kernel compressed with gzip, the device tree appended
 //! to it, wrapped by `mkbootimg` with the load offsets the boot loader
@@ -315,7 +315,10 @@ fn overlay_sink(labels: &[String]) -> String {
 /// Package the flat kernel image at `kernel` for `board`. Returns the
 /// path of the boot image.
 pub fn package(root: &Path, board: &Board, kernel: &Path, cmdline: &str) -> Result<PathBuf> {
-    let source = root.join("boards").join(board.name).join("kestrel.dts");
+    let source = root
+        .join("arch/aarch64/boot/dts")
+        .join(board.name)
+        .join("kestrel.dts");
     let out = root.join("target/boards").join(board.name);
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let path = |name: &str| out.join(name);

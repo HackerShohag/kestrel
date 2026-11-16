@@ -4,7 +4,7 @@
 //! Self-tests that run code in user mode.
 //!
 //! The user program is machine code, different for each architecture; it
-//! lives in `user/<architecture>.rs` together with the names of the
+//! lives in `arch/<architecture>/selftest/user.rs` together with the names of the
 //! registers it uses. The tests here are the same for all of them.
 
 use alloc::string::String;
@@ -21,8 +21,11 @@ use kestrel_core::task::Task;
 
 use super::wait_until;
 
-#[cfg_attr(target_arch = "x86_64", path = "user/x86_64.rs")]
-#[cfg_attr(target_arch = "aarch64", path = "user/aarch64.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "../../../arch/x86_64/selftest/user.rs")]
+#[cfg_attr(
+    target_arch = "aarch64",
+    path = "../../../arch/aarch64/selftest/user.rs"
+)]
 mod machine;
 
 use machine::{

@@ -4,12 +4,12 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
-# The kernel is linked at a fixed address in the top 2 GiB (see crates/kernel/linker.ld).
+# The kernel is linked at a fixed address in the top 2 GiB (see arch/x86_64/kernel.ld).
 [target.x86_64-unknown-none]
 rustflags = ["-C", "relocation-model=static", "-C", "force-frame-pointers=yes"]
 
 # The AArch64 kernel is linked at a fixed address too (see
-# crates/kernel/linker-aarch64.ld). The target has no floating point, so
+# arch/aarch64/kernel.ld). The target has no floating point, so
 # kernel code never touches the registers that hold user state.
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-C", "relocation-model=static", "-C", "force-frame-pointers=yes"]

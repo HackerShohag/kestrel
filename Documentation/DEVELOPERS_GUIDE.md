@@ -7,7 +7,8 @@ Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 Kestrel is a framekernel written in Rust for x86-64. This guide explains what
 that means, how the repository is organised, how to build and test it, how the
-kernel boots, and the rules every change has to follow. `CHANGELOG.md` records
+kernel boots, and the rules every change has to follow. `CHANGELOG.md`, next
+to this file, records
 what has been built so far.
 
 ## 1. What a framekernel is
@@ -70,7 +71,7 @@ not run on the hardware yet). The port was done between milestones 3.1 and
 
 | # | Step | State |
 | --- | --- | --- |
-| P.1 | Everything x86-specific behind `crates/core/src/arch/x86_64`; the interface is listed in `arch/mod.rs` | done |
+| P.1 | Everything x86-specific behind `arch/x86_64/kernel`; the interface is listed in `kernel/core/src/arch.rs` | done |
 | P.2 | Page-table entry format per architecture | done |
 | P.3 | Flattened device tree parser | done |
 | P.4 | AArch64 on QEMU `virt`: boot as an arm64 `Image`, MMU, vectors, PL011, GICv3, generic timer, SMP through PSCI | done |
@@ -130,7 +131,7 @@ cargo xtask build     # build loader and kernel, assemble target/esp
 cargo xtask run       # boot in QEMU, serial console on the terminal
 cargo xtask test      # boot, run the in-kernel self-test, check the result
 cargo xtask crash     # boot with deliberate crashes; each must end in a panic report
-cargo xtask bootimg   # package the AArch64 kernel for a real machine (boards/)
+cargo xtask bootimg   # package the AArch64 kernel for a real machine (arch/aarch64/boot/dts/)
 cargo xtask audit     # check the unsafe rules and the core's size budget
 cargo xtask miri      # host tests under Miri (needs nightly + the miri component)
 cargo test -p kestrel-core    # host unit tests of the pure-logic modules
@@ -158,7 +159,7 @@ How the pieces fit:
   (`EFI/BOOT/BOOTX64.EFI` is the loader, `kestrel/kernel.elf` the kernel) and
   writes it as a FAT32 image, `target/esp.img`, which QEMU boots. Optional
   files the loader picks up: `kestrel/initrd` and `kestrel/cmdline`. File names
-  must fit the 8.3 format; the image writer (`xtask/src/fat.rs`) has no long
+  must fit the 8.3 format; the image writer (`tools/xtask/src/fat.rs`) has no long
   file name support.
 - `test` boots that directory with the `isa-debug-exit` device. The kernel
   writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33;
@@ -166,12 +167,12 @@ How the pieces fit:
   `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
 - With `--arch aarch64` there is no loader. `build` compiles the kernel for
   `aarch64-unknown-none-softfloat` and turns the ELF file into a flat image
-  (`xtask/src/image.rs`), `target/aarch64-unknown-none-softfloat/<profile>/kestrel.img`,
+  (`tools/xtask/src/image.rs`), `target/aarch64-unknown-none-softfloat/<profile>/kestrel.img`,
   which starts with the header of a Linux arm64 `Image`. QEMU's `virt` machine
   (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The
   kernel ends the run through semihosting, so QEMU's exit status is the
   kernel's code itself: 16 for success, 17 for failure.
-- `bootimg` is described in `boards/oneplus-enchilada/README.md`.
+- `bootimg` is described in `arch/aarch64/boot/dts/oneplus-enchilada/README.md`.
 - OVMF under KVM sometimes hangs before it boots anything. `test` notices when
   the loader's first line has not appeared after 20 seconds, says so, and boots
   again (up to six times). Such a stall says nothing about the kernel.
@@ -182,26 +183,57 @@ or the panic path, also `cargo xtask crash` for both.
 
 ## 5. Repository layout
 
+The tree is laid out like the Linux source tree, so that things are where a
+kernel developer looks for them. The unit is still the Cargo crate: each
+directory below holds whole crates.
+
 ```
+arch/                   everything specific to one processor architecture
+  x86_64/
+    kernel/             the trusted core's x86-64 code (part of kestrel-core)
+    kernel.ld           linker script of the kernel image
+    boot/uefi/          kestrel-boot: the UEFI loader
+    selftest/           the self-test's x86-64 parts (test program, devices)
+  aarch64/
+    kernel/             the trusted core's AArch64 code (part of kestrel-core)
+    kernel.ld           linker script of the kernel image
+    boot/dts/           device trees of real machines, one directory per board
+    selftest/           the self-test's AArch64 parts
+kernel/
+  core/                 kestrel-core: the trusted core, the only unsafe code
+  sched/                kestrel-sched: scheduling policy
+  sync/                 kestrel-sync: wait queues, condition variables, semaphores
+  async/                kestrel-async: per-CPU executor for futures
+  cap/                  kestrel-cap: capabilities
+  domain/               kestrel-domain: isolation domains
+mm/                     kestrel-mem: memory policy
+drivers/
+  fbcon/                kestrel-fbcon: text console on a framebuffer
+init/                   kestrel-kernel: the kernel image (main, the self-test)
+lib/
+  bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
+tools/
+  xtask/                build, run, test, crash, bootimg, audit, miri
+Documentation/          this guide and the changelog
 Cargo.toml              workspace (edition 2024, panic = abort)
 rust-toolchain.toml     toolchain pin
-.cargo/config.toml      xtask alias; kernel code model flags
-boards/                 real machines: a device tree source and notes per board
-boot/uefi/              kestrel-boot: the UEFI loader (x86-64 only)
-crates/async/           kestrel-async: per-CPU executor for futures (safe Rust)
-crates/bootinfo/        kestrel-bootinfo: loader-to-kernel protocol
-crates/cap/             kestrel-cap: capabilities, handles to kernel objects with rights (safe Rust)
-crates/core/            kestrel-core: the trusted core
-crates/mem/             kestrel-mem: memory policy (safe Rust)
-crates/sched/           kestrel-sched: scheduling policy (safe Rust)
-crates/sync/            kestrel-sync: wait queues, condition variables, semaphores (safe Rust)
-crates/domain/          kestrel-domain: isolation domains (safe Rust)
-crates/fbcon/           kestrel-fbcon: text console on a framebuffer (safe Rust)
-crates/kernel/          kestrel-kernel: the kernel image (bin "kestrel")
-xtask/                  build, run, test, crash, bootimg, audit
+.cargo/config.toml      the `cargo xtask` alias; kernel code model flags
 ```
 
-### boot/uefi (the loader)
+File systems, the block layer and networking will get `fs/`, `block/` and
+`net/` when Stage 4 adds them; translated drivers go under `drivers/`.
+
+Two things differ from Linux and are worth knowing:
+
+- **The trusted core is one crate spread over two places.** Its generic
+  code is in `kernel/core/src/`; its architecture code is in
+  `arch/<arch>/kernel/` and is pulled in from `kernel/core/src/arch.rs` with
+  `#[path]`. All `unsafe` in the kernel is in those directories and nowhere
+  else, and `cargo xtask audit` counts both against the core's size budget.
+- **The memory mechanism is in the core** (`kernel/core/src/mm/`), because it
+  is unsafe by nature. `mm/` at the top holds the policy on top of it.
+
+### arch/x86_64/boot/uefi (the loader)
 
 A freestanding UEFI application. It is not part of the kernel and may use
 `unsafe` (it talks to firmware).
@@ -214,7 +246,7 @@ A freestanding UEFI application. It is not part of the kernel and may use
 | `paging.rs` | Initial page tables |
 | `serial.rs` | COM1 output for loader messages |
 
-### crates/bootinfo
+### lib/bootinfo
 
 `BootInfo` is a `#[repr(C)]` struct of `u64` fields holding physical addresses:
 memory map, kernel image location, ACPI RSDP or device tree blob, optional
@@ -222,7 +254,7 @@ initrd and command line, boot stack. On x86-64 the loader fills it in; on
 AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
 `KERNEL_BASE = 0xFFFF_FFFF_8000_0000`.
 
-### crates/core (kestrel-core)
+### kernel/core (kestrel-core)
 
 | Module | Role |
 | --- | --- |
@@ -234,7 +266,7 @@ AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP
 | `io` | `IoPort` (x86-64) and `IoMem`: claimed, checked access to device registers |
 | `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
 | `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks |
-| `arch` | The interface every architecture provides; the list is the module documentation of `arch/mod.rs` |
+| `arch` | The interface every architecture provides; the list is the module documentation of `kernel/core/src/arch.rs` |
 | `arch::x86_64::boot` | `_start`, platform bring-up (ACPI, APICs) |
 | `arch::x86_64::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features |
 | `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
@@ -274,7 +306,7 @@ The modules marked host-testable also compile for the host, so their unit tests
 run with plain `cargo test` and can run under Miri. Machine-facing modules are
 compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
 
-### crates/sched (kestrel-sched)
+### kernel/sched (kestrel-sched)
 
 The scheduling policy, in safe Rust. It implements the core's
 `task::Scheduler` (which task next) and `time::TimerHandler` (when each CPU's
@@ -305,7 +337,7 @@ crate decides which task and when.
 - Per-CPU state is behind one spin lock per CPU. The policy never holds two of
   them at once.
 
-### crates/cap (kestrel-cap)
+### kernel/cap (kestrel-cap)
 
 Capabilities, in safe Rust: how code outside the kernel will name kernel
 objects. A `Capability` pairs an object (`Arc<dyn Any + Send + Sync>`) with
@@ -324,14 +356,14 @@ entry stays invalid even after the slot is reused. `Handle::from_raw` accepts
 any number; the table decides whether it names anything, which is what a
 system-call layer needs.
 
-### crates/domain (kestrel-domain)
+### kernel/domain (kestrel-domain)
 
 Isolation domains, in safe Rust: parts of the kernel whose failure must not
 take the rest down. `Domain::call(action)` runs code inside a domain. If it
 panics, the call returns `Err(DomainError::Fault(fault))`, the domain is marked
 faulted, and later calls return `Err(DomainError::Dead)` until `restart()`.
 
-### crates/mem (kestrel-mem)
+### mm (kestrel-mem)
 
 The memory policy, in safe Rust. It implements the core's `mm::MemoryPolicy`:
 how many free objects of each size a CPU caches, how many empty slabs the heap
@@ -339,7 +371,7 @@ keeps, and how many free frames a CPU caches. `init()` registers it;
 `report()` returns the frame counters, and `report().uncommitted_frames()` is
 the figure to compare when looking for leaked frames.
 
-### crates/sync (kestrel-sync)
+### kernel/sync (kestrel-sync)
 
 Blocking synchronisation in safe Rust, built on the core's `Mutex`, `RwLock`,
 `SpinLock` and `park`/`unpark`: `WaitQueue`, `Condvar` and `Semaphore`, each
@@ -347,7 +379,7 @@ with a timed variant through `kestrel_sched::park_timeout`. `channel::spsc` is
 a blocking channel over the core's lock-free ring, for handing work from one
 CPU to another.
 
-### crates/async (kestrel-async)
+### kernel/async (kestrel-async)
 
 Futures, in safe Rust. `init()` starts one executor per CPU (a kernel task
 pinned to that CPU). `spawn(future)` queues a future on the calling CPU's
@@ -362,7 +394,7 @@ Rules for code inside a future:
 - A waker may be called from interrupt context. Wakers from this crate only
   take spin locks and unpark a task, which is fine there.
 
-### crates/fbcon (kestrel-fbcon)
+### drivers/fbcon (kestrel-fbcon)
 
 The kernel console on a `simple-framebuffer`: the display a boot loader left
 on, described in the device tree. `font.rs` is a 5 by 9 bitmap font kept as
@@ -372,7 +404,7 @@ the bottom of the screen instead of scrolling) and has host tests;
 console with `console::set_sink`. The core replays what was printed before, so
 the screen shows the boot from its first line.
 
-### crates/kernel
+### init
 
 The composition root. `main.rs` declares the entry with
 `kestrel_core::kernel_main!(main)`, deals with what the boot loader left
@@ -381,8 +413,8 @@ framebuffer, prints a banner and the memory report, runs `selftest.rs`, and
 reports the result. No `unsafe`.
 
 The self-test is the same on every architecture. What differs lives in
-`selftest/user/<arch>.rs` (the machine code of the user test program and the
-names of its registers) and `selftest/device/<arch>.rs` (the devices at hand:
+`arch/<arch>/selftest/user.rs` (the machine code of the user test program and the
+names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand:
 the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 
 ### xtask
@@ -432,7 +464,7 @@ On AArch64 there is no loader of our own; steps 1 to 3 are replaced by:
 1. A boot loader (QEMU's `-kernel`, or a phone's) loads the flat image at a
    2 MiB boundary plus `0x80000` and jumps to its first byte with the MMU off
    and the address of a device tree in `x0`.
-2. The entry assembly (`arch/aarch64/boot.rs`) drops from EL2 to EL1 if it was
+2. The entry assembly (`arch/aarch64/kernel/boot.rs`) drops from EL2 to EL1 if it was
    entered in EL2, clears `.bss`, and builds entry page tables: the image at
    its link address, a direct map of the low 512 GiB, and an identity mapping
    needed only while the MMU comes on. It turns the MMU on and jumps to the
@@ -501,7 +533,8 @@ masked and without a lock. Larger requests take whole frames from the pool.
 
 ### Unsafe code
 
-- `unsafe` appears only in `crates/core`. Other crates under `crates/` must have
+- `unsafe` appears only in the trusted core: `kernel/core` and
+  `arch/<arch>/kernel`. Every other kernel crate must have
   `#![forbid(unsafe_code)]` in their crate root.
 - In the core, every `unsafe { }` block and `unsafe impl` has a `// SAFETY:`
   comment starting within the 12 lines above it. Every `unsafe fn` documents its
@@ -613,7 +646,7 @@ faulting address when the exception was a bad memory access.
   holding a spin lock.
 - The user program used by the self-test is machine code in a byte array, one
   per architecture; its source is in the comment at the top of
-  `crates/kernel/src/selftest/user/<arch>.rs`. To change it, assemble (GNU
+  `arch/<arch>/selftest/user.rs`. To change it, assemble (GNU
   `as` with `.intel_syntax noprefix` for x86-64, `clang
   --target=aarch64-none-elf -c` for AArch64), dump the bytes with
   `objcopy -O binary`, and update the label offsets from `nm`.
@@ -638,7 +671,7 @@ and its interrupt with `IrqLine::spi(number, level_triggered)`.
 
 - Claims are exclusive and released on drop. The core refuses ranges it uses
   itself and ranges that could break the memory model; see `RESERVED_PORTS`
-  and `is_device_memory` in `crates/core/src/io.rs`.
+  and `is_device_memory` in `kernel/core/src/io.rs`.
 - Register accessors panic on an out-of-range or misaligned offset, like slice
   indexing.
 - The interrupt handler proper stays in the core and is tiny: count, wake the
@@ -723,8 +756,8 @@ the operation and validates its arguments.
 ### Architectures
 
 - Code that depends on the processor or the machine lives in
-  `crates/core/src/arch/<arch>/` and nowhere else. The generic core calls it
-  through the names listed in `arch/mod.rs`, which every architecture
+  `arch/<arch>/kernel/` and nowhere else. The generic core calls it
+  through the names listed in `kernel/core/src/arch.rs`, which every architecture
   provides. The few things that exist on one architecture only (`IoPort` and
   `IrqLine::isa` on x86-64, `IrqLine::spi` on AArch64) are compiled for it
   alone.
@@ -740,10 +773,10 @@ the operation and validates its arguments.
   `mm::vm` do both; new code that edits tables has to as well. On x86-64
   the two functions are empty.
 - Machines are described to the kernel by firmware tables: ACPI on x86-64, a
-  device tree on AArch64. A new machine is a new device tree (see `boards/`),
+  device tree on AArch64. A new machine is a new device tree (see `arch/aarch64/boot/dts/`),
   not new kernel code, as long as its interrupt controller, timer and console
   are ones the core knows. What a boot loader leaves running and has to be
-  undone goes into `crates/kernel/src/board.rs`.
+  undone goes into `init/src/board.rs`.
 
 ### Dependencies
 
@@ -763,11 +796,11 @@ parser; it has no other dependency.
 
 | Kind | Where | Runs with |
 | --- | --- | --- |
-| Host unit tests | `#[cfg(test)]` modules in `crates/core` and `crates/fbcon` | `cargo test -p kestrel-core`, `cargo test -p kestrel-fbcon` |
-| In-kernel self-test | `crates/kernel/src/selftest.rs` | `cargo xtask test`, `cargo xtask test --arch aarch64` |
-| Deliberate crashes | `crash()` in `crates/kernel/src/main.rs` | `cargo xtask crash`, `cargo xtask crash --arch aarch64` |
-| Board device tree | `check()` in `xtask/src/board.rs` | `cargo xtask bootimg` |
-| Rule audit | `xtask/src/audit.rs` | `cargo xtask audit` |
+| Host unit tests | `#[cfg(test)]` modules in `kernel/core` and `drivers/fbcon` | `cargo test -p kestrel-core`, `cargo test -p kestrel-fbcon` |
+| In-kernel self-test | `init/src/selftest.rs` | `cargo xtask test`, `cargo xtask test --arch aarch64` |
+| Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash`, `cargo xtask crash --arch aarch64` |
+| Board device tree | `check()` in `tools/xtask/src/board.rs` | `cargo xtask bootimg` |
+| Rule audit | `tools/xtask/src/audit.rs` | `cargo xtask audit` |
 | Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in
@@ -804,7 +837,7 @@ part of an address.
 - A kernel panic prints `*** KERNEL PANIC: ...`, including the register dump for
   CPU exceptions, and stops QEMU with the failure status.
 - To attach GDB, run QEMU by hand with `-s -S` added to the command line that
-  `xtask` uses (see `qemu()` in `xtask/src/main.rs`) and connect with
+  `xtask` uses (see `qemu()` in `tools/xtask/src/main.rs`) and connect with
   `target remote :1234`; the kernel ELF with symbols is
   `target/x86_64-unknown-none/debug/kestrel`.
 - `-d int,cpu_reset -no-reboot` on the QEMU command line logs every interrupt

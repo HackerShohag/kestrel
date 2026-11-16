@@ -4,7 +4,10 @@
 //! Source-level checks for the rules in the architecture spec:
 //!
 //! 1. every kernel crate except `kestrel-core` is `#![forbid(unsafe_code)]`
-//!    and does not contain the `unsafe` keyword at all;
+//!    and does not contain the `unsafe` keyword at all. The crates are the
+//!    members of the workspace; the trusted core is `kernel/core` together
+//!    with the `arch/<architecture>/kernel` directories, whose files are
+//!    compiled into it;
 //! 2. in `kestrel-core`, every `unsafe` block and `unsafe impl` is preceded
 //!    by a `SAFETY:` comment, and every `unsafe fn` states its contract;
 //! 3. `kestrel-core` stays under its line budget;
@@ -22,26 +25,71 @@ const CORE_LINE_BUDGET: usize = 20_000;
 /// How far above an `unsafe` the justifying comment may start.
 const SAFETY_WINDOW: usize = 12;
 
+/// The trusted core's own directory. The architecture directories'
+/// `kernel/` files belong to it as well.
+const CORE: &str = "kernel/core";
+/// Workspace members that are not part of the kernel image: the UEFI
+/// loader is a program of its own that talks to firmware, and the build
+/// tooling runs on the host.
+const NOT_KERNEL: &[&str] = &["arch/x86_64/boot/uefi", "tools/xtask"];
+
+/// The member directories listed in the workspace manifest.
+fn workspace_members(root: &Path) -> Result<Vec<String>, String> {
+    let manifest = read(&root.join("Cargo.toml"))?;
+    let list = manifest
+        .split_once("members = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(list, _)| list)
+        .ok_or("the workspace manifest has no member list")?;
+    Ok(list
+        .split(',')
+        .map(|entry| entry.trim().trim_matches('"').to_string())
+        .filter(|entry| !entry.is_empty())
+        .collect())
+}
+
+/// The subdirectories named `name` of the architecture directories.
+fn arch_directories(root: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    let arch = root.join("arch");
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&arch).map_err(|e| format!("reading {}: {e}", arch.display()))? {
+        let directory = entry.map_err(|e| e.to_string())?.path().join(name);
+        if directory.is_dir() {
+            found.push(directory);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 pub fn run(root: &Path) -> Result<(), String> {
     let mut problems = Vec::new();
-    let crates = root.join("crates");
 
+    // The trusted core: its crate and each architecture's part of it.
+    let mut core_files = rust_files(&root.join(CORE).join("src"))?;
+    for directory in arch_directories(root, "kernel")? {
+        core_files.extend(rust_files(&directory)?);
+    }
     let mut core_lines = 0;
-    for entry in fs::read_dir(&crates).map_err(|e| format!("reading {}: {e}", crates.display()))? {
-        let dir = entry.map_err(|e| e.to_string())?.path();
-        if !dir.join("Cargo.toml").exists() {
+    for file in &core_files {
+        let text = read(file)?;
+        core_lines += code_lines(&text);
+        check_safety_comments(root, file, &text, &mut problems);
+    }
+
+    // Everything else in the kernel image is safe code.
+    for member in workspace_members(root)? {
+        if member == CORE || NOT_KERNEL.contains(&member.as_str()) {
             continue;
         }
+        let dir = root.join(&member);
         let files = rust_files(&dir.join("src"))?;
-        if dir.file_name().is_some_and(|name| name == "core") {
-            for file in &files {
-                let text = read(file)?;
-                core_lines += code_lines(&text);
-                check_safety_comments(root, file, &text, &mut problems);
-            }
-        } else {
-            check_safe_crate(root, &dir, &files, &mut problems)?;
-        }
+        check_safe_crate(root, &dir, &files, &mut problems)?;
+    }
+    // So are the per-architecture parts of the self-test, which belong to
+    // the kernel image crate.
+    for directory in arch_directories(root, "selftest")? {
+        check_no_unsafe(root, &rust_files(&directory)?, &mut problems)?;
     }
 
     check_license_headers(root, &mut problems)?;
@@ -131,6 +179,14 @@ fn check_safe_crate(
         )),
         None => problems.push(format!("{}: no crate root found", relative(root, dir))),
     }
+    check_no_unsafe(root, files, problems)
+}
+
+fn check_no_unsafe(
+    root: &Path,
+    files: &[PathBuf],
+    problems: &mut Vec<String>,
+) -> Result<(), String> {
     for file in files {
         for (number, line) in read(file)?.lines().enumerate() {
             if unsafe_keywords(code_part(line)).next().is_some() {

@@ -201,8 +201,11 @@ macro_rules! check {
 mod caps;
 mod classes;
 mod cores;
-#[cfg_attr(target_arch = "x86_64", path = "selftest/device/x86_64.rs")]
-#[cfg_attr(target_arch = "aarch64", path = "selftest/device/aarch64.rs")]
+#[cfg_attr(target_arch = "x86_64", path = "../../arch/x86_64/selftest/device.rs")]
+#[cfg_attr(
+    target_arch = "aarch64",
+    path = "../../arch/aarch64/selftest/device.rs"
+)]
 mod device;
 mod domains;
 mod futures;

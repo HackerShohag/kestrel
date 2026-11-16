@@ -19,7 +19,8 @@
 //! panic report and a failure status.
 //!
 //! `bootimg` packages the AArch64 kernel for a real machine, one of the
-//! boards in `boards/`: so far `oneplus-enchilada`, the OnePlus 6.
+//! boards in `arch/aarch64/boot/dts/`: so far `oneplus-enchilada`, the
+//! OnePlus 6.
 //!
 //! `ARCH` is `x86_64` (the default) or `aarch64`. The x86-64 kernel boots
 //! through its UEFI loader on QEMU's `q35` machine; the AArch64 kernel is
@@ -186,8 +187,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives one level below the workspace root")
+        .ancestors()
+        .nth(2)
+        .expect("xtask lives two levels below the workspace root")
         .to_path_buf()
 }
 
@@ -563,7 +565,7 @@ fn bootimg(mut options: Options) -> Result<()> {
     println!("xtask: command line: {cmdline:?}");
     println!("xtask: to try it: fastboot boot {}", image.display());
     println!(
-        "xtask: read boards/{}/README.md first: a boot attempt that the boot loader \
+        "xtask: read arch/aarch64/boot/dts/{}/README.md first: a boot attempt that the boot loader \
          refuses can change the phone's active slot",
         board.name
     );

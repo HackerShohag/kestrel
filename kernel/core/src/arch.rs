@@ -4,9 +4,12 @@
 //! Architecture support.
 //!
 //! Everything that depends on the processor architecture or the machine
-//! lives below this module, one directory per architecture. The rest of the
-//! core uses only what is listed here, and every architecture provides all
-//! of it under the same names:
+//! is kept apart from the rest of the core, in `arch/<architecture>/kernel/`
+//! at the top of the source tree, next to the architecture's linker script
+//! and boot files. Those files are part of this crate all the same (they
+//! are where most of its `unsafe` is) and are pulled in below. The rest of
+//! the core uses only what is listed here, and every architecture provides
+//! all of it under the same names:
 //!
 //! - **CPU**: `halt_loop`, `breakpoint`, `exit`, `reset`.
 //! - **Interrupt masking**: `irq_disable_save`, `irq_enable`, `irq_enabled`,
@@ -40,11 +43,13 @@
 //! on AArch64.
 
 #[cfg(target_arch = "aarch64")]
+#[path = "../../../arch/aarch64/kernel/mod.rs"]
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::*;
 
 #[cfg(target_arch = "x86_64")]
+#[path = "../../../arch/x86_64/kernel/mod.rs"]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::*;
