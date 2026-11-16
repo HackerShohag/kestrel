@@ -22,6 +22,7 @@
 mod audit;
 mod board;
 mod config;
+mod cpio;
 mod fat;
 mod image;
 mod kconfig;
@@ -135,6 +136,8 @@ struct Options {
     cpu: Option<String>,
     /// The kernel command line.
     cmdline: Option<String>,
+    /// An initramfs to boot with instead of the self-test's.
+    initrd: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -231,7 +234,7 @@ Cleaning:
 
 Options for the targets that build (make: XTASKFLAGS=\"...\", or ARCH=):
   --defconfig NAME | --arch x86|arm64   configure this command only
-  --release   --cmdline TEXT   --smp N   --mem MIB   --kvm   --cpu MODEL
+  --release   --cmdline TEXT   --initrd FILE   --smp N   --mem MIB   --kvm   --cpu MODEL
 
 Documentation/kbuild/kconfig.md describes all of it."
     );
@@ -251,6 +254,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
         kvm: false,
         cpu: None,
         cmdline: None,
+        initrd: None,
     };
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
@@ -265,6 +269,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--mem" => options.memory_mib = number("--mem")?,
             "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
             "--cmdline" => options.cmdline = Some(args.next().ok_or("--cmdline needs text")?),
+            "--initrd" => options.initrd = Some(args.next().ok_or("--initrd needs a file")?.into()),
             "--defconfig" => {
                 options.defconfig = Some(args.next().ok_or("--defconfig needs a name")?)
             }
@@ -407,6 +412,7 @@ fn build(options: &Options) -> Result<PathBuf> {
     )?;
 
     let kernel = target.join(kernel_target).join(profile).join("kestrel");
+    let initrd = initramfs(options, &target)?;
     if options.arch == Arch::Aarch64 {
         let flat = kernel.with_file_name("kestrel.img");
         image::write(&kernel, &flat)?;
@@ -442,6 +448,7 @@ fn build(options: &Options) -> Result<PathBuf> {
         esp.join("EFI/BOOT/BOOTX64.EFI"),
     )?;
     copy(kernel, esp.join("kestrel/kernel.elf"))?;
+    copy(initrd, esp.join("kestrel/initrd"))?;
     // The loader reads the command line from a file next to the kernel.
     let cmdline = esp.join("kestrel/cmdline");
     match &options.cmdline {
@@ -454,6 +461,34 @@ fn build(options: &Options) -> Result<PathBuf> {
     let image = target.join("esp.img");
     fat::write_image(&esp, &image)?;
     Ok(image)
+}
+
+/// The initramfs to boot with: the one `--initrd` names, or a small one
+/// the self-test looks into.
+fn initramfs(options: &Options, target: &Path) -> Result<PathBuf> {
+    if options.initrd.is_some() {
+        return Ok(initrd_path(options));
+    }
+    let mut archive = cpio::Archive::default();
+    archive
+        .add("etc", cpio::Kind::Directory, 0o755)
+        .add("etc/hostname", cpio::Kind::File(b"kestrel\n"), 0o644)
+        .add("dev", cpio::Kind::Directory, 0o755)
+        .add("dev/console", cpio::Kind::CharDevice(5, 1), 0o600)
+        .add("bin", cpio::Kind::Directory, 0o755)
+        .add("bin/sh", cpio::Kind::Symlink("../etc/hostname"), 0o777)
+        .add("init", cpio::Kind::File(b"#!/bin/sh\n"), 0o755);
+    let path = target.join("initramfs.cpio");
+    fs::write(&path, archive.finish()).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Where the initramfs of this run is.
+fn initrd_path(options: &Options) -> PathBuf {
+    options
+        .initrd
+        .clone()
+        .unwrap_or_else(|| workspace_root().join("target/initramfs.cpio"))
 }
 
 /// Run the host tests of the trusted core under Miri, which checks the
@@ -532,6 +567,8 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
         .args(["-m", &format!("{}M", options.memory_mib)])
         .arg("-kernel")
         .arg(kernel)
+        .arg("-initrd")
+        .arg(initrd_path(options))
         .args([
             "-serial",
             "stdio",
