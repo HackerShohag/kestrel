@@ -122,26 +122,90 @@ Stage 1 milestones:
 
 No other dependency. The kernel and the loader use no external crates.
 
-## 4. Building, running, testing
+## 4. Configuring, building, running, testing
+
+As with Linux, the kernel is configured before it is built. Choose a board,
+which writes `.config` at the root of the tree, then build:
 
 ```
-cargo xtask build     # build loader and kernel, assemble target/esp
+cargo xtask defconfig                    # list the boards
+cargo xtask q35_defconfig                # configure: PC in QEMU (x86)
+cargo xtask virt_defconfig               #            ARM machine in QEMU (arm64)
+cargo xtask oneplus-enchilada_defconfig  #            OnePlus 6 (arm64)
+cargo xtask menuconfig                   # change options interactively
+cargo xtask config                       # print the configuration
+cargo xtask config CMDLINE="reboot=60"   # change options from the command line
+cargo xtask savedefconfig                # write the minimal configuration to ./defconfig
+
+cargo xtask build     # build what .config describes
 cargo xtask run       # boot in QEMU, serial console on the terminal
 cargo xtask test      # boot, run the in-kernel self-test, check the result
 cargo xtask crash     # boot with deliberate crashes; each must end in a panic report
-cargo xtask bootimg   # package the AArch64 kernel for a real machine (arch/arm64/boot/dts/)
-cargo xtask audit     # check the unsafe rules and the core's size budget
+cargo xtask audit     # check the unsafe rules, the core's size budget, the headers
 cargo xtask miri      # host tests under Miri (needs nightly + the miri component)
 cargo test -p kestrel-core    # host unit tests of the pure-logic modules
 cargo test -p kestrel-fbcon   # host unit tests of the font and the text layout
+cargo test -p xtask           # host unit tests of the Kconfig reader
 ```
 
-Options for `build`, `run`, `test` and `crash`: `--arch x86_64|aarch64`
-(default `x86_64`), `--release`, `--smp N` (default 4), `--mem MIB` (default
-512), `--kvm`, `--cpu MODEL` (QEMU CPU model; for example `--cpu max,-x2apic`
-exercises the xAPIC code path, `--arch aarch64 --cpu cortex-a72` a CPU
-without the newer protection features), `--cmdline TEXT` (the kernel command
-line).
+Building without a `.config` is an error, as it is for Linux.
+
+**The options** are declared in `Kconfig` files, in a subset of Linux's
+Kconfig language (`config`, `bool`, `string`, `default`, `depends on`,
+`help`, `source`, `mainmenu`): `Kconfig` at the root sources `arch/Kconfig`,
+`arch/<arch>/Kconfig`, `init/Kconfig` and `drivers/Kconfig`.
+
+| Option | What it does |
+| --- | --- |
+| `CONFIG_BOARD` | The machine: `q35`, `virt` or `oneplus-enchilada`. Decides the architecture and what `build` produces |
+| `CONFIG_X86`, `CONFIG_ARM64` | The architecture; set from the board, not by hand |
+| `CONFIG_CMDLINE` | The kernel command line, put where the machine's boot path takes it from |
+| `CONFIG_LOCALVERSION` | Appended to the version in the banner |
+| `CONFIG_DEBUG_KERNEL` | Debug build (assertions, the lock-order checker); off is a release build |
+| `CONFIG_SELFTEST` | Run the self-test at boot. `test` needs it |
+| `CONFIG_FB_CONSOLE` | The console on a boot loader's framebuffer |
+| `CONFIG_QCOM_WDT` | Stop the watchdog a Qualcomm boot loader left running (arm64 only) |
+
+**The boards** each have a defconfig, `arch/<arch>/configs/<board>_defconfig`,
+holding only what differs from the defaults, as in Linux. To change a board's
+defaults: configure it, change what you want, `cargo xtask savedefconfig`,
+and move `./defconfig` over the board's file.
+
+**How the kernel sees the configuration.** `xtask` copies the configuration
+to `target/kestrel/config` and points the kernel image's build script
+(`init/build.rs`) at it. The build script reads the `Kconfig` files with the
+same reader as `xtask` (`tools/xtask/src/kconfig.rs`, included by path) and,
+as Linux does for its Rust code, makes each bool option that is set a cfg and
+each string option a compile-time environment variable:
+
+```rust
+#[cfg(CONFIG_FB_CONSOLE)]
+kestrel_fbcon::init();
+info!("Kestrel {}{}", env!("CARGO_PKG_VERSION"), env!("CONFIG_LOCALVERSION"));
+```
+
+A plain `cargo build` or `cargo clippy` of the kernel uses `.config` if
+there is one and the defaults otherwise. To add an option: declare it in the
+right `Kconfig`, use it as above, and say y to it in the defconfigs that need
+it.
+
+**Options for one command.** The commands that build take:
+
+- `--defconfig NAME`: use that defconfig instead of `.config`, for this
+  command only. `--arch x86` and `--arch arm64` are short for the
+  architecture's QEMU board (`q35`, `virt`); `x86_64` and `aarch64` work too.
+  This is how to test both architectures without reconfiguring:
+  `cargo xtask test --arch x86`, `cargo xtask test --arch arm64`.
+- `--release`: a release build, whatever `CONFIG_DEBUG_KERNEL` says.
+- `--cmdline TEXT`: the kernel command line, instead of `CONFIG_CMDLINE`.
+- For QEMU: `--smp N` (default 4), `--mem MIB` (default 512), `--kvm`, `--cpu
+  MODEL` (for example `--cpu max,-x2apic` exercises the xAPIC code path,
+  `--arch arm64 --cpu cortex-a72` a CPU without the newer protection
+  features).
+
+`run`, `test` and `crash` need a board QEMU emulates. For a real machine
+`build` produces its boot image (`bootimg` does the same and refuses QEMU
+boards).
 
 The kernel understands two command-line options: `crash=panic` or
 `crash=stack-overflow` brings it down on purpose (that is what `xtask crash`
@@ -163,22 +227,23 @@ How the pieces fit:
   writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33;
   `0x11` (status 35) on failure or panic. `xtask` requires both the line
   `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
-- With `--arch aarch64` there is no loader. `build` compiles the kernel for
+- On arm64 there is no loader. `build` compiles the kernel for
   `aarch64-unknown-none-softfloat` and turns the ELF file into a flat image
   (`tools/xtask/src/image.rs`), `target/aarch64-unknown-none-softfloat/<profile>/kestrel.img`,
   which starts with the header of a Linux arm64 `Image`. QEMU's `virt` machine
   (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The
   kernel ends the run through semihosting, so QEMU's exit status is the
   kernel's code itself: 16 for success, 17 for failure.
-- `bootimg` is described in `Documentation/arch/arm64/oneplus-enchilada.md`,
-  together with what to expect on the phone.
+- For the OnePlus 6, `build` packages the kernel as an Android boot image;
+  `Documentation/arch/arm64/oneplus-enchilada.md` describes it, together
+  with what to expect on the phone.
 - OVMF under KVM sometimes hangs before it boots anything. `test` notices when
   the loader's first line has not appeared after 20 seconds, says so, and boots
   again (up to six times). Such a stall says nothing about the kernel.
 
 Before every commit: `cargo fmt --all`, the host tests, the audit, and
-`cargo xtask test` for both architectures. After touching trap entry, stacks
-or the panic path, also `cargo xtask crash` for both.
+`cargo xtask test --arch x86` and `--arch arm64`. After touching trap entry,
+stacks or the panic path, also `cargo xtask crash` for both.
 
 ## 5. Repository layout
 
@@ -435,6 +500,8 @@ the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 | File | Role |
 | --- | --- |
 | `main.rs` | Commands, QEMU invocations, the boot test and its retries |
+| `kconfig.rs` | Reading `Kconfig` files and `.config` files; also used by `init/build.rs` |
+| `config.rs` | The boards, the defconfigs, `.config`, `menuconfig` |
 | `audit.rs` | The unsafe rules, the core's size budget, license headers |
 | `fat.rs` | FAT32 image writer for the EFI system partition |
 | `image.rs` | ELF to flat arm64 `Image` |

@@ -19,11 +19,15 @@ You need Rust through `rustup` and QEMU (`qemu-system-x86_64` with OVMF
 firmware, `qemu-system-aarch64`). The toolchain and targets are pinned in
 `rust-toolchain.toml` and install themselves on first use.
 
+As with Linux, choose a board first; that writes `.config`:
+
 ```
-cargo xtask test                  # boot on x86-64 and run the self-test
-cargo xtask test --arch aarch64   # the same on AArch64
-cargo xtask run                   # boot with the console on the terminal
-cargo xtask bootimg               # boot image for the OnePlus 6
+cargo xtask defconfig                    # list the boards
+cargo xtask q35_defconfig                # PC in QEMU; or virt_defconfig, oneplus-enchilada_defconfig
+cargo xtask menuconfig                   # change options, if you like
+cargo xtask test                         # build, boot in QEMU, run the self-test
+cargo xtask run                          # boot with the console on the terminal
+cargo xtask build                        # for the OnePlus 6: its boot image
 ```
 
 ## Where things are
@@ -37,6 +41,8 @@ The tree follows the layout of the Linux source tree.
 | `arch/x86/boot/uefi/` | The UEFI loader |
 | `arch/arm64/boot/dts/` | Device trees of real machines, with notes per board |
 | `arch/<arch>/selftest/` | The parts of the self-test that are machine code or need a particular device |
+| `arch/<arch>/configs/` | A defconfig per board |
+| `Kconfig`, `*/Kconfig` | The configuration options |
 | `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only place with `unsafe` |
 | `kernel/sched/`, `sync/`, `async/`, `cap/`, `domain/` | Scheduling policy, blocking primitives, the async executor, capabilities, isolation domains |
 | `mm/` | Memory policy |

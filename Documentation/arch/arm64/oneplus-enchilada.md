@@ -5,7 +5,10 @@
 # Kestrel on the OnePlus 6
 
 **Status: boots and passes the whole self-test on a OnePlus 6** (first on
-2026-11-16, on a phone with OxygenOS installed and the boot loader unlocked).
+2026-11-16, on a phone with OxygenOS installed and the boot loader unlocked;
+the boot loader reported applying overlay 23 of its `dtbo` partition,
+`androidboot.dtbo_idx=23`, which is the overlay of the mass-production
+hardware revision).
 The kernel starts all eight CPUs, shows its console on the screen, runs the
 self-test, prints `KESTREL-SELFTEST: PASS`, and restarts the phone two minutes
 later. The same kernel code passes the same test on QEMU's `virt` machine;
@@ -20,13 +23,18 @@ only the device tree and the packaging are specific to the phone.
 ## Build and start
 
 ```
-cargo xtask bootimg
+cargo xtask oneplus-enchilada_defconfig
+cargo xtask build
 ```
 
-This builds the AArch64 kernel, completes and compiles the device tree,
+The first command configures the kernel for the phone (`.config` at the root
+of the tree, from `arch/arm64/configs/oneplus-enchilada_defconfig`). The
+second builds the AArch64 kernel, completes and compiles the device tree,
 checks it with the kernel's own parser, and writes
 `target/boards/oneplus-enchilada/boot.img`. Add `--release` for an optimised
-kernel and `--cmdline "reboot=600"` (for example) for a different command line.
+kernel. The command line comes from `CONFIG_CMDLINE` (`reboot=120` in the
+defconfig); change it with `cargo xtask config CMDLINE="reboot=600"` or
+`cargo xtask menuconfig`, or for one build with `--cmdline`.
 
 Put the phone into fastboot mode (power off, then hold volume up and power),
 connect it, note which slot it boots from, and start the image:
@@ -52,7 +60,10 @@ restarting in 120 s
 ```
 
 Three tests print `(no PL031 clock on this machine; not exercised)`: they
-need a device the phone does not have.
+need a device the phone does not have. The `[lock checker]` reports in the
+middle are provoked on purpose by the test of the lock-order checker. The
+command line the kernel prints has `androidboot.*` options after its own:
+the boot loader adds them, and the kernel ignores them.
 
 | What happens | What it means |
 | --- | --- |
@@ -131,6 +142,7 @@ console.
 
 - `sdm845-oneplus-enchilada.dts`: the device tree. Only what the kernel uses.
 - `sdm845-oneplus-enchilada.overlay-labels`: the labels the phone's overlays refer to.
+- `arch/arm64/configs/oneplus-enchilada_defconfig`: the phone's configuration.
 - `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
 - `drivers/fbcon`: the console on the framebuffer.
 - `arch/arm64/kernel`: everything else the phone has in common

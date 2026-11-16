@@ -21,6 +21,34 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Project
 
+#### 2026-11-16: configuring the kernel, as in Linux
+
+- The kernel is configured before it is built: `cargo xtask <board>_defconfig`
+  writes `.config` at the root of the tree; `menuconfig`, `config` and
+  `savedefconfig` change and save it. Building without a configuration is an
+  error.
+- Options are declared in `Kconfig` files (a subset of Linux's language):
+  `CONFIG_BOARD`, `CONFIG_CMDLINE`, `CONFIG_LOCALVERSION`,
+  `CONFIG_DEBUG_KERNEL`, `CONFIG_SELFTEST`, `CONFIG_FB_CONSOLE`,
+  `CONFIG_QCOM_WDT`, and the architecture symbols `CONFIG_X86` and
+  `CONFIG_ARM64` that follow from the board.
+- Boards have defconfigs in `arch/<arch>/configs/`: `q35`, `virt`,
+  `oneplus-enchilada`.
+- The kernel image's build script makes bool options cfgs
+  (`#[cfg(CONFIG_SELFTEST)]`) and string options compile-time environment
+  variables, as Linux does for Rust code. The self-test, the framebuffer
+  console and the watchdog quirk are compiled in only when configured.
+- `cargo xtask build` builds what `.config` describes, a boot image for real
+  machines included; `bootimg` stays as a synonym for real machines.
+  `--defconfig NAME`, or `--arch x86|arm64` for the QEMU boards, configures a
+  single command without touching `.config`.
+
+#### 2026-11-16: the exchange heap build on the phone
+
+The build with milestone 3.3 also passes the whole self-test on the
+OnePlus 6, exchange heap tests included (photo of the screen from the
+owner).
+
 #### 2026-11-16: license headers and credits as in Linux
 
 - Every file starts the way Linux files do: the SPDX identifier on the first
