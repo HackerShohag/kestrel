@@ -45,7 +45,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 3.2 | Per-domain heaps: a faulted domain's memory is reclaimed | done |
 | 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | done |
 | 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | done |
-| 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | todo |
+| 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | done |
 | 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
 | 3.7 | Tier 2: domains in their own address space | todo |
 
@@ -558,6 +558,34 @@ disk.restart()?;                                              // after a fault: 
 - Calls are made one at a time; concurrent callers wait their turn.
 - Arguments and results must be `Exchangeable`. `RRef`s in them change owner on the way in and out, so a buffer handed out before a fault stays usable after it.
 - `Service<S>` is what the macro uses, for code that wants to call `service.call(argument, entry)` directly.
+
+### Supervision
+
+A `Supervisor` (`kestrel_domain::supervisor`) is a task that looks at the services it watches every so often and keeps them running:
+
+```rust
+let disk = Service::start("ramdisk", 4 << 20, RamDisk::new)?;
+let supervisor = Supervisor::start(Duration::from_millis(10)).unwrap();
+supervisor.watch(&disk, Policy {
+    deadline: Some(Duration::from_millis(100)),   // a call that runs longer is a hang
+    max_restarts: 10,                              // at most this many restarts...
+    window: Duration::from_secs(60),               // ...within this time, then it stays down
+});
+
+// A caller that still holds its request makes it again after a fault:
+let block = disk.call_replaying(|| (7, RRef::new([0; 512])), RamDisk::read_into, 3)?;
+```
+
+1. **Detect.** A panic or a memory fault ends a call by itself. A call running past its deadline is stopped from outside: `Domain::stop_overdue` aborts it, which turns it into a fault. `Domain::stop` stops every call of an incarnation.
+2. **Quiesce.** A faulted incarnation refuses new calls. When the last call has left, its heap goes, and with it the exchange values it owned, its device claims (`IoMem`, `IoPort`) and its interrupt lines. A device handle that got out of the domain is revoked and panics on its next use.
+3. **Restart.** The supervisor makes a new incarnation from the service's `init`, unless the service failed more than `max_restarts` times within `window`; then it stays down and the supervisor reports it.
+4. **Replay.** `Service::call_replaying` builds the request again and makes it once the service is back.
+
+How a call is stopped: domain calls run under `recover::catch_abortable`. `AbortToken::abort` marks the call, wakes its task if it waits, and makes every CPU take an interrupt. The call ends with a fault at the next interrupt that finds it running with interrupts enabled and no preemption guard held, or when it wakes from a wait, or comes back from user mode. Stopping a call at an arbitrary instruction is only sound because the closure is `Send` and `'static`: whatever it shares with the rest of the kernel is atomic or behind a lock, and spin-lock sections run with interrupts masked. That is why `Domain::call` requires `Send`.
+
+What is not stopped: a call that spins with interrupts masked (it holds a spin lock; that is a kernel bug) or waits in a way that is not one of the kernel's waits. A task spawned from inside a domain is not part of the domain: it must end before the domain does.
+
+Fault injection: `kestrel_domain::inject::fire(kind, &stale)` makes a domain fail in one of the ways real bugs fail: `Panic`, `Hang`, `Block`, `WildPointer` (a read through a pointer into a dead domain's heap) and `OutOfMemory`. The self-test's exit-gate test injects them at random into a supervised service and requires every one to be recovered.
 
 ### Passing data between domains
 

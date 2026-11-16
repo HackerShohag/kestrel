@@ -85,6 +85,23 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 3: isolation domains and recovery (continued)
 
+#### 2026-11-17: milestone 3.5, supervision and fault injection
+
+The Stage 3 exit gate, "every injected fault recovered without reboot", is met for language domains: the self-test injects about fifty faults of five kinds into a supervised service and recovers every one, on both architectures and on one CPU as on sixteen.
+
+Added
+
+- **Stopping a call from outside** (`recover::AbortToken`, `catch_abortable`): the call ends with a fault at its next interrupt, wake-up or return from user mode. Sound because the stopped code is `Send` and `'static` (see the guide). Domain calls are stoppable: `Domain::stop`, `Domain::stop_overdue(deadline)`.
+- **Revocation of device claims**: `IoMem`, `IoPort` and `IrqLine` remember the domain that claimed them. When the domain's heap goes, its claims are released and its lines masked; a handle that got out panics on use; dropping it does not release a newer claim.
+- **`kestrel_domain::Supervisor`** with a `Policy` (deadline, restarts per window): stops hung calls, restarts failed services, gives up on services that fail too often.
+- **`Service::call_replaying`**: the caller makes its request again once the service is back.
+- **`kestrel_domain::inject`**: `Panic`, `Hang`, `Block`, `WildPointer`, `OutOfMemory`.
+- **Tests.** Hung and blocked calls stopped; `stop` ending every call; restarts and giving up; device claims released and smuggled handles revoked on both architectures; the fault-injection exit gate.
+
+Changed
+
+- `Domain::call` requires a `Send` closure, and `Service` a `Send` state.
+
 #### 2026-11-17: milestone 3.4, domain interfaces
 
 - **`kestrel_domain::Service<S>`**: a domain with state of its own. The state is made inside the domain, so it lives in the domain's heap; every call moves it into the domain and back, so a fault leaves nothing half-updated; `restart()` makes a new incarnation with a new state.
