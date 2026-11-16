@@ -2,7 +2,8 @@
 /*
  * The OnePlus 6 (codename enchilada, Qualcomm SDM845) as far as Kestrel
  * needs to know it: memory, processors, interrupt controller, timer, the
- * display the boot loader leaves on, and the watchdog.
+ * display the boot loader leaves on, the watchdog, the clock controller
+ * and the USB-C port's controller and PHY.
  *
  * Derived from the Linux device trees for this phone and its chip,
  * arch/arm64/boot/dts/qcom/sdm845.dtsi, sdm845-oneplus-common.dtsi and
@@ -281,5 +282,40 @@
 	watchdog@17980000 {
 		compatible = "qcom,apss-wdt-sdm845", "qcom,kpss-wdt";
 		reg = <0 0x17980000 0 0x1000>;
+	};
+
+	/*
+	 * The global clock controller. Kestrel only reads it, to see which
+	 * clocks the boot loader left running.
+	 */
+	clock-controller@100000 {
+		compatible = "qcom,gcc-sdm845";
+		reg = <0 0x00100000 0 0x1f0000>;
+	};
+
+	/* The USB 2 PHY of the USB-C port. */
+	phy@88e2000 {
+		compatible = "qcom,sdm845-qusb2-phy", "qcom,qusb2-v2-phy";
+		reg = <0 0x088e2000 0 0x400>;
+	};
+
+	/*
+	 * The USB-C port's controller: Qualcomm's glue around a Synopsys
+	 * DWC3. Kestrel uses it as a device (the role is its choice; Linux
+	 * switches roles at run time).
+	 */
+	usb@a6f8800 {
+		compatible = "qcom,sdm845-dwc3", "qcom,dwc3";
+		reg = <0 0x0a6f8800 0 0x400>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		usb@a600000 {
+			compatible = "snps,dwc3";
+			reg = <0 0x0a600000 0 0xcd00>;
+			interrupts = <0 133 4>;
+			dr_mode = "peripheral";
+		};
 	};
 };

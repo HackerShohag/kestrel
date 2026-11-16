@@ -21,6 +21,8 @@ extern crate alloc;
 mod board;
 #[cfg(CONFIG_SELFTEST)]
 mod selftest;
+#[cfg(CONFIG_QCOM_USB_PROBE)]
+mod usbprobe;
 
 use core::time::Duration;
 
@@ -61,6 +63,10 @@ fn main() {
         Err(error) => kestrel_core::warn!("no console on the framebuffer: {error:?}"),
     }
     report_memory();
+    #[cfg(CONFIG_QCOM_USB_PROBE)]
+    let usb = usbprobe::report();
+    #[cfg(CONFIG_QCOM_USB_PROBE)]
+    kprintln!("{}", usb);
 
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message
@@ -70,6 +76,9 @@ fn main() {
     }
 
     let code = run_selftest();
+    // Again at the end, where it is still on the screen.
+    #[cfg(CONFIG_QCOM_USB_PROBE)]
+    kprintln!("{}", usb);
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.

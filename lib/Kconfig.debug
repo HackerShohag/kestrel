@@ -20,4 +20,15 @@ config SELFTEST
 	  FAIL. `make test` needs it. Without it the kernel has nothing to
 	  run yet and stops right after booting.
 
+config QCOM_USB_PROBE
+	bool "Report how the boot loader left the USB controller (temporary)"
+	depends on ARM64
+	help
+	  A debugging aid for bringing up a console over USB on Qualcomm
+	  phones: reads the clock controller and, only if its clocks are
+	  running, the USB controller, and prints what it finds before and
+	  after the self-test (init/src/usbprobe.rs). It writes nothing.
+
+	  Temporary: it goes once the USB console works.
+
 endmenu
