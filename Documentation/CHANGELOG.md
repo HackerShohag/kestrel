@@ -85,6 +85,13 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 3: isolation domains and recovery (continued)
 
+#### 2026-11-17: milestone 3.4, domain interfaces
+
+- **`kestrel_domain::Service<S>`**: a domain with state of its own. The state is made inside the domain, so it lives in the domain's heap; every call moves it into the domain and back, so a fault leaves nothing half-updated; `restart()` makes a new incarnation with a new state.
+- **`domain_interface!`**: writes a typed proxy from a list of entry points. Each method enters the domain, adopts the exchange values in its arguments and result, and returns `Result<_, DomainError>`.
+- `Exchangeable` for one- and four-element tuples and for `Result`.
+- **Tests.** State that persists and lives in the domain heap; a fault, refusal while dead, restart from fresh state; a RAM disk moving `RRef` buffers through its interface, with a buffer that outlives the driver's fault and no exchange values left over; callers on every CPU taking turns.
+
 #### 2026-11-16: milestone 3.3, the exchange heap
 
 Data crosses domain boundaries without being copied, and a domain that fails does not take what it was handed with it for good.

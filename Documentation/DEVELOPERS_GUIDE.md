@@ -44,7 +44,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 3.1 | Panic recovery without unwinding; domains that contain a fault | done |
 | 3.2 | Per-domain heaps: a faulted domain's memory is reclaimed | done |
 | 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | done |
-| 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | todo |
+| 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | done |
 | 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | todo |
 | 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
 | 3.7 | Tier 2: domains in their own address space | todo |
@@ -528,6 +528,36 @@ What to do about it:
 - A domain's own state belongs in values the domain owns, not in statics: a static still points into the old heap after a restart.
 - A task spawned from inside a domain is a kernel object, but the closure it runs was allocated by the domain. Such a task must end before the domain does.
 - `DomainHeap::destroy` and `KStack::retire` wait for other CPUs to flush. Do not call them with a spin lock held.
+
+### Services and their interfaces
+
+A service is a domain with state of its own, reached through entry points: a driver, a file system, a protocol stack. Write the state as an ordinary type with methods, and let `domain_interface!` write the proxy:
+
+```rust
+struct RamDisk { sectors: Vec<[u8; 512]> }
+
+impl RamDisk {
+    fn new() -> RamDisk { RamDisk { sectors: vec![[0; 512]; 64] } }
+    fn read(&mut self, sector: u64) -> Option<RRef<[u8; 512]>> { /* ... */ }
+}
+
+kestrel_domain::domain_interface! {
+    /// A block device in a domain of its own.
+    pub interface Disk for RamDisk {
+        fn read(sector: u64) -> Option<RRef<[u8; 512]>>;
+    }
+}
+
+let disk = Disk::start("ramdisk", 4 << 20, RamDisk::new)?;   // init runs inside the domain
+let block = disk.read(3)?;                                    // Result<_, DomainError>
+disk.restart()?;                                              // after a fault: a new state from new()
+```
+
+- `init` (here `RamDisk::new`) runs inside the domain, so the state lives in the domain's heap and goes with it.
+- Each entry point moves the state into a domain call and back. If the call faults, the state is gone and nobody sees it half-updated; the service answers `Err(DomainError::Dead)` until `restart()`, which makes a new incarnation and a new state.
+- Calls are made one at a time; concurrent callers wait their turn.
+- Arguments and results must be `Exchangeable`. `RRef`s in them change owner on the way in and out, so a buffer handed out before a fault stays usable after it.
+- `Service<S>` is what the macro uses, for code that wants to call `service.call(argument, entry)` directly.
 
 ### Passing data between domains
 
