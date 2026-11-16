@@ -399,6 +399,13 @@ fn build(options: &Options) -> Result<PathBuf> {
     // The Tier 2 domain of the self-test is a program of its own, built
     // first and embedded in the kernel image.
     cargo_build("kestrel-usr-selftest", kernel_target, options.release, None)?;
+    // The Linux program the self-test runs from the initramfs.
+    cargo_build(
+        "kestrel-usr-linux-test",
+        kernel_target,
+        options.release,
+        None,
+    )?;
     let tier2 = target
         .join(kernel_target)
         .join(profile)
@@ -412,7 +419,8 @@ fn build(options: &Options) -> Result<PathBuf> {
     )?;
 
     let kernel = target.join(kernel_target).join(profile).join("kestrel");
-    let initrd = initramfs(options, &target)?;
+    let linux_test = target.join(kernel_target).join(profile).join("linux-test");
+    let initrd = initramfs(options, &target, &linux_test)?;
     if options.arch == Arch::Aarch64 {
         let flat = kernel.with_file_name("kestrel.img");
         image::write(&kernel, &flat)?;
@@ -465,10 +473,12 @@ fn build(options: &Options) -> Result<PathBuf> {
 
 /// The initramfs to boot with: the one `--initrd` names, or a small one
 /// the self-test looks into.
-fn initramfs(options: &Options, target: &Path) -> Result<PathBuf> {
+fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<PathBuf> {
     if options.initrd.is_some() {
         return Ok(initrd_path(options));
     }
+    let program =
+        fs::read(linux_test).map_err(|e| format!("reading {}: {e}", linux_test.display()))?;
     let mut archive = cpio::Archive::default();
     archive
         .add("etc", cpio::Kind::Directory, 0o755)
@@ -477,7 +487,10 @@ fn initramfs(options: &Options, target: &Path) -> Result<PathBuf> {
         .add("dev/console", cpio::Kind::CharDevice(5, 1), 0o600)
         .add("bin", cpio::Kind::Directory, 0o755)
         .add("bin/sh", cpio::Kind::Symlink("../etc/hostname"), 0o777)
-        .add("init", cpio::Kind::File(b"#!/bin/sh\n"), 0o755);
+        .add("init", cpio::Kind::File(b"#!/bin/sh\n"), 0o755)
+        .add("usr", cpio::Kind::Directory, 0o755)
+        .add("usr/test", cpio::Kind::Directory, 0o755)
+        .add("usr/test/linux", cpio::Kind::File(&program), 0o755);
     let path = target.join("initramfs.cpio");
     fs::write(&path, archive.finish()).map_err(|e| format!("writing {}: {e}", path.display()))?;
     Ok(path)

@@ -222,6 +222,11 @@ const TESTS: &[(&str, Test)] = &[
         fs::the_initramfs_is_unpacked,
     ),
     ("fs: files work in the kernel", fs::files_work_in_the_kernel),
+    ("linux: a static program runs", linux::a_static_program_runs),
+    (
+        "linux: exits and faults come back",
+        linux::exits_and_faults_come_back,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -305,6 +310,7 @@ mod fs;
 mod futures;
 mod interfaces;
 mod keys;
+mod linux;
 mod memory;
 mod pci;
 mod rcu;

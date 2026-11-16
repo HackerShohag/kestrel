@@ -27,3 +27,4 @@ kestrel-cap.workspace = true
 kestrel-domain.workspace = true
 kestrel-fbcon.workspace = true
 kestrel-vfs.workspace = true
+kestrel-linux.workspace = true
