@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! A process's memory: regions of its address space and what they allow,
+//! with pages put behind them when first touched.
+//!
+//! A region is a range the program may use: a segment of its executable,
+//! its heap (`brk`), its stack, or an `mmap`. Pages are mapped when the
+//! program first touches them (a page fault the kernel resolves) or when
+//! the kernel copies into them, so a large mapping costs nothing until it
+//! is used.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use kestrel_core::mm::PAGE_SIZE;
+use kestrel_core::mm::vm::{UFrame, USER_END, VmError, VmPerms, VmSpace};
+use kestrel_vfs::{Errno, Result};
+
+const PAGE: u64 = PAGE_SIZE as u64;
+
+/// The top of the stack, and how far it may grow.
+pub const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+pub const STACK_SIZE: u64 = 8 << 20;
+/// `mmap` without an address picks from here downwards.
+const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
+/// How far `brk` may take the heap.
+const BRK_MAX: u64 = 1 << 32;
+
+/// What a region allows; `None` is `PROT_NONE`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Protection(pub Option<VmPerms>);
+
+impl Protection {
+    /// From `mmap`'s `PROT_*` bits (read 1, write 2, execute 4).
+    pub fn from_bits(bits: u64) -> Protection {
+        if bits & 7 == 0 {
+            return Protection(None);
+        }
+        Protection(Some(VmPerms {
+            write: bits & 2 != 0,
+            execute: bits & 4 != 0,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    end: u64,
+    protection: Protection,
+}
+
+/// A process's address space.
+pub struct Memory {
+    pub vm: VmSpace,
+    regions: BTreeMap<u64, Region>,
+    brk_start: u64,
+    brk: u64,
+}
+
+pub fn page_down(address: u64) -> u64 {
+    address & !(PAGE - 1)
+}
+
+pub fn page_up(address: u64) -> Option<u64> {
+    address.checked_add(PAGE - 1).map(|end| end & !(PAGE - 1))
+}
+
+fn vm_error(error: VmError) -> Errno {
+    match error {
+        VmError::OutOfMemory => Errno::ENOMEM,
+        _ => Errno::EFAULT,
+    }
+}
+
+impl Memory {
+    pub fn new() -> Result<Memory> {
+        Ok(Memory {
+            vm: VmSpace::new().ok_or(Errno::ENOMEM)?,
+            regions: BTreeMap::new(),
+            brk_start: 0,
+            brk: 0,
+        })
+    }
+
+    /// The region that holds `address`.
+    fn region(&self, address: u64) -> Option<(u64, Region)> {
+        let (&start, region) = self.regions.range(..=address).next_back()?;
+        (address < region.end).then_some((start, *region))
+    }
+
+    /// Make sure a region starts at `address`, splitting one if needed.
+    fn split(&mut self, address: u64) {
+        if let Some((start, region)) = self.region(address)
+            && start != address
+        {
+            self.regions.insert(
+                start,
+                Region {
+                    end: address,
+                    ..region
+                },
+            );
+            self.regions.insert(address, region);
+        }
+    }
+
+    /// Remove every region in `start..end` and unmap its pages.
+    fn clear(&mut self, start: u64, end: u64) -> Result<()> {
+        self.split(start);
+        self.split(end);
+        let doomed: Vec<u64> = self.regions.range(start..end).map(|(&at, _)| at).collect();
+        for at in doomed {
+            self.regions.remove(&at);
+        }
+        self.vm
+            .unmap_range(start as usize, (end - start) as usize)
+            .map_err(vm_error)?;
+        Ok(())
+    }
+
+    /// Add the region `start..end` (page aligned), replacing what was
+    /// there.
+    pub fn add(&mut self, start: u64, end: u64, protection: Protection) -> Result<()> {
+        if start >= end
+            || end > USER_END as u64
+            || !start.is_multiple_of(PAGE)
+            || !end.is_multiple_of(PAGE)
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.clear(start, end)?;
+        self.regions.insert(start, Region { end, protection });
+        Ok(())
+    }
+
+    /// Put a zeroed page behind `address` if a region allows it there and
+    /// none is mapped yet. Returns whether there is now a page the region
+    /// allows.
+    pub fn fault(&mut self, address: u64) -> bool {
+        let Some((_, region)) = self.region(address) else {
+            return false;
+        };
+        let Some(perms) = region.protection.0 else {
+            return false;
+        };
+        let page = page_down(address);
+        if self.vm.query(page as usize).is_some() {
+            return false;
+        }
+        let Some(frame) = UFrame::alloc_zeroed() else {
+            return false;
+        };
+        self.vm.map(page as usize, frame, perms).is_ok()
+    }
+
+    /// The frame behind the page at `address`, mapping one if the region
+    /// allows; for the kernel's own copies, which may write to a page the
+    /// program may only read (the loader filling a code segment).
+    pub fn frame(&mut self, address: u64) -> Result<UFrame> {
+        let page = page_down(address) as usize;
+        if let Some((frame, _)) = self.vm.query(page) {
+            return Ok(frame);
+        }
+        if !self.fault(address) {
+            return Err(Errno::EFAULT);
+        }
+        self.vm
+            .query(page)
+            .map(|(frame, _)| frame)
+            .ok_or(Errno::EFAULT)
+    }
+
+    /// Copy from the program's memory, as the program could read it.
+    pub fn read(&mut self, address: u64, buffer: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < buffer.len() {
+            let at = address.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+            let len = (PAGE - at % PAGE).min((buffer.len() - done) as u64) as usize;
+            let chunk = &mut buffer[done..done + len];
+            match self.vm.read_bytes(at as usize, chunk) {
+                Ok(()) => done += len,
+                Err(VmError::NotMapped) if self.fault(at) => {}
+                Err(_) => return Err(Errno::EFAULT),
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy into the program's memory, as the program could write it.
+    pub fn write(&mut self, address: u64, data: &[u8]) -> Result<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let at = address.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+            let len = (PAGE - at % PAGE).min((data.len() - done) as u64) as usize;
+            match self.vm.write_bytes(at as usize, &data[done..done + len]) {
+                Ok(()) => done += len,
+                Err(VmError::NotMapped) if self.fault(at) => {}
+                Err(_) => return Err(Errno::EFAULT),
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy into the program's memory whatever the protection: the loader
+    /// filling segments.
+    pub fn fill(&mut self, address: u64, data: &[u8]) -> Result<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let at = address + done as u64;
+            let len = (PAGE - at % PAGE).min((data.len() - done) as u64) as usize;
+            let frame = self.frame(at)?;
+            frame
+                .write_bytes((at % PAGE) as usize, &data[done..done + len])
+                .map_err(vm_error)?;
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Read a NUL-terminated string of at most `max` bytes.
+    pub fn read_string(&mut self, address: u64, max: usize) -> Result<Vec<u8>> {
+        let mut text = Vec::new();
+        let mut at = address;
+        loop {
+            let len = (PAGE - at % PAGE) as usize;
+            let mut chunk = alloc::vec![0; len];
+            self.read(at, &mut chunk)?;
+            if let Some(end) = chunk.iter().position(|&byte| byte == 0) {
+                text.extend_from_slice(&chunk[..end]);
+                return Ok(text);
+            }
+            text.extend_from_slice(&chunk);
+            if text.len() > max {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            at += len as u64;
+        }
+    }
+
+    /// Where the heap starts: just above the executable.
+    pub fn set_brk_start(&mut self, address: u64) {
+        self.brk_start = address;
+        self.brk = address;
+    }
+
+    /// Whether no region overlaps `start..end`.
+    fn is_free(&self, start: u64, end: u64) -> bool {
+        self.regions
+            .range(..end)
+            .next_back()
+            .is_none_or(|(_, region)| region.end <= start)
+    }
+
+    /// `brk`: move the end of the heap, and return where it is. The heap is
+    /// one region, from the first page after the executable.
+    pub fn brk(&mut self, wanted: u64) -> u64 {
+        let base = page_up(self.brk_start).unwrap_or(self.brk_start);
+        if wanted < self.brk_start || wanted > self.brk_start + BRK_MAX {
+            return self.brk;
+        }
+        let old_end = page_up(self.brk).unwrap_or(base).max(base);
+        let new_end = page_up(wanted).unwrap_or(base).max(base);
+        let heap = Protection(Some(VmPerms::READ_WRITE));
+        if new_end > old_end {
+            if !self.is_free(old_end, new_end) {
+                return self.brk;
+            }
+            self.regions.insert(
+                base,
+                Region {
+                    end: new_end,
+                    protection: heap,
+                },
+            );
+        } else if new_end < old_end {
+            if new_end == base {
+                self.regions.remove(&base);
+            } else {
+                self.regions.insert(
+                    base,
+                    Region {
+                        end: new_end,
+                        protection: heap,
+                    },
+                );
+            }
+            if self
+                .vm
+                .unmap_range(new_end as usize, (old_end - new_end) as usize)
+                .is_err()
+            {
+                return self.brk;
+            }
+        }
+        self.brk = wanted;
+        self.brk
+    }
+
+    /// Find `len` bytes of free address space for `mmap`, below the top
+    /// and above the heap's reach.
+    pub fn find_space(&self, len: u64) -> Option<u64> {
+        let floor = self.brk_start + BRK_MAX;
+        let mut end = MMAP_TOP;
+        for (&start, region) in self.regions.range(..MMAP_TOP).rev() {
+            if region.end <= end && end - region.end >= len {
+                break;
+            }
+            end = end.min(start);
+        }
+        let start = end.checked_sub(len)?;
+        (start >= floor).then_some(start)
+    }
+
+    /// `munmap`.
+    pub fn unmap(&mut self, start: u64, len: u64) -> Result<()> {
+        let end = page_up(start.checked_add(len).ok_or(Errno::EINVAL)?).ok_or(Errno::EINVAL)?;
+        if !start.is_multiple_of(PAGE) || len == 0 || end > USER_END as u64 {
+            return Err(Errno::EINVAL);
+        }
+        self.clear(start, end)
+    }
+
+    /// `mprotect`: every page of the range has to be in a region.
+    pub fn protect(&mut self, start: u64, len: u64, protection: Protection) -> Result<()> {
+        let end = page_up(start.checked_add(len).ok_or(Errno::ENOMEM)?).ok_or(Errno::ENOMEM)?;
+        if !start.is_multiple_of(PAGE) {
+            return Err(Errno::EINVAL);
+        }
+        let mut at = start;
+        while at < end {
+            let (_, region) = self.region(at).ok_or(Errno::ENOMEM)?;
+            at = region.end;
+        }
+        self.split(start);
+        self.split(end);
+        let starts: Vec<u64> = self.regions.range(start..end).map(|(&at, _)| at).collect();
+        for at in starts {
+            if let Some(region) = self.regions.get_mut(&at) {
+                region.protection = protection;
+            }
+        }
+        // Pages already there change too: map the same frames again.
+        let mut page = start;
+        while page < end {
+            if let Some((frame, _)) = self.vm.query(page as usize) {
+                self.vm.unmap(page as usize).map_err(vm_error)?;
+                if let Some(perms) = protection.0 {
+                    self.vm.map(page as usize, frame, perms).map_err(vm_error)?;
+                }
+            }
+            page += PAGE;
+        }
+        Ok(())
+    }
+}

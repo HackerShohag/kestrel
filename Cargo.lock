@@ -59,9 +59,19 @@ dependencies = [
  "kestrel-core",
  "kestrel-domain",
  "kestrel-fbcon",
+ "kestrel-linux",
  "kestrel-mem",
  "kestrel-sched",
  "kestrel-sync",
+ "kestrel-vfs",
+]
+
+[[package]]
+name = "kestrel-linux"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-sched",
  "kestrel-vfs",
 ]
 
@@ -86,6 +96,10 @@ dependencies = [
  "kestrel-core",
  "kestrel-sched",
 ]
+
+[[package]]
+name = "kestrel-usr-linux-test"
+version = "0.1.0"
 
 [[package]]
 name = "kestrel-usr-selftest"

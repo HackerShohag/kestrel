@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! What a file descriptor refers to, and a process's table of them.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use kestrel_core::sync::SpinLock;
+use kestrel_vfs::{DirEntry, Errno, FileType, Metadata, OpenFile, Result, Whence};
+
+/// An open file of any kind: a file of the VFS, a device, a pipe.
+pub trait File: Send + Sync {
+    fn read(&self, _buffer: &mut [u8]) -> Result<usize> {
+        Err(Errno::EBADF)
+    }
+
+    fn write(&self, _data: &[u8]) -> Result<usize> {
+        Err(Errno::EBADF)
+    }
+
+    fn read_at(&self, _offset: u64, _buffer: &mut [u8]) -> Result<usize> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn seek(&self, _offset: i64, _whence: Whence) -> Result<u64> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn metadata(&self) -> Metadata;
+
+    fn read_dir(&self, _fits: &mut dyn FnMut(&DirEntry) -> bool) -> Result<Vec<DirEntry>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Whether this is a terminal, for the terminal `ioctl`s.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
+    /// The VFS file behind it, if there is one.
+    fn vfs(&self) -> Option<&OpenFile> {
+        None
+    }
+
+    /// The access mode for `F_GETFL`: 0 read, 1 write, 2 both.
+    fn access_mode(&self) -> u64 {
+        2
+    }
+}
+
+/// A file of the VFS.
+pub struct VfsFile(pub OpenFile);
+
+impl File for VfsFile {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.0.read(buffer)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        self.0.write(data)
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.0.read_at(offset, buffer)
+    }
+
+    fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
+        self.0.seek(offset, whence)
+    }
+
+    fn metadata(&self) -> Metadata {
+        self.0.inode().metadata()
+    }
+
+    fn read_dir(&self, fits: &mut dyn FnMut(&DirEntry) -> bool) -> Result<Vec<DirEntry>> {
+        self.0.read_dir(fits)
+    }
+
+    fn vfs(&self) -> Option<&OpenFile> {
+        Some(&self.0)
+    }
+
+    fn access_mode(&self) -> u64 {
+        match (self.0.options().read, self.0.options().write) {
+            (true, false) => 0,
+            (false, true) => 1,
+            _ => 2,
+        }
+    }
+}
+
+fn device(major: u32, minor: u32) -> Metadata {
+    Metadata {
+        device: 0,
+        inode: u64::from(major) << 32 | u64::from(minor),
+        kind: FileType::CharDevice,
+        permissions: 0o666,
+        links: 1,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        rdev: (major, minor),
+    }
+}
+
+/// The kernel console, as `/dev/console`: output goes to it; there is no
+/// input yet.
+pub struct Console;
+
+impl File for Console {
+    fn read(&self, _buffer: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        kestrel_core::kprint!("{}", String::from_utf8_lossy(data));
+        Ok(data.len())
+    }
+
+    fn metadata(&self) -> Metadata {
+        device(5, 1)
+    }
+
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// `/dev/null`.
+pub struct Null;
+
+impl File for Null {
+    fn read(&self, _buffer: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        Ok(data.len())
+    }
+
+    fn metadata(&self) -> Metadata {
+        device(1, 3)
+    }
+}
+
+/// `/dev/zero`.
+pub struct Zero;
+
+impl File for Zero {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        buffer.fill(0);
+        Ok(buffer.len())
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        Ok(data.len())
+    }
+
+    fn metadata(&self) -> Metadata {
+        device(1, 5)
+    }
+}
+
+/// The file for a device node, by its numbers.
+pub fn open_device(rdev: (u32, u32)) -> Result<Arc<dyn File>> {
+    Ok(match rdev {
+        (5, 0) | (5, 1) | (4, _) => Arc::new(Console),
+        (1, 3) => Arc::new(Null),
+        (1, 5) => Arc::new(Zero),
+        _ => return Err(Errno::ENXIO),
+    })
+}
+
+/// Output kept in memory, for whoever started a program to look at.
+pub struct Capture(SpinLock<Vec<u8>>);
+
+impl Default for Capture {
+    fn default() -> Capture {
+        Capture(SpinLock::new(Vec::new()))
+    }
+}
+
+impl Capture {
+    /// What was written so far.
+    pub fn contents(&self) -> Vec<u8> {
+        self.0.lock().clone()
+    }
+}
+
+impl File for Capture {
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        let mut kept = self.0.lock();
+        if kept.len() + data.len() > 1 << 20 {
+            return Err(Errno::ENOSPC);
+        }
+        kept.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            kind: FileType::Fifo,
+            ..device(0, 0)
+        }
+    }
+
+    fn access_mode(&self) -> u64 {
+        1
+    }
+}
+
+/// The most descriptors a process may have.
+pub const MAX_FILES: usize = 1024;
+
+#[derive(Clone)]
+struct Entry {
+    file: Arc<dyn File>,
+    close_on_exec: bool,
+}
+
+/// A process's file descriptors.
+#[derive(Clone, Default)]
+pub struct Files(Vec<Option<Entry>>);
+
+impl Files {
+    /// Put `file` at the lowest free descriptor from `from` on.
+    pub fn add_from(
+        &mut self,
+        from: usize,
+        file: Arc<dyn File>,
+        close_on_exec: bool,
+    ) -> Result<usize> {
+        let free = (from..MAX_FILES)
+            .find(|&fd| self.0.get(fd).is_none_or(Option::is_none))
+            .ok_or(Errno::EMFILE)?;
+        self.set(free, file, close_on_exec)?;
+        Ok(free)
+    }
+
+    pub fn add(&mut self, file: Arc<dyn File>, close_on_exec: bool) -> Result<usize> {
+        self.add_from(0, file, close_on_exec)
+    }
+
+    /// Put `file` at `fd`, closing what was there.
+    pub fn set(&mut self, fd: usize, file: Arc<dyn File>, close_on_exec: bool) -> Result<()> {
+        if fd >= MAX_FILES {
+            return Err(Errno::EBADF);
+        }
+        if self.0.len() <= fd {
+            self.0.resize(fd + 1, None);
+        }
+        self.0[fd] = Some(Entry {
+            file,
+            close_on_exec,
+        });
+        Ok(())
+    }
+
+    pub fn get(&self, fd: u64) -> Result<Arc<dyn File>> {
+        let entry = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.0.get(fd)?.as_ref())
+            .ok_or(Errno::EBADF)?;
+        Ok(entry.file.clone())
+    }
+
+    pub fn close(&mut self, fd: u64) -> Result<()> {
+        let slot = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.0.get_mut(fd))
+            .ok_or(Errno::EBADF)?;
+        slot.take().map(|_| ()).ok_or(Errno::EBADF)
+    }
+
+    pub fn close_on_exec(&self, fd: u64) -> Result<bool> {
+        let entry = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.0.get(fd)?.as_ref())
+            .ok_or(Errno::EBADF)?;
+        Ok(entry.close_on_exec)
+    }
+
+    pub fn set_close_on_exec(&mut self, fd: u64, on: bool) -> Result<()> {
+        let entry = usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.0.get_mut(fd)?.as_mut())
+            .ok_or(Errno::EBADF)?;
+        entry.close_on_exec = on;
+        Ok(())
+    }
+}

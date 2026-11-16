@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! What differs between the architectures in the Linux ABI: system call
+//! numbers, the layout of `struct stat`, the `open` flags.
+
+use kestrel_vfs::{Metadata, OpenOptions};
+
+/// A system call, whatever the architecture calls it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Call {
+    Read,
+    Write,
+    Readv,
+    Writev,
+    Pread64,
+    Open,
+    Openat,
+    Close,
+    Lseek,
+    Stat,
+    Lstat,
+    Fstat,
+    Newfstatat,
+    Getdents64,
+    Getcwd,
+    Chdir,
+    Mkdir,
+    Mkdirat,
+    Rmdir,
+    Unlink,
+    Unlinkat,
+    Readlink,
+    Readlinkat,
+    Access,
+    Faccessat,
+    Dup,
+    Dup2,
+    Dup3,
+    Fcntl,
+    Ioctl,
+    Brk,
+    Mmap,
+    Munmap,
+    Mprotect,
+    Madvise,
+    Uname,
+    Getpid,
+    Getppid,
+    Gettid,
+    Getuid,
+    Geteuid,
+    Getgid,
+    Getegid,
+    SetTidAddress,
+    SetRobustList,
+    RtSigaction,
+    RtSigprocmask,
+    ArchPrctl,
+    ClockGettime,
+    Nanosleep,
+    ClockNanosleep,
+    SchedYield,
+    Getrandom,
+    Prlimit64,
+    Exit,
+    ExitGroup,
+}
+
+/// The call with number `number` on this architecture.
+#[cfg(not(target_arch = "aarch64"))]
+pub fn call(number: u64) -> Option<Call> {
+    use Call::*;
+    Some(match number {
+        0 => Read,
+        1 => Write,
+        2 => Open,
+        3 => Close,
+        4 => Stat,
+        5 => Fstat,
+        6 => Lstat,
+        8 => Lseek,
+        9 => Mmap,
+        10 => Mprotect,
+        11 => Munmap,
+        12 => Brk,
+        13 => RtSigaction,
+        14 => RtSigprocmask,
+        16 => Ioctl,
+        17 => Pread64,
+        19 => Readv,
+        20 => Writev,
+        21 => Access,
+        24 => SchedYield,
+        28 => Madvise,
+        32 => Dup,
+        33 => Dup2,
+        35 => Nanosleep,
+        39 => Getpid,
+        60 => Exit,
+        63 => Uname,
+        72 => Fcntl,
+        79 => Getcwd,
+        80 => Chdir,
+        83 => Mkdir,
+        84 => Rmdir,
+        87 => Unlink,
+        89 => Readlink,
+        102 => Getuid,
+        104 => Getgid,
+        107 => Geteuid,
+        108 => Getegid,
+        110 => Getppid,
+        158 => ArchPrctl,
+        186 => Gettid,
+        217 => Getdents64,
+        218 => SetTidAddress,
+        228 => ClockGettime,
+        230 => ClockNanosleep,
+        231 => ExitGroup,
+        257 => Openat,
+        258 => Mkdirat,
+        262 => Newfstatat,
+        263 => Unlinkat,
+        267 => Readlinkat,
+        269 => Faccessat,
+        273 => SetRobustList,
+        292 => Dup3,
+        302 => Prlimit64,
+        318 => Getrandom,
+        _ => return None,
+    })
+}
+
+/// The call with number `number` on this architecture: the generic table
+/// newer architectures share, which has only the `*at` forms.
+#[cfg(target_arch = "aarch64")]
+pub fn call(number: u64) -> Option<Call> {
+    use Call::*;
+    Some(match number {
+        17 => Getcwd,
+        23 => Dup,
+        24 => Dup3,
+        25 => Fcntl,
+        29 => Ioctl,
+        34 => Mkdirat,
+        35 => Unlinkat,
+        48 => Faccessat,
+        49 => Chdir,
+        56 => Openat,
+        57 => Close,
+        61 => Getdents64,
+        62 => Lseek,
+        63 => Read,
+        64 => Write,
+        65 => Readv,
+        66 => Writev,
+        67 => Pread64,
+        78 => Readlinkat,
+        79 => Newfstatat,
+        80 => Fstat,
+        93 => Exit,
+        94 => ExitGroup,
+        96 => SetTidAddress,
+        99 => SetRobustList,
+        101 => Nanosleep,
+        113 => ClockGettime,
+        115 => ClockNanosleep,
+        124 => SchedYield,
+        134 => RtSigaction,
+        135 => RtSigprocmask,
+        160 => Uname,
+        172 => Getpid,
+        173 => Getppid,
+        174 => Getuid,
+        175 => Geteuid,
+        176 => Getgid,
+        177 => Getegid,
+        178 => Gettid,
+        214 => Brk,
+        215 => Munmap,
+        222 => Mmap,
+        226 => Mprotect,
+        233 => Madvise,
+        261 => Prlimit64,
+        278 => Getrandom,
+        _ => return None,
+    })
+}
+
+/// `open` flags. Access mode and the common bits are the same everywhere.
+pub const O_ACCMODE: u64 = 3;
+pub const O_CREAT: u64 = 0o100;
+pub const O_EXCL: u64 = 0o200;
+pub const O_TRUNC: u64 = 0o1000;
+pub const O_APPEND: u64 = 0o2000;
+pub const O_CLOEXEC: u64 = 0o2000000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_DIRECTORY: u64 = 0o200000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_NOFOLLOW: u64 = 0o400000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: u64 = 0o40000;
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: u64 = 0o100000;
+
+/// What `open`'s `flags` and `mode` ask the VFS for.
+pub fn open_options(flags: u64, mode: u64) -> OpenOptions {
+    let access = flags & O_ACCMODE;
+    OpenOptions {
+        read: access == 0 || access == 2,
+        write: access == 1 || access == 2,
+        append: flags & O_APPEND != 0,
+        create: flags & O_CREAT != 0,
+        exclusive: flags & O_EXCL != 0,
+        truncate: flags & O_TRUNC != 0,
+        directory: flags & O_DIRECTORY != 0,
+        no_follow: flags & O_NOFOLLOW != 0,
+        permissions: (mode & 0o7777) as u16,
+    }
+}
+
+/// A device number as user space sees it (glibc's 64-bit `dev_t`).
+pub fn device_number(major: u32, minor: u32) -> u64 {
+    let (major, minor) = (u64::from(major), u64::from(minor));
+    (major & 0xFFFF_F000) << 32
+        | (major & 0xFFF) << 8
+        | (minor & 0xFFFF_FF00) << 12
+        | (minor & 0xFF)
+}
+
+/// The size of `struct stat`.
+#[cfg(not(target_arch = "aarch64"))]
+pub const STAT_SIZE: usize = 144;
+#[cfg(target_arch = "aarch64")]
+pub const STAT_SIZE: usize = 128;
+
+/// `struct stat` for `metadata`.
+pub fn stat(metadata: &Metadata) -> [u8; STAT_SIZE] {
+    let mut out = [0u8; STAT_SIZE];
+    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    let mode = metadata.kind.mode_bits() | u32::from(metadata.permissions);
+    let rdev = device_number(metadata.rdev.0, metadata.rdev.1);
+    let blocks = metadata.size.div_ceil(512);
+    let block_size: u32 = 4096;
+    put(0, &metadata.device.to_le_bytes());
+    put(8, &metadata.inode.to_le_bytes());
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        put(16, &u64::from(metadata.links).to_le_bytes());
+        put(24, &mode.to_le_bytes());
+        put(28, &metadata.uid.to_le_bytes());
+        put(32, &metadata.gid.to_le_bytes());
+        put(40, &rdev.to_le_bytes());
+        put(48, &metadata.size.to_le_bytes());
+        put(56, &u64::from(block_size).to_le_bytes());
+        put(64, &blocks.to_le_bytes());
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        put(16, &mode.to_le_bytes());
+        put(20, &metadata.links.to_le_bytes());
+        put(24, &metadata.uid.to_le_bytes());
+        put(28, &metadata.gid.to_le_bytes());
+        put(32, &rdev.to_le_bytes());
+        put(48, &metadata.size.to_le_bytes());
+        put(56, &block_size.to_le_bytes());
+        put(64, &blocks.to_le_bytes());
+    }
+    out
+}
+
+/// The machine name `uname` reports, and `AT_PLATFORM`.
+#[cfg(not(target_arch = "aarch64"))]
+pub const MACHINE_NAME: &str = "x86_64";
+#[cfg(target_arch = "aarch64")]
+pub const MACHINE_NAME: &str = "aarch64";

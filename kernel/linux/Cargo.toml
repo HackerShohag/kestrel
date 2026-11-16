@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-linux"
+description = "Kestrel's Linux ABI: running unmodified Linux programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+kestrel-core.workspace = true
+kestrel-vfs.workspace = true
+
+# Running programs needs the machine; the formats are plain logic, which
+# is what the host tests build.
+[target.'cfg(target_os = "none")'.dependencies]
+kestrel-sched.workspace = true
