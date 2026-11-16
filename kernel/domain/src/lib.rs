@@ -43,6 +43,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -50,9 +51,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kestrel_core::exchange::Exchangeable;
 use kestrel_core::mm::{DomainHeap, in_kernel_heap};
 use kestrel_core::recover::{self, Fault};
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 
 pub use kestrel_core::mm::DomainHeapStats as DomainMemory;
+
+// The proxies `domain_interface!` writes name `Arc` through this crate.
+#[doc(hidden)]
+pub use alloc::sync::Arc as ServiceHandle;
 
 /// How much memory a domain may hold unless it is created with a limit of
 /// its own.
@@ -255,4 +260,178 @@ impl Domain {
         self.alive.store(true, Ordering::Release);
         generation
     }
+}
+
+/// A domain with state of its own: a service, such as a driver or a file
+/// system, that callers reach only through its entry points.
+///
+/// The state is made inside the domain by `init`, so it lives in the
+/// domain's heap and is thrown away with it. A call moves the state into
+/// the domain and back out again; if the call faults, the state is gone
+/// with the domain's heap and nobody sees it half-updated. `restart`
+/// makes a new incarnation and a new state with `init`.
+///
+/// Calls are made one at a time; a caller waits for the one before it.
+/// Arguments and results have to be [`Exchangeable`], so nothing that
+/// points into the domain's heap gets out, and nothing that points into
+/// the caller's heap gets in.
+///
+/// [`domain_interface!`] writes a typed proxy for a service.
+pub struct Service<S: 'static> {
+    /// Taken by a call for its whole length. Held on the caller's stack,
+    /// so a fault in the call does not leave it locked.
+    state: Mutex<Option<Box<S>>>,
+    init: fn() -> S,
+    // Declared after `state`: dropped after it, so that the state goes
+    // back to a heap that still exists.
+    domain: Arc<Domain>,
+}
+
+impl<S: 'static> Service<S> {
+    /// Start a service: a new domain whose heap may hold `memory_limit`
+    /// bytes, with the state `init` makes inside it. Fails if `init`
+    /// faults.
+    pub fn start(
+        name: &str,
+        memory_limit: usize,
+        init: fn() -> S,
+    ) -> Result<Arc<Self>, DomainError> {
+        let domain = Domain::with_memory_limit(name, memory_limit);
+        let state = domain.call(move || Box::new(init()))?;
+        Ok(in_kernel_heap(|| {
+            Arc::new(Service {
+                state: Mutex::new(Some(state)),
+                init,
+                domain,
+            })
+        }))
+    }
+
+    /// The domain the service runs in.
+    pub fn domain(&self) -> &Domain {
+        &self.domain
+    }
+
+    /// Run `entry` on the state inside the domain, with `argument`.
+    ///
+    /// `entry` is a plain function: it can use nothing but the state and
+    /// the argument. Exchange values in the argument become the domain's
+    /// on the way in; those in the result become the caller's on the way
+    /// out.
+    pub fn call<A, R>(&self, argument: A, entry: fn(&mut S, A) -> R) -> Result<R, DomainError>
+    where
+        A: Exchangeable,
+        R: Exchangeable,
+    {
+        let mut slot = self.state.lock();
+        let state = slot.take().ok_or(DomainError::Dead)?;
+        let outcome = self.domain.call(move || {
+            let mut state = state;
+            let mut argument = argument;
+            argument.adopt();
+            let result = entry(&mut state, argument);
+            (state, result)
+        });
+        match outcome {
+            Ok((state, mut result)) => {
+                *slot = Some(state);
+                result.adopt();
+                Ok(result)
+            }
+            // The state went with the abandoned call; the slot stays
+            // empty until a restart makes a new one.
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Make a new incarnation of the domain and a new state in it. What
+    /// the old incarnation held is gone. Fails if `init` faults; the
+    /// service is then dead until the next restart.
+    pub fn restart(&self) -> Result<u64, DomainError> {
+        let mut slot = self.state.lock();
+        // A live state would have to be dropped in a heap that is about
+        // to go; dropping it first keeps its destructor's frees in order.
+        drop(slot.take());
+        let generation = self.domain.restart();
+        let init = self.init;
+        *slot = Some(self.domain.call(move || Box::new(init()))?);
+        Ok(generation)
+    }
+}
+
+/// Write a typed proxy for a [`Service`]: one method per entry point,
+/// each of which enters the domain and reports a fault as
+/// `Err(DomainError)` instead of panicking.
+///
+/// ```ignore
+/// pub struct RamDisk { sectors: Vec<[u8; 512]> }
+///
+/// impl RamDisk {
+///     fn new() -> RamDisk { /* runs inside the domain */ }
+///     fn read(&mut self, sector: u64) -> RRef<[u8; 512]> { ... }
+///     fn write(&mut self, sector: u64, data: RRef<[u8; 512]>) -> bool { ... }
+/// }
+///
+/// kestrel_domain::domain_interface! {
+///     /// A block device in a domain of its own.
+///     pub interface Disk for RamDisk {
+///         fn read(sector: u64) -> RRef<[u8; 512]>;
+///         fn write(sector: u64, data: RRef<[u8; 512]>) -> bool;
+///     }
+/// }
+///
+/// let disk = Disk::start("ramdisk", 1 << 20, RamDisk::new)?;
+/// let block = disk.read(7)?;          // Result<RRef<[u8; 512]>, DomainError>
+/// ```
+///
+/// Each entry point calls the method of the same name on the state. The
+/// arguments and the result must be `Exchangeable`.
+#[macro_export]
+macro_rules! domain_interface {
+    (
+        $(#[$meta:meta])*
+        $vis:vis interface $name:ident for $state:ty {
+            $(
+                $(#[$entry_meta:meta])*
+                fn $entry:ident ( $( $arg:ident : $arg_type:ty ),* $(,)? ) -> $result:ty ;
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            service: $crate::ServiceHandle<$crate::Service<$state>>,
+        }
+
+        impl $name {
+            /// Start the service in a new domain whose heap may hold
+            /// `memory_limit` bytes, with the state `init` makes.
+            $vis fn start(
+                name: &str,
+                memory_limit: usize,
+                init: fn() -> $state,
+            ) -> Result<Self, $crate::DomainError> {
+                Ok(Self { service: $crate::Service::start(name, memory_limit, init)? })
+            }
+
+            /// The domain the service runs in.
+            $vis fn domain(&self) -> &$crate::Domain {
+                self.service.domain()
+            }
+
+            /// Restart the service with a new state.
+            $vis fn restart(&self) -> Result<u64, $crate::DomainError> {
+                self.service.restart()
+            }
+
+            $(
+                $(#[$entry_meta])*
+                $vis fn $entry(&self, $( $arg : $arg_type ),*) -> Result<$result, $crate::DomainError> {
+                    self.service.call(
+                        ( $( $arg, )* ),
+                        |state: &mut $state, ( $( $arg, )* ): ( $( $arg_type, )* )| state.$entry($( $arg ),*),
+                    )
+                }
+            )*
+        }
+    };
 }

@@ -604,6 +604,12 @@ impl<T: Exchangeable> Exchangeable for Option<T> {
     }
 }
 
+impl<A: Exchangeable> Exchangeable for (A,) {
+    fn adopt(&mut self) {
+        self.0.adopt();
+    }
+}
+
 impl<A: Exchangeable, B: Exchangeable> Exchangeable for (A, B) {
     fn adopt(&mut self) {
         self.0.adopt();
@@ -616,6 +622,26 @@ impl<A: Exchangeable, B: Exchangeable, C: Exchangeable> Exchangeable for (A, B, 
         self.0.adopt();
         self.1.adopt();
         self.2.adopt();
+    }
+}
+
+impl<A: Exchangeable, B: Exchangeable, C: Exchangeable, D: Exchangeable> Exchangeable
+    for (A, B, C, D)
+{
+    fn adopt(&mut self) {
+        self.0.adopt();
+        self.1.adopt();
+        self.2.adopt();
+        self.3.adopt();
+    }
+}
+
+impl<T: Exchangeable, E: Exchangeable> Exchangeable for Result<T, E> {
+    fn adopt(&mut self) {
+        match self {
+            Ok(value) => value.adopt(),
+            Err(error) => error.adopt(),
+        }
     }
 }
 
