@@ -39,6 +39,23 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-zmax-page-size=0x1000");
     }
 
+    // The Tier 2 domain of the self-test, a program built by `xtask` before
+    // the kernel. A plain `cargo build` of the kernel has none: the
+    // self-test then skips its Tier 2 tests.
+    println!("cargo:rerun-if-env-changed=KESTREL_TIER2_IMAGE");
+    let image = match std::env::var("KESTREL_TIER2_IMAGE") {
+        Ok(path) => {
+            println!("cargo:rerun-if-changed={path}");
+            path
+        }
+        Err(_) => {
+            let empty = Path::new(&std::env::var("OUT_DIR").unwrap()).join("no-tier2-image");
+            std::fs::write(&empty, b"").unwrap();
+            empty.display().to_string()
+        }
+    };
+    println!("cargo::rustc-env=KESTREL_TIER2_IMAGE={image}");
+
     let tree = Tree::read(root).unwrap_or_else(|error| panic!("reading Kconfig: {error}"));
     for file in &tree.files {
         println!("cargo:rerun-if-changed={}", file.display());

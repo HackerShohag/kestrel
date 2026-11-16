@@ -347,6 +347,16 @@ fn cargo_build(
     release: bool,
     config_file: Option<&Path>,
 ) -> Result<()> {
+    cargo_build_with(package, target, release, config_file, &[])
+}
+
+fn cargo_build_with(
+    package: &str,
+    target: &str,
+    release: bool,
+    config_file: Option<&Path>,
+    environment: &[(&str, &Path)],
+) -> Result<()> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
     command
@@ -355,6 +365,9 @@ fn cargo_build(
     // The kernel image's build script turns the configuration into cfgs.
     if let Some(path) = config_file {
         command.env("KESTREL_CONFIG", path);
+    }
+    for (name, value) in environment {
+        command.env(name, value);
     }
     if release {
         command.arg("--release");
@@ -375,16 +388,24 @@ fn cargo_build(
 /// AArch64 the kernel as a flat image.
 fn build(options: &Options) -> Result<PathBuf> {
     let kernel_target = options.arch.kernel_target();
-    cargo_build(
+    let root = workspace_root();
+    let profile = if options.release { "release" } else { "debug" };
+    let target = root.join("target");
+    // The Tier 2 domain of the self-test is a program of its own, built
+    // first and embedded in the kernel image.
+    cargo_build("kestrel-usr-selftest", kernel_target, options.release, None)?;
+    let tier2 = target
+        .join(kernel_target)
+        .join(profile)
+        .join("selftest-domain");
+    cargo_build_with(
         "kestrel-kernel",
         kernel_target,
         options.release,
         options.config_file.as_deref(),
+        &[("KESTREL_TIER2_IMAGE", &tier2)],
     )?;
 
-    let root = workspace_root();
-    let profile = if options.release { "release" } else { "debug" };
-    let target = root.join("target");
     let kernel = target.join(kernel_target).join(profile).join("kestrel");
     if options.arch == Arch::Aarch64 {
         let flat = kernel.with_file_name("kestrel.img");

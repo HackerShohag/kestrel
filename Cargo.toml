@@ -17,6 +17,7 @@ members = [
     "lib/bootinfo",
     "mm",
     "tools/xtask",
+    "usr/selftest",
 ]
 default-members = ["tools/xtask"]
 

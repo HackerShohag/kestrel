@@ -33,9 +33,9 @@ const SAFETY_WINDOW: usize = 12;
 /// `kernel/` files belong to it as well.
 const CORE: &str = "kernel/core";
 /// Workspace members that are not part of the kernel image: the UEFI
-/// loader is a program of its own that talks to firmware, and the build
-/// tooling runs on the host.
-const NOT_KERNEL: &[&str] = &["arch/x86/boot/uefi", "tools/xtask"];
+/// loader talks to firmware, the build tooling runs on the host, and the
+/// programs under `usr/` run at user privilege, trusted with nothing.
+const NOT_KERNEL: &[&str] = &["arch/x86/boot/uefi", "tools/xtask", "usr/selftest"];
 
 /// The member directories listed in the workspace manifest.
 fn workspace_members(root: &Path) -> Result<Vec<String>, String> {

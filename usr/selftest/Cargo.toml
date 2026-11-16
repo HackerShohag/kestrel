@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-usr-selftest"
+description = "A Tier 2 domain for the self-test: a program that runs at user privilege in an address space of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "selftest-domain"
+path = "src/main.rs"
+test = false
+bench = false
