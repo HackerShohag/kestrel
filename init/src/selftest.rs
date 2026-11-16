@@ -217,6 +217,11 @@ const TESTS: &[(&str, Test)] = &[
         "tier 1: every injected fault is recovered",
         tier1::every_injected_fault_is_recovered,
     ),
+    (
+        "fs: the initramfs is unpacked",
+        fs::the_initramfs_is_unpacked,
+    ),
+    ("fs: files work in the kernel", fs::files_work_in_the_kernel),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -296,6 +301,7 @@ mod cores;
 mod device;
 mod domains;
 mod exchange;
+mod fs;
 mod futures;
 mod interfaces;
 mod keys;

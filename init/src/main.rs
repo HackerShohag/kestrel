@@ -19,6 +19,7 @@
 extern crate alloc;
 
 mod board;
+mod rootfs;
 #[cfg(CONFIG_SELFTEST)]
 mod selftest;
 #[cfg(CONFIG_QCOM_USB_PROBE)]
@@ -63,6 +64,7 @@ fn main() {
         Err(error) => kestrel_core::warn!("no console on the framebuffer: {error:?}"),
     }
     report_memory();
+    rootfs::mount();
     #[cfg(CONFIG_QCOM_USB_PROBE)]
     let usb = usbprobe::report();
     #[cfg(CONFIG_QCOM_USB_PROBE)]
