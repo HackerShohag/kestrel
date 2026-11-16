@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+config X86
+	bool
+	help
+	  The 64-bit x86 architecture. Set from the board.

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+#
+# Kestrel configuration. Read by `cargo xtask` (menuconfig, defconfig and
+# every build) and by the build script of the kernel image, which turns the
+# options into `CONFIG_*` cfgs for the Rust code, as Linux does.
+#
+mainmenu "Kestrel Configuration"
+
+source "arch/Kconfig"
+source "init/Kconfig"
+source "drivers/Kconfig"

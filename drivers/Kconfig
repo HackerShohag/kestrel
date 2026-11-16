@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+config FB_CONSOLE
+	bool "Console on the boot loader's framebuffer"
+	default y
+	help
+	  Show the kernel console on a simple-framebuffer, the display a boot
+	  loader leaves on and describes in the device tree (drivers/fbcon).
+	  On a phone that is the only console there is. Machines without one
+	  are not affected.

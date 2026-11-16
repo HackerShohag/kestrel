@@ -255,7 +255,9 @@ fn license_line(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     match (name, extension) {
-        (".gitignore", _) | (_, "toml" | "overlay-labels") => Some(format!("# {LICENSE}")),
+        (".gitignore" | "Kconfig", _) | (_, "toml" | "overlay-labels") => {
+            Some(format!("# {LICENSE}"))
+        }
         (_, "rs" | "dts" | "dtsi") => Some(format!("// {LICENSE}")),
         (_, "lds") => Some(format!("/* {LICENSE} */")),
         (_, "md") => Some(format!("<!-- {LICENSE} -->")),

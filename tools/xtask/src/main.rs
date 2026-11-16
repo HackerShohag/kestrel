@@ -4,34 +4,43 @@
 
 //! Build, run, test and audit tooling for Kestrel.
 //!
+//! Like Linux, the kernel is configured before it is built: choose a board,
+//! which writes `.config` at the root of the tree, then build. See
+//! `config.rs` and the `Kconfig` files.
+//!
 //! ```text
-//! cargo xtask build [--arch ARCH] [--release]
-//! cargo xtask run   [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
-//! cargo xtask test  [--arch ARCH] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]
-//! cargo xtask crash [--arch ARCH] [--release] [--kvm]
-//! cargo xtask bootimg [--board NAME] [--release] [--cmdline TEXT]
-//! cargo xtask audit
-//! cargo xtask miri
+//! cargo xtask NAME_defconfig     configure for a board (or: defconfig NAME;
+//!                                without a name, list the boards)
+//! cargo xtask menuconfig         change options interactively
+//! cargo xtask config [SYM=VAL]   show the configuration, or change options
+//! cargo xtask savedefconfig      write the minimal configuration to ./defconfig
+//!
+//! cargo xtask build              build what .config describes: an image for
+//!                                QEMU, or a boot image for a real machine
+//! cargo xtask run                boot in QEMU, console on the terminal
+//! cargo xtask test               boot in QEMU and check the self-test
+//! cargo xtask crash              boot with deliberate crashes; each must end
+//!                                in a panic report
+//! cargo xtask bootimg            build, for a board that needs a boot image
+//! cargo xtask audit              check the unsafe rules and the headers
+//! cargo xtask miri               the core's host tests under Miri
 //! ```
 //!
-//! `run` and `test` also take `--cmdline TEXT`, the kernel command line.
-//! `crash` boots the kernel once for every deliberate crash it knows
-//! (`crash=KIND` on the command line) and checks that each ends in a
-//! panic report and a failure status.
+//! Options for the commands that build:
 //!
-//! `bootimg` packages the AArch64 kernel for a real machine, one of the
-//! boards with a device tree in `arch/arm64/boot/dts/`: so far `oneplus-enchilada`, the
-//! OnePlus 6.
-//!
-//! `ARCH` is `x86` (the default) or `arm64`, the names Linux uses;
-//! `x86_64` and `aarch64` are accepted too. The x86-64 kernel boots
-//! through its UEFI loader on QEMU's `q35` machine; the AArch64 kernel is
-//! a flat image that QEMU's `virt` machine loads directly.
+//! - `--defconfig NAME`: use that defconfig instead of `.config`, for this
+//!   command only; `--arch x86|arm64` is short for the architecture's
+//!   QEMU board (`q35`, `virt`). `x86_64` and `aarch64` are accepted too.
+//! - `--release`: a release build, whatever `CONFIG_DEBUG_KERNEL` says.
+//! - `--cmdline TEXT`: the kernel command line, instead of `CONFIG_CMDLINE`.
+//! - For QEMU: `--smp N`, `--mem MIB`, `--kvm`, `--cpu MODEL`.
 
 mod audit;
 mod board;
+mod config;
 mod fat;
 mod image;
+mod kconfig;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,13 +64,29 @@ const CRASHES: &[(&str, &[&str])] = &[
 ];
 
 /// The architecture to build and run for.
-#[derive(Clone, Copy, PartialEq)]
-enum Arch {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Arch {
     X86_64,
     Aarch64,
 }
 
 impl Arch {
+    /// The architecture's directory under `arch/`, named as in Linux.
+    pub fn dir(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86",
+            Arch::Aarch64 => "arm64",
+        }
+    }
+
+    /// The `Kconfig` symbol that says the kernel is for this architecture.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "X86",
+            Arch::Aarch64 => "ARM64",
+        }
+    }
+
     fn kernel_target(self) -> &'static str {
         match self {
             Arch::X86_64 => "x86_64-unknown-none",
@@ -104,11 +129,20 @@ const LOADER_MARKER: &str = "kestrel-boot: started";
 const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(20);
 const FIRMWARE_ATTEMPTS: u32 = 6;
 
-type Result<T> = std::result::Result<T, String>;
+pub type Result<T> = std::result::Result<T, String>;
 
 struct Options {
+    /// A defconfig to use instead of `.config`.
+    defconfig: Option<String>,
+    /// Arguments that are not options, for the configuration commands.
+    rest: Vec<String>,
+    // What the configuration decides; filled in by `configure`.
     arch: Arch,
     release: bool,
+    machine: Option<config::Machine>,
+    /// Where the kernel's build script reads the configuration.
+    config_file: Option<PathBuf>,
+    selftest: bool,
     smp: u32,
     memory_mib: u32,
     kvm: bool,
@@ -116,23 +150,37 @@ struct Options {
     cpu: Option<String>,
     /// The kernel command line.
     cmdline: Option<String>,
-    /// The machine to package a boot image for.
-    board: Option<String>,
 }
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
-    let result = parse_options(args).and_then(|options| match command.as_str() {
-        "build" => build(&options).map(|_| ()),
-        "run" => run(&options),
-        "test" => test(&options),
-        "crash" => crash(options),
-        "bootimg" => bootimg(options),
-        "audit" => audit::run(&workspace_root()),
+    let root = workspace_root();
+    let result = parse_options(args).and_then(|mut options| match command.as_str() {
+        "build" | "run" | "test" | "crash" | "bootimg" => {
+            configure(&root, &mut options)?;
+            match command.as_str() {
+                "build" => build(&options).map(|_| ()),
+                "run" => run(&options),
+                "test" => test(&options),
+                "crash" => crash(options),
+                _ => bootimg(&options),
+            }
+        }
+        "defconfig" => config::defconfig(&root, options.rest.first().map(String::as_str)),
+        name if name.ends_with("_defconfig") => config::defconfig(&root, Some(name)),
+        "config" => config::config(&root, &options.rest),
+        "menuconfig" => config::menuconfig(&root),
+        "savedefconfig" => config::savedefconfig(&root),
+        "audit" => audit::run(&root),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!("usage: cargo xtask <build|run|test|crash|bootimg|audit|miri> [--arch x86|arm64] [--release] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL] [--cmdline TEXT] [--board NAME]");
+            println!(
+                "usage: cargo xtask <NAME_defconfig|defconfig|menuconfig|config|savedefconfig>\n       \
+                 cargo xtask <build|run|test|crash|bootimg> [--defconfig NAME | --arch x86|arm64] \
+                 [--release] [--cmdline TEXT] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]\n       \
+                 cargo xtask <audit|miri>"
+            );
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -148,14 +196,18 @@ fn main() -> ExitCode {
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut options = Options {
+        defconfig: None,
+        rest: Vec::new(),
         arch: Arch::X86_64,
         release: false,
+        machine: None,
+        config_file: None,
+        selftest: true,
         smp: 4,
         memory_mib: 512,
         kvm: false,
         cpu: None,
         cmdline: None,
-        board: None,
     };
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
@@ -170,21 +222,72 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--mem" => options.memory_mib = number("--mem")?,
             "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
             "--cmdline" => options.cmdline = Some(args.next().ok_or("--cmdline needs text")?),
-            "--board" => options.board = Some(args.next().ok_or("--board needs a name")?),
-            "--arch" => {
-                options.arch = match args.next().as_deref() {
-                    Some("x86" | "x86_64") => Arch::X86_64,
-                    Some("arm64" | "aarch64") => Arch::Aarch64,
-                    _ => return Err("--arch needs `x86` or `arm64`".into()),
-                }
+            "--defconfig" => {
+                options.defconfig = Some(args.next().ok_or("--defconfig needs a name")?)
             }
-            other => return Err(format!("unknown option `{other}`")),
+            "--arch" => {
+                let board = match args.next().as_deref() {
+                    Some("x86" | "x86_64") => "q35",
+                    Some("arm64" | "aarch64") => "virt",
+                    _ => return Err("--arch needs `x86` or `arm64`".into()),
+                };
+                options.defconfig = Some(board.to_string());
+            }
+            other if other.starts_with("--") => return Err(format!("unknown option `{other}`")),
+            other => options.rest.push(other.to_string()),
         }
     }
+    Ok(options)
+}
+
+/// Read the configuration (`.config`, or the defconfig asked for), apply
+/// the options that override it, and hand it to the kernel's build.
+fn configure(root: &Path, options: &mut Options) -> Result<()> {
+    let mut setup = match &options.defconfig {
+        Some(name) => config::from_defconfig(root, name)?,
+        None => config::from_dot_config(root)?,
+    };
+    if options.release {
+        setup.config.set(&setup.tree, "DEBUG_KERNEL", "n")?;
+    }
+    options.release = !setup.config.enabled("DEBUG_KERNEL");
+    options.selftest = setup.config.enabled("SELFTEST");
+    if options.cmdline.is_none() && !setup.config.get("CMDLINE").is_empty() {
+        options.cmdline = Some(setup.config.get("CMDLINE").to_string());
+    }
+    options.arch = setup.machine.arch;
     if options.kvm && options.arch == Arch::Aarch64 && !cfg!(target_arch = "aarch64") {
         return Err("--kvm needs a host of the same architecture as the kernel".into());
     }
-    Ok(options)
+    options.config_file = Some(config::kernel_config_file(root, &setup)?);
+    println!(
+        "xtask: board {} ({}), {} build",
+        setup.machine.name,
+        setup.machine.description,
+        if options.release { "release" } else { "debug" }
+    );
+    options.machine = Some(setup.machine);
+    Ok(())
+}
+
+impl Options {
+    fn machine(&self) -> &config::Machine {
+        self.machine.as_ref().expect("configured before use")
+    }
+
+    /// Refuse to go on unless the configured machine is one QEMU emulates.
+    fn require_emulated(&self, command: &str) -> Result<()> {
+        let machine = self.machine();
+        if machine.emulated() {
+            Ok(())
+        } else {
+            Err(format!(
+                "board {} is a real machine; `{command}` needs one QEMU emulates. \
+                 `cargo xtask build` makes its boot image.",
+                machine.name
+            ))
+        }
+    }
 }
 
 fn workspace_root() -> PathBuf {
@@ -195,12 +298,21 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn cargo_build(package: &str, target: &str, release: bool) -> Result<()> {
+fn cargo_build(
+    package: &str,
+    target: &str,
+    release: bool,
+    config_file: Option<&Path>,
+) -> Result<()> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
     command
         .current_dir(workspace_root())
         .args(["build", "--package", package, "--target", target]);
+    // The kernel image's build script turns the configuration into cfgs.
+    if let Some(path) = config_file {
+        command.env("KESTREL_CONFIG", path);
+    }
     if release {
         command.arg("--release");
     }
@@ -214,12 +326,18 @@ fn cargo_build(package: &str, target: &str, release: bool) -> Result<()> {
     }
 }
 
-/// Build what QEMU boots and return its path. For x86-64 that is a FAT32
-/// image of an EFI system partition with the loader and the kernel; for
-/// AArch64 it is the kernel as a flat image.
+/// Build what the configured machine boots and return its path. For a
+/// real machine that is its boot image. For QEMU it is, on x86-64, a FAT32
+/// image of an EFI system partition with the loader and the kernel, and on
+/// AArch64 the kernel as a flat image.
 fn build(options: &Options) -> Result<PathBuf> {
     let kernel_target = options.arch.kernel_target();
-    cargo_build("kestrel-kernel", kernel_target, options.release)?;
+    cargo_build(
+        "kestrel-kernel",
+        kernel_target,
+        options.release,
+        options.config_file.as_deref(),
+    )?;
 
     let root = workspace_root();
     let profile = if options.release { "release" } else { "debug" };
@@ -228,10 +346,23 @@ fn build(options: &Options) -> Result<PathBuf> {
     if options.arch == Arch::Aarch64 {
         let flat = kernel.with_file_name("kestrel.img");
         image::write(&kernel, &flat)?;
-        return Ok(flat);
+        let Some(board) = options.machine().boot_image else {
+            return Ok(flat);
+        };
+        let cmdline = options.cmdline.as_deref().unwrap_or("");
+        let image = board::package(&root, board, &flat, cmdline)?;
+        println!("xtask: boot image for {}: {}", board.name, image.display());
+        println!("xtask: command line: {cmdline:?}");
+        println!("xtask: to try it: fastboot boot {}", image.display());
+        println!(
+            "xtask: read Documentation/arch/arm64/{}.md first: a boot attempt that the boot \
+             loader refuses can change the phone's active slot",
+            board.name
+        );
+        return Ok(image);
     }
 
-    cargo_build("kestrel-boot", LOADER_TARGET, options.release)?;
+    cargo_build("kestrel-boot", LOADER_TARGET, options.release, None)?;
     let esp = target.join("esp");
     let copy = |from: PathBuf, to: PathBuf| -> Result<()> {
         fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -398,6 +529,7 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
 }
 
 fn run(options: &Options) -> Result<()> {
+    options.require_emulated("run")?;
     let esp = build(options)?;
     let status = qemu(options, &esp)?
         .status()
@@ -473,6 +605,10 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
 /// status. A boot in which the firmware never reaches the loader says
 /// nothing about the kernel and is repeated.
 fn test(options: &Options) -> Result<()> {
+    options.require_emulated("test")?;
+    if !options.selftest {
+        return Err("the configuration has no self-test: say y to CONFIG_SELFTEST".into());
+    }
     let image = build(options)?;
     for attempt in 1..=FIRMWARE_ATTEMPTS {
         match boot_once(options, &image)? {
@@ -507,6 +643,7 @@ fn test(options: &Options) -> Result<()> {
 /// reports a panic and stops with the failure status. A kernel that
 /// hangs, resets or carries on has lost its last line of defence.
 fn crash(mut options: Options) -> Result<()> {
+    options.require_emulated("crash")?;
     let failure = options.arch.qemu_status(KERNEL_FAILURE);
     for (kind, phrases) in CRASHES {
         options.cmdline = Some(format!("crash={kind}"));
@@ -546,30 +683,14 @@ fn crash(mut options: Options) -> Result<()> {
     Ok(())
 }
 
-/// Build the AArch64 kernel and package it the way a board's boot loader
-/// wants it.
-fn bootimg(mut options: Options) -> Result<()> {
-    let name = options.board.as_deref().unwrap_or(board::BOARDS[0].name);
-    let board = board::BOARDS
-        .iter()
-        .find(|board| board.name == name)
-        .ok_or_else(|| {
-            let known: Vec<&str> = board::BOARDS.iter().map(|board| board.name).collect();
-            format!("unknown board `{name}`; known boards: {}", known.join(", "))
-        })?;
-    options.arch = Arch::Aarch64;
-    let cmdline = options.cmdline.clone().unwrap_or(board.cmdline.into());
-    // The command line travels in the boot image, not in the kernel.
-    options.cmdline = None;
-    let kernel = build(&options)?;
-    let image = board::package(&workspace_root(), board, &kernel, &cmdline)?;
-    println!("xtask: boot image for {}: {}", board.name, image.display());
-    println!("xtask: command line: {cmdline:?}");
-    println!("xtask: to try it: fastboot boot {}", image.display());
-    println!(
-        "xtask: read Documentation/arch/arm64/{}.md first: a boot attempt that the boot loader \
-         refuses can change the phone's active slot",
-        board.name
-    );
-    Ok(())
+/// Build, for a board whose boot loader wants a boot image.
+fn bootimg(options: &Options) -> Result<()> {
+    if options.machine().emulated() {
+        return Err(format!(
+            "board {} runs in QEMU and has no boot image; configure a real machine, \
+             for example `cargo xtask oneplus-enchilada_defconfig`",
+            options.machine().name
+        ));
+    }
+    build(options).map(|_| ())
 }

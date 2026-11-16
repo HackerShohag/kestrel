@@ -6,6 +6,11 @@
 //!
 //! This crate is the composition root for everything that runs above the
 //! trusted core. It contains no `unsafe`.
+//!
+//! What it does depends on the kernel configuration (`.config`, see the
+//! `Kconfig` files): the build script makes every bool option that is set
+//! a cfg, as in `#[cfg(CONFIG_SELFTEST)]`, and every string option an
+//! environment variable at compile time.
 
 #![no_std]
 #![no_main]
@@ -14,13 +19,14 @@
 extern crate alloc;
 
 mod board;
+#[cfg(CONFIG_SELFTEST)]
 mod selftest;
 
 use core::time::Duration;
 
 use kestrel_core::bootinfo::MemoryKind;
 use kestrel_core::power::{self, ExitCode};
-use kestrel_core::{boot, info, kprintln, mm, warn};
+use kestrel_core::{boot, info, kprintln, mm};
 
 kestrel_core::kernel_main!(main);
 
@@ -31,13 +37,20 @@ fn main() {
         "x86-64"
     };
     board::init();
-    info!("Kestrel {} on {}", env!("CARGO_PKG_VERSION"), architecture);
+    info!(
+        "Kestrel {}{} on {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("CONFIG_LOCALVERSION"),
+        architecture,
+        env!("CONFIG_BOARD")
+    );
     // A machine with a screen and no serial port shows its console there,
     // from the first line of the boot.
+    #[cfg(CONFIG_FB_CONSOLE)]
     match kestrel_fbcon::init() {
         Ok((columns, rows)) => info!("console on the framebuffer: {columns} by {rows} characters"),
         Err(kestrel_fbcon::Error::NoDevice) => {}
-        Err(error) => warn!("no console on the framebuffer: {error:?}"),
+        Err(error) => kestrel_core::warn!("no console on the framebuffer: {error:?}"),
     }
     report_memory();
 
@@ -48,14 +61,7 @@ fn main() {
         crash(kind);
     }
 
-    let failures = selftest::run();
-    let code = if failures == 0 {
-        kprintln!("KESTREL-SELFTEST: PASS");
-        ExitCode::Success
-    } else {
-        kprintln!("KESTREL-SELFTEST: FAIL ({} failed)", failures);
-        ExitCode::Failure
-    };
+    let code = run_selftest();
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.
@@ -65,6 +71,26 @@ fn main() {
         power::reset()
     }
     power::exit(code)
+}
+
+/// Run the self-test and say how it went.
+#[cfg(CONFIG_SELFTEST)]
+fn run_selftest() -> ExitCode {
+    let failures = selftest::run();
+    if failures == 0 {
+        kprintln!("KESTREL-SELFTEST: PASS");
+        ExitCode::Success
+    } else {
+        kprintln!("KESTREL-SELFTEST: FAIL ({} failed)", failures);
+        ExitCode::Failure
+    }
+}
+
+/// Without the self-test there is nothing to run yet.
+#[cfg(not(CONFIG_SELFTEST))]
+fn run_selftest() -> ExitCode {
+    info!("the kernel is up; CONFIG_SELFTEST is not set, so there is nothing to run");
+    ExitCode::Success
 }
 
 /// The value of the command-line option that starts with `name`, as in

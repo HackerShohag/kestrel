@@ -8,21 +8,28 @@
 //! loader left behind, found through the device tree like everything
 //! else, and done through the same checked handles a driver would use.
 
+#[cfg(CONFIG_QCOM_WDT)]
 use kestrel_core::io::IoMem;
+#[cfg(CONFIG_QCOM_WDT)]
 use kestrel_core::{boot, info, warn};
 
 /// Enable register of the Qualcomm watchdog, and its "running" bit.
+#[cfg(CONFIG_QCOM_WDT)]
 const WATCHDOG_ENABLE: usize = 0x08;
+#[cfg(CONFIG_QCOM_WDT)]
 const WATCHDOG_RUNNING: u32 = 1;
 
-/// Deal with what the boot loader left running.
+/// Deal with what the boot loader left running, as far as the
+/// configuration asks for it.
 pub fn init() {
+    #[cfg(CONFIG_QCOM_WDT)]
     stop_boot_watchdog();
 }
 
 /// Qualcomm boot loaders can hand over with the watchdog counting. Nobody
 /// here feeds it yet, so it would reset the machine in the middle of
-/// whatever the kernel is doing. Switch it off.
+/// whatever the kernel is doing. Switch it off (`CONFIG_QCOM_WDT`).
+#[cfg(CONFIG_QCOM_WDT)]
 fn stop_boot_watchdog() {
     let Some(node) = boot::device_tree().and_then(|tree| tree.compatible("qcom,kpss-wdt")) else {
         return;

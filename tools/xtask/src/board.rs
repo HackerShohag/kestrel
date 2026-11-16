@@ -45,10 +45,6 @@ pub struct Board {
     second_offset: &'static str,
     tags_offset: &'static str,
     page_size: &'static str,
-    /// The command line, unless one is given: restart two minutes after
-    /// the self-test, which shows the kernel ran even if the screen
-    /// stays dark.
-    pub cmdline: &'static str,
 }
 
 pub const BOARDS: &[Board] = &[Board {
@@ -64,8 +60,12 @@ pub const BOARDS: &[Board] = &[Board {
     second_offset: "0x00f00000",
     tags_offset: "0x00000100",
     page_size: "4096",
-    cmdline: "reboot=120",
 }];
+
+/// The board called `name`, if it needs a boot image.
+pub fn find(name: &str) -> Option<&'static Board> {
+    BOARDS.iter().find(|board| board.name == name)
+}
 
 fn run(command: &mut Command, what: &str) -> Result<()> {
     let status = command

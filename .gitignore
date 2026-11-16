@@ -3,3 +3,9 @@
 # Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 /target
+
+# The kernel configuration, as in Linux: made by `cargo xtask *_defconfig`,
+# `menuconfig` or `config`, with the one before kept as .config.old.
+/.config
+/.config.old
+/defconfig
