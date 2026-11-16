@@ -563,8 +563,8 @@ fn bootimg(mut options: Options) -> Result<()> {
     println!("xtask: command line: {cmdline:?}");
     println!("xtask: to try it: fastboot boot {}", image.display());
     println!(
-        "xtask: read boards/{}/README.md first: the phone's boot loader does not start \
-         this image yet, and a refused attempt can change the phone's active slot",
+        "xtask: read boards/{}/README.md first: a boot attempt that the boot loader \
+         refuses can change the phone's active slot",
         board.name
     );
     Ok(())

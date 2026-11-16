@@ -10,8 +10,8 @@
 //! expects.
 //!
 //! Before anything is packaged, the device tree is read with the kernel's
-//! own parser and checked for what the kernel will look for. Without the
-//! hardware at hand, that is the only test there is.
+//! own parser and checked for what the kernel will look for: a mistake in
+//! it is much cheaper to find here than on the machine.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -235,6 +235,83 @@ fn check(board: &Board, blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Check that every label resolves to the sink, with the kernel's parser.
+fn check_overlay_sink(blob: &[u8], labels: &[String]) -> Result<()> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let tree = Fdt::new(blob).ok_or("device tree check: the kernel cannot parse the blob")?;
+    let sink = format!("/{OVERLAY_SINK}");
+    require(
+        tree.find(&sink)
+            .and_then(|node| node.u32("phandle"))
+            .is_some(),
+        "the overlay sink is missing or has no phandle",
+    )?;
+    let symbols = tree
+        .find("/__symbols__")
+        .ok_or("device tree check: no __symbols__ node")?;
+    for label in labels {
+        require(
+            symbols.string(label) == Some(sink.as_str()),
+            "a label does not resolve to the overlay sink",
+        )?;
+    }
+    println!(
+        "xtask: device tree accepts overlays that refer to any of {} labels",
+        labels.len()
+    );
+    Ok(())
+}
+
+/// Name of the node that takes in what a boot loader's overlay adds.
+const OVERLAY_SINK: &str = "kestrel,overlay-sink";
+
+/// The labels in a board's `overlay-labels.txt`, if it has one: one per
+/// line, `#` starts a comment.
+fn overlay_labels(directory: &Path) -> Result<Vec<String>> {
+    let path = directory.join("overlay-labels.txt");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let labels: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(String::from)
+        .collect();
+    let valid = |label: &String| {
+        label
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    };
+    match labels.iter().find(|label| !valid(label)) {
+        Some(bad) => Err(format!("{}: `{bad}` is not a label", path.display())),
+        None => Ok(labels),
+    }
+}
+
+/// Device tree source that makes a tree accept an overlay which refers to
+/// `labels`: every label resolves to one node, the sink, which the kernel
+/// never looks at. Whatever the overlay adds to or changes in the nodes
+/// it believes it is addressing ends up there.
+///
+/// Some boot loaders merge an overlay kept on the machine (Android's
+/// `dtbo` partition) into the tree a boot image brings and refuse to boot
+/// when a label is missing. This is how a tree that has nothing to do
+/// with that overlay passes.
+fn overlay_sink(labels: &[String]) -> String {
+    let mut source = format!(
+        "\n/ {{\n\t{OVERLAY_SINK} {{\n\t\tphandle = <0x4b53>;\n\t}};\n\n\t__symbols__ {{\n"
+    );
+    for label in labels {
+        source.push_str(&format!("\t\t{label} = \"/{OVERLAY_SINK}\";\n"));
+    }
+    source.push_str("\t};\n};\n");
+    source
+}
+
 /// Package the flat kernel image at `kernel` for `board`. Returns the
 /// path of the boot image.
 pub fn package(root: &Path, board: &Board, kernel: &Path, cmdline: &str) -> Result<PathBuf> {
@@ -243,16 +320,25 @@ pub fn package(root: &Path, board: &Board, kernel: &Path, cmdline: &str) -> Resu
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let path = |name: &str| out.join(name);
 
+    let labels = overlay_labels(source.parent().expect("the source is in a directory"))?;
+    let mut text = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    if !labels.is_empty() {
+        text.push_str(&overlay_sink(&labels));
+    }
+    let complete = path("kestrel.dts");
+    fs::write(&complete, text).map_err(|e| e.to_string())?;
+
     let dtb = path("kestrel.dtb");
     run(
         Command::new("dtc")
             .args(["-q", "-I", "dts", "-O", "dtb", "-o"])
             .arg(&dtb)
-            .arg(&source),
+            .arg(&complete),
         "dtc",
     )?;
     let blob = fs::read(&dtb).map_err(|e| e.to_string())?;
     check(board, &blob)?;
+    check_overlay_sink(&blob, &labels)?;
 
     // The kernel compressed, with the device tree right behind it: the
     // form in which this kind of boot loader looks for both.

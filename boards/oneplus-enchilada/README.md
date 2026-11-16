@@ -3,24 +3,12 @@
 
 # Kestrel on the OnePlus 6
 
-**Status: the phone's boot loader does not start the image yet; the kernel
-has never run on the phone.** Everything below the boot loader hand-over is
-the same code that passes the self-test on QEMU's `virt` machine. What is
-specific to the phone (the device tree, the boot image, the screen) has only
-been checked as far as that is possible without the hardware.
-
-**Read "First attempt on a phone" below before trying it.** A boot attempt
-that the boot loader refuses is not free of side effects.
-
-## What it does
-
-The kernel boots, starts all eight CPUs, shows its console on the screen,
-runs the self-test (well under a minute), prints `KESTREL-SELFTEST: PASS` or
-`FAIL`, and restarts the phone two minutes later.
-
-`fastboot boot` loads the image into RAM and starts it; no partition is
-written. But see below: when the boot loader refuses an image, it can change
-which slot the phone boots from.
+**Status: boots and passes the whole self-test on a OnePlus 6** (first on
+2026-11-16, on a phone with OxygenOS installed and the boot loader unlocked).
+The kernel starts all eight CPUs, shows its console on the screen, runs the
+self-test, prints `KESTREL-SELFTEST: PASS`, and restarts the phone two minutes
+later. The same kernel code passes the same test on QEMU's `virt` machine;
+only the device tree and the packaging are specific to the phone.
 
 ## What you need
 
@@ -34,89 +22,91 @@ which slot the phone boots from.
 cargo xtask bootimg
 ```
 
-This builds the AArch64 kernel, compiles `kestrel.dts`, checks the device tree
-with the kernel's own parser, and writes
+This builds the AArch64 kernel, completes and compiles the device tree,
+checks it with the kernel's own parser, and writes
 `target/boards/oneplus-enchilada/boot.img`. Add `--release` for an optimised
 kernel and `--cmdline "reboot=600"` (for example) for a different command line.
 
 Put the phone into fastboot mode (power off, then hold volume up and power),
-connect it, and run:
+connect it, note which slot it boots from, and start the image:
 
 ```
+fastboot getvar current-slot
 fastboot boot target/boards/oneplus-enchilada/boot.img
 ```
 
-## What you should see, and what it means if you do not
+`fastboot boot` loads the image into RAM and starts it. No partition is
+written, and after the restart the phone boots what it booted before. Read
+"If the boot loader refuses the image" below before the first try.
+
+## What you should see
+
+White text on black, filling the screen from the top and starting again at
+the top when it reaches the bottom; the newest text is the block that ends
+above the blank line. It ends with:
+
+```
+KESTREL-SELFTEST: PASS
+restarting in 120 s
+```
+
+Three tests print `(no PL031 clock on this machine; not exercised)`: they
+need a device the phone does not have.
 
 | What happens | What it means |
 | --- | --- |
-| White text on black, ending in `KESTREL-SELFTEST: PASS` and `restarting in 120 s`; the phone restarts two minutes later | Everything works. |
+| The text above, and the phone restarts two minutes later | Everything works. |
 | Text, but `FAIL` lines or a `KERNEL PANIC` report | The kernel runs and something in it does not work on this hardware. The text says what; a photo of the screen is the bug report. |
-| The boot loader's logo stays, and the phone restarts by itself after a bit more than two minutes | The kernel booted, kept time and finished. Only the screen is not showing what is written to it (see below). |
-| The phone restarts at once, or returns to fastboot mode | The boot loader refused the image, or the kernel failed within its first moments. |
+| The boot loader's logo stays, and the phone restarts by itself after a bit more than two minutes | The kernel booted, kept time and finished, but the screen is not showing what is written to it. |
+| The phone stays in fastboot mode and still answers `fastboot getvar product` | The boot loader refused the image. See below. |
 | The logo stays for good | The kernel stopped early, before it could show anything. |
 
-The console starts again at the top when it reaches the bottom of the screen
-instead of scrolling. The newest text is the block that ends above the blank
-line.
+## If the boot loader refuses the image
 
-## First attempt on a phone (2026-11-15)
+Two things about this phone's boot loader, learned the hard way.
 
-Tried on a OnePlus 6 with Ubuntu Touch installed, boot loader unlocked.
+**It merges an overlay into every device tree.** While the phone's `dtbo`
+partition holds a valid overlay (it does on any phone with an Android-style
+system installed), the boot loader merges that overlay into the tree a boot
+image brings, and declines to boot if the tree lacks a label the overlay
+refers to. It still answers `OKAY` to `fastboot boot`; the phone just stays
+in fastboot mode. A plain mainline-style tree fails this way, which is why
+mainline distributions for this phone have their users erase `dtbo`.
 
-- `fastboot boot` answers `OKAY`, and the phone stays in fastboot mode. The
-  boot loader loaded the image and then declined to start it. The kernel
-  never ran.
-- The same happens, from a freshly restarted boot loader, with the boot
-  image a mainline-kernel distribution publishes for this phone. So the
-  refusal is not about Kestrel's image. That image and ours are packed the
-  same way and carry the same identifiers.
-- The likely reason: the phone still has the `dtbo` partition of its
-  Android-style system. While that partition holds a valid overlay, the boot
-  loader merges it into whatever device tree the boot image brings, and a
-  tree without the labels the overlay refers to cannot be merged. This is
-  why the install instructions of mainline distributions for this phone
-  have the user erase `dtbo`, which in turn stops an Android-style system
-  from booting until `dtbo` is written back.
-- **Side effect.** After a refused boot attempt this boot loader can mark
-  the active slot as unbootable and switch to the other slot. The phone then
-  restarts into fastboot instead of its system. Nothing is lost; the slot
-  flags are put back with `fastboot set_active a` (or `b`: whichever
-  `fastboot getvar current-slot` showed before the attempt). Note the
-  current slot before trying, and avoid further attempts until the device
-  tree question is settled.
+Kestrel's image does not need that. `cargo xtask bootimg` adds a
+`__symbols__` node with every label in `overlay-labels.txt`, all resolving to
+one node, `kestrel,overlay-sink`, that the kernel never looks at. The overlay
+merges, everything it adds or changes lands in that node, and the nodes the
+kernel reads stay as they were. The list holds the 246 labels that the
+overlays of all OxygenOS releases refer to; the file says how it was made.
+If a phone carries an overlay with a label that is not in the list (another
+system's `dtbo`, say), the image is refused, and the label has to be added.
+To check an overlay on the computer:
+`fdtoverlay -i target/boards/oneplus-enchilada/kestrel.dtb -o /dev/null <overlay>`.
 
-Ways forward, none of them tried yet:
+**A refused attempt can change the active slot.** After declining an image
+this boot loader can mark the slot it was going to boot as unbootable and
+switch to the other one. The phone then restarts into fastboot instead of
+its system. Nothing is lost; put the slot back with
 
-1. Make Kestrel's tree mergeable: read the phone's `dtbo` partition (from
-   the installed system, as root), list the labels its overlays refer to,
-   and give the tree a `__symbols__` node that has them all, pointing at a
-   node the kernel ignores. Nothing on the phone changes.
-2. Erase `dtbo`, as the mainline distributions do, after saving a copy to
-   write back later.
+```
+fastboot set_active a
+```
 
-## What could go wrong
+(or `b`: whichever `current-slot` showed before the attempt). A second
+attempt in the same fastboot session also behaves differently from a first;
+use `fastboot reboot bootloader` between attempts.
 
-These are the things that could not be verified without the phone.
+## What is still unverified
 
-- **The screen.** The kernel draws into the memory the boot loader's splash
-  screen is shown from (`simple-framebuffer` in the device tree, 1080 by 2280
-  pixels at `0x9d400000`). The Linux device tree for this phone declares the
-  same framebuffer, so it is expected to work, but if the panel only takes a
-  new picture when the display controller is told to send one, the logo will
-  stay. The timed restart exists for that case.
-- **The boot loader's device tree handling.** It picks the tree by
-  `qcom,msm-id` and `qcom,board-id`, fills in the memory size and the command
-  line, and applies the overlay from the phone's `dtbo` partition if there is
-  one. That is where the first attempt ended; see above. Do not erase
-  partitions to get around it without a backup; the installed system needs
-  them.
+- **Other units and systems.** One phone has been tried. Hardware revisions
+  and systems other than OxygenOS may carry other overlays.
 - **Where the kernel is loaded.** The entry code needs the image at a 2 MiB
   boundary plus `0x80000`, which is what the image header asks for and what
-  this boot loader does for Linux. Anywhere else, it stops at once.
+  this boot loader does.
 - **The watchdog.** If the boot loader leaves it running the kernel stops it
-  (`crates/kernel/src/board.rs`). If that does not work, the phone restarts
-  earlier than the two minutes.
+  (`crates/kernel/src/board.rs`). Whether it was running has not been looked
+  at; the kernel ran for more than two minutes undisturbed either way.
 
 ## No serial console
 
@@ -134,11 +124,13 @@ console.
 - Boot image layout (page size 4096, kernel offset `0x8000`, device tree
   appended to the compressed kernel): what those distributions use for this
   phone.
+- Overlay labels: OnePlus's published kernel sources for the phone.
 
 ## Files
 
 - `kestrel.dts`: the device tree. Only what the kernel uses.
-- `xtask/src/board.rs`: packaging and the device tree check.
+- `overlay-labels.txt`: the labels the phone's overlays refer to.
+- `xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
 - `crates/fbcon`: the console on the framebuffer.
 - `crates/core/src/arch/aarch64`: everything else the phone has in common
   with QEMU's `virt` machine.
