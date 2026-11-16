@@ -193,6 +193,14 @@ const TESTS: &[(&str, Test)] = &[
         tier2::its_faults_are_contained,
     ),
     ("tier 2: a hang is stopped", tier2::a_hang_is_stopped),
+    (
+        "pci: functions are found and guarded",
+        pci::functions_are_found_and_guarded,
+    ),
+    (
+        "pci: functions end with their domain",
+        pci::functions_end_with_their_domain,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -275,6 +283,7 @@ mod exchange;
 mod futures;
 mod interfaces;
 mod memory;
+mod pci;
 mod rcu;
 mod supervision;
 mod sync;
