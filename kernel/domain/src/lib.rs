@@ -48,10 +48,20 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+pub mod inject;
+pub mod supervisor;
+
+pub use supervisor::{Policy, Supervisor};
+
+use alloc::vec::Vec;
+use core::time::Duration;
+
 use kestrel_core::exchange::Exchangeable;
 use kestrel_core::mm::{DomainHeap, in_kernel_heap};
+use kestrel_core::recover::AbortToken;
 use kestrel_core::recover::{self, Fault};
 use kestrel_core::sync::{Mutex, SpinLock};
+use kestrel_core::time;
 
 pub use kestrel_core::mm::DomainHeapStats as DomainMemory;
 
@@ -79,6 +89,8 @@ struct Incarnation {
     heap: DomainHeap,
     /// Calls that are inside.
     calls: AtomicUsize,
+    /// The calls inside, and when each began: what a supervisor stops.
+    running: SpinLock<Vec<(u64, AbortToken, Duration)>>,
     /// Set when the incarnation is over. Its heap is destroyed as soon as
     /// no call is inside any more.
     over: AtomicBool,
@@ -91,6 +103,7 @@ impl Incarnation {
             Arc::new(Incarnation {
                 heap: DomainHeap::new(limit),
                 calls: AtomicUsize::new(0),
+                running: SpinLock::new(Vec::new()),
                 over: AtomicBool::new(false),
             })
         })
@@ -135,6 +148,8 @@ pub struct Domain {
     last_fault: SpinLock<Option<String>>,
     memory_limit: usize,
     current: SpinLock<Arc<Incarnation>>,
+    /// Numbers the calls, to find them in the incarnation's list.
+    next_call: AtomicU64,
 }
 
 impl Domain {
@@ -157,6 +172,7 @@ impl Domain {
                 last_fault: SpinLock::new(None),
                 memory_limit: limit,
                 current: SpinLock::new(Incarnation::new(limit)),
+                next_call: AtomicU64::new(0),
             })
         })
     }
@@ -186,6 +202,44 @@ impl Domain {
         self.last_fault.lock().clone()
     }
 
+    /// Shut the current incarnation down: refuse new calls, and stop the
+    /// ones running. Each ends with a fault; the heap goes when the last
+    /// has left. What it does not stop is a call waiting for something
+    /// that never comes in a way that is not a wait of the kernel's: such
+    /// a call stays as it is, and its memory with it.
+    pub fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
+        let incarnation = self.current.lock().clone();
+        incarnation.over.store(true, Ordering::SeqCst);
+        let running: Vec<AbortToken> = incarnation
+            .running
+            .lock()
+            .iter()
+            .map(|(_, token, _)| token.clone())
+            .collect();
+        running.iter().for_each(AbortToken::abort);
+        if incarnation.calls.load(Ordering::SeqCst) == 0 {
+            incarnation.heap.destroy();
+        }
+    }
+
+    /// Stop the calls that have been running for longer than `deadline`.
+    /// Each ends with a fault, which ends the incarnation. Returns how
+    /// many were stopped.
+    pub fn stop_overdue(&self, deadline: Duration) -> usize {
+        let now = time::now();
+        let incarnation = self.current.lock().clone();
+        let overdue: Vec<AbortToken> = incarnation
+            .running
+            .lock()
+            .iter()
+            .filter(|(_, token, started)| now - *started > deadline && !token.is_requested())
+            .map(|(_, token, _)| token.clone())
+            .collect();
+        overdue.iter().for_each(AbortToken::abort);
+        overdue.len()
+    }
+
     /// Memory use of the current incarnation's heap.
     pub fn memory(&self) -> DomainMemory {
         let incarnation = self.current.lock().clone();
@@ -199,7 +253,11 @@ impl Domain {
     /// halfway must not leave borrowed data of the caller half-updated.
     /// What it returns must not point into the domain's heap if it is to
     /// be used after the domain's next fault or restart.
-    pub fn call<R>(&self, action: impl FnOnce() -> R + 'static) -> Result<R, DomainError> {
+    ///
+    /// The call can be stopped from outside ([`Domain::stop`],
+    /// [`Domain::stop_overdue`]); that is why `action` must also be
+    /// `Send` (see `kestrel_core::recover::catch_abortable`).
+    pub fn call<R>(&self, action: impl FnOnce() -> R + Send + 'static) -> Result<R, DomainError> {
         if !self.is_alive() {
             return Err(DomainError::Dead);
         }
@@ -207,8 +265,20 @@ impl Domain {
         if !incarnation.enter() {
             return Err(DomainError::Dead);
         }
+        let token = AbortToken::new();
+        let id = self.next_call.fetch_add(1, Ordering::Relaxed);
+        in_kernel_heap(|| {
+            incarnation
+                .running
+                .lock()
+                .push((id, token.clone(), time::now()))
+        });
         let inside = incarnation.clone();
-        let outcome = recover::catch(move || inside.heap.run(action));
+        let outcome = recover::catch_abortable(&token, move || inside.heap.run(action));
+        incarnation
+            .running
+            .lock()
+            .retain(|(call, _, _)| *call != id);
         if let Err(fault) = &outcome {
             // Calls already running elsewhere carry on, in a heap that
             // lasts until the last of them leaves; new ones are refused
@@ -277,17 +347,19 @@ impl Domain {
 /// the caller's heap gets in.
 ///
 /// [`domain_interface!`] writes a typed proxy for a service.
-pub struct Service<S: 'static> {
+pub struct Service<S: Send + 'static> {
     /// Taken by a call for its whole length. Held on the caller's stack,
     /// so a fault in the call does not leave it locked.
     state: Mutex<Option<Box<S>>>,
     init: fn() -> S,
+    /// Set while a [`Supervisor`] restarts the service.
+    supervised: AtomicBool,
     // Declared after `state`: dropped after it, so that the state goes
     // back to a heap that still exists.
     domain: Arc<Domain>,
 }
 
-impl<S: 'static> Service<S> {
+impl<S: Send + 'static> Service<S> {
     /// Start a service: a new domain whose heap may hold `memory_limit`
     /// bytes, with the state `init` makes inside it. Fails if `init`
     /// faults.
@@ -302,6 +374,7 @@ impl<S: 'static> Service<S> {
             Arc::new(Service {
                 state: Mutex::new(Some(state)),
                 init,
+                supervised: AtomicBool::new(false),
                 domain,
             })
         }))
@@ -342,6 +415,54 @@ impl<S: 'static> Service<S> {
             // empty until a restart makes a new one.
             Err(error) => Err(error),
         }
+    }
+
+    /// Make the request `request()` builds and call `entry` with it; if
+    /// the service faults or is down, get it running again and make the
+    /// request anew, up to `attempts` times in all.
+    ///
+    /// This is the caller's half of recovery: the caller holds what it
+    /// needs to make the request again (`request` builds a fresh one each
+    /// time; the one handed to a call that faulted is gone with it). A
+    /// supervised service is restarted by its supervisor, and the caller
+    /// waits for that; otherwise the caller restarts it.
+    pub fn call_replaying<A, R>(
+        &self,
+        request: impl Fn() -> A,
+        entry: fn(&mut S, A) -> R,
+        attempts: usize,
+    ) -> Result<R, DomainError>
+    where
+        A: Exchangeable,
+        R: Exchangeable,
+    {
+        let mut last = DomainError::Dead;
+        for _ in 0..attempts.max(1) {
+            match self.call(request(), entry) {
+                Ok(result) => return Ok(result),
+                Err(error) => last = error,
+            }
+            if !self.wait_until_alive() {
+                break;
+            }
+        }
+        Err(last)
+    }
+
+    /// After a fault: wait for the supervisor to restart the service, or
+    /// restart it. Returns whether it is running again.
+    fn wait_until_alive(&self) -> bool {
+        if !self.supervised.load(Ordering::Acquire) {
+            return self.restart().is_ok();
+        }
+        let start = time::now();
+        while time::now() - start < Duration::from_secs(5) {
+            if self.domain.is_alive() && self.state.try_lock().is_some_and(|slot| slot.is_some()) {
+                return true;
+            }
+            kestrel_sched::sleep(Duration::from_millis(1));
+        }
+        false
     }
 
     /// Make a new incarnation of the domain and a new state in it. What
