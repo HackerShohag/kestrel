@@ -85,6 +85,26 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 3: isolation domains and recovery (continued)
 
+#### 2026-11-17: milestone 3.7, Tier 2 domains
+
+A domain can now be a program of its own, running at user privilege in an address space nobody else uses. Whatever it does, it cannot reach kernel memory or run privileged instructions. Milestone 3.6 (Tier 1) is done after this one, because it needs PCI and an IOMMU that nothing else has needed yet.
+
+Added
+
+- **`kestrel_domain::Tier2`**: loads an ELF program (both architectures), serves calls of four words plus up to a page of data through a mailbox page, and turns everything the program does wrong into a domain fault: exceptions, privileged instructions, `EXIT`, running past a deadline. `restart()` loads the program afresh in a new address space and frees the old one. The program's side is three system calls: `RECEIVE`, `LOG`, `EXIT`.
+- **`usr/selftest`**: a user-mode test program, built by `cargo xtask build` before the kernel and embedded in it.
+- **Supervision of Tier 2 domains**: `Supervisor::watch` takes a `Tier2` as well as a `Service`, with the same policy.
+- `UserContext::set_syscall_arguments`; `recover::Fault::new` is public; `DomainError::Refused` for a request turned away before it reached the domain (more than a page of data for a Tier 2 domain).
+- **Tests.** Requests with words and data; four kinds of fault contained, restart, no memory lost over twenty restarts; a program spinning in user mode stopped by its supervisor's deadline.
+
+Fixed
+
+- `Domain::stop_overdue` could panic on an underflowing time subtraction when a call began on another CPU while it was looking (seen once in an optimised x86 build).
+
+Changed
+
+- The developer's guide shows the tree as it is since the move to Linux's layout (`arch/x86`, `arch/arm64`, `kestrel.lds`, `configs/`, `usr/`, `scripts/`).
+
 #### 2026-11-17: milestone 3.5, supervision and fault injection
 
 The Stage 3 exit gate, "every injected fault recovered without reboot", is met for language domains: the self-test injects about fifty faults of five kinds into a supervised service and recovers every one, on both architectures and on one CPU as on sixteen.

@@ -6,7 +6,7 @@
 
 Kestrel is a framekernel written in Rust. All `unsafe` code is in one small crate, the trusted core, which provides mechanism only; everything else (scheduling, memory policy, isolation domains, drivers) is safe Rust on top of it. It runs on x86-64 and on AArch64, in QEMU and on a OnePlus 6 phone.
 
-It is being built in five stages. Stages 1 and 2 (the core, and the execution model: scheduler, async executor, allocators, RCU, capabilities) are done; Stage 3 (isolation domains and recovery from faults) is in progress.
+It is being built in five stages. Stages 1 and 2 (the core, and the execution model: scheduler, async executor, allocators, RCU, capabilities) are done; Stage 3 (isolation domains and recovery from faults) is in progress: language domains with their own heaps, an exchange heap, supervised restart and Tier 2 domains (separate user-mode programs) are done; Tier 1 (IOMMU and protection keys) remains.
 
 ## Try it
 
@@ -38,12 +38,13 @@ The tree follows the layout of the Linux source tree.
 | `arch/<arch>/configs/` | A defconfig per board |
 | `Kconfig`, `*/Kconfig` | The configuration options |
 | `Makefile`, `scripts/` | `make menuconfig` and the other familiar targets |
-| `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only place with `unsafe` |
+| `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only kernel code with `unsafe` |
 | `kernel/sched/`, `sync/`, `async/`, `cap/`, `domain/` | Scheduling policy, blocking primitives, the async executor, capabilities, isolation domains |
 | `mm/` | Memory policy |
 | `drivers/` | Drivers; so far the console on a framebuffer |
 | `init/` | The kernel image: `main` and the self-test |
 | `lib/` | Shared definitions; the loader-to-kernel protocol |
+| `usr/` | Programs that run at user privilege; so far the self-test's Tier 2 domain |
 | `tools/xtask/` | Build, run, test and audit tooling (`cargo xtask ...`) |
 | `Documentation/` | The developer's guide, the changelog, and notes per machine (`arch/arm64/`) |
 | `COPYING`, `LICENSES/`, `CREDITS` | The license, its text, and who did the work |

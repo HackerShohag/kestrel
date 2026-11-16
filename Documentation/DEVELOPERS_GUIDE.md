@@ -37,7 +37,7 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 
 Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
-**Stages 1 and 2 are complete; Stage 3 is in progress.** Its milestones:
+**Stages 1 and 2 are complete; Stage 3 is in progress (3.6 is what remains).** Its milestones:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | done |
 | 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | done |
 | 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
-| 3.7 | Tier 2: domains in their own address space | todo |
+| 3.7 | Tier 2: domains in their own address space | done |
 
 **Two architectures.** The kernel runs on x86-64 (QEMU `q35`, UEFI) and on AArch64 (QEMU `virt`, and the OnePlus 6 phone, whose boot image runs on that phone as well). The port was done between milestones 3.1 and 3.2:
 
@@ -144,15 +144,18 @@ The tree is laid out like the Linux source tree, so that things are where a kern
 
 ```
 arch/                   everything specific to one processor architecture
-  x86_64/
+  Kconfig               the board choice
+  x86/
     kernel/             the trusted core's x86-64 code (part of kestrel-core)
-    kernel.ld           linker script of the kernel image
+    kernel/kestrel.lds  linker script of the kernel image
     boot/uefi/          kestrel-boot: the UEFI loader
+    configs/            q35_defconfig
     selftest/           the self-test's x86-64 parts (test program, devices)
-  aarch64/
+  arm64/
     kernel/             the trusted core's AArch64 code (part of kestrel-core)
-    kernel.ld           linker script of the kernel image
-    boot/dts/           device trees of real machines, one directory per board
+    kernel/kestrel.lds  linker script of the kernel image
+    boot/dts/           device trees of real machines (qcom/sdm845-oneplus-enchilada.dts)
+    configs/            virt_defconfig, oneplus-enchilada_defconfig
     selftest/           the self-test's AArch64 parts
 kernel/
   core/                 kestrel-core: the trusted core, the only unsafe code
@@ -167,9 +170,14 @@ drivers/
 init/                   kestrel-kernel: the kernel image (main, the self-test)
 lib/
   bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
+usr/
+  selftest/             a user-mode program the self-test runs as a Tier 2 domain
 tools/
-  xtask/                build, run, test, crash, bootimg, audit, miri
-Documentation/          this guide and the changelog
+  xtask/                build, run, test, crash, bootimg, audit, miri, configuration
+scripts/config          change .config from the command line, as in Linux
+Documentation/          this guide, the changelog, kbuild/ (configuration), arch/ (boards)
+Kconfig, Makefile       the configuration options; make targets as in Linux
+CREDITS, COPYING, LICENSES/   who wrote what; the license
 Cargo.toml              workspace (edition 2024, panic = abort)
 rust-toolchain.toml     toolchain pin
 .cargo/config.toml      the `cargo xtask` alias; kernel code model flags
@@ -211,28 +219,28 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
 | `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks |
 | `arch` | The interface every architecture provides; the list is the module documentation of `kernel/core/src/arch.rs` |
-| `arch::x86_64::boot` | `_start`, platform bring-up (ACPI, APICs) |
-| `arch::x86_64::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features |
-| `arch::x86_64::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
-| `arch::x86_64::idt` | IDT, shared by all CPUs |
-| `arch::x86_64::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
-| `arch::x86_64::context` | `context_switch` and the first stack frame of a new task; `gate_enter` and `gate_abort` for panic recovery |
-| `arch::x86_64::user` | `UserContext`, entry to ring 3, the `syscall` and trap return paths |
-| `arch::x86_64::fpu` | FPU/SSE/AVX enable, save and restore of user state |
-| `arch::x86_64::intc`, `apic`, `ioapic` | Interrupt vectors; local APIC (x2APIC or xAPIC), IPIs, timer; I/O APIC routing |
-| `arch::x86_64::timer` | Clock calibration against the PIT |
-| `arch::x86_64::smp` | Trampoline and start-up of the other processors |
-| `arch::x86_64::io`, `regs`, `serial` | Port I/O; control registers, MSRs, CPUID, TSC; 16550 UART |
-| `arch::aarch64::boot` | The arm64 image header and entry assembly (EL2 to EL1, entry page tables, MMU on); builds `BootInfo` from the device tree; platform bring-up |
-| `arch::aarch64::cpu` | The per-CPU pointer (`TPIDR_EL1`), the exception stack, privileged-access-never |
-| `arch::aarch64::trap` | Exception vectors, `TrapFrame`, dispatch |
-| `arch::aarch64::context` | `context_switch`, `gate_enter`, `gate_abort` |
-| `arch::aarch64::user` | `UserContext`, entry to EL0 and the way back |
-| `arch::aarch64::fpu` | Save and restore of the vector registers |
-| `arch::aarch64::intc` | GIC version 3: distributor, redistributors, CPU interface |
-| `arch::aarch64::timer` | The generic (virtual) timer |
-| `arch::aarch64::smp` | PSCI: starting the other processors, restarting the machine |
-| `arch::aarch64::regs`, `serial` | System registers; PL011 UART found through the device tree |
+| `arch::x86::boot` | `_start`, platform bring-up (ACPI, APICs) |
+| `arch::x86::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features |
+| `arch::x86::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
+| `arch::x86::idt` | IDT, shared by all CPUs |
+| `arch::x86::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
+| `arch::x86::context` | `context_switch` and the first stack frame of a new task; `gate_enter` and `gate_abort` for panic recovery |
+| `arch::x86::user` | `UserContext`, entry to ring 3, the `syscall` and trap return paths |
+| `arch::x86::fpu` | FPU/SSE/AVX enable, save and restore of user state |
+| `arch::x86::intc`, `apic`, `ioapic` | Interrupt vectors; local APIC (x2APIC or xAPIC), IPIs, timer; I/O APIC routing |
+| `arch::x86::timer` | Clock calibration against the PIT |
+| `arch::x86::smp` | Trampoline and start-up of the other processors |
+| `arch::x86::io`, `regs`, `serial` | Port I/O; control registers, MSRs, CPUID, TSC; 16550 UART |
+| `arch::arm64::boot` | The arm64 image header and entry assembly (EL2 to EL1, entry page tables, MMU on); builds `BootInfo` from the device tree; platform bring-up |
+| `arch::arm64::cpu` | The per-CPU pointer (`TPIDR_EL1`), the exception stack, privileged-access-never |
+| `arch::arm64::trap` | Exception vectors, `TrapFrame`, dispatch |
+| `arch::arm64::context` | `context_switch`, `gate_enter`, `gate_abort` |
+| `arch::arm64::user` | `UserContext`, entry to EL0 and the way back |
+| `arch::arm64::fpu` | Save and restore of the vector registers |
+| `arch::arm64::intc` | GIC version 3: distributor, redistributors, CPU interface |
+| `arch::arm64::timer` | The generic (virtual) timer |
+| `arch::arm64::smp` | PSCI: starting the other processors, restarting the machine |
+| `arch::arm64::regs`, `serial` | System registers; PL011 UART found through the device tree |
 | `console` | Console lock, the `kprint!`, `kprintln!`, `info!`, `warn!`, `error!` macros, and `set_sink` for a second output such as a framebuffer |
 | `panic` | Panic handler: hand a recoverable panic to `recover`, otherwise print and stop |
 | `power` | Stop the machine and report a result to QEMU; restart the machine |
@@ -291,6 +299,8 @@ Each incarnation of a domain has a heap of its own. What code allocates while it
 
 `Domain::call_with(argument, function)` is how data crosses: argument and result have to be `Exchangeable`, which plain data and `RRef`s are and `Box` and `Vec` are not.
 
+`Service<S>` and `domain_interface!` put an interface in front of a domain; `Supervisor` restarts what fails (`supervisor.rs`); `inject` makes a domain fail on purpose. `Tier2` (`tier2.rs`) is a domain of the other kind: a separate program running at user privilege in an address space of its own. See "Tier 2 domains" under the rules.
+
 ### mm (kestrel-mem)
 
 The memory policy, in safe Rust. It implements the core's `mm::MemoryPolicy`: how many free objects of each size a CPU caches, how many empty slabs the heap keeps, and how many free frames a CPU caches. `init()` registers it; `report()` returns the frame counters, and `report().uncommitted_frames()` is the figure to compare when looking for leaked frames.
@@ -317,6 +327,10 @@ The kernel console on a `simple-framebuffer`: the display a boot loader left on,
 The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, runs `selftest.rs`, and reports the result. No `unsafe`.
 
 The self-test is the same on every architecture. What differs lives in `arch/<arch>/selftest/user.rs` (the machine code of the user test program and the names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand: the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
+
+### usr/selftest
+
+A freestanding program, `selftest-domain`, that the self-test runs as a Tier 2 domain. It is not part of the kernel image: `cargo xtask build` builds it for the kernel's target first and embeds the ELF file in the kernel (`KESTREL_TIER2_IMAGE`). It answers requests (add, checksum the mailbox, log, count) and misbehaves on request (write to address 0, read kernel memory, run a privileged instruction, spin, exit), so that the tests can check that each is contained. Its linker script `user.lds` places it at `0x400000`. It may use `unsafe`, because nothing trusts it.
 
 ### tools/xtask
 
@@ -357,7 +371,7 @@ From there the flow is the one above, with the device tree in place of ACPI, the
 
 | Virtual range | Content |
 | --- | --- |
-| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_EFFF` | User space (per `VmSpace`) |
+| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_EFFF` | User space (per `VmSpace`). A Tier 2 program: code and data from `0x40_0000`, the mailbox at `0x1000_0000`, the stack below `0x2000_0000` |
 | `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
 | `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) and device memory |
 | `0xFFFF_D000_0000_0000` to `0xFFFF_D3FF_FFFF_FFFF` | Domain heaps. An address here is handed out once and never again |
@@ -587,6 +601,30 @@ What is not stopped: a call that spins with interrupts masked (it holds a spin l
 
 Fault injection: `kestrel_domain::inject::fire(kind, &stale)` makes a domain fail in one of the ways real bugs fail: `Panic`, `Hang`, `Block`, `WildPointer` (a read through a pointer into a dead domain's heap) and `OutOfMemory`. The self-test's exit-gate test injects them at random into a supervised service and requires every one to be recovered.
 
+### Tier 2 domains
+
+A Tier 2 domain is a program of its own: an ELF file that runs at user privilege in an address space nobody else uses. It cannot touch kernel memory or run privileged instructions, whatever it does, so it can be written in any language and with `unsafe` code. The price is a switch of address space and privilege on every call, and data that is copied, not moved.
+
+```rust
+let domain = Tier2::start("checksum", IMAGE)?;          // IMAGE: the ELF file, as bytes
+let (reply, data) = domain.call([2, 100, 0, 0], &bytes)?;  // four words and up to a page
+supervisor.watch(&domain, Policy { deadline: Some(Duration::from_millis(20)), ..Policy::default() });
+```
+
+The program's side is a loop of system calls:
+
+| Number | Name | Arguments | Returns |
+| --- | --- | --- | --- |
+| 1 | `RECEIVE` | the four words of the reply to the previous request | the four words of the next request |
+| 2 | `LOG` | address and length of a message | 0 |
+| 3 | `EXIT` | a code | (the program ends) |
+
+The number goes in `rax` (x86-64) or `x8` (AArch64), the arguments in `rdi`, `rsi`, `rdx`, `r10` or `x0` to `x3`, and the result comes back in the same four registers. All other registers keep their values. An unknown number returns `u64::MAX`. Bulk data goes through the mailbox, one page at `0x1000_0000`: the kernel copies the caller's data in before the request and as many bytes back out after the reply. More than a page is refused (`DomainError::Refused`) without disturbing the program. The stack ends at `0x2000_0000`; the program's segments must lie between `0x10000` and the mailbox and may not be both writable and executable.
+
+Whatever goes wrong in the program (an exception, a privileged instruction, `EXIT`, running past a supervisor's deadline) ends the call with `DomainError::Fault`, and the domain answers `Dead` until `restart()`, which loads the program again from its image into a new address space. The old address space, with all its frames, is freed. `Supervisor::watch` takes a `Tier2` as well as a `Service`.
+
+Calls to one Tier 2 domain are serialised: the program serves one request at a time.
+
 ### Passing data between domains
 
 ```rust
@@ -640,8 +678,8 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 | Kind | Where | Runs with |
 | --- | --- | --- |
 | Host unit tests | `#[cfg(test)]` modules in `kernel/core` and `drivers/fbcon` | `cargo test -p kestrel-core`, `cargo test -p kestrel-fbcon` |
-| In-kernel self-test | `init/src/selftest.rs` | `cargo xtask test`, `cargo xtask test --arch aarch64` |
-| Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash`, `cargo xtask crash --arch aarch64` |
+| In-kernel self-test | `init/src/selftest.rs` and `init/src/selftest/` | `make test ARCH=x86`, `make test ARCH=arm64` (or `cargo xtask test --arch ...`) |
+| Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash --arch x86`, `cargo xtask crash --arch arm64` |
 | Board device tree | `check()` in `tools/xtask/src/board.rs` | `cargo xtask bootimg` |
 | Rule audit | `tools/xtask/src/audit.rs` | `cargo xtask audit` |
 | Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
