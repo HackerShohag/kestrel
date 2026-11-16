@@ -20,7 +20,92 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 - `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the
   header.
 
+### Project
+
+#### 2026-11-16: source layout
+
+The tree is laid out like the Linux source tree. Nothing but paths changed;
+crate names and module paths are the same.
+
+| Was | Is |
+| --- | --- |
+| `crates/core/src/arch/<arch>/` | `arch/<arch>/kernel/` (still compiled into `kestrel-core`) |
+| `crates/kernel/linker.ld`, `linker-aarch64.ld` | `arch/<arch>/kernel.ld` |
+| `boot/uefi/` | `arch/x86_64/boot/uefi/` |
+| `boards/<board>/` | `arch/aarch64/boot/dts/<board>/` |
+| `crates/kernel/src/selftest/{user,device}/<arch>.rs` | `arch/<arch>/selftest/{user,device}.rs` |
+| `crates/core/` | `kernel/core/` |
+| `crates/{sched,sync,async,cap,domain}/` | `kernel/<name>/` |
+| `crates/mem/` | `mm/` |
+| `crates/fbcon/` | `drivers/fbcon/` |
+| `crates/kernel/` | `init/` |
+| `crates/bootinfo/` | `lib/bootinfo/` |
+| `xtask/` | `tools/xtask/` |
+| `DEVELOPERS_GUIDE.md`, `CHANGELOG.md` | `Documentation/` |
+
+`cargo xtask audit` finds the crates through the workspace manifest and counts
+`kernel/core` plus every `arch/<arch>/kernel` as the trusted core. A `README.md`
+at the top maps the tree. Entries below this one use the paths of their time.
+
+### Stage 3: isolation domains and recovery (continued)
+
+#### 2026-11-16: milestone 3.2, domain heaps
+
+A fault no longer costs memory.
+
+Added
+
+- **`mm::DomainHeap`**: a heap whose pages are mapped at addresses of their
+  own, in an area where an address is used once and never again. Destroying
+  it unmaps the pages on every CPU and frees the frames and the page tables
+  that served them. A pointer that outlives the heap is a kernel fault when
+  used, not an access to somebody else's memory, so safe code can do what it
+  likes with pointers into a domain and the core need not trust it.
+- **Heap context.** The heap a task allocates from is set for the length of a
+  closure (`DomainHeap::run`) and restored by a recovery gate. With interrupts
+  masked allocations always come from the kernel heap; `mm::in_kernel_heap`
+  forces it elsewhere. Frees go by address.
+- **Kernel faults are recoverable** inside `recover::catch` when interrupts
+  were enabled: the trap handlers continue in a function that panics in the
+  faulting context.
+- **`vm::flush_kernel`**: a flush of kernel translations on all CPUs.
+- **`Mapper::detach_empty_table`**: page tables emptied by a teardown are
+  freed.
+- **Domains** (`kestrel-domain`): every incarnation has its own heap, which
+  goes at the fault once no call is inside; `memory()`,
+  `with_memory_limit()`.
+- **Tests.** Twelve faults in a row with megabytes allocated leave the frame
+  pool where it was; a pointer smuggled out of a domain faults afterwards,
+  contained; a memory limit turns runaway allocation into the domain's fault;
+  what the kernel owns survives a domain; concurrent callers keep a working
+  heap until the last has left. Host tests for the page bookkeeping and the
+  page-table change.
+
+Changed
+
+- The stack of an abandoned call is unmapped and freed instead of leaked.
+- Tasks, address spaces and user frame records are always allocated from the
+  kernel heap.
+
+Not yet
+
+- Values that cross a domain boundary still have to be plain or copied; the
+  exchange heap is milestone 3.3. Kernel services called from inside a domain
+  are not yet entered through interfaces that switch heaps (3.4).
+
 ### A second architecture: AArch64, and a phone
+
+#### 2026-11-16: the kernel runs on a OnePlus 6
+
+- The self-test passes on the phone: eight CPUs, the console on the screen,
+  the timed restart. Nothing on the phone is changed to get there.
+- What it took: the phone's boot loader merges the overlay of its `dtbo`
+  partition into every device tree and declines to boot when a label is
+  missing. `cargo xtask bootimg` gives the tree a `__symbols__` entry for
+  each of the 246 labels OnePlus's overlays use, all resolving to one node
+  the kernel ignores.
+- Learned on the way, and written into the board's README: a refused
+  `fastboot boot` can switch the phone's active slot.
 
 #### 2026-11-15: the port, steps P.1 to P.6
 

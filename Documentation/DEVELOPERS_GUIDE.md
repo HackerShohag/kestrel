@@ -5,11 +5,10 @@ Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 # Kestrel developer's guide
 
-Kestrel is a framekernel written in Rust for x86-64. This guide explains what
-that means, how the repository is organised, how to build and test it, how the
-kernel boots, and the rules every change has to follow. `CHANGELOG.md`, next
-to this file, records
-what has been built so far.
+Kestrel is a framekernel written in Rust for x86-64 and AArch64. This guide
+explains what that means, how the repository is organised, how to build and
+test it, how the kernel boots, and the rules every change has to follow.
+`CHANGELOG.md`, next to this file, records what has been built so far.
 
 ## 1. What a framekernel is
 
@@ -57,7 +56,7 @@ loopback networking.
 | # | Milestone | State |
 | --- | --- | --- |
 | 3.1 | Panic recovery without unwinding; domains that contain a fault | done |
-| 3.2 | Per-domain heaps: a faulted domain's memory is reclaimed | todo |
+| 3.2 | Per-domain heaps: a faulted domain's memory is reclaimed | done |
 | 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | todo |
 | 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | todo |
 | 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | todo |
@@ -65,8 +64,8 @@ loopback networking.
 | 3.7 | Tier 2: domains in their own address space | todo |
 
 **Two architectures.** The kernel runs on x86-64 (QEMU `q35`, UEFI) and on
-AArch64 (QEMU `virt`; a boot image for the OnePlus 6 phone is built but has
-not run on the hardware yet). The port was done between milestones 3.1 and
+AArch64 (QEMU `virt`, and the OnePlus 6 phone, whose boot image
+runs on that phone as well). The port was done between milestones 3.1 and
 3.2:
 
 | # | Step | State |
@@ -76,7 +75,7 @@ not run on the hardware yet). The port was done between milestones 3.1 and
 | P.3 | Flattened device tree parser | done |
 | P.4 | AArch64 on QEMU `virt`: boot as an arm64 `Image`, MMU, vectors, PL011, GICv3, generic timer, SMP through PSCI | done |
 | P.5 | AArch64 user mode (EL0), FP/SIMD state, the whole self-test passing | done |
-| P.6 | OnePlus 6: framebuffer console, device tree, Android boot image | built; untested on the phone |
+| P.6 | OnePlus 6: framebuffer console, device tree, Android boot image | done; the self-test passes on the phone |
 
 The milestones of Stage 2 were:
 
@@ -172,7 +171,8 @@ How the pieces fit:
   (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The
   kernel ends the run through semihosting, so QEMU's exit status is the
   kernel's code itself: 16 for success, 17 for failure.
-- `bootimg` is described in `arch/aarch64/boot/dts/oneplus-enchilada/README.md`.
+- `bootimg` is described in `arch/aarch64/boot/dts/oneplus-enchilada/README.md`,
+  together with what to expect on the phone.
 - OVMF under KVM sometimes hangs before it boots anything. `test` notices when
   the loader's first line has not appeared after 20 seconds, says so, and boots
   again (up to six times). Such a stall says nothing about the kernel.
@@ -300,6 +300,8 @@ AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | The heap behind `alloc`: per-CPU object caches over slabs, whole frames for large requests, the `MemoryPolicy` hook |
+| `mm::pages` | Which pages of a heap's own address ranges are mapped and in use (host-testable) |
+| `mm::domain_heap` | `DomainHeap`: a heap with addresses of its own that can be thrown away whole; `in_kernel_heap`; which heap a task allocates from |
 | `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update; `lockdep`, the lock-order checker of debug builds |
 
 The modules marked host-testable also compile for the host, so their unit tests
@@ -360,8 +362,15 @@ system-call layer needs.
 
 Isolation domains, in safe Rust: parts of the kernel whose failure must not
 take the rest down. `Domain::call(action)` runs code inside a domain. If it
-panics, the call returns `Err(DomainError::Fault(fault))`, the domain is marked
-faulted, and later calls return `Err(DomainError::Dead)` until `restart()`.
+panics, or touches memory that is not there, the call returns
+`Err(DomainError::Fault(fault))`, the domain is marked faulted, and later
+calls return `Err(DomainError::Dead)` until `restart()`.
+
+Each incarnation of a domain has a heap of its own. What code allocates while
+it is inside the domain comes from that heap; a fault throws the whole heap
+away, without running a destructor, and a restart begins with an empty one.
+`memory()` reports what the heap holds; `with_memory_limit()` bounds it, and a
+call that needs more faults. See "Domains and their memory" under the rules.
 
 ### mm (kestrel-mem)
 
@@ -417,7 +426,7 @@ The self-test is the same on every architecture. What differs lives in
 names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand:
 the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 
-### xtask
+### tools/xtask
 
 | File | Role |
 | --- | --- |
@@ -425,7 +434,7 @@ the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 | `audit.rs` | The unsafe rules, the core's size budget, license headers |
 | `fat.rs` | FAT32 image writer for the EFI system partition |
 | `image.rs` | ELF to flat arm64 `Image` |
-| `board.rs` | Boot images for real machines, and the check of a board's device tree with the kernel's own parser |
+| `board.rs` | Boot images for real machines: completing a board's device tree so that the boot loader's overlay merges into it, checking the tree with the kernel's own parser, packaging |
 
 ## 6. Boot flow
 
@@ -487,6 +496,7 @@ kernel's own, and continues in `secondary_entry`.
 | `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_EFFF` | User space (per `VmSpace`) |
 | `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
 | `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) and device memory |
+| `0xFFFF_D000_0000_0000` to `0xFFFF_D3FF_FFFF_FFFF` | Domain heaps. An address here is handed out once and never again |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
 
 On AArch64 the kernel image starts at `0xFFFF_FFFF_8008_0000`, and the two
@@ -535,7 +545,7 @@ masked and without a lock. Larger requests take whole frames from the pool.
 
 - `unsafe` appears only in the trusted core: `kernel/core` and
   `arch/<arch>/kernel`. Every other kernel crate must have
-  `#![forbid(unsafe_code)]` in their crate root.
+  `#![forbid(unsafe_code)]` in its crate root.
 - In the core, every `unsafe { }` block and `unsafe impl` has a `// SAFETY:`
   comment starting within the 12 lines above it. Every `unsafe fn` documents its
   contract in a `# Safety` section.
@@ -730,8 +740,10 @@ pattern.
 
 The kernel is built with `panic = "abort"`; nothing unwinds. A panic is
 recovered only inside `recover::catch` (which `Domain::call` uses), and only
-if interrupts were enabled when it happened. Recovery abandons the stack the
-panicking code ran on: no destructor on it ever runs.
+if interrupts were enabled when it happened. Recovery abandons the frames of
+the panicking code: no destructor in them ever runs. A memory fault in kernel
+mode is treated like a panic at the faulting instruction, under the same
+conditions.
 
 Consequences to design for:
 
@@ -739,13 +751,56 @@ Consequences to design for:
   `'static`). Share state with it through locks or atomics only. A lock held
   at the time of the fault stays locked, which is what keeps half-updated
   data from being seen; plan for that lock never coming back.
-- Heap objects owned by the abandoned call are leaked, and so is its stack.
+- Objects on the kernel heap that the abandoned call owned are leaked. Its
+  stack is not: it is unmapped and freed, and its addresses are never used
+  again.
 - Never rely on a destructor for anything but releasing resources that are
   safe to leak. In particular, a core type must not depend on a value pinned
   on a stack being dropped before that stack goes away.
 - A panic in a spin-lock section, under an `IrqGuard` or in an interrupt
   handler is fatal by design: abandoning those would leave the core's own
-  state inconsistent.
+  state inconsistent. So is a memory fault there, and a kernel stack
+  overflow anywhere.
+
+### Domains and their memory
+
+A domain's heap (`mm::DomainHeap`) owns addresses, not just memory. Its pages
+are mapped in an area where an address is used once and never again, and
+destroying the heap unmaps them on every CPU before the frames are freed. A
+pointer that outlives the heap leads nowhere: using it is a kernel fault,
+never an access to memory that now belongs to somebody else. That is what
+makes it sound to throw a heap away while safe code elsewhere may still hold
+pointers into it, and it is the only reason it is.
+
+Which heap an allocation comes from:
+
+- A task inside `Domain::call` (or `DomainHeap::run`) allocates from that
+  domain's heap.
+- With interrupts masked, every allocation comes from the kernel heap. That
+  covers interrupt handlers and everything done under a spin lock, which is
+  where most structures shared by the whole kernel grow.
+- `mm::in_kernel_heap(|| ..)` forces the kernel heap. The core uses it for
+  tasks, address spaces and user frame records, so that a kernel object
+  outlives the domain that asked for it.
+- A block is freed into the heap its address lies in, whoever frees it. A
+  free into a heap that is gone does nothing.
+
+What to do about it:
+
+- What a domain hands out must not point into its heap if it is to be used
+  after the domain's next fault or restart. Pass plain values and copy what
+  must outlive the domain. (The exchange heap of milestone 3.3 is the proper
+  answer.)
+- A structure the whole kernel shares must not grow in a domain's heap. If it
+  grows under a spin lock it cannot; otherwise wrap the growth, or the
+  service's entry point, in `in_kernel_heap`.
+- A domain's own state belongs in values the domain owns, not in statics: a
+  static still points into the old heap after a restart.
+- A task spawned from inside a domain is a kernel object, but the closure it
+  runs was allocated by the domain. Such a task must end before the domain
+  does.
+- `DomainHeap::destroy` and `KStack::retire` wait for other CPUs to flush.
+  Do not call them with a spin lock held.
 
 ### Mechanism and policy
 
@@ -767,6 +822,9 @@ the operation and validates its arguments.
 - Before the MMU is on (the AArch64 entry code), use position-independent
   instructions only and read no data another processor may have written:
   caches are off and its writes may not have reached memory.
+- Kernel pages are mapped global, so the flushes that follow a change to a
+  user address space leave them cached. After removing a kernel mapping,
+  call `vm::flush_kernel()` before the frame is given to anybody else.
 - On AArch64 a page-table change is followed by `arch::publish_tables()`
   before the mapping is used, and code written into a frame by
   `arch::sync_instruction_cache()` before it is executed. `mm::kspace` and
