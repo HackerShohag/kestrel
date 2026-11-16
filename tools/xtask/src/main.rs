@@ -226,7 +226,7 @@ Building and running (they read .config):
 Checks:
   audit           - The unsafe rules, the core's size budget, the file headers
   miri            - The core's host tests under Miri
-  check           - Host tests of the core, the console and the Kconfig reader
+  check           - Host tests of the core, the console, the VFS and the Kconfig reader
 
 Cleaning:
   clean           - Remove the build output (target/)

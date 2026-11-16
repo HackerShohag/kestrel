@@ -83,6 +83,24 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 `cargo xtask audit` finds the crates through the workspace manifest and counts `kernel/core` plus every `arch/<arch>/kernel` as the trusted core. A `README.md` at the top maps the tree. Entries below this one use the paths of their time.
 
+### Stage 4: I/O stacks and the Linux ABI
+
+#### 2026-11-17: milestone 4.1, the VFS and the initramfs
+
+Added
+
+- **`kestrel-vfs`** (`fs/`): the `Inode` trait, path resolution (`.`, `..`, symbolic links, trailing slashes, stacked mounts), open files with offsets and directory reading, Linux error numbers; a RAM file system with hard links and device nodes; the cpio "newc" initramfs format. Host tests: `cargo test -p kestrel-vfs`, also in `make check`.
+- **The root file system** is a RAM file system with the initramfs unpacked into it, as in Linux (`init/src/rootfs.rs`); `boot::initrd()` hands out the archive after checking where it lies.
+- **`cargo xtask`** builds a small initramfs for every QEMU run and passes it to both machines; `--initrd FILE` uses another.
+- Self-tests: the initramfs arrived intact; a 1 MiB file is written, sought, read and removed in the kernel.
+
+### OnePlus 6
+
+#### 2026-11-17: the Stage 3 build on the phone; looking at its USB controller
+
+- The Stage 3 build passed the self-test on the phone.
+- The phone's device tree gains its clock controller and the USB-C port's controller (DWC3) and PHY. A temporary probe (`CONFIG_QCOM_USB_PROBE`, `init/src/usbprobe.rs`) reports whether the boot loader leaves them powered, the first step towards a console over USB serial. It only reads, and goes once that console works.
+
 ### Stage 3: isolation domains and recovery (continued)
 
 #### 2026-11-17: milestone 3.6, Tier 1; Stage 3 complete

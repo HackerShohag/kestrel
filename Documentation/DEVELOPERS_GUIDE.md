@@ -37,7 +37,21 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 
 Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
-**Stages 1, 2 and 3 are complete.** Stage 4 (I/O stacks and the Linux ABI) is next. Stage 3's milestones:
+**Stages 1, 2 and 3 are complete; Stage 4 is in progress.** Its milestones put the path to the exit gate first:
+
+| # | Milestone | State |
+| --- | --- | --- |
+| 4.1 | VFS (`fs/`): inodes, paths, mounts, open files, Linux errno values; a RAM file system; the initramfs | done |
+| 4.2 | Linux ABI core: static ELF programs in their own address space, the syscall tables of both architectures, memory and file calls | todo |
+| 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | todo |
+| 4.4 | Processes: `fork` with copy-on-write, `execve`, `wait4`, pipes, `dup`, signals | todo |
+| 4.5 | Exit gate: BusyBox `ash` from the initramfs | todo |
+| 4.6 | `kq`: native submission and completion rings | todo |
+| 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | todo |
+| 4.8 | TCP/IP on loopback, sockets | todo |
+| 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; an LTP subset | todo |
+
+Stage 3's milestones:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -167,6 +181,7 @@ kernel/
 mm/                     kestrel-mem: memory policy
 drivers/
   fbcon/                kestrel-fbcon: text console on a framebuffer
+fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
 init/                   kestrel-kernel: the kernel image (main, the self-test)
 lib/
   bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
@@ -183,7 +198,7 @@ rust-toolchain.toml     toolchain pin
 .cargo/config.toml      the `cargo xtask` alias; kernel code model flags
 ```
 
-File systems, the block layer and networking will get `fs/`, `block/` and `net/` when Stage 4 adds them; translated drivers go under `drivers/`.
+File systems go under `fs/` (the VFS is `fs/` itself, a file system of its own gets `fs/<name>/` when it outgrows a module); the block layer and networking will get `block/` and `net/`; translated drivers go under `drivers/`.
 
 Two things differ from Linux and are worth knowing:
 
@@ -325,6 +340,34 @@ Rules for code inside a future:
 ### drivers/fbcon (kestrel-fbcon)
 
 The kernel console on a `simple-framebuffer`: the display a boot loader left on, described in the device tree. `font.rs` is a 5 by 9 bitmap font kept as readable art; `text.rs` lays text out on any `Surface` (wrapping to the top at the bottom of the screen instead of scrolling) and has host tests; `simplefb.rs` claims the framebuffer's memory with `IoMem` and registers the console with `console::set_sink`. The core replays what was printed before, so the screen shows the boot from its first line.
+
+### fs (kestrel-vfs)
+
+The virtual file system, in safe Rust and tested on the host (`cargo test -p kestrel-vfs`).
+
+| Module | Role |
+| --- | --- |
+| `inode` | `Inode`, what a file system implements; `FileType`, `Metadata`, `DirEntry` |
+| `vfs` | `Vfs` (the tree: root and mounts), `Location`, path resolution, `OpenFile` and `OpenOptions` |
+| `ramfs` | A file system in memory: files, directories, symbolic and hard links, device nodes |
+| `cpio` | The initramfs format (cpio "newc"): reading members, unpacking into a directory |
+| `errno` | `Errno`, with Linux's numbers |
+
+```rust
+let vfs = Vfs::new(ramfs::new());
+let root = vfs.root();
+vfs.make_node(&root, "/etc", FileType::Directory, 0o755, (0, 0))?;
+let file = vfs.open(&root, "/etc/hostname", OpenOptions { write: true, create: true, permissions: 0o644, ..Default::default() })?;
+file.write(b"kestrel\n")?;
+let usr = vfs.resolve(&root, "/usr/bin/..", true)?;      // a Location: where `..` leads from here
+```
+
+- A `Location` is an inode and the location it was reached from. That is what `..` uses, also out of a mounted file system, so there is no cache of names: every lookup asks the file system.
+- Symbolic links are followed up to 40 times per resolution (`ELOOP` after). A mount on a mount point stacks, as in Linux.
+- `OpenOptions` is the VFS's own: the Linux ABI translates `O_*` flags, whose bits differ between x86-64 and AArch64.
+- No two inode locks are held at once (the RAM file system marks a directory it is removing first, under its own lock). Keep it that way in new file systems: the lock checker treats all inodes of a file system as one lock class.
+
+At boot, `init/src/rootfs.rs` makes a RAM file system the root and unpacks the initramfs into it (`boot::initrd()`: the file `\kestrel\initrd` next to the kernel on x86-64, the device tree's `linux,initrd-start` elsewhere). `cargo xtask` builds a small initramfs for every run (`target/initramfs.cpio`); `--initrd FILE` boots with another.
 
 ### init
 
@@ -705,7 +748,7 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 
 | Kind | Where | Runs with |
 | --- | --- | --- |
-| Host unit tests | `#[cfg(test)]` modules in `kernel/core` and `drivers/fbcon` | `cargo test -p kestrel-core`, `cargo test -p kestrel-fbcon` |
+| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/fbcon` and `fs` | `cargo test -p kestrel-core`, `-p kestrel-fbcon`, `-p kestrel-vfs` (all: `make check`) |
 | In-kernel self-test | `init/src/selftest.rs` and `init/src/selftest/` | `make test ARCH=x86`, `make test ARCH=arm64` (or `cargo xtask test --arch ...`) |
 | Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash --arch x86`, `cargo xtask crash --arch arm64` |
 | Board device tree | `check()` in `tools/xtask/src/board.rs` | `cargo xtask bootimg` |

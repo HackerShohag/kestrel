@@ -47,6 +47,7 @@ audit miri help:
 check:
 	cargo test -p kestrel-core
 	cargo test -p kestrel-fbcon
+	cargo test -p kestrel-vfs
 	cargo test -p xtask
 
 clean:
