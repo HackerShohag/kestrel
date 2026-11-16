@@ -161,7 +161,9 @@ pub fn parse_mcfg(table: &[u8]) -> Vec<McfgEntry> {
     table
         .get(SDT_HEADER + 8..)
         .unwrap_or(&[])
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .filter_map(|entry| {
             Some(McfgEntry {
                 base: u64_at(entry, 0)?,
@@ -172,6 +174,79 @@ pub fn parse_mcfg(table: &[u8]) -> Vec<McfgEntry> {
         })
         .filter(|entry| entry.start_bus <= entry.end_bus && entry.base != 0)
         .collect()
+}
+
+/// A DMA remapping unit (VT-d) listed in the DMAR.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DmarUnit {
+    /// Physical address of its registers.
+    pub registers: u64,
+    pub segment: u16,
+    /// Whether it covers every function of its segment that no other unit
+    /// lists.
+    pub all: bool,
+    /// The functions it lists, as (bus, device, function). Only functions
+    /// named directly are kept; a unit that lists a bridge's subtree is
+    /// reported with what it names on the bridge's own bus.
+    pub functions: Vec<(u8, u8, u8)>,
+}
+
+/// What the DMAR says.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Dmar {
+    pub units: Vec<DmarUnit>,
+    /// Memory that devices use on the firmware's behalf (RMRR), as
+    /// (segment, first byte, last byte).
+    pub reserved: Vec<(u16, u64, u64)>,
+}
+
+/// Parse a DMAR (signature `DMAR`), header included. Malformed structures
+/// end the list.
+pub fn parse_dmar(table: &[u8]) -> Option<Dmar> {
+    if table.get(..4)? != b"DMAR" {
+        return None;
+    }
+    let mut dmar = Dmar::default();
+    // Host address width, flags and ten reserved bytes follow the header.
+    let mut at = SDT_HEADER + 12;
+    while let (Some(kind), Some(len)) = (u16_at(table, at), u16_at(table, at + 2)) {
+        let len = len as usize;
+        let Some(structure) = table.get(at..at + len).filter(|_| len >= 16) else {
+            break;
+        };
+        match kind {
+            0 => {
+                let mut functions = Vec::new();
+                let mut scope = 16;
+                while let Some(&[kind, len, _, _, _, bus]) = structure.get(scope..scope + 6) {
+                    let len = len as usize;
+                    if len < 8 || scope + len > structure.len() {
+                        break;
+                    }
+                    if kind == 1 || kind == 2 {
+                        functions.push((bus, structure[scope + 6], structure[scope + 7]));
+                    }
+                    scope += len;
+                }
+                dmar.units.push(DmarUnit {
+                    registers: u64_at(structure, 8)?,
+                    segment: u16_at(structure, 6)?,
+                    all: structure[4] & 1 != 0,
+                    functions,
+                });
+            }
+            1 if len >= 24 => {
+                dmar.reserved.push((
+                    u16_at(structure, 6)?,
+                    u64_at(structure, 8)?,
+                    u64_at(structure, 16)?,
+                ));
+            }
+            _ => {}
+        }
+        at += len;
+    }
+    Some(dmar)
 }
 
 /// A table found through the root table: signature and contents.
@@ -376,6 +451,51 @@ mod tests {
         );
         assert!(parse_mcfg(&sdt(b"APIC", &body)).is_empty());
         assert!(parse_mcfg(&table[..20]).is_empty());
+    }
+
+    #[test]
+    fn parses_dmar_units() {
+        let mut body = vec![47, 1];
+        body.extend_from_slice(&[0; 10]);
+        // A unit for one endpoint, 00:02.0.
+        let mut unit = vec![0, 0, 24, 0, 0, 0, 0, 0];
+        unit.extend_from_slice(&0xFED9_0000u64.to_le_bytes());
+        unit.extend_from_slice(&[1, 8, 0, 0, 0, 0, 2, 0]);
+        // The catch-all unit of segment 0.
+        let mut all = vec![0, 0, 16, 0, 1, 0, 0, 0];
+        all.extend_from_slice(&0xFED9_1000u64.to_le_bytes());
+        // A reserved region.
+        let mut rmrr = vec![1, 0, 24, 0, 0, 0, 0, 0];
+        rmrr.extend_from_slice(&0x7C00_0000u64.to_le_bytes());
+        rmrr.extend_from_slice(&0x7FFF_FFFFu64.to_le_bytes());
+        body.extend_from_slice(&unit);
+        body.extend_from_slice(&all);
+        body.extend_from_slice(&rmrr);
+        let dmar = parse_dmar(&sdt(b"DMAR", &body)).unwrap();
+        assert_eq!(
+            dmar.units,
+            vec![
+                DmarUnit {
+                    registers: 0xFED9_0000,
+                    segment: 0,
+                    all: false,
+                    functions: vec![(0, 2, 0)]
+                },
+                DmarUnit {
+                    registers: 0xFED9_1000,
+                    segment: 0,
+                    all: true,
+                    functions: vec![]
+                }
+            ]
+        );
+        assert_eq!(dmar.reserved, vec![(0, 0x7C00_0000, 0x7FFF_FFFF)]);
+        // A structure that claims to be longer than the table ends the list.
+        let mut cut = sdt(b"DMAR", &body);
+        let len = cut.len();
+        cut.truncate(len - 4);
+        assert_eq!(parse_dmar(&cut).unwrap().units.len(), 2);
+        assert!(parse_dmar(&sdt(b"APIC", &body)).is_none());
     }
 
     #[test]
