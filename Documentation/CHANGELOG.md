@@ -4,8 +4,7 @@
 
 # Changelog
 
-All notable changes to Kestrel, newest first. Entries are grouped by the
-milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
+All notable changes to Kestrel, newest first. Entries are grouped by the milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ## Unreleased
 
@@ -14,10 +13,8 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 #### 2026-11-14: license
 
 - The license is confirmed as `GPL-2.0-only`. `LICENSE` holds the full text.
-- Every source file, manifest, linker script and Markdown document carries an
-  SPDX identifier and a copyright line; the crates name their author.
-- `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the
-  header.
+- Every source file, manifest, linker script and Markdown document carries an SPDX identifier and a copyright line; the crates name their author.
+- `cargo xtask audit` now fails when a `.rs`, `.toml` or `.ld` file lacks the header.
 
 ### Project
 
@@ -33,47 +30,23 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 #### 2026-11-16: configuring the kernel, as in Linux
 
-- The kernel is configured before it is built: `cargo xtask <board>_defconfig`
-  writes `.config` at the root of the tree; `menuconfig`, `config` and
-  `savedefconfig` change and save it. Building without a configuration is an
-  error.
-- Options are declared in `Kconfig` files (a subset of Linux's language):
-  `CONFIG_BOARD`, `CONFIG_CMDLINE`, `CONFIG_LOCALVERSION`,
-  `CONFIG_DEBUG_KERNEL`, `CONFIG_SELFTEST`, `CONFIG_FB_CONSOLE`,
-  `CONFIG_QCOM_WDT`, and the architecture symbols `CONFIG_X86` and
-  `CONFIG_ARM64` that follow from the board.
-- Boards have defconfigs in `arch/<arch>/configs/`: `q35`, `virt`,
-  `oneplus-enchilada`.
-- The kernel image's build script makes bool options cfgs
-  (`#[cfg(CONFIG_SELFTEST)]`) and string options compile-time environment
-  variables, as Linux does for Rust code. The self-test, the framebuffer
-  console and the watchdog quirk are compiled in only when configured.
-- `cargo xtask build` builds what `.config` describes, a boot image for real
-  machines included; `bootimg` stays as a synonym for real machines.
-  `--defconfig NAME`, or `--arch x86|arm64` for the QEMU boards, configures a
-  single command without touching `.config`.
+- The kernel is configured before it is built: `cargo xtask <board>_defconfig` writes `.config` at the root of the tree; `menuconfig`, `config` and `savedefconfig` change and save it. Building without a configuration is an error.
+- Options are declared in `Kconfig` files (a subset of Linux's language): `CONFIG_BOARD`, `CONFIG_CMDLINE`, `CONFIG_LOCALVERSION`, `CONFIG_DEBUG_KERNEL`, `CONFIG_SELFTEST`, `CONFIG_FB_CONSOLE`, `CONFIG_QCOM_WDT`, and the architecture symbols `CONFIG_X86` and `CONFIG_ARM64` that follow from the board.
+- Boards have defconfigs in `arch/<arch>/configs/`: `q35`, `virt`, `oneplus-enchilada`.
+- The kernel image's build script makes bool options cfgs (`#[cfg(CONFIG_SELFTEST)]`) and string options compile-time environment variables, as Linux does for Rust code. The self-test, the framebuffer console and the watchdog quirk are compiled in only when configured.
+- `cargo xtask build` builds what `.config` describes, a boot image for real machines included; `bootimg` stays as a synonym for real machines. `--defconfig NAME`, or `--arch x86|arm64` for the QEMU boards, configures a single command without touching `.config`.
 
 #### 2026-11-16: the exchange heap build on the phone
 
-The build with milestone 3.3 also passes the whole self-test on the
-OnePlus 6, exchange heap tests included (photo of the screen from the
-owner).
+The build with milestone 3.3 also passes the whole self-test on the OnePlus 6, exchange heap tests included (photo of the screen from the owner).
 
 #### 2026-11-16: license headers and credits as in Linux
 
-- Every file starts the way Linux files do: the SPDX identifier on the first
-  line in the comment style of its type, then the copyright
-  (`Documentation/DEVELOPERS_GUIDE.md`, section 11).
-- Files derived from other people's work credit them instead of carrying the
-  author's name: the OnePlus 6 device tree (derived from Linux's device trees
-  by Caleb Connolly and others, Copyright The Linux Foundation) and the list
-  of overlay labels (from OnePlus's kernel sources).
+- Every file starts the way Linux files do: the SPDX identifier on the first line in the comment style of its type, then the copyright (`Documentation/DEVELOPERS_GUIDE.md`, section 11).
+- Files derived from other people's work credit them instead of carrying the author's name: the OnePlus 6 device tree (derived from Linux's device trees by Caleb Connolly and others, Copyright The Linux Foundation) and the list of overlay labels (from OnePlus's kernel sources).
 - `CREDITS` names who did the work, in the format of Linux's.
-- `LICENSE` became `COPYING` and `LICENSES/preferred/GPL-2.0`, as in Linux.
-  The license text is now the verbatim FSF text; the copy before lacked its
-  last paragraph.
-- `cargo xtask audit` checks the header of every file git tracks, Markdown,
-  device trees and linker scripts included.
+- `LICENSE` became `COPYING` and `LICENSES/preferred/GPL-2.0`, as in Linux. The license text is now the verbatim FSF text; the copy before lacked its last paragraph.
+- `cargo xtask audit` checks the header of every file git tracks, Markdown, device trees and linker scripts included.
 
 #### 2026-11-16: architecture directories named as in Linux
 
@@ -86,13 +59,11 @@ owner).
 | `.../oneplus-enchilada/overlay-labels.txt` | `arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.overlay-labels` |
 | `.../oneplus-enchilada/README.md` | `Documentation/arch/arm64/oneplus-enchilada.md` |
 
-Rust's names for the targets (`x86_64`, `aarch64`) are unchanged where Rust
-uses them; `cargo xtask --arch` takes either name.
+Rust's names for the targets (`x86_64`, `aarch64`) are unchanged where Rust uses them; `cargo xtask --arch` takes either name.
 
 #### 2026-11-16: source layout
 
-The tree is laid out like the Linux source tree. Nothing but paths changed;
-crate names and module paths are the same.
+The tree is laid out like the Linux source tree. Nothing but paths changed; crate names and module paths are the same.
 
 | Was | Is |
 | --- | --- |
@@ -110,38 +81,22 @@ crate names and module paths are the same.
 | `xtask/` | `tools/xtask/` |
 | `DEVELOPERS_GUIDE.md`, `CHANGELOG.md` | `Documentation/` |
 
-`cargo xtask audit` finds the crates through the workspace manifest and counts
-`kernel/core` plus every `arch/<arch>/kernel` as the trusted core. A `README.md`
-at the top maps the tree. Entries below this one use the paths of their time.
+`cargo xtask audit` finds the crates through the workspace manifest and counts `kernel/core` plus every `arch/<arch>/kernel` as the trusted core. A `README.md` at the top maps the tree. Entries below this one use the paths of their time.
 
 ### Stage 3: isolation domains and recovery (continued)
 
 #### 2026-11-16: milestone 3.3, the exchange heap
 
-Data crosses domain boundaries without being copied, and a domain that fails
-does not take what it was handed with it for good.
+Data crosses domain boundaries without being copied, and a domain that fails does not take what it was handed with it for good.
 
 Added
 
-- **`exchange::RRef<T>`**: an owned handle to a value on the exchange heap.
-  The value is reached inside a closure (`with`, `with_mut`); it is freed
-  when the handle is dropped, or when the domain heap that owns it is
-  destroyed.
-- **Safety without trusting the owner tag.** Handles carry a generation and
-  slot headers are never given back, so a stale handle is recognised and
-  refused; a value that is being looked at is pinned and outlives even its
-  owner until the look is over; a recovery gate releases the pins of the
-  frames it abandons.
-- **`exchange::Exchangeable`** and the **`exchangeable!`** macro: the types
-  that may cross a boundary, and how the handles inside a value change owner.
-- **`Domain::call_with(argument, function)`**: hands an exchangeable argument
-  to a plain function inside the domain and returns its exchangeable result.
+- **`exchange::RRef<T>`**: an owned handle to a value on the exchange heap. The value is reached inside a closure (`with`, `with_mut`); it is freed when the handle is dropped, or when the domain heap that owns it is destroyed.
+- **Safety without trusting the owner tag.** Handles carry a generation and slot headers are never given back, so a stale handle is recognised and refused; a value that is being looked at is pinned and outlives even its owner until the look is over; a recovery gate releases the pins of the frames it abandons.
+- **`exchange::Exchangeable`** and the **`exchangeable!`** macro: the types that may cross a boundary, and how the handles inside a value change owner.
+- **`Domain::call_with(argument, function)`**: hands an exchangeable argument to a plain function inside the domain and returns its exchangeable result.
 - **`exchange::stats()`**.
-- **Tests.** Basics and reuse; a buffer through a domain and back at the same
-  address; 201 values held in every way by a failing domain, all freed, ten
-  times, in constant memory; stale handles refused and harmless; a fault in
-  the middle of an update; a reader that outlasts the owner; all CPUs at
-  once. The self-test with these also passed on the OnePlus 6.
+- **Tests.** Basics and reuse; a buffer through a domain and back at the same address; 201 values held in every way by a failing domain, all freed, ten times, in constant memory; stale handles refused and harmless; a fault in the middle of an update; a reader that outlasts the owner; all CPUs at once. The self-test with these also passed on the OnePlus 6.
 
 #### 2026-11-16: milestone 3.2, domain heaps
 
@@ -149,124 +104,58 @@ A fault no longer costs memory.
 
 Added
 
-- **`mm::DomainHeap`**: a heap whose pages are mapped at addresses of their
-  own, in an area where an address is used once and never again. Destroying
-  it unmaps the pages on every CPU and frees the frames and the page tables
-  that served them. A pointer that outlives the heap is a kernel fault when
-  used, not an access to somebody else's memory, so safe code can do what it
-  likes with pointers into a domain and the core need not trust it.
-- **Heap context.** The heap a task allocates from is set for the length of a
-  closure (`DomainHeap::run`) and restored by a recovery gate. With interrupts
-  masked allocations always come from the kernel heap; `mm::in_kernel_heap`
-  forces it elsewhere. Frees go by address.
-- **Kernel faults are recoverable** inside `recover::catch` when interrupts
-  were enabled: the trap handlers continue in a function that panics in the
-  faulting context.
+- **`mm::DomainHeap`**: a heap whose pages are mapped at addresses of their own, in an area where an address is used once and never again. Destroying it unmaps the pages on every CPU and frees the frames and the page tables that served them. A pointer that outlives the heap is a kernel fault when used, not an access to somebody else's memory, so safe code can do what it likes with pointers into a domain and the core need not trust it.
+- **Heap context.** The heap a task allocates from is set for the length of a closure (`DomainHeap::run`) and restored by a recovery gate. With interrupts masked allocations always come from the kernel heap; `mm::in_kernel_heap` forces it elsewhere. Frees go by address.
+- **Kernel faults are recoverable** inside `recover::catch` when interrupts were enabled: the trap handlers continue in a function that panics in the faulting context.
 - **`vm::flush_kernel`**: a flush of kernel translations on all CPUs.
-- **`Mapper::detach_empty_table`**: page tables emptied by a teardown are
-  freed.
-- **Domains** (`kestrel-domain`): every incarnation has its own heap, which
-  goes at the fault once no call is inside; `memory()`,
-  `with_memory_limit()`.
-- **Tests.** Twelve faults in a row with megabytes allocated leave the frame
-  pool where it was; a pointer smuggled out of a domain faults afterwards,
-  contained; a memory limit turns runaway allocation into the domain's fault;
-  what the kernel owns survives a domain; concurrent callers keep a working
-  heap until the last has left. Host tests for the page bookkeeping and the
-  page-table change.
+- **`Mapper::detach_empty_table`**: page tables emptied by a teardown are freed.
+- **Domains** (`kestrel-domain`): every incarnation has its own heap, which goes at the fault once no call is inside; `memory()`, `with_memory_limit()`.
+- **Tests.** Twelve faults in a row with megabytes allocated leave the frame pool where it was; a pointer smuggled out of a domain faults afterwards, contained; a memory limit turns runaway allocation into the domain's fault; what the kernel owns survives a domain; concurrent callers keep a working heap until the last has left. Host tests for the page bookkeeping and the page-table change.
 
 Changed
 
 - The stack of an abandoned call is unmapped and freed instead of leaked.
-- Tasks, address spaces and user frame records are always allocated from the
-  kernel heap.
+- Tasks, address spaces and user frame records are always allocated from the kernel heap.
 
 Not yet
 
-- Kernel services called from inside a domain are not yet entered through
-  interfaces that switch heaps (3.4).
+- Kernel services called from inside a domain are not yet entered through interfaces that switch heaps (3.4).
 
 ### A second architecture: AArch64, and a phone
 
 #### 2026-11-16: the kernel runs on a OnePlus 6
 
-- The self-test passes on the phone: eight CPUs, the console on the screen,
-  the timed restart. Nothing on the phone is changed to get there.
-- What it took: the phone's boot loader merges the overlay of its `dtbo`
-  partition into every device tree and declines to boot when a label is
-  missing. `cargo xtask bootimg` gives the tree a `__symbols__` entry for
-  each of the 246 labels OnePlus's overlays use, all resolving to one node
-  the kernel ignores.
-- Learned on the way, and written into the board's README: a refused
-  `fastboot boot` can switch the phone's active slot.
+- The self-test passes on the phone: eight CPUs, the console on the screen, the timed restart. Nothing on the phone is changed to get there.
+- What it took: the phone's boot loader merges the overlay of its `dtbo` partition into every device tree and declines to boot when a label is missing. `cargo xtask bootimg` gives the tree a `__symbols__` entry for each of the 246 labels OnePlus's overlays use, all resolving to one node the kernel ignores.
+- Learned on the way, and written into the board's README: a refused `fastboot boot` can switch the phone's active slot.
 
 #### 2026-11-15: the port, steps P.1 to P.6
 
-Kestrel now runs on two architectures. On AArch64 it passes the same
-self-test as on x86-64, on QEMU's `virt` machine with 1 to 16 CPUs. A boot
-image for the OnePlus 6 is built and checked on the host; **it has not run on
-the phone yet**.
+Kestrel now runs on two architectures. On AArch64 it passes the same self-test as on x86-64, on QEMU's `virt` machine with 1 to 16 CPUs. A boot image for the OnePlus 6 is built and checked on the host; **it has not run on the phone yet**.
 
 Added
 
-- **Architecture interface.** Everything specific to x86-64 moved behind
-  `crates/core/src/arch/x86_64`; the functions and types every architecture
-  provides are listed in `arch/mod.rs`. Page tables take their entry encoding
-  from the architecture (`EntryFormat`, with `X86_64` and `AArch64`).
-- **Device trees.** `fdt` reads a flattened device tree in place, without
-  allocating, and builds the boot memory map from one (RAM minus reserved
-  memory minus what the boot loader loaded). `boot::device_tree()` gives the
-  tree to drivers. `BootInfo` carries the blob (version 2).
-- **AArch64** (`arch/aarch64`): boot as a Linux arm64 `Image` with the entry
-  code doing the loader's work (EL2 to EL1, entry page tables, memory map from
-  the device tree); PL011 console; GIC version 3; the generic timer; PSCI to
-  start the other processors and to restart the machine; exception vectors
-  with a per-CPU stack for synchronous exceptions; user mode in EL0 with
-  separate tables for the user half; vector-register state; privileged access
-  never where the CPU has it.
-- **`cargo xtask --arch aarch64`** builds the kernel, turns the ELF file into
-  a flat image and boots it on `qemu-system-aarch64`. `--cmdline TEXT` sets
-  the kernel command line on both architectures.
-- **Deliberate crashes.** `crash=panic` and `crash=stack-overflow` on the
-  command line, and `cargo xtask crash`, which requires each to end in a panic
-  report and the failure status. This tests the guard pages of kernel stacks
-  and the stacks fatal exceptions run on, on both architectures.
-- **A second console output.** `console::set_sink` lets safe code receive
-  everything the kernel prints, panic reports included, starting with a replay
-  of what was printed since boot.
-- **`kestrel-fbcon`**, a safe crate: the console on a `simple-framebuffer`,
-  with a 5 by 9 bitmap font drawn for the kernel and text layout that has
-  host tests.
+- **Architecture interface.** Everything specific to x86-64 moved behind `crates/core/src/arch/x86_64`; the functions and types every architecture provides are listed in `arch/mod.rs`. Page tables take their entry encoding from the architecture (`EntryFormat`, with `X86_64` and `AArch64`).
+- **Device trees.** `fdt` reads a flattened device tree in place, without allocating, and builds the boot memory map from one (RAM minus reserved memory minus what the boot loader loaded). `boot::device_tree()` gives the tree to drivers. `BootInfo` carries the blob (version 2).
+- **AArch64** (`arch/aarch64`): boot as a Linux arm64 `Image` with the entry code doing the loader's work (EL2 to EL1, entry page tables, memory map from the device tree); PL011 console; GIC version 3; the generic timer; PSCI to start the other processors and to restart the machine; exception vectors with a per-CPU stack for synchronous exceptions; user mode in EL0 with separate tables for the user half; vector-register state; privileged access never where the CPU has it.
+- **`cargo xtask --arch aarch64`** builds the kernel, turns the ELF file into a flat image and boots it on `qemu-system-aarch64`. `--cmdline TEXT` sets the kernel command line on both architectures.
+- **Deliberate crashes.** `crash=panic` and `crash=stack-overflow` on the command line, and `cargo xtask crash`, which requires each to end in a panic report and the failure status. This tests the guard pages of kernel stacks and the stacks fatal exceptions run on, on both architectures.
+- **A second console output.** `console::set_sink` lets safe code receive everything the kernel prints, panic reports included, starting with a replay of what was printed since boot.
+- **`kestrel-fbcon`**, a safe crate: the console on a `simple-framebuffer`, with a 5 by 9 bitmap font drawn for the kernel and text layout that has host tests.
 - **`power::reset()`** and the `reboot=SECONDS` command-line option.
-- **OnePlus 6 board** (`boards/oneplus-enchilada`): a device tree with what
-  the kernel uses, and `cargo xtask bootimg`, which packages the kernel as an
-  Android boot image for `fastboot boot` after checking the tree with the
-  kernel's own parser. The kernel stops a watchdog the boot loader left
-  running (`crates/kernel/src/board.rs`).
-- **Tests.** The user-mode and device self-tests run on both architectures,
-  with the machine code and the devices in per-architecture files; on QEMU's
-  `virt` the device is the PL031 clock, whose level-triggered alarm exercises
-  the mask-until-serviced path of `IrqLine`. Host tests: the memory map built
-  from a device tree; the font and the text layout.
+- **OnePlus 6 board** (`boards/oneplus-enchilada`): a device tree with what the kernel uses, and `cargo xtask bootimg`, which packages the kernel as an Android boot image for `fastboot boot` after checking the tree with the kernel's own parser. The kernel stops a watchdog the boot loader left running (`crates/kernel/src/board.rs`).
+- **Tests.** The user-mode and device self-tests run on both architectures, with the machine code and the devices in per-architecture files; on QEMU's `virt` the device is the PL031 clock, whose level-triggered alarm exercises the mask-until-serviced path of `IrqLine`. Host tests: the memory map built from a device tree; the font and the text layout.
 
 Changed
 
-- The direct map is built from 2 MiB pages with 4 KiB pages at the ragged
-  ends of a range, and on AArch64 covers RAM only.
-- `UserContext` has accessors for what every architecture has (program
-  counter, stack pointer, system call number, arguments, result), and
-  `ReturnReason::memory_fault()` reports a bad memory access without naming
-  an exception vector.
-- The classification of interrupts (`Interrupt`) moved from the architecture
-  to `irq`. `IrqLine::spi` names a line the way device trees do.
+- The direct map is built from 2 MiB pages with 4 KiB pages at the ragged ends of a range, and on AArch64 covers RAM only.
+- `UserContext` has accessors for what every architecture has (program counter, stack pointer, system call number, arguments, result), and `ReturnReason::memory_fault()` reports a bad memory access without naming an exception vector.
+- The classification of interrupts (`Interrupt`) moved from the architecture to `irq`. `IrqLine::spi` names a line the way device trees do.
 - `xtask` depends on the host build of `kestrel-core`.
 
 Known limits on AArch64
 
-- System errors (SError) stay masked. There are no address-space identifiers:
-  the user half of the translation cache is flushed on every address-space
-  switch. Addresses in the device tree are not translated through `ranges`,
-  which is fine while device nodes sit under the root.
+- System errors (SError) stay masked. There are no address-space identifiers: the user half of the translation cache is flushed on every address-space switch. Addresses in the device tree are not translated through `ranges`, which is fine while device nodes sit under the root.
 - No serial console on the phone, on purpose; see the board's README.
 
 ### Follow-ups to Stage 2
@@ -277,27 +166,14 @@ Closes the two gaps that the Stage 2 notes recorded.
 
 Added
 
-- **Miri.** `cargo xtask miri` runs the trusted core's host tests under Miri
-  (needs the nightly toolchain with the `miri` component). All 28 tests pass
-  with no undefined behaviour and no leak.
-- **Dedicated control CPU.** `start_dedicated_core_allocator(cpu, interval)`
-  gives the core allocator a CPU of its own. The control task polls the clock
-  instead of sleeping, so a round can be as short as some microseconds; free
-  tasks are taken off that CPU and kept off it, and no core group can own it.
-  `core_allocator_rounds()` counts control rounds.
-- **Tests.** The dedicated control task does well over a hundred rounds in
-  20 ms at a 20 µs interval; a busy group gets every other CPU quickly; no
-  task is found on the control CPU; the CPU is usable again after the control
-  task stops.
+- **Miri.** `cargo xtask miri` runs the trusted core's host tests under Miri (needs the nightly toolchain with the `miri` component). All 28 tests pass with no undefined behaviour and no leak.
+- **Dedicated control CPU.** `start_dedicated_core_allocator(cpu, interval)` gives the core allocator a CPU of its own. The control task polls the clock instead of sleeping, so a round can be as short as some microseconds; free tasks are taken off that CPU and kept off it, and no core group can own it. `core_allocator_rounds()` counts control rounds.
+- **Tests.** The dedicated control task does well over a hundred rounds in 20 ms at a 20 µs interval; a busy group gets every other CPU quickly; no task is found on the control CPU; the CPU is usable again after the control task stops.
 
 Fixed
 
-- **Page-table test harness.** Found by Miri: the harness took its table
-  pointers through a shared borrow and later wrote through them, which is
-  undefined behaviour. The kernel's own table access (through the direct map)
-  was not affected. The harness now keeps raw pointers from `Box::into_raw`.
-- **Slab tests** ended with pages still held by their depot, which Miri
-  reports as leaks. They now return everything.
+- **Page-table test harness.** Found by Miri: the harness took its table pointers through a shared borrow and later wrote through them, which is undefined behaviour. The kernel's own table access (through the direct map) was not affected. The harness now keeps raw pointers from `Box::into_raw`.
+- **Slab tests** ended with pages still held by their depot, which Miri reports as leaks. They now return everything.
 
 ### Stage 3: isolation domains and recovery
 
@@ -307,28 +183,13 @@ A panic no longer has to stop the kernel.
 
 Added
 
-- **Panic recovery (core).** `recover::catch(action)` runs a closure on a
-  stack of its own. If the closure panics, the panic handler switches back to
-  the caller, which gets `Err(Fault)` with the message and location. There is
-  no unwinding: the stack the closure ran on is abandoned and never used
-  again. The closure must be `'static`; a panic with interrupts masked (a
-  spin-lock section, an interrupt handler) is still fatal.
-- **`kestrel-domain` (new crate, safe Rust).** A `Domain` is a unit of fault
-  containment. `Domain::call` runs code inside it; a panic marks the domain
-  as faulted and returns `Err(DomainError::Fault)`, later calls are refused
-  with `DomainError::Dead` until `restart()`, and faults are counted per
-  domain.
-- **Tests.** A `panic!`, an out-of-bounds index and a failed `expect` are all
-  caught with their messages; nested calls; faults on every CPU at once; a
-  lock held by an abandoned call stays locked, its preemption guard is
-  released, and what it owned is leaked rather than freed; a faulted domain
-  refuses calls until restarted and does not affect another domain.
+- **Panic recovery (core).** `recover::catch(action)` runs a closure on a stack of its own. If the closure panics, the panic handler switches back to the caller, which gets `Err(Fault)` with the message and location. There is no unwinding: the stack the closure ran on is abandoned and never used again. The closure must be `'static`; a panic with interrupts masked (a spin-lock section, an interrupt handler) is still fatal.
+- **`kestrel-domain` (new crate, safe Rust).** A `Domain` is a unit of fault containment. `Domain::call` runs code inside it; a panic marks the domain as faulted and returns `Err(DomainError::Fault)`, later calls are refused with `DomainError::Dead` until `restart()`, and faults are counted per domain.
+- **Tests.** A `panic!`, an out-of-bounds index and a failed `expect` are all caught with their messages; nested calls; faults on every CPU at once; a lock held by an abandoned call stays locked, its preemption guard is released, and what it owned is leaked rather than freed; a faulted domain refuses calls until restarted and does not affect another domain.
 
 What a fault costs for now
 
-- The abandoned call's stack (64 KiB) and heap objects are leaked, and
-  blocking locks it held stay locked. Giving a domain its own heap, so that
-  its memory comes back when it is restarted, is the next milestone.
+- The abandoned call's stack (64 KiB) and heap objects are leaked, and blocking locks it held stay locked. Giving a domain its own heap, so that its memory comes back when it is restarted, is the next milestone.
 
 ### Stage 2: execution model
 
@@ -336,41 +197,19 @@ What a fault costs for now
 
 The core allocator skeleton, and with it the execution model.
 
-Stage 2 exit gate: SMP stress tests pass in every configuration tried (1, 2,
-3, 4, 8 and 16 CPUs, TCG and KVM, debug and release, x2APIC and xAPIC); the
-pure-logic parts (buddy allocator, page tables, ACPI parser, SPSC ring, slab
-bookkeeping, lock, once cell) pass 28 host tests; and the hot paths take no
-cross-core lock: allocation and free use per-CPU caches, capability and RCU
-lookups are lock-free, channels and wait queues take no lock unless a side
-has to wait, and each CPU schedules from its own queue. The one part of the
-gate that is not met is running the pure-logic parts under Miri, which needs
-a nightly toolchain that is not installed.
+Stage 2 exit gate: SMP stress tests pass in every configuration tried (1, 2, 3, 4, 8 and 16 CPUs, TCG and KVM, debug and release, x2APIC and xAPIC); the pure-logic parts (buddy allocator, page tables, ACPI parser, SPSC ring, slab bookkeeping, lock, once cell) pass 28 host tests; and the hot paths take no cross-core lock: allocation and free use per-CPU caches, capability and RCU lookups are lock-free, channels and wait queues take no lock unless a side has to wait, and each CPU schedules from its own queue. The one part of the gate that is not met is running the pure-logic parts under Miri, which needs a nightly toolchain that is not installed.
 
 Added
 
-- **Core groups (`kestrel-sched`).** `create_group(guaranteed, limit)` makes a
-  group of tasks with CPUs of its own; `spawn_in` starts a task in one. A
-  group's tasks run only on its CPUs, and no two groups share a CPU.
-- **Core allocator.** `start_core_allocator(interval)` starts a real-time
-  control task that, every interval, gives a group whose tasks have to wait
-  another CPU, takes unused CPUs back from a group that leaves them idle, and
-  lets a group below its guaranteed number claim CPUs from a group above its
-  own, running tasks included.
-- **Eviction hook (core).** `Scheduler::must_leave` lets the policy take a
-  preempted task off a CPU even when nothing else waits there, which is what
-  moving a CPU to another group needs.
-- **Tests.** A busy group collects the free CPUs; when it goes idle and
-  another becomes busy the CPUs move; a group with a guarantee of two claims
-  its CPUs from a busy group, whose evicted tasks keep running elsewhere; no
-  task is found on a CPU its group does not own.
+- **Core groups (`kestrel-sched`).** `create_group(guaranteed, limit)` makes a group of tasks with CPUs of its own; `spawn_in` starts a task in one. A group's tasks run only on its CPUs, and no two groups share a CPU.
+- **Core allocator.** `start_core_allocator(interval)` starts a real-time control task that, every interval, gives a group whose tasks have to wait another CPU, takes unused CPUs back from a group that leaves them idle, and lets a group below its guaranteed number claim CPUs from a group above its own, running tasks included.
+- **Eviction hook (core).** `Scheduler::must_leave` lets the policy take a preempted task off a CPU even when nothing else waits there, which is what moving a CPU to another group needs.
+- **Tests.** A busy group collects the free CPUs; when it goes idle and another becomes busy the CPUs move; a group with a guarantee of two claims its CPUs from a busy group, whose evicted tasks keep running elsewhere; no task is found on a CPU its group does not own.
 
 Limits of the skeleton
 
-- The control task runs every millisecond on CPU 0, which it shares with other
-  work. The architecture's target of a decision every 5 to 10 microseconds
-  needs a dedicated, polling control core.
-- The congestion signal is "a task is waiting"; queueing delay is not
-  measured. Real-time and idle-class tasks are not confined to group CPUs.
+- The control task runs every millisecond on CPU 0, which it shares with other work. The architecture's target of a decision every 5 to 10 microseconds needs a dedicated, polling control core.
+- The congestion signal is "a task is waiting"; queueing delay is not measured. Real-time and idle-class tasks are not confined to group CPUs.
 
 #### 2026-11-14: milestone 2.10
 
@@ -378,26 +217,14 @@ Capabilities.
 
 Added
 
-- **`kestrel-cap` (new crate, safe Rust).** A `Capability` is a reference to a
-  kernel object plus the `Rights` of its holder (read, write, execute, map,
-  grant). A `CapTable` maps integer `Handle`s to capabilities for one holder.
-  Rights can only be reduced when a capability is duplicated or granted;
-  granting to another table needs the grant right; a handle to a slot that
-  has been reused is refused.
-- Lookups take no lock: the table is read under RCU and replaced as a whole
-  by changes.
-- **Tests.** Rights are enforced and cannot be widened; made-up and stale
-  handles are refused; the table limit holds; granting needs the right and
-  drops it unless asked to keep it; an object lives exactly as long as some
-  entry names it; lookups on every CPU stay correct while a writer adds and
-  removes entries.
+- **`kestrel-cap` (new crate, safe Rust).** A `Capability` is a reference to a kernel object plus the `Rights` of its holder (read, write, execute, map, grant). A `CapTable` maps integer `Handle`s to capabilities for one holder. Rights can only be reduced when a capability is duplicated or granted; granting to another table needs the grant right; a handle to a slot that has been reused is refused.
+- Lookups take no lock: the table is read under RCU and replaced as a whole by changes.
+- **Tests.** Rights are enforced and cannot be widened; made-up and stale handles are refused; the table limit holds; granting needs the right and drops it unless asked to keep it; an object lives exactly as long as some entry names it; lookups on every CPU stay correct while a writer adds and removes entries.
 
 Not done
 
-- Nothing uses the tables yet. The system-call layer of Stage 4 will keep one
-  per process and resolve file descriptors and object handles through it.
-- Every change waits for an RCU grace period. Deferred reclamation would make
-  changes cheap.
+- Nothing uses the tables yet. The system-call layer of Stage 4 will keep one per process and resolve file descriptors and object handles through it.
+- Every change waits for an RCU grace period. Deferred reclamation would make changes cheap.
 
 #### 2026-11-14: milestone 2.9
 
@@ -405,28 +232,14 @@ A lock-order checker for debug builds.
 
 Added
 
-- **`sync::lockdep` (core).** Every `SpinLock`, `Mutex` and `RwLock` belongs to
-  a class, the source location where it was created. The checker records which
-  class was taken while which was held and reports the moment a new order
-  would close a cycle, naming both locations. One pass through each code path
-  is enough; the two orders never have to meet at run time. It also reports a
-  blocking lock taken while a spin lock is held, and two spin locks of one
-  class held at once.
-- A report is a panic by default. `lockdep::set_fatal(false)` switches to
-  report-and-count, for testing the checker.
+- **`sync::lockdep` (core).** Every `SpinLock`, `Mutex` and `RwLock` belongs to a class, the source location where it was created. The checker records which class was taken while which was held and reports the moment a new order would close a cycle, naming both locations. One pass through each code path is enough; the two orders never have to meet at run time. It also reports a blocking lock taken while a spin lock is held, and two spin locks of one class held at once.
+- A report is a panic by default. `lockdep::set_fatal(false)` switches to report-and-count, for testing the checker.
 - Release builds contain none of it.
-- **Tests.** The whole self-test runs with the checker armed and finds no
-  violation in the kernel. A dedicated test takes locks in inverted orders on
-  purpose and checks that each of the three kinds is reported once.
+- **Tests.** The whole self-test runs with the checker armed and finds no violation in the kernel. A dedicated test takes locks in inverted orders on purpose and checks that each of the three kinds is reported once.
 
 Fixed
 
-- **Boot order on application processors.** A new processor allocated its
-  exception stacks itself, taking a lock before its per-CPU area was
-  installed. Nothing depended on the per-CPU area in a lock before, so it
-  worked; the checker does, and exposed it. The boot CPU now prepares the
-  stacks before it starts the processor, and a new processor takes no lock
-  and allocates nothing until its area is installed.
+- **Boot order on application processors.** A new processor allocated its exception stacks itself, taking a lock before its per-CPU area was installed. Nothing depended on the per-CPU area in a lock before, so it worked; the checker does, and exposed it. The boot CPU now prepares the stacks before it starts the processor, and a new processor takes no lock and allocates nothing until its area is installed.
 
 #### 2026-11-14: milestone 2.8
 
@@ -434,34 +247,19 @@ Batched TLB shootdowns.
 
 Added
 
-- **`VmSpace::unmap_range`.** Removes every mapping in a range under one
-  hold of the table lock and then makes one round of flush requests, instead
-  of one round per page. Unmapped pages in the range are skipped. The frames
-  come back in address order, after every CPU with the space loaded has
-  flushed.
-- **Local flush choice.** Up to 32 pages are invalidated one by one on the
-  calling CPU; beyond that the whole user cache is dropped.
+- **`VmSpace::unmap_range`.** Removes every mapping in a range under one hold of the table lock and then makes one round of flush requests, instead of one round per page. Unmapped pages in the range are skipped. The frames come back in address order, after every CPU with the space loaded has flushed.
+- **Local flush choice.** Up to 32 pages are invalidated one by one on the calling CPU; beyond that the whole user cache is dropped.
 - **`vm::flush_request_count()`.** Counts flush requests sent to other CPUs.
-- **Eviction on last handle.** A CPU keeps the last user address space loaded
-  until it loads another one, so a space could outlive all its `VmSpace`
-  handles for an unbounded time. Dropping the last handle now takes the space
-  off every CPU that still has it loaded and frees it at once.
-- **Tests.** 256 pages unmapped at once while a reader on another CPU uses
-  them: the reader faults, at most one flush request is sent, bad ranges are
-  refused, and no frame leaks. An address space left loaded on another CPU is
-  freed the moment its last handle is dropped.
+- **Eviction on last handle.** A CPU keeps the last user address space loaded until it loads another one, so a space could outlive all its `VmSpace` handles for an unbounded time. Dropping the last handle now takes the space off every CPU that still has it loaded and frees it at once.
+- **Tests.** 256 pages unmapped at once while a reader on another CPU uses them: the reader faults, at most one flush request is sent, bad ranges are refused, and no frame leaks. An address space left loaded on another CPU is freed the moment its last handle is dropped.
 
 Fixed
 
-- The self-test for vector registers across preemption could hang: once the
-  other tasks on a CPU had finished, the last one was alone, was no longer
-  preempted, and spun in user mode for ever. It now runs with the helper that
-  interrupts the CPUs.
+- The self-test for vector registers across preemption could hang: once the other tasks on a CPU had finished, the last one was alone, was no longer preempted, and spun in user mode for ever. It now runs with the helper that interrupts the CPUs.
 
 Not done
 
-- Deferring flushes across several unmap calls (a gather object), and
-  per-address-space identifiers (PCID) to avoid full flushes on switches.
+- Deferring flushes across several unmap calls (a gather object), and per-address-space identifiers (PCID) to avoid full flushes on switches.
 
 #### 2026-11-14: milestone 2.7
 
@@ -469,32 +267,16 @@ Per-CPU memory caches, with the tunable decisions outside the core.
 
 Added
 
-- **Slab allocator (core).** The heap now cuts whole frames into equal
-  objects per size class (16 bytes to 2 KiB). Each slab records which of its
-  objects are handed out, so an object that is given back twice or at a wrong
-  address is refused instead of corrupting a free list. The bookkeeping is
-  pure logic with host tests.
-- **Per-CPU object caches (core).** Every CPU keeps free objects per size
-  class. Allocating and freeing normally touch only that cache, with
-  interrupts masked and no lock; a cache that runs empty or full exchanges
-  half a cache with the class's depot.
-- **Per-CPU frame cache (core).** Single frames, the most common request, are
-  served from a per-CPU stack in front of the buddy allocator.
-- **`kestrel-mem` (new crate, safe Rust).** The memory policy: cache sizes per
-  object size, how many empty slabs the heap keeps, the frame cache size. It
-  answers through the core's `MemoryPolicy` trait; the core clamps the
-  answers. `kestrel_mem::report()` returns the frame counters.
-- **Tests.** Five host tests for the slab bookkeeping. In the kernel: every CPU
-  allocates blocks of all sizes and the next CPU checks and frees them, twice,
-  with no damage, no leaked frame and no heap growth on the repeat; 5,000
-  single frames taken and returned with exact accounting.
+- **Slab allocator (core).** The heap now cuts whole frames into equal objects per size class (16 bytes to 2 KiB). Each slab records which of its objects are handed out, so an object that is given back twice or at a wrong address is refused instead of corrupting a free list. The bookkeeping is pure logic with host tests.
+- **Per-CPU object caches (core).** Every CPU keeps free objects per size class. Allocating and freeing normally touch only that cache, with interrupts masked and no lock; a cache that runs empty or full exchanges half a cache with the class's depot.
+- **Per-CPU frame cache (core).** Single frames, the most common request, are served from a per-CPU stack in front of the buddy allocator.
+- **`kestrel-mem` (new crate, safe Rust).** The memory policy: cache sizes per object size, how many empty slabs the heap keeps, the frame cache size. It answers through the core's `MemoryPolicy` trait; the core clamps the answers. `kestrel_mem::report()` returns the frame counters.
+- **Tests.** Five host tests for the slab bookkeeping. In the kernel: every CPU allocates blocks of all sizes and the next CPU checks and frees them, twice, with no damage, no leaked frame and no heap growth on the repeat; 5,000 single frames taken and returned with exact accounting.
 
 Changed
 
-- The previous heap (one global lock, free lists threaded through the objects)
-  is gone.
-- Leak checks in the self-test compare free frames plus heap frames, which
-  does not move when the heap merely grows or shrinks a slab.
+- The previous heap (one global lock, free lists threaded through the objects) is gone.
+- Leak checks in the self-test compare free frames plus heap frames, which does not move when the heap merely grows or shrinks a slab.
 
 #### 2026-11-14: milestone 2.6
 
@@ -502,27 +284,14 @@ Read-copy-update.
 
 Added
 
-- **Preemption guards (core).** `task::PreemptGuard` keeps the calling task on
-  its CPU: it is not preempted (a preemption that comes due is carried out
-  when the last guard is dropped), `yield_now` does nothing, and blocking is a
-  fatal error.
-- **Quiescent states (core).** Every CPU counts the moments it was seen
-  outside all guards: context switches, passes through the idle task, and
-  interrupts that found the running task outside a guard.
-- **RCU (core).** `sync::rcu::Rcu<T>` is read with `read(&RcuGuard)`, which
-  returns a plain reference with no lock and no shared write, and replaced
-  with `replace`, which frees the old value after a grace period.
-  `synchronize()` waits for a grace period and interrupts CPUs that are
-  halted or run a single task without switching.
-- **Tests.** Readers on every CPU hold references across 300 replacements and
-  never see a freed or changing value; every old value is freed exactly once;
-  grace periods end with idle CPUs and a CPU that never switches; a task
-  holding a guard for several time slices is not preempted.
+- **Preemption guards (core).** `task::PreemptGuard` keeps the calling task on its CPU: it is not preempted (a preemption that comes due is carried out when the last guard is dropped), `yield_now` does nothing, and blocking is a fatal error.
+- **Quiescent states (core).** Every CPU counts the moments it was seen outside all guards: context switches, passes through the idle task, and interrupts that found the running task outside a guard.
+- **RCU (core).** `sync::rcu::Rcu<T>` is read with `read(&RcuGuard)`, which returns a plain reference with no lock and no shared write, and replaced with `replace`, which frees the old value after a grace period. `synchronize()` waits for a grace period and interrupts CPUs that are halted or run a single task without switching.
+- **Tests.** Readers on every CPU hold references across 300 replacements and never see a freed or changing value; every old value is freed exactly once; grace periods end with idle CPUs and a CPU that never switches; a task holding a guard for several time slices is not preempted.
 
 Not done
 
-- Deferred reclamation without blocking (`call_rcu`) and batching of grace
-  periods. `replace` blocks its caller for one grace period per call.
+- Deferred reclamation without blocking (`call_rcu`) and batching of grace periods. `replace` blocks its caller for one grace period per call.
 
 #### 2026-11-14: milestone 2.5
 
@@ -530,22 +299,10 @@ Futures.
 
 Added
 
-- **`kestrel-async` (new crate, safe Rust).** One executor per CPU, each a
-  kernel task pinned to its CPU. `spawn` returns a `JoinHandle` that can be
-  awaited; `block_on` runs a future on the calling task. A future stays on its
-  executor; an executor with nothing to do takes one from another, and a
-  backlog wakes one idle executor. A per-future state machine guarantees that
-  a future is never polled by two workers at once and that a wake-up during a
-  poll causes one more poll.
-- **Async primitives.** `yield_now`, `sleep`, `sleep_until`, and `interrupt`
-  (wait for a device interrupt).
-- **Wakers in the scheduler and the core.** `kestrel_sched::wake_at` wakes a
-  `Waker` at a deadline; `IrqLine::poll_wait` registers a waker to be called
-  by the interrupt's top half.
-- **Tests.** 2,000 futures across the CPUs; 60 concurrent async sleeps that
-  are never early and overlap; a future woken from every CPU at once is never
-  polled concurrently; a future that drives the interval timer through its
-  interrupt.
+- **`kestrel-async` (new crate, safe Rust).** One executor per CPU, each a kernel task pinned to its CPU. `spawn` returns a `JoinHandle` that can be awaited; `block_on` runs a future on the calling task. A future stays on its executor; an executor with nothing to do takes one from another, and a backlog wakes one idle executor. A per-future state machine guarantees that a future is never polled by two workers at once and that a wake-up during a poll causes one more poll.
+- **Async primitives.** `yield_now`, `sleep`, `sleep_until`, and `interrupt` (wait for a device interrupt).
+- **Wakers in the scheduler and the core.** `kestrel_sched::wake_at` wakes a `Waker` at a deadline; `IrqLine::poll_wait` registers a waker to be called by the interrupt's top half.
+- **Tests.** 2,000 futures across the CPUs; 60 concurrent async sleeps that are never early and overlap; a future woken from every CPU at once is never polled concurrently; a future that drives the interval timer through its interrupt.
 
 #### 2026-11-14: milestone 2.3
 
@@ -553,69 +310,39 @@ Scheduling classes.
 
 Added
 
-- **Three classes (`kestrel-sched`).** Real-time tasks (priority 1 to 99, FIFO
-  or round robin within a priority) run before everything else. Fair tasks
-  share the remaining time in proportion to their weights using earliest
-  eligible virtual deadline first (EEVDF). Idle-class tasks run only when a
-  CPU has nothing else. `spawn_with(name, class, cpu, entry)` starts a task in
-  any class; `runtime(task)` reports its CPU time.
-- **Placement and stealing.** A free task returns to the CPU it last ran on if
-  that CPU is idle and otherwise goes to the least loaded CPU. A CPU that runs
-  out of work takes a fair task from the busiest CPU.
-- **Scheduler hook (core).** `Scheduler::enqueue` now says why the task became
-  runnable (`Runnable::{New, Woken, Yielded, Preempted}`) and
-  `Scheduler::pick_next` says whether the current task carries on when nothing
-  is picked. `Task::state()` reports a task's state for diagnostics.
-- **Tests.** A real-time task wakes on time while three fair tasks keep its CPU
-  busy; real-time tasks run in priority order; weights 1 : 2 : 4 get CPU time
-  near that ratio; an idle-class task gets no time while a fair task wants the
-  CPU and resumes when it leaves.
+- **Three classes (`kestrel-sched`).** Real-time tasks (priority 1 to 99, FIFO or round robin within a priority) run before everything else. Fair tasks share the remaining time in proportion to their weights using earliest eligible virtual deadline first (EEVDF). Idle-class tasks run only when a CPU has nothing else. `spawn_with(name, class, cpu, entry)` starts a task in any class; `runtime(task)` reports its CPU time.
+- **Placement and stealing.** A free task returns to the CPU it last ran on if that CPU is idle and otherwise goes to the least loaded CPU. A CPU that runs out of work takes a fair task from the busiest CPU.
+- **Scheduler hook (core).** `Scheduler::enqueue` now says why the task became runnable (`Runnable::{New, Woken, Yielded, Preempted}`) and `Scheduler::pick_next` says whether the current task carries on when nothing is picked. `Task::state()` reports a task's state for diagnostics.
+- **Tests.** A real-time task wakes on time while three fair tasks keep its CPU busy; real-time tasks run in priority order; weights 1 : 2 : 4 get CPU time near that ratio; an idle-class task gets no time while a fair task wants the CPU and resumes when it leaves.
 
 Fixed
 
-- **Channel closure.** A blocked receiver (or sender) could sleep forever when
-  the other end was dropped: the wake-up was sent before the ring handle was
-  released, so the woken task still saw the other end as present. Each end
-  now sets a flag before waking the other. Regression tests added for both
-  directions.
+- **Channel closure.** A blocked receiver (or sender) could sleep forever when the other end was dropped: the wake-up was sent before the ring handle was released, so the woken task still saw the other end as present. Each end now sets a flag before waking the other. Regression tests added for both directions.
 
 Changed
 
 - The self-test's polling helper sleeps between checks instead of yielding.
-- The test "tasks run on other CPUs" no longer requires every CPU to be used;
-  where free tasks run is the policy's decision.
+- The test "tasks run on other CPUs" no longer requires every CPU to be used; where free tasks run is the policy's decision.
 
 Known limits
 
 - Nothing throttles a real-time task that never blocks.
-- The fair queue is a plain vector scanned on every pick; fine for tens of
-  tasks per CPU, to be replaced by an ordered structure when it matters.
+- The fair queue is a plain vector scanned on every pick; fine for tens of tasks per CPU, to be replaced by an ordered structure when it matters.
 
 #### 2026-11-14: milestone 2.4
 
-Lock-free rings for work that crosses CPUs. (Done ahead of 2.3 because it is
-self-contained.)
+Lock-free rings for work that crosses CPUs. (Done ahead of 2.3 because it is self-contained.)
 
 Added
 
-- **SPSC ring (core).** `sync::spsc::ring` returns a `Producer` and a
-  `Consumer` for a bounded single-producer, single-consumer ring. Each side
-  owns one index and caches the other's, so a transfer normally touches one
-  shared cache line and no lock. Builds for the host, with unit tests
-  including a two-thread transfer.
-- **SPSC channel (`kestrel-sync`).** `channel::spsc` wraps the ring with
-  blocking `send` and `recv`, non-blocking `try_send` and `try_recv`, and
-  disconnect detection in both directions.
-- **Lock-free waking.** `WaitQueue::wake_one` and `wake_all` return without
-  taking a lock when nobody waits, so a channel that never blocks takes no
-  lock at all.
-- **Tests.** Four host tests for the ring; in the kernel, 20,000 values through
-  a 16-slot channel between two CPUs, in order and complete.
+- **SPSC ring (core).** `sync::spsc::ring` returns a `Producer` and a `Consumer` for a bounded single-producer, single-consumer ring. Each side owns one index and caches the other's, so a transfer normally touches one shared cache line and no lock. Builds for the host, with unit tests including a two-thread transfer.
+- **SPSC channel (`kestrel-sync`).** `channel::spsc` wraps the ring with blocking `send` and `recv`, non-blocking `try_send` and `try_recv`, and disconnect detection in both directions.
+- **Lock-free waking.** `WaitQueue::wake_one` and `wake_all` return without taking a lock when nobody waits, so a channel that never blocks takes no lock at all.
+- **Tests.** Four host tests for the ring; in the kernel, 20,000 values through a 16-slot channel between two CPUs, in order and complete.
 
 Not done
 
-- The ring has not been run under Miri: that needs a nightly toolchain, which
-  is not installed.
+- The ring has not been run under Miri: that needs a nightly toolchain, which is not installed.
 
 #### 2026-11-14: milestone 2.2
 
@@ -623,18 +350,9 @@ Blocking synchronisation.
 
 Added
 
-- **Blocking locks (core).** `sync::Mutex` and `sync::RwLock` block the calling
-  task instead of spinning. They are the two primitives that need an unsafe
-  cell, so they live in the core; waiting uses `park`/`unpark` with a FIFO
-  wait list. The read-write lock holds back new readers while a writer waits.
-- **`kestrel-sync` (new crate, safe Rust).** `WaitQueue` (wait until a
-  condition holds, with and without a timeout), `Condvar` (`wait`,
-  `wait_while`, `wait_timeout`, `notify_one`, `notify_all`) and a counting
-  `Semaphore`. Re-exports the core's locks.
-- **Tests.** Mutual exclusion with tasks on every CPU that yield inside the
-  critical section; readers never observe a half-finished write and do share
-  the lock; a bounded producer/consumer queue on two condition variables;
-  semaphore limits and timed acquisition; wait queues with a timeout.
+- **Blocking locks (core).** `sync::Mutex` and `sync::RwLock` block the calling task instead of spinning. They are the two primitives that need an unsafe cell, so they live in the core; waiting uses `park`/`unpark` with a FIFO wait list. The read-write lock holds back new readers while a writer waits.
+- **`kestrel-sync` (new crate, safe Rust).** `WaitQueue` (wait until a condition holds, with and without a timeout), `Condvar` (`wait`, `wait_while`, `wait_timeout`, `notify_one`, `notify_all`) and a counting `Semaphore`. Re-exports the core's locks.
+- **Tests.** Mutual exclusion with tasks on every CPU that yield inside the critical section; readers never observe a half-finished write and do share the lock; a bounded producer/consumer queue on two condition variables; semaphore limits and timed acquisition; wait queues with a timeout.
 
 #### 2026-11-14: milestone 2.1
 
@@ -642,204 +360,98 @@ Sleeping, timeouts and tickless operation.
 
 Added
 
-- **One-shot timer mechanism (core).** `time::TimerHandler` lets the policy
-  decide when each CPU's timer fires; `time::arm` programs the calling CPU's
-  timer. Until a handler is registered the periodic tick stays. The handler is
-  consulted on timer interrupts and on reschedule interrupts.
-- **Timer queue and sleeping (`kestrel-sched`).** One timer heap per CPU;
-  `sleep`, `sleep_until` and `park_timeout`.
-- **Time slices.** A running task is preempted after 4 ms if another task waits
-  on its CPU (previously: at the next periodic tick).
-- **Tickless.** A CPU's timer is armed only for the earliest sleeper it holds
-  and for the end of a slice somebody is waiting for. An idle CPU, and a CPU
-  running a single task, take no timer interrupts.
-- **Tests.** Sleeps are never early; 40 sleepers across all CPUs; park with a
-  timeout that expires and one that is cut short; at most a handful of timer
-  interrupts during 300 ms of idleness.
+- **One-shot timer mechanism (core).** `time::TimerHandler` lets the policy decide when each CPU's timer fires; `time::arm` programs the calling CPU's timer. Until a handler is registered the periodic tick stays. The handler is consulted on timer interrupts and on reschedule interrupts.
+- **Timer queue and sleeping (`kestrel-sched`).** One timer heap per CPU; `sleep`, `sleep_until` and `park_timeout`.
+- **Time slices.** A running task is preempted after 4 ms if another task waits on its CPU (previously: at the next periodic tick).
+- **Tickless.** A CPU's timer is armed only for the earliest sleeper it holds and for the end of a slice somebody is waiting for. An idle CPU, and a CPU running a single task, take no timer interrupts.
+- **Tests.** Sleeps are never early; 40 sleepers across all CPUs; park with a timeout that expires and one that is cut short; at most a handful of timer interrupts during 300 ms of idleness.
 
 Changed
 
-- A program that spins alone on a CPU is no longer interrupted by a tick. The
-  user-mode self-tests that relied on that now run a helper task that
-  interrupts the CPUs.
+- A program that spins alone on a CPU is no longer interrupted by a tick. The user-mode self-tests that relied on that now run a helper task that interrupts the CPUs.
 
 ### Stage 1: trusted core boots
 
 #### 2026-11-14: milestone 1.10, Stage 1 complete
 
-Stage 1 exit gate met: the kernel boots under OVMF on 4 cores (also tested
-with 1, 8 and 16), runs preemptive kernel tasks on every core, runs a ring-3
-program that makes system calls and whose faults are reported to safe code,
-and passes the unsafe audit. The trusted core is about 4,300 of its 20,000
-lines; every other kernel crate is `#![forbid(unsafe_code)]`.
+Stage 1 exit gate met: the kernel boots under OVMF on 4 cores (also tested with 1, 8 and 16), runs preemptive kernel tasks on every core, runs a ring-3 program that makes system calls and whose faults are reported to safe code, and passes the unsafe audit. The trusted core is about 4,300 of its 20,000 lines; every other kernel crate is `#![forbid(unsafe_code)]`.
 
 Added
 
-- **Port I/O handles (1.10).** `io::IoPort::claim` gives safe code access to a
-  range of I/O ports. Ranges the core uses, ranges that can break the memory
-  model (interrupt controllers, ISA DMA, keyboard controller, system control
-  port, PCI configuration, firmware command port) and ranges already held are
-  refused.
-- **Device memory handles (1.10).** `io::IoMem::claim` maps a physical range
-  uncached and gives bounds- and alignment-checked volatile register access.
-  Anything overlapping RAM in the boot memory map or the interrupt controllers
-  is refused.
-- **Interrupt lines (1.10).** `irq::IrqLine` owns a vector and an I/O APIC
-  route. The handler in the core only counts the interrupt and wakes the task
-  blocked in `wait()`; the driver's work runs in that task. Level-triggered
-  lines are masked while the driver works.
-- **Tests.** Port claim rules; a driver for the legacy interval timer written
-  in safe code that programs the device through `IoPort` and counts its
-  interrupts through `IrqLine`; the HPET found through ACPI and read through
-  `IoMem`; refused claims for RAM, the kernel image and the local APIC.
+- **Port I/O handles (1.10).** `io::IoPort::claim` gives safe code access to a range of I/O ports. Ranges the core uses, ranges that can break the memory model (interrupt controllers, ISA DMA, keyboard controller, system control port, PCI configuration, firmware command port) and ranges already held are refused.
+- **Device memory handles (1.10).** `io::IoMem::claim` maps a physical range uncached and gives bounds- and alignment-checked volatile register access. Anything overlapping RAM in the boot memory map or the interrupt controllers is refused.
+- **Interrupt lines (1.10).** `irq::IrqLine` owns a vector and an I/O APIC route. The handler in the core only counts the interrupt and wakes the task blocked in `wait()`; the driver's work runs in that task. Level-triggered lines are masked while the driver works.
+- **Tests.** Port claim rules; a driver for the legacy interval timer written in safe code that programs the device through `IoPort` and counts its interrupts through `IrqLine`; the HPET found through ACPI and read through `IoMem`; refused claims for RAM, the kernel image and the local APIC.
 
 Known limits carried into later stages
 
-- A device handle is trusted not to program its device for DMA into arbitrary
-  memory. Confining that needs the IOMMU (Stage 3).
-- TLB shootdowns are synchronous and unbatched; the scheduler is plain round
-  robin with a periodic tick; there is no sleeping with a timeout (Stage 2).
+- A device handle is trusted not to program its device for DMA into arbitrary memory. Confining that needs the IOMMU (Stage 3).
+- TLB shootdowns are synchronous and unbatched; the scheduler is plain round robin with a periodic tick; there is no sleeping with a timeout (Stage 2).
 
 #### 2026-11-14: milestone 1.9
 
-User mode. A ring-3 program runs, makes system calls, faults, is preempted, and
-its address space is torn down again, all driven from safe Rust.
+User mode. A ring-3 program runs, makes system calls, faults, is preempted, and its address space is torn down again, all driven from safe Rust.
 
 Added
 
-- **User address spaces (1.9).** `mm::vm::VmSpace` (map, unmap, query, copy
-  bytes in and out) and `UFrame`, a reference-counted frame of untyped user
-  memory. The kernel reaches user memory only by copying through the direct
-  map, never through user addresses, so SMAP stays on permanently and no
-  fault handling is needed for kernel access.
-- **Entering and leaving ring 3 (1.9).** `arch::user::UserContext::execute`
-  runs a program until it makes a system call, raises an exception or is
-  interrupted, and returns a `ReturnReason`. Safe code owns the loop. Contexts
-  the CPU must not be given (kernel or non-canonical addresses, privileged
-  flag bits) are refused or sanitised.
-- **TLB shootdown (1.9).** Unmapping flushes the page on every CPU that has the
-  address space loaded and waits for their acknowledgement before the frame is
-  released. Synchronous and unbatched; batching is Stage 2.
-- **FPU, SSE and AVX state (1.9).** Enabled on every CPU. A task's user state is
-  restored on the way into user mode and saved when the task is switched out.
-  Kernel code is built without these instructions.
-- **Page tables.** Sharing of the kernel half between address spaces, teardown
-  of the user half, and a cache-disable flag for device memory.
-- **Tests.** A hand-assembled ring-3 program: system calls with arguments and
-  return values, the user stack, vector registers, a page fault resolved by
-  mapping the page and resuming, a privileged instruction, timer interruption.
-  Also: hostile contexts and mapping requests are refused, address spaces free
-  all their frames, vector registers survive preemption between user tasks,
-  and an unmap on one CPU stops a reader on another.
+- **User address spaces (1.9).** `mm::vm::VmSpace` (map, unmap, query, copy bytes in and out) and `UFrame`, a reference-counted frame of untyped user memory. The kernel reaches user memory only by copying through the direct map, never through user addresses, so SMAP stays on permanently and no fault handling is needed for kernel access.
+- **Entering and leaving ring 3 (1.9).** `arch::user::UserContext::execute` runs a program until it makes a system call, raises an exception or is interrupted, and returns a `ReturnReason`. Safe code owns the loop. Contexts the CPU must not be given (kernel or non-canonical addresses, privileged flag bits) are refused or sanitised.
+- **TLB shootdown (1.9).** Unmapping flushes the page on every CPU that has the address space loaded and waits for their acknowledgement before the frame is released. Synchronous and unbatched; batching is Stage 2.
+- **FPU, SSE and AVX state (1.9).** Enabled on every CPU. A task's user state is restored on the way into user mode and saved when the task is switched out. Kernel code is built without these instructions.
+- **Page tables.** Sharing of the kernel half between address spaces, teardown of the user half, and a cache-disable flag for device memory.
+- **Tests.** A hand-assembled ring-3 program: system calls with arguments and return values, the user stack, vector registers, a page fault resolved by mapping the page and resuming, a privileged instruction, timer interruption. Also: hostile contexts and mapping requests are refused, address spaces free all their frames, vector registers survive preemption between user tasks, and an unmap on one CPU stops a reader on another.
 
 #### 2026-11-14: milestone 1.8
 
-Preemptive kernel tasks on every CPU, with the scheduling policy in a safe
-crate.
+Preemptive kernel tasks on every CPU, with the scheduling policy in a safe crate.
 
 Added
 
-- **Tasks (1.8).** `task::Task` with its own guarded stack: `spawn`, `current`,
-  `join`, `unpark`, and the free functions `yield_now`, `park` and `exit`.
-  Switching is direct, task to task; the bookkeeping for the task that was left
-  runs on the next context, after the old one is saved.
-- **Scheduler hook (1.8).** The `task::Scheduler` trait (`enqueue`,
-  `pick_next`, `tick`) and `task::set_scheduler`. The core accepts a task from
-  the policy only after atomically moving it from runnable to running, so a
-  faulty policy cannot run one task on two CPUs. Until a policy is registered
-  a built-in first-come-first-served queue is used.
-- **Preemption (1.8).** The timer tick asks the policy; the trap handler
-  switches away from the interrupted task at its end when told to.
-- **`kestrel-sched` (new crate, safe Rust).** Round-robin policy with one run
-  queue per CPU, optional pinning (`spawn_on`), and a reschedule interrupt
-  (`cpu::kick`) to wake a halted CPU.
-- **Boot flow.** Kernel main now runs as the first task on a guarded stack;
-  every CPU has an idle task. A panic stops the other CPUs.
-- **Tests.** Tasks before a policy exists, policy registration, 32 tasks
-  across all CPUs with join, park/unpark ping-pong, and two non-yielding tasks
-  per CPU that only progress if preemption works.
+- **Tasks (1.8).** `task::Task` with its own guarded stack: `spawn`, `current`, `join`, `unpark`, and the free functions `yield_now`, `park` and `exit`. Switching is direct, task to task; the bookkeeping for the task that was left runs on the next context, after the old one is saved.
+- **Scheduler hook (1.8).** The `task::Scheduler` trait (`enqueue`, `pick_next`, `tick`) and `task::set_scheduler`. The core accepts a task from the policy only after atomically moving it from runnable to running, so a faulty policy cannot run one task on two CPUs. Until a policy is registered a built-in first-come-first-served queue is used.
+- **Preemption (1.8).** The timer tick asks the policy; the trap handler switches away from the interrupted task at its end when told to.
+- **`kestrel-sched` (new crate, safe Rust).** Round-robin policy with one run queue per CPU, optional pinning (`spawn_on`), and a reschedule interrupt (`cpu::kick`) to wake a halted CPU.
+- **Boot flow.** Kernel main now runs as the first task on a guarded stack; every CPU has an idle task. A panic stops the other CPUs.
+- **Tests.** Tasks before a policy exists, policy registration, 32 tasks across all CPUs with join, park/unpark ping-pong, and two non-yielding tasks per CPU that only progress if preemption works.
 
 Changed
 
-- **Boot image.** `xtask` now writes a FAT32 image (`target/esp.img`) itself and
-  boots from that, replacing QEMU's emulated FAT directory drive.
-- **Test runner.** A boot in which the firmware never starts the loader is
-  detected after 20 seconds and repeated (up to six times). OVMF under KVM
-  occasionally stalls before booting anything; this was reproduced with a build
-  that predates the task code, so it is not caused by the kernel.
+- **Boot image.** `xtask` now writes a FAT32 image (`target/esp.img`) itself and boots from that, replacing QEMU's emulated FAT directory drive.
+- **Test runner.** A boot in which the firmware never starts the loader is detected after 20 seconds and repeated (up to six times). OVMF under KVM occasionally stalls before booting anything; this was reproduced with a build that predates the task code, so it is not caused by the kernel.
 
 #### 2026-11-14: milestones 1.6 and 1.7
 
-All CPUs come up. Verified with 1, 4, 8 and 16 CPUs, under TCG and KVM, in
-debug and release builds, and with x2APIC disabled.
+All CPUs come up. Verified with 1, 4, 8 and 16 CPUs, under TCG and KVM, in debug and release builds, and with x2APIC disabled.
 
 Added
 
-- **Per-CPU areas (1.6).** `cpu::CpuLocal`, reached through the `GS` base. A
-  reference is only handed out together with an `IrqGuard`, because a preempted
-  task can resume on another CPU. Each CPU has its own GDT, TSS and
-  fatal-exception stacks; the IDT is shared.
-- **ACPI (1.6).** Table discovery from the RSDP through the XSDT or RSDT and a
-  MADT parser (processors, I/O APICs, interrupt overrides). Pure byte-slice
-  code with host tests. `acpi::table()` returns any table by signature.
-- **Interrupt controllers (1.6).** Local APIC in x2APIC or xAPIC mode,
-  inter-processor interrupts, I/O APIC routing. The legacy PICs are remapped
-  and masked. Vector layout and dispatch in the `irq` module.
-- **Clock and tick (1.6).** TSC and APIC timer calibrated against the PIT;
-  `time::now()` (monotonic, TSC based) and a 250 Hz periodic tick on every CPU.
-- **Kernel stacks (1.7).** 64 KiB stacks with a guard page in a dedicated
-  kernel virtual area; freed stacks are cached and stay mapped.
-- **SMP bring-up (1.7).** Real-mode trampoline at physical `0x8000` with
-  temporary page tables; INIT/STARTUP sequence; each processor installs its own
-  tables and per-CPU area and starts its tick.
-- **CPU protections.** SMEP, SMAP and UMIP are enabled on every CPU that has
-  them, in addition to write protection and no-execute.
+- **Per-CPU areas (1.6).** `cpu::CpuLocal`, reached through the `GS` base. A reference is only handed out together with an `IrqGuard`, because a preempted task can resume on another CPU. Each CPU has its own GDT, TSS and fatal-exception stacks; the IDT is shared.
+- **ACPI (1.6).** Table discovery from the RSDP through the XSDT or RSDT and a MADT parser (processors, I/O APICs, interrupt overrides). Pure byte-slice code with host tests. `acpi::table()` returns any table by signature.
+- **Interrupt controllers (1.6).** Local APIC in x2APIC or xAPIC mode, inter-processor interrupts, I/O APIC routing. The legacy PICs are remapped and masked. Vector layout and dispatch in the `irq` module.
+- **Clock and tick (1.6).** TSC and APIC timer calibrated against the PIT; `time::now()` (monotonic, TSC based) and a 250 Hz periodic tick on every CPU.
+- **Kernel stacks (1.7).** 64 KiB stacks with a guard page in a dedicated kernel virtual area; freed stacks are cached and stay mapped.
+- **SMP bring-up (1.7).** Real-mode trampoline at physical `0x8000` with temporary page tables; INIT/STARTUP sequence; each processor installs its own tables and per-CPU area and starts its tick.
+- **CPU protections.** SMEP, SMAP and UMIP are enabled on every CPU that has them, in addition to write protection and no-execute.
 - **Tooling.** `cargo xtask ... --cpu MODEL` selects the QEMU CPU model.
-- **Tests.** Host tests for the ACPI parser; in-kernel tests for the clock and
-  tick and for all CPUs being online.
+- **Tests.** Host tests for the ACPI parser; in-kernel tests for the clock and tick and for all CPUs being online.
 
 #### 2026-11-14: milestones 1.1 to 1.5
 
-First bootable state. Verified in QEMU under OVMF with TCG and KVM, in debug
-and release builds.
+First bootable state. Verified in QEMU under OVMF with TCG and KVM, in debug and release builds.
 
 Added
 
-- **Workspace and tooling (1.1).** Cargo workspace on stable Rust, edition 2024,
-  `panic = "abort"`, no external crates. `cargo xtask build | run | test |
-  audit`. The audit checks that only `kestrel-core` contains `unsafe`, that
-  every unsafe block there carries a `SAFETY:` comment, and that the core stays
-  under 20,000 code lines.
-- **Boot protocol (1.2).** `kestrel-bootinfo`: the `BootInfo` structure and the
-  memory-map format shared by the loader and the kernel.
-- **UEFI loader (1.2).** `kestrel-boot`: loads `\kestrel\kernel.elf` (and an
-  optional initrd and command line) from the EFI system partition, builds page
-  tables with an identity map, a direct map of physical memory at
-  `0xFFFF_8000_0000_0000` and the kernel image with per-segment permissions,
-  exits boot services, converts the memory map, and jumps to the kernel.
-- **Console and panic path (1.3).** 16550 serial console on COM1, the
-  `kprint!`/`kprintln!`/`info!`/`warn!`/`error!` macros, a panic handler that
-  prints and stops the machine, and result reporting through QEMU's
-  `isa-debug-exit` device.
-- **Descriptor tables and traps (1.4).** GDT with kernel and user segments, TSS
-  with dedicated stacks for double fault, NMI and machine check, a 256-entry
-  IDT, uniform entry stubs, `TrapFrame`, and a dispatcher that reports
-  exceptions with a register dump.
-- **Memory management (1.5).** Buddy frame allocator over a safe metadata
-  array; a four-level page-table editor that is generic over table access; the
-  kernel's own address space with text read-execute, read-only data read-only
-  and data non-executable, write protection and global pages enabled; a boot
-  heap behind `alloc`.
+- **Workspace and tooling (1.1).** Cargo workspace on stable Rust, edition 2024, `panic = "abort"`, no external crates. `cargo xtask build | run | test | audit`. The audit checks that only `kestrel-core` contains `unsafe`, that every unsafe block there carries a `SAFETY:` comment, and that the core stays under 20,000 code lines.
+- **Boot protocol (1.2).** `kestrel-bootinfo`: the `BootInfo` structure and the memory-map format shared by the loader and the kernel.
+- **UEFI loader (1.2).** `kestrel-boot`: loads `\kestrel\kernel.elf` (and an optional initrd and command line) from the EFI system partition, builds page tables with an identity map, a direct map of physical memory at `0xFFFF_8000_0000_0000` and the kernel image with per-segment permissions, exits boot services, converts the memory map, and jumps to the kernel.
+- **Console and panic path (1.3).** 16550 serial console on COM1, the `kprint!`/`kprintln!`/`info!`/`warn!`/`error!` macros, a panic handler that prints and stops the machine, and result reporting through QEMU's `isa-debug-exit` device.
+- **Descriptor tables and traps (1.4).** GDT with kernel and user segments, TSS with dedicated stacks for double fault, NMI and machine check, a 256-entry IDT, uniform entry stubs, `TrapFrame`, and a dispatcher that reports exceptions with a register dump.
+- **Memory management (1.5).** Buddy frame allocator over a safe metadata array; a four-level page-table editor that is generic over table access; the kernel's own address space with text read-execute, read-only data read-only and data non-executable, write protection and global pages enabled; a boot heap behind `alloc`.
 - **Synchronisation.** `SpinLock` that masks interrupts while held, and `Once`.
-- **Kernel image.** `kestrel-kernel` with a boot-time self-test: boot
-  information, breakpoint trap round trip, heap behaviour, and the kernel
-  address-space layout.
-- **Tests.** 14 host unit tests (buddy allocator, page tables, lock, once cell)
-  and six in-kernel tests.
+- **Kernel image.** `kestrel-kernel` with a boot-time self-test: boot information, breakpoint trap round trip, heap behaviour, and the kernel address-space layout.
+- **Tests.** 14 host unit tests (buddy allocator, page tables, lock, once cell) and six in-kernel tests.
 - **Documentation.** `DEVELOPERS_GUIDE.md` and this changelog.
 
 Fixed
 
-- The page-table host tests used unaligned heap boxes as stand-ins for frames,
-  so the low address bits were lost in the entry mask. They now use page-aligned
-  frames.
+- The page-table host tests used unaligned heap boxes as stand-ins for frames, so the low address bits were lost in the entry mask. They now use page-aligned frames.

@@ -4,27 +4,16 @@
 
 # Kestrel developer's guide
 
-Kestrel is a framekernel written in Rust for x86-64 and AArch64. This guide
-explains what that means, how the repository is organised, how to build and
-test it, how the kernel boots, and the rules every change has to follow.
-`CHANGELOG.md`, next to this file, records what has been built so far.
+Kestrel is a framekernel written in Rust for x86-64 and AArch64. This guide explains what that means, how the repository is organised, how to build and test it, how the kernel boots, and the rules every change has to follow. `CHANGELOG.md`, next to this file, records what has been built so far.
 
 ## 1. What a framekernel is
 
-A monolithic kernel runs everything in one address space, which is fast and
-fragile. A microkernel isolates services with hardware protection, which is
-robust and pays for it on every call. A framekernel keeps the single address
-space and uses the Rust type system as the isolation boundary:
+A monolithic kernel runs everything in one address space, which is fast and fragile. A microkernel isolates services with hardware protection, which is robust and pays for it on every call. A framekernel keeps the single address space and uses the Rust type system as the isolation boundary:
 
-- One small crate, **`kestrel-core`**, is the only code allowed to use `unsafe`.
-  It provides mechanism: booting, page tables, physical frames, traps, context
-  switching, device access handles, synchronisation. Its budget is 20,000 lines.
-- Everything else (scheduling policy, allocators, file systems, the network
-  stack, drivers, the Linux system-call layer) is written in **safe Rust** in
-  crates marked `#![forbid(unsafe_code)]`.
+- One small crate, **`kestrel-core`**, is the only code allowed to use `unsafe`. It provides mechanism: booting, page tables, physical frames, traps, context switching, device access handles, synchronisation. Its budget is 20,000 lines.
+- Everything else (scheduling policy, allocators, file systems, the network stack, drivers, the Linux system-call layer) is written in **safe Rust** in crates marked `#![forbid(unsafe_code)]`.
 
-If the core's safe API is sound, then no bug outside the core can corrupt
-memory. The whole design follows from keeping that sentence true.
+If the core's safe API is sound, then no bug outside the core can corrupt memory. The whole design follows from keeping that sentence true.
 
 Design goals taken from the architecture spec:
 
@@ -46,9 +35,7 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 | 4. I/O stacks and Linux ABI | `kq` rings, block layer and file systems on a RAM disk, TCP/IP on loopback, `kestrel-linux` | static BusyBox shell from an initramfs |
 | 5. Drivers from Linux C | Driver API, translation pipeline with differential testing, virtio, NVMe, Intel and Mellanox NICs, AHCI, xHCI; Rust-for-Linux compatibility crate; benchmarks | BusyBox on virtio-blk and virtio-net; translated drivers match the C drivers' device traces |
 
-Driver translation is deliberately the last stage. Until then the kernel uses
-only devices that need no translated driver: the serial console, a RAM disk and
-loopback networking.
+Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
 **Stages 1 and 2 are complete; Stage 3 is in progress.** Its milestones:
 
@@ -62,10 +49,7 @@ loopback networking.
 | 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
 | 3.7 | Tier 2: domains in their own address space | todo |
 
-**Two architectures.** The kernel runs on x86-64 (QEMU `q35`, UEFI) and on
-AArch64 (QEMU `virt`, and the OnePlus 6 phone, whose boot image
-runs on that phone as well). The port was done between milestones 3.1 and
-3.2:
+**Two architectures.** The kernel runs on x86-64 (QEMU `q35`, UEFI) and on AArch64 (QEMU `virt`, and the OnePlus 6 phone, whose boot image runs on that phone as well). The port was done between milestones 3.1 and 3.2:
 
 | # | Step | State |
 | --- | --- | --- |
@@ -109,16 +93,11 @@ Stage 1 milestones:
 
 ## 3. Prerequisites
 
-- Rust stable through `rustup`. `rust-toolchain.toml` pins the channel and
-  installs the bare-metal targets (`x86_64-unknown-none`,
-  `x86_64-unknown-uefi`, `aarch64-unknown-none-softfloat`) and the components
-  on first use.
+- Rust stable through `rustup`. `rust-toolchain.toml` pins the channel and installs the bare-metal targets (`x86_64-unknown-none`, `x86_64-unknown-uefi`, `aarch64-unknown-none-softfloat`) and the components on first use.
 - `qemu-system-x86_64`, and `qemu-system-aarch64` for the AArch64 kernel.
-- OVMF firmware. Searched in the usual distribution paths (Arch:
-  `edk2-ovmf`). Override with `KESTREL_OVMF_CODE` and `KESTREL_OVMF_VARS`.
+- OVMF firmware. Searched in the usual distribution paths (Arch: `edk2-ovmf`). Override with `KESTREL_OVMF_CODE` and `KESTREL_OVMF_VARS`.
 - Optional: access to `/dev/kvm` for `--kvm`.
-- Optional, for `cargo xtask bootimg` only: `dtc`, `gzip` and the Android
-  `mkbootimg`.
+- Optional, for `cargo xtask bootimg` only: `dtc`, `gzip` and the Android `mkbootimg`.
 
 No other dependency. The kernel and the loader use no external crates.
 
@@ -150,40 +129,18 @@ The kernel understands two command-line options: `crash=panic` or `crash=stack-o
 
 How the pieces fit:
 
-- `cargo xtask` is an alias (see `.cargo/config.toml`) for running the `xtask`
-  host program.
-- `build` compiles `kestrel-kernel` for `x86_64-unknown-none` and `kestrel-boot`
-  for `x86_64-unknown-uefi`, lays out the EFI system partition in `target/esp`
-  (`EFI/BOOT/BOOTX64.EFI` is the loader, `kestrel/kernel.elf` the kernel) and
-  writes it as a FAT32 image, `target/esp.img`, which QEMU boots. Optional
-  files the loader picks up: `kestrel/initrd` and `kestrel/cmdline`. File names
-  must fit the 8.3 format; the image writer (`tools/xtask/src/fat.rs`) has no long
-  file name support.
-- `test` boots that directory with the `isa-debug-exit` device. The kernel
-  writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33;
-  `0x11` (status 35) on failure or panic. `xtask` requires both the line
-  `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
-- On arm64 there is no loader. `build` compiles the kernel for
-  `aarch64-unknown-none-softfloat` and turns the ELF file into a flat image
-  (`tools/xtask/src/image.rs`), `target/aarch64-unknown-none-softfloat/<profile>/kestrel.img`,
-  which starts with the header of a Linux arm64 `Image`. QEMU's `virt` machine
-  (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The
-  kernel ends the run through semihosting, so QEMU's exit status is the
-  kernel's code itself: 16 for success, 17 for failure.
-- For the OnePlus 6, `build` packages the kernel as an Android boot image;
-  `Documentation/arch/arm64/oneplus-enchilada.md` describes it, together
-  with what to expect on the phone.
-- OVMF under KVM sometimes hangs before it boots anything. `test` notices when
-  the loader's first line has not appeared after 20 seconds, says so, and boots
-  again (up to six times). Such a stall says nothing about the kernel.
+- `cargo xtask` is an alias (see `.cargo/config.toml`) for running the `xtask` host program.
+- `build` compiles `kestrel-kernel` for `x86_64-unknown-none` and `kestrel-boot` for `x86_64-unknown-uefi`, lays out the EFI system partition in `target/esp` (`EFI/BOOT/BOOTX64.EFI` is the loader, `kestrel/kernel.elf` the kernel) and writes it as a FAT32 image, `target/esp.img`, which QEMU boots. Optional files the loader picks up: `kestrel/initrd` and `kestrel/cmdline`. File names must fit the 8.3 format; the image writer (`tools/xtask/src/fat.rs`) has no long file name support.
+- `test` boots that directory with the `isa-debug-exit` device. The kernel writes `0x10` to port `0xF4` on success, which makes QEMU exit with status 33; `0x11` (status 35) on failure or panic. `xtask` requires both the line `KESTREL-SELFTEST: PASS` and status 33, within 120 seconds.
+- On arm64 there is no loader. `build` compiles the kernel for `aarch64-unknown-none-softfloat` and turns the ELF file into a flat image (`tools/xtask/src/image.rs`), `target/aarch64-unknown-none-softfloat/<profile>/kestrel.img`, which starts with the header of a Linux arm64 `Image`. QEMU's `virt` machine (with `gic-version=3`) loads it with `-kernel` and passes a device tree. The kernel ends the run through semihosting, so QEMU's exit status is the kernel's code itself: 16 for success, 17 for failure.
+- For the OnePlus 6, `build` packages the kernel as an Android boot image; `Documentation/arch/arm64/oneplus-enchilada.md` describes it, together with what to expect on the phone.
+- OVMF under KVM sometimes hangs before it boots anything. `test` notices when the loader's first line has not appeared after 20 seconds, says so, and boots again (up to six times). Such a stall says nothing about the kernel.
 
 Before every commit: `cargo fmt --all`, `make check`, `make audit`, and `make test ARCH=x86` and `make test ARCH=arm64`. After touching trap entry, stacks or the panic path, also `make crash` for both.
 
 ## 5. Repository layout
 
-The tree is laid out like the Linux source tree, so that things are where a
-kernel developer looks for them. The unit is still the Cargo crate: each
-directory below holds whole crates.
+The tree is laid out like the Linux source tree, so that things are where a kernel developer looks for them. The unit is still the Cargo crate: each directory below holds whole crates.
 
 ```
 arch/                   everything specific to one processor architecture
@@ -218,23 +175,16 @@ rust-toolchain.toml     toolchain pin
 .cargo/config.toml      the `cargo xtask` alias; kernel code model flags
 ```
 
-File systems, the block layer and networking will get `fs/`, `block/` and
-`net/` when Stage 4 adds them; translated drivers go under `drivers/`.
+File systems, the block layer and networking will get `fs/`, `block/` and `net/` when Stage 4 adds them; translated drivers go under `drivers/`.
 
 Two things differ from Linux and are worth knowing:
 
-- **The trusted core is one crate spread over two places.** Its generic
-  code is in `kernel/core/src/`; its architecture code is in
-  `arch/<arch>/kernel/` and is pulled in from `kernel/core/src/arch.rs` with
-  `#[path]`. All `unsafe` in the kernel is in those directories and nowhere
-  else, and `cargo xtask audit` counts both against the core's size budget.
-- **The memory mechanism is in the core** (`kernel/core/src/mm/`), because it
-  is unsafe by nature. `mm/` at the top holds the policy on top of it.
+- **The trusted core is one crate spread over two places.** Its generic code is in `kernel/core/src/`; its architecture code is in `arch/<arch>/kernel/` and is pulled in from `kernel/core/src/arch.rs` with `#[path]`. All `unsafe` in the kernel is in those directories and nowhere else, and `cargo xtask audit` counts both against the core's size budget.
+- **The memory mechanism is in the core** (`kernel/core/src/mm/`), because it is unsafe by nature. `mm/` at the top holds the policy on top of it.
 
 ### arch/x86/boot/uefi (the loader)
 
-A freestanding UEFI application. It is not part of the kernel and may use
-`unsafe` (it talks to firmware).
+A freestanding UEFI application. It is not part of the kernel and may use `unsafe` (it talks to firmware).
 
 | File | Role |
 | --- | --- |
@@ -246,11 +196,7 @@ A freestanding UEFI application. It is not part of the kernel and may use
 
 ### lib/bootinfo
 
-`BootInfo` is a `#[repr(C)]` struct of `u64` fields holding physical addresses:
-memory map, kernel image location, ACPI RSDP or device tree blob, optional
-initrd and command line, boot stack. On x86-64 the loader fills it in; on
-AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`,
-`KERNEL_BASE = 0xFFFF_FFFF_8000_0000`.
+`BootInfo` is a `#[repr(C)]` struct of `u64` fields holding physical addresses: memory map, kernel image location, ACPI RSDP or device tree blob, optional initrd and command line, boot stack. On x86-64 the loader fills it in; on AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP_BASE = 0xFFFF_8000_0000_0000`, `KERNEL_BASE = 0xFFFF_FFFF_8000_0000`.
 
 ### kernel/core (kestrel-core)
 
@@ -303,17 +249,11 @@ AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP
 | `mm::domain_heap` | `DomainHeap`: a heap with addresses of its own that can be thrown away whole; `in_kernel_heap`; which heap a task allocates from |
 | `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update; `lockdep`, the lock-order checker of debug builds |
 
-The modules marked host-testable also compile for the host, so their unit tests
-run with plain `cargo test` and can run under Miri. Machine-facing modules are
-compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
+The modules marked host-testable also compile for the host, so their unit tests run with plain `cargo test` and can run under Miri. Machine-facing modules are compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
 
 ### kernel/sched (kestrel-sched)
 
-The scheduling policy, in safe Rust. It implements the core's
-`task::Scheduler` (which task next) and `time::TimerHandler` (when each CPU's
-timer fires); `init()` registers both. This is the main example of the
-mechanism/policy split: the core switches tasks and programs timers, this
-crate decides which task and when.
+The scheduling policy, in safe Rust. It implements the core's `task::Scheduler` (which task next) and `time::TimerHandler` (when each CPU's timer fires); `init()` registers both. This is the main example of the mechanism/policy split: the core switches tasks and programs timers, this crate decides which task and when.
 
 | Class | Rule |
 | --- | --- |
@@ -321,28 +261,17 @@ crate decides which task and when.
 | `Class::Fair { weight }` | Shares the remaining time in proportion to weight (EEVDF); `Class::NORMAL` is weight 1024 |
 | `Class::Idle` | Runs only when the CPU has nothing else |
 
-- `spawn(name, f)` and `spawn_on(cpu, name, f)` start ordinary fair tasks;
-  `spawn_with(name, class, cpu, f)` chooses class and pinning.
-- Core groups: `create_group(guaranteed, limit)` and `spawn_in(&group, ..)`
-  give a set of tasks CPUs of their own. `start_core_allocator(interval)` runs
-  the control task that moves CPUs between groups as their load changes; it
-  sleeps between rounds and shares CPU 0.
-  `start_dedicated_core_allocator(cpu, interval)` gives it a CPU of its own on
-  which it polls, for intervals down to microseconds.
+- `spawn(name, f)` and `spawn_on(cpu, name, f)` start ordinary fair tasks; `spawn_with(name, class, cpu, f)` chooses class and pinning.
+- Core groups: `create_group(guaranteed, limit)` and `spawn_in(&group, ..)` give a set of tasks CPUs of their own. `start_core_allocator(interval)` runs the control task that moves CPUs between groups as their load changes; it sleeps between rounds and shares CPU 0. `start_dedicated_core_allocator(cpu, interval)` gives it a CPU of its own on which it polls, for intervals down to microseconds.
 - `sleep`, `sleep_until`, `park_timeout`: a timer heap per CPU.
 - `runtime(task)`: CPU time used.
 - Time slice: 3 ms, only enforced when a task of the same class waits.
-- A task's policy state (`SchedAttr`: class, pinning, lag, run time, last CPU)
-  is stored as the task's `data`. Tasks not started through this crate (the
-  main task) are treated as ordinary fair tasks.
-- Per-CPU state is behind one spin lock per CPU. The policy never holds two of
-  them at once.
+- A task's policy state (`SchedAttr`: class, pinning, lag, run time, last CPU) is stored as the task's `data`. Tasks not started through this crate (the main task) are treated as ordinary fair tasks.
+- Per-CPU state is behind one spin lock per CPU. The policy never holds two of them at once.
 
 ### kernel/cap (kestrel-cap)
 
-Capabilities, in safe Rust: how code outside the kernel will name kernel
-objects. A `Capability` pairs an object (`Arc<dyn Any + Send + Sync>`) with
-`Rights`; a `CapTable` maps `Handle`s to capabilities for one holder.
+Capabilities, in safe Rust: how code outside the kernel will name kernel objects. A `Capability` pairs an object (`Arc<dyn Any + Send + Sync>`) with `Rights`; a `CapTable` maps `Handle`s to capabilities for one holder.
 
 ```rust
 let table = CapTable::new();
@@ -352,82 +281,42 @@ let weaker = table.duplicate(handle, Rights::MAP)?;              // rights only 
 table.grant(handle, &other_table, Rights::MAP)?;                 // needs Rights::GRANT
 ```
 
-A `Handle` is an index plus a use count of its slot, so a handle to a removed
-entry stays invalid even after the slot is reused. `Handle::from_raw` accepts
-any number; the table decides whether it names anything, which is what a
-system-call layer needs.
+A `Handle` is an index plus a use count of its slot, so a handle to a removed entry stays invalid even after the slot is reused. `Handle::from_raw` accepts any number; the table decides whether it names anything, which is what a system-call layer needs.
 
 ### kernel/domain (kestrel-domain)
 
-Isolation domains, in safe Rust: parts of the kernel whose failure must not
-take the rest down. `Domain::call(action)` runs code inside a domain. If it
-panics, or touches memory that is not there, the call returns
-`Err(DomainError::Fault(fault))`, the domain is marked faulted, and later
-calls return `Err(DomainError::Dead)` until `restart()`.
+Isolation domains, in safe Rust: parts of the kernel whose failure must not take the rest down. `Domain::call(action)` runs code inside a domain. If it panics, or touches memory that is not there, the call returns `Err(DomainError::Fault(fault))`, the domain is marked faulted, and later calls return `Err(DomainError::Dead)` until `restart()`.
 
-Each incarnation of a domain has a heap of its own. What code allocates while
-it is inside the domain comes from that heap; a fault throws the whole heap
-away, without running a destructor, and a restart begins with an empty one.
-`memory()` reports what the heap holds; `with_memory_limit()` bounds it, and a
-call that needs more faults. See "Domains and their memory" under the rules.
+Each incarnation of a domain has a heap of its own. What code allocates while it is inside the domain comes from that heap; a fault throws the whole heap away, without running a destructor, and a restart begins with an empty one. `memory()` reports what the heap holds; `with_memory_limit()` bounds it, and a call that needs more faults. See "Domains and their memory" under the rules.
 
-`Domain::call_with(argument, function)` is how data crosses: argument and
-result have to be `Exchangeable`, which plain data and `RRef`s are and `Box`
-and `Vec` are not.
+`Domain::call_with(argument, function)` is how data crosses: argument and result have to be `Exchangeable`, which plain data and `RRef`s are and `Box` and `Vec` are not.
 
 ### mm (kestrel-mem)
 
-The memory policy, in safe Rust. It implements the core's `mm::MemoryPolicy`:
-how many free objects of each size a CPU caches, how many empty slabs the heap
-keeps, and how many free frames a CPU caches. `init()` registers it;
-`report()` returns the frame counters, and `report().uncommitted_frames()` is
-the figure to compare when looking for leaked frames.
+The memory policy, in safe Rust. It implements the core's `mm::MemoryPolicy`: how many free objects of each size a CPU caches, how many empty slabs the heap keeps, and how many free frames a CPU caches. `init()` registers it; `report()` returns the frame counters, and `report().uncommitted_frames()` is the figure to compare when looking for leaked frames.
 
 ### kernel/sync (kestrel-sync)
 
-Blocking synchronisation in safe Rust, built on the core's `Mutex`, `RwLock`,
-`SpinLock` and `park`/`unpark`: `WaitQueue`, `Condvar` and `Semaphore`, each
-with a timed variant through `kestrel_sched::park_timeout`. `channel::spsc` is
-a blocking channel over the core's lock-free ring, for handing work from one
-CPU to another.
+Blocking synchronisation in safe Rust, built on the core's `Mutex`, `RwLock`, `SpinLock` and `park`/`unpark`: `WaitQueue`, `Condvar` and `Semaphore`, each with a timed variant through `kestrel_sched::park_timeout`. `channel::spsc` is a blocking channel over the core's lock-free ring, for handing work from one CPU to another.
 
 ### kernel/async (kestrel-async)
 
-Futures, in safe Rust. `init()` starts one executor per CPU (a kernel task
-pinned to that CPU). `spawn(future)` queues a future on the calling CPU's
-executor and returns a `JoinHandle`; `block_on(future)` runs one on the calling
-task. Async forms of waiting: `yield_now`, `sleep`, `sleep_until`,
-`interrupt(&line)`.
+Futures, in safe Rust. `init()` starts one executor per CPU (a kernel task pinned to that CPU). `spawn(future)` queues a future on the calling CPU's executor and returns a `JoinHandle`; `block_on(future)` runs one on the calling task. Async forms of waiting: `yield_now`, `sleep`, `sleep_until`, `interrupt(&line)`.
 
 Rules for code inside a future:
 
-- Do not block the worker: no `Mutex::lock`, `kestrel_sched::sleep`,
-  `IrqLine::wait`, `Task::join` or `block_on`. Use the async forms.
-- A waker may be called from interrupt context. Wakers from this crate only
-  take spin locks and unpark a task, which is fine there.
+- Do not block the worker: no `Mutex::lock`, `kestrel_sched::sleep`, `IrqLine::wait`, `Task::join` or `block_on`. Use the async forms.
+- A waker may be called from interrupt context. Wakers from this crate only take spin locks and unpark a task, which is fine there.
 
 ### drivers/fbcon (kestrel-fbcon)
 
-The kernel console on a `simple-framebuffer`: the display a boot loader left
-on, described in the device tree. `font.rs` is a 5 by 9 bitmap font kept as
-readable art; `text.rs` lays text out on any `Surface` (wrapping to the top at
-the bottom of the screen instead of scrolling) and has host tests;
-`simplefb.rs` claims the framebuffer's memory with `IoMem` and registers the
-console with `console::set_sink`. The core replays what was printed before, so
-the screen shows the boot from its first line.
+The kernel console on a `simple-framebuffer`: the display a boot loader left on, described in the device tree. `font.rs` is a 5 by 9 bitmap font kept as readable art; `text.rs` lays text out on any `Surface` (wrapping to the top at the bottom of the screen instead of scrolling) and has host tests; `simplefb.rs` claims the framebuffer's memory with `IoMem` and registers the console with `console::set_sink`. The core replays what was printed before, so the screen shows the boot from its first line.
 
 ### init
 
-The composition root. `main.rs` declares the entry with
-`kestrel_core::kernel_main!(main)`, deals with what the boot loader left
-running (`board.rs`), starts the framebuffer console if there is a
-framebuffer, prints a banner and the memory report, runs `selftest.rs`, and
-reports the result. No `unsafe`.
+The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, runs `selftest.rs`, and reports the result. No `unsafe`.
 
-The self-test is the same on every architecture. What differs lives in
-`arch/<arch>/selftest/user.rs` (the machine code of the user test program and the
-names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand:
-the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
+The self-test is the same on every architecture. What differs lives in `arch/<arch>/selftest/user.rs` (the machine code of the user test program and the names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand: the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 
 ### tools/xtask
 
@@ -447,53 +336,22 @@ the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 On x86-64:
 
 1. Firmware starts `BOOTX64.EFI`.
-2. The loader reads `\kestrel\kernel.elf`, copies its segments into one
-   contiguous block of physical memory, finds the ACPI RSDP, allocates a boot
-   stack, and builds page tables:
+2. The loader reads `\kestrel\kernel.elf`, copies its segments into one contiguous block of physical memory, finds the ACPI RSDP, allocates a boot stack, and builds page tables:
    - identity mapping of low memory (needed only until the jump),
-   - the direct map: all physical memory (at least 4 GiB) at `PHYS_MAP_BASE`
-     with 2 MiB pages, not executable,
+   - the direct map: all physical memory (at least 4 GiB) at `PHYS_MAP_BASE` with 2 MiB pages, not executable,
    - the kernel image at its link address with per-segment permissions.
-3. The loader calls `ExitBootServices`, converts the UEFI memory map into sorted
-   `MemoryRegion`s (boot-services memory becomes usable), fills `BootInfo`,
-   enables `EFER.NXE`, loads CR3 and jumps to `_start` with `rdi` pointing at
-   `BootInfo` in the direct map.
-4. `rust_entry` (in `kestrel-core`), on the boot CPU with interrupts masked:
-   console, `BootInfo` validation, IDT and the boot CPU's GDT/TSS and per-CPU
-   area, frame pool, kernel address space (the loader's identity mapping
-   disappears here), CPU protection features, ACPI tables, local APIC and
-   I/O APIC, clock calibration, periodic tick.
-5. The other processors are started one at a time. Each is woken with INIT and
-   STARTUP interrupts, runs the trampoline copied to physical `0x8000` (real
-   mode to long mode on temporary page tables), then enters `ap_entry` on its
-   own guarded kernel stack, switches to the kernel address space, installs its
-   own tables and per-CPU area, enables its local APIC and tick, and reports
-   online.
-6. The boot CPU creates its idle task and a main task and switches to the main
-   task for good; the loader's stack is not used again. The main task enables
-   interrupts and runs the kernel's `main` on a guarded stack. The other CPUs
-   are already running their idle tasks.
+3. The loader calls `ExitBootServices`, converts the UEFI memory map into sorted `MemoryRegion`s (boot-services memory becomes usable), fills `BootInfo`, enables `EFER.NXE`, loads CR3 and jumps to `_start` with `rdi` pointing at `BootInfo` in the direct map.
+4. `rust_entry` (in `kestrel-core`), on the boot CPU with interrupts masked: console, `BootInfo` validation, IDT and the boot CPU's GDT/TSS and per-CPU area, frame pool, kernel address space (the loader's identity mapping disappears here), CPU protection features, ACPI tables, local APIC and I/O APIC, clock calibration, periodic tick.
+5. The other processors are started one at a time. Each is woken with INIT and STARTUP interrupts, runs the trampoline copied to physical `0x8000` (real mode to long mode on temporary page tables), then enters `ap_entry` on its own guarded kernel stack, switches to the kernel address space, installs its own tables and per-CPU area, enables its local APIC and tick, and reports online.
+6. The boot CPU creates its idle task and a main task and switches to the main task for good; the loader's stack is not used again. The main task enables interrupts and runs the kernel's `main` on a guarded stack. The other CPUs are already running their idle tasks.
 
 On AArch64 there is no loader of our own; steps 1 to 3 are replaced by:
 
-1. A boot loader (QEMU's `-kernel`, or a phone's) loads the flat image at a
-   2 MiB boundary plus `0x80000` and jumps to its first byte with the MMU off
-   and the address of a device tree in `x0`.
-2. The entry assembly (`arch/arm64/kernel/boot.rs`) drops from EL2 to EL1 if it was
-   entered in EL2, clears `.bss`, and builds entry page tables: the image at
-   its link address, a direct map of the low 512 GiB, and an identity mapping
-   needed only while the MMU comes on. It turns the MMU on and jumps to the
-   link address.
-3. `early_entry` finds the console in the device tree, builds the memory map
-   from the tree (`fdt::memory_map`: RAM minus reserved memory minus the image,
-   the tree and an initial RAM disk), fills a `BootInfo`, and calls
-   `rust_entry`.
+1. A boot loader (QEMU's `-kernel`, or a phone's) loads the flat image at a 2 MiB boundary plus `0x80000` and jumps to its first byte with the MMU off and the address of a device tree in `x0`.
+2. The entry assembly (`arch/arm64/kernel/boot.rs`) drops from EL2 to EL1 if it was entered in EL2, clears `.bss`, and builds entry page tables: the image at its link address, a direct map of the low 512 GiB, and an identity mapping needed only while the MMU comes on. It turns the MMU on and jumps to the link address.
+3. `early_entry` finds the console in the device tree, builds the memory map from the tree (`fdt::memory_map`: RAM minus reserved memory minus the image, the tree and an initial RAM disk), fills a `BootInfo`, and calls `rust_entry`.
 
-From there the flow is the one above, with the device tree in place of ACPI,
-the GIC in place of the APICs, the clock rate read from a register instead of
-measured, and the other processors started by a PSCI call to the firmware:
-each enters `secondary_start`, goes through the same entry tables to the
-kernel's own, and continues in `secondary_entry`.
+From there the flow is the one above, with the device tree in place of ACPI, the GIC in place of the APICs, the clock rate read from a register instead of measured, and the other processors started by a PSCI call to the firmware: each enters `secondary_start`, goes through the same entry tables to the kernel's own, and continues in `secondary_entry`.
 
 ## 7. Memory layout
 
@@ -505,16 +363,9 @@ kernel's own, and continues in `secondary_entry`.
 | `0xFFFF_D000_0000_0000` to `0xFFFF_D3FF_FFFF_FFFF` | Domain heaps. An address here is handed out once and never again |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
 
-On AArch64 the kernel image starts at `0xFFFF_FFFF_8008_0000`, and the two
-halves of the address space have separate tables (`TTBR0_EL1` for user space,
-`TTBR1_EL1` for the kernel), so a user address space carries no kernel
-entries. The direct map there covers RAM only: device registers lie between
-the RAM ranges and are reached through mappings in the kernel virtual area.
-Reserved memory is not mapped either, which is why a driver can claim a
-framebuffer in reserved memory as a device.
+On AArch64 the kernel image starts at `0xFFFF_FFFF_8008_0000`, and the two halves of the address space have separate tables (`TTBR0_EL1` for user space, `TTBR1_EL1` for the kernel), so a user address space carries no kernel entries. The direct map there covers RAM only: device registers lie between the RAM ranges and are reached through mappings in the kernel virtual area. Reserved memory is not mapped either, which is why a driver can claim a framebuffer in reserved memory as a device.
 
-On x86-64, physical memory below 1 MiB is never given to the frame pool. Pages `0x8000` to
-`0xBFFF` hold the processor start-up trampoline and its temporary page tables.
+On x86-64, physical memory below 1 MiB is never given to the frame pool. Pages `0x8000` to `0xBFFF` hold the processor start-up trampoline and its temporary page tables.
 
 Interrupt vectors on x86-64:
 
@@ -529,93 +380,45 @@ Interrupt vectors on x86-64:
 | `0xF3` | Halt |
 | `0xFF` | APIC spurious |
 
-On AArch64 interrupts are identified by their number in the GIC: 0, 1 and 2
-are the software interrupts for reschedule, TLB flush and halt; 27 is the
-virtual timer; 32 and up are device lines (`IrqLine::spi(n)` is number
-`32 + n`).
+On AArch64 interrupts are identified by their number in the GIC: 0, 1 and 2 are the software interrupts for reschedule, TLB flush and halt; 27 is the virtual timer; 32 and up are device lines (`IrqLine::spi(n)` is number `32 + n`).
 
-The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its
-metadata array is carved out of the first usable region that fits it. Single
-frames go through a per-CPU cache in front of the pool.
+The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its metadata array is carved out of the first usable region that fits it. Single frames go through a per-CPU cache in front of the pool.
 
-The heap serves requests up to 2 KiB from slabs: a slab is one frame cut into
-equal objects of one of eight size classes, with a header that records which
-objects are handed out. Each class has a depot (all its slabs, behind a spin
-lock), and each CPU has a small cache of free objects per class in its per-CPU
-area. The usual allocation or free touches only that cache, with interrupts
-masked and without a lock. Larger requests take whole frames from the pool.
+The heap serves requests up to 2 KiB from slabs: a slab is one frame cut into equal objects of one of eight size classes, with a header that records which objects are handed out. Each class has a depot (all its slabs, behind a spin lock), and each CPU has a small cache of free objects per class in its per-CPU area. The usual allocation or free touches only that cache, with interrupts masked and without a lock. Larger requests take whole frames from the pool.
 
 ## 8. Rules
 
 ### Unsafe code
 
-- `unsafe` appears only in the trusted core: `kernel/core` and
-  `arch/<arch>/kernel`. Every other kernel crate must have
-  `#![forbid(unsafe_code)]` in its crate root.
-- In the core, every `unsafe { }` block and `unsafe impl` has a `// SAFETY:`
-  comment starting within the 12 lines above it. Every `unsafe fn` documents its
-  contract in a `# Safety` section.
-- `cargo xtask audit` checks all of this textually, plus the 20,000-line budget
-  (comment and blank lines are not counted) and the license header of every
-  file (section 11).
+- `unsafe` appears only in the trusted core: `kernel/core` and `arch/<arch>/kernel`. Every other kernel crate must have `#![forbid(unsafe_code)]` in its crate root.
+- In the core, every `unsafe { }` block and `unsafe impl` has a `// SAFETY:` comment starting within the 12 lines above it. Every `unsafe fn` documents its contract in a `# Safety` section.
+- `cargo xtask audit` checks all of this textually, plus the 20,000-line budget (comment and blank lines are not counted) and the license header of every file (section 11).
 
 ### Soundness of the core API
 
-The core must stay sound no matter what safe code does with its API. When you
-add a safe function to the core, ask what the most hostile safe caller could do
-with it. Acceptable outcomes are a panic, a deadlock or a resource leak. Memory
-corruption, a data race or running one task on two CPUs is not.
+The core must stay sound no matter what safe code does with its API. When you add a safe function to the core, ask what the most hostile safe caller could do with it. Acceptable outcomes are a panic, a deadlock or a resource leak. Memory corruption, a data race or running one task on two CPUs is not.
 
 ### Starting a CPU
 
-A processor that has just been started has no per-CPU area yet. Until
-`cpu::init_ap` has installed it, that processor must not allocate, take a
-lock or print: all three reach the per-CPU area. Whatever it needs before that
-point (its exception stacks, its idle task's stack) is prepared by the boot
-CPU in `cpu::allocate` and `task::prepare_idle`.
+A processor that has just been started has no per-CPU area yet. Until `cpu::init_ap` has installed it, that processor must not allocate, take a lock or print: all three reach the per-CPU area. Whatever it needs before that point (its exception stacks, its idle task's stack) is prepared by the boot CPU in `cpu::allocate` and `task::prepare_idle`.
 
 ### Per-CPU data
 
-`cpu::local(&IrqGuard)` is the only way to reach the calling CPU's `CpuLocal`.
-The guard proves interrupts are masked, so the caller cannot be preempted and
-moved to another CPU while it holds the reference. Fields that other CPUs read
-or write are atomics.
+`cpu::local(&IrqGuard)` is the only way to reach the calling CPU's `CpuLocal`. The guard proves interrupts are masked, so the caller cannot be preempted and moved to another CPU while it holds the reference. Fields that other CPUs read or write are atomics.
 
 ### Tasks and scheduling
 
 - A task is in one of four states: runnable, running, parked, exited.
-- The core switches directly from one task to the next. What has to happen to
-  the task that was left (requeue, park, exit) is recorded in the per-CPU area
-  and carried out by the next context in `finish_switch`, after the old
-  context is saved. Never make a task runnable before that point.
-- `park` and `unpark` use a token, like `std::thread::park`: an `unpark` that
-  comes first makes the next `park` return at once. `park` can also return
-  spuriously, so callers loop on their condition.
-- The policy is untrusted for memory safety. `pick` accepts a task only if it
-  wins the runnable-to-running exchange.
-- Scheduler methods run with interrupts masked and possibly in interrupt
-  context; they must not block.
-- `enqueue` is told why a task became runnable. A preempted real-time task
-  keeps its place at the head of its priority; a fair task that yields is
-  treated as having used its slice.
-- `pick_next` is told whether the current task carries on if nothing is
-  picked. A task that yields only makes room for its own class or a higher
-  one.
-- `must_leave` lets the policy take a preempted task off a CPU even when
-  nothing else waits there. The core allocator uses it when a CPU moves to
-  another group.
-- The timer is tickless once the policy has registered. A CPU's timer fires
-  only for the earliest sleeper queued on that CPU and for the end of a time
-  slice that another task is waiting for. A task alone on its CPU, in kernel
-  or user mode, is not interrupted. Code that needs a periodic event has to
-  ask for one (`sleep` in a loop).
-- The policy's `fired` is called on timer interrupts and on reschedule
-  interrupts (`cpu::kick`), with interrupts masked. It returns the next
-  deadline for that CPU. A timer is always queued on the CPU that the sleeping
-  task was running on, so no CPU ever has to program another CPU's timer.
-- Code that runs with interrupts enabled can be preempted at any instruction
-  and resume on another CPU. Anything that must be atomic with respect to that
-  masks interrupts (spin locks do).
+- The core switches directly from one task to the next. What has to happen to the task that was left (requeue, park, exit) is recorded in the per-CPU area and carried out by the next context in `finish_switch`, after the old context is saved. Never make a task runnable before that point.
+- `park` and `unpark` use a token, like `std::thread::park`: an `unpark` that comes first makes the next `park` return at once. `park` can also return spuriously, so callers loop on their condition.
+- The policy is untrusted for memory safety. `pick` accepts a task only if it wins the runnable-to-running exchange.
+- Scheduler methods run with interrupts masked and possibly in interrupt context; they must not block.
+- `enqueue` is told why a task became runnable. A preempted real-time task keeps its place at the head of its priority; a fair task that yields is treated as having used its slice.
+- `pick_next` is told whether the current task carries on if nothing is picked. A task that yields only makes room for its own class or a higher one.
+- `must_leave` lets the policy take a preempted task off a CPU even when nothing else waits there. The core allocator uses it when a CPU moves to another group.
+- The timer is tickless once the policy has registered. A CPU's timer fires only for the earliest sleeper queued on that CPU and for the end of a time slice that another task is waiting for. A task alone on its CPU, in kernel or user mode, is not interrupted. Code that needs a periodic event has to ask for one (`sleep` in a loop).
+- The policy's `fired` is called on timer interrupts and on reschedule interrupts (`cpu::kick`), with interrupts masked. It returns the next deadline for that CPU. A timer is always queued on the CPU that the sleeping task was running on, so no CPU ever has to program another CPU's timer.
+- Code that runs with interrupts enabled can be preempted at any instruction and resume on another CPU. Anything that must be atomic with respect to that masks interrupts (spin locks do).
 
 ### User mode
 
@@ -634,38 +437,14 @@ loop {
 }
 ```
 
-The example uses the x86-64 register names. `UserContext` and the fields of
-`ReturnReason::Exception` are the architecture's own, but what every
-architecture has is also reachable by name: `pc`/`set_pc`,
-`stack_pointer`/`set_stack_pointer`, `syscall_number`, `syscall_arguments`,
-`set_syscall_result`, and `ReturnReason::memory_fault()`, which gives the
-faulting address when the exception was a bad memory access.
+The example uses the x86-64 register names. `UserContext` and the fields of `ReturnReason::Exception` are the architecture's own, but what every architecture has is also reachable by name: `pc`/`set_pc`, `stack_pointer`/`set_stack_pointer`, `syscall_number`, `syscall_arguments`, `set_syscall_result`, and `ReturnReason::memory_fault()`, which gives the faulting address when the exception was a bad memory access.
 
-- On x86-64 `execute` validates the context first. A kernel or non-canonical `rip`, `rsp`
-  or segment base is reported as a general-protection exception without
-  entering user mode; `rflags` is masked to the bits a program may own. On
-  AArch64 no register value can harm the kernel (a bad program counter is an
-  exception in EL0 like any other); only the processor state is reduced to
-  the condition flags.
-- User memory is untyped. The core never forms a Rust reference to it; it copies
-  bytes through the direct map with an opaque copy in assembly.
-- A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns
-  the frame only after every CPU with the space loaded has flushed the page.
-  Do not call `unmap` while holding a spin lock.
-- To remove many pages use `unmap_range`: it costs one round of flush requests
-  to the other CPUs for the whole range, where `unmap` in a loop costs one
-  round per page.
-- A CPU keeps the last user address space loaded until another one is
-  activated, `vm::leave_user_space()` is called, or the last `VmSpace` handle
-  is dropped. Dropping the last handle takes the space off every CPU and
-  frees it; like `unmap`, that waits for other CPUs, so do not do it while
-  holding a spin lock.
-- The user program used by the self-test is machine code in a byte array, one
-  per architecture; its source is in the comment at the top of
-  `arch/<arch>/selftest/user.rs`. To change it, assemble (GNU
-  `as` with `.intel_syntax noprefix` for x86-64, `clang
-  --target=aarch64-none-elf -c` for AArch64), dump the bytes with
-  `objcopy -O binary`, and update the label offsets from `nm`.
+- On x86-64 `execute` validates the context first. A kernel or non-canonical `rip`, `rsp` or segment base is reported as a general-protection exception without entering user mode; `rflags` is masked to the bits a program may own. On AArch64 no register value can harm the kernel (a bad program counter is an exception in EL0 like any other); only the processor state is reduced to the condition flags.
+- User memory is untyped. The core never forms a Rust reference to it; it copies bytes through the direct map with an opaque copy in assembly.
+- A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns the frame only after every CPU with the space loaded has flushed the page. Do not call `unmap` while holding a spin lock.
+- To remove many pages use `unmap_range`: it costs one round of flush requests to the other CPUs for the whole range, where `unmap` in a loop costs one round per page.
+- A CPU keeps the last user address space loaded until another one is activated, `vm::leave_user_space()` is called, or the last `VmSpace` handle is dropped. Dropping the last handle takes the space off every CPU and frees it; like `unmap`, that waits for other CPUs, so do not do it while holding a spin lock.
+- The user program used by the self-test is machine code in a byte array, one per architecture; its source is in the comment at the top of `arch/<arch>/selftest/user.rs`. To change it, assemble (GNU `as` with `.intel_syntax noprefix` for x86-64, `clang --target=aarch64-none-elf -c` for AArch64), dump the bytes with `objcopy -O binary`, and update the label offsets from `nm`.
 
 ### Devices
 
@@ -681,20 +460,12 @@ loop {
 }
 ```
 
-On AArch64 there are no ports; a device's registers are claimed with
-`IoMem` at the address its device tree node gives (`boot::device_tree()`),
-and its interrupt with `IrqLine::spi(number, level_triggered)`.
+On AArch64 there are no ports; a device's registers are claimed with `IoMem` at the address its device tree node gives (`boot::device_tree()`), and its interrupt with `IrqLine::spi(number, level_triggered)`.
 
-- Claims are exclusive and released on drop. The core refuses ranges it uses
-  itself and ranges that could break the memory model; see `RESERVED_PORTS`
-  and `is_device_memory` in `kernel/core/src/io.rs`.
-- Register accessors panic on an out-of-range or misaligned offset, like slice
-  indexing.
-- The interrupt handler proper stays in the core and is tiny: count, wake the
-  waiting task, acknowledge. Driver logic never runs in interrupt context.
-- Until the IOMMU is in use (Stage 3) a driver is trusted with its device's
-  DMA capability. PCI configuration space is not reachable through `IoPort`;
-  it will be mediated by the core when PCI support arrives (Stage 5).
+- Claims are exclusive and released on drop. The core refuses ranges it uses itself and ranges that could break the memory model; see `RESERVED_PORTS` and `is_device_memory` in `kernel/core/src/io.rs`.
+- Register accessors panic on an out-of-range or misaligned offset, like slice indexing.
+- The interrupt handler proper stays in the core and is tiny: count, wake the waiting task, acknowledge. Driver logic never runs in interrupt context.
+- Until the IOMMU is in use (Stage 3) a driver is trusted with its device's DMA capability. PCI configuration space is not reachable through `IoPort`; it will be mediated by the core when PCI support arrives (Stage 5).
 
 ### Choosing a lock
 
@@ -704,8 +475,7 @@ and its interrupt with `IrqLine::spi(number, level_triggered)`.
 | `Mutex`, `RwLock` | blocks the task | long sections, sections that block | interrupt context; while holding a `SpinLock` |
 | `WaitQueue`, `Condvar`, `Semaphore` | blocks the task | waiting for a condition | same as `Mutex` |
 
-For data that is read constantly and replaced rarely (configuration, routing
-tables, lists of registered handlers) use `sync::rcu::Rcu<T>`:
+For data that is read constantly and replaced rarely (configuration, routing tables, lists of registered handlers) use `sync::rcu::Rcu<T>`:
 
 ```rust
 let guard = RcuGuard::new();          // readers: no lock, no shared write
@@ -714,14 +484,9 @@ let table = cell.read(&guard);        // &T, valid while `guard` lives
 cell.replace(new_table);              // writers: publish, wait a grace period, free the old value
 ```
 
-Inside an `RcuGuard` (or any `PreemptGuard`) the task must not block: no
-`Mutex`, no `sleep`, no `join`. Doing so is a kernel panic, because other
-code's memory safety depends on a guarded task staying on its CPU. Keep such
-sections short; interrupts still arrive, but other tasks wait for the CPU.
+Inside an `RcuGuard` (or any `PreemptGuard`) the task must not block: no `Mutex`, no `sleep`, no `join`. Doing so is a kernel panic, because other code's memory safety depends on a guarded task staying on its CPU. Keep such sections short; interrupts still arrive, but other tasks wait for the CPU.
 
-To pass work between two tasks or CPUs prefer `kestrel_sync::channel::spsc`
-over a shared queue behind a lock: as long as neither side has to wait, a
-transfer takes no lock.
+To pass work between two tasks or CPUs prefer `kestrel_sync::channel::spsc` over a shared queue behind a lock: as long as neither side has to wait, a transfer takes no lock.
 
 Debug builds check lock order. If you see
 
@@ -730,82 +495,39 @@ Debug builds check lock order. If you see
 created at B is held, but they have also been taken in the opposite order
 ```
 
-then two code paths take the same two kinds of lock in opposite orders, which
-can deadlock even though it did not this time. Fix the order; do not silence
-the checker. A lock's class is the source line of its `new` call, so locks
-created by one line (an array of per-CPU locks, one lock per object) share a
-class: two spin locks of one class must never be held together.
+then two code paths take the same two kinds of lock in opposite orders, which can deadlock even though it did not this time. Fix the order; do not silence the checker. A lock's class is the source line of its `new` call, so locks created by one line (an array of per-CPU locks, one lock per object) share a class: two spin locks of one class must never be held together.
 
-Every blocking wait can wake up spuriously. Wait in a loop on the condition
-(`Condvar::wait_while`, `WaitQueue::wait_until` do that for you). A waiter
-that stops waiting without having been woken must take itself off the wait
-list, or a later wake-up is wasted on it; the existing primitives show the
-pattern.
+Every blocking wait can wake up spuriously. Wait in a loop on the condition (`Condvar::wait_while`, `WaitQueue::wait_until` do that for you). A waiter that stops waiting without having been woken must take itself off the wait list, or a later wake-up is wasted on it; the existing primitives show the pattern.
 
 ### Panics and recovery
 
-The kernel is built with `panic = "abort"`; nothing unwinds. A panic is
-recovered only inside `recover::catch` (which `Domain::call` uses), and only
-if interrupts were enabled when it happened. Recovery abandons the frames of
-the panicking code: no destructor in them ever runs. A memory fault in kernel
-mode is treated like a panic at the faulting instruction, under the same
-conditions.
+The kernel is built with `panic = "abort"`; nothing unwinds. A panic is recovered only inside `recover::catch` (which `Domain::call` uses), and only if interrupts were enabled when it happened. Recovery abandons the frames of the panicking code: no destructor in them ever runs. A memory fault in kernel mode is treated like a panic at the faulting instruction, under the same conditions.
 
 Consequences to design for:
 
-- Code that may be abandoned must own what it uses (`catch` requires
-  `'static`). Share state with it through locks or atomics only. A lock held
-  at the time of the fault stays locked, which is what keeps half-updated
-  data from being seen; plan for that lock never coming back.
-- Objects on the kernel heap that the abandoned call owned are leaked. Its
-  stack is not: it is unmapped and freed, and its addresses are never used
-  again.
-- Never rely on a destructor for anything but releasing resources that are
-  safe to leak. In particular, a core type must not depend on a value pinned
-  on a stack being dropped before that stack goes away.
-- A panic in a spin-lock section, under an `IrqGuard` or in an interrupt
-  handler is fatal by design: abandoning those would leave the core's own
-  state inconsistent. So is a memory fault there, and a kernel stack
-  overflow anywhere.
+- Code that may be abandoned must own what it uses (`catch` requires `'static`). Share state with it through locks or atomics only. A lock held at the time of the fault stays locked, which is what keeps half-updated data from being seen; plan for that lock never coming back.
+- Objects on the kernel heap that the abandoned call owned are leaked. Its stack is not: it is unmapped and freed, and its addresses are never used again.
+- Never rely on a destructor for anything but releasing resources that are safe to leak. In particular, a core type must not depend on a value pinned on a stack being dropped before that stack goes away.
+- A panic in a spin-lock section, under an `IrqGuard` or in an interrupt handler is fatal by design: abandoning those would leave the core's own state inconsistent. So is a memory fault there, and a kernel stack overflow anywhere.
 
 ### Domains and their memory
 
-A domain's heap (`mm::DomainHeap`) owns addresses, not just memory. Its pages
-are mapped in an area where an address is used once and never again, and
-destroying the heap unmaps them on every CPU before the frames are freed. A
-pointer that outlives the heap leads nowhere: using it is a kernel fault,
-never an access to memory that now belongs to somebody else. That is what
-makes it sound to throw a heap away while safe code elsewhere may still hold
-pointers into it, and it is the only reason it is.
+A domain's heap (`mm::DomainHeap`) owns addresses, not just memory. Its pages are mapped in an area where an address is used once and never again, and destroying the heap unmaps them on every CPU before the frames are freed. A pointer that outlives the heap leads nowhere: using it is a kernel fault, never an access to memory that now belongs to somebody else. That is what makes it sound to throw a heap away while safe code elsewhere may still hold pointers into it, and it is the only reason it is.
 
 Which heap an allocation comes from:
 
-- A task inside `Domain::call` (or `DomainHeap::run`) allocates from that
-  domain's heap.
-- With interrupts masked, every allocation comes from the kernel heap. That
-  covers interrupt handlers and everything done under a spin lock, which is
-  where most structures shared by the whole kernel grow.
-- `mm::in_kernel_heap(|| ..)` forces the kernel heap. The core uses it for
-  tasks, address spaces and user frame records, so that a kernel object
-  outlives the domain that asked for it.
-- A block is freed into the heap its address lies in, whoever frees it. A
-  free into a heap that is gone does nothing.
+- A task inside `Domain::call` (or `DomainHeap::run`) allocates from that domain's heap.
+- With interrupts masked, every allocation comes from the kernel heap. That covers interrupt handlers and everything done under a spin lock, which is where most structures shared by the whole kernel grow.
+- `mm::in_kernel_heap(|| ..)` forces the kernel heap. The core uses it for tasks, address spaces and user frame records, so that a kernel object outlives the domain that asked for it.
+- A block is freed into the heap its address lies in, whoever frees it. A free into a heap that is gone does nothing.
 
 What to do about it:
 
-- What a domain hands out must not point into its heap if it is to be used
-  after the domain's next fault or restart. Use `Domain::call_with`, whose
-  bounds enforce that, and put buffers on the exchange heap (below).
-- A structure the whole kernel shares must not grow in a domain's heap. If it
-  grows under a spin lock it cannot; otherwise wrap the growth, or the
-  service's entry point, in `in_kernel_heap`.
-- A domain's own state belongs in values the domain owns, not in statics: a
-  static still points into the old heap after a restart.
-- A task spawned from inside a domain is a kernel object, but the closure it
-  runs was allocated by the domain. Such a task must end before the domain
-  does.
-- `DomainHeap::destroy` and `KStack::retire` wait for other CPUs to flush.
-  Do not call them with a spin lock held.
+- What a domain hands out must not point into its heap if it is to be used after the domain's next fault or restart. Use `Domain::call_with`, whose bounds enforce that, and put buffers on the exchange heap (below).
+- A structure the whole kernel shares must not grow in a domain's heap. If it grows under a spin lock it cannot; otherwise wrap the growth, or the service's entry point, in `in_kernel_heap`.
+- A domain's own state belongs in values the domain owns, not in statics: a static still points into the old heap after a restart.
+- A task spawned from inside a domain is a kernel object, but the closure it runs was allocated by the domain. Such a task must end before the domain does.
+- `DomainHeap::destroy` and `KStack::retire` wait for other CPUs to flush. Do not call them with a spin lock held.
 
 ### Passing data between domains
 
@@ -823,73 +545,36 @@ let done = driver.call_with(request, read)?;        // nothing was copied
 done.buffer.with(|bytes| assert_eq!(bytes[0], 1));
 ```
 
-- An `RRef<T>` (`kestrel_core::exchange`) is an owned handle to a value on
-  the exchange heap. Moving the handle moves the value without copying it.
-  Dropping the handle frees the value.
-- The value is reached inside a closure: `with` to read, `with_mut` to
-  change. There is no way to get a reference that outlives the closure, on
-  purpose.
-- Every value has an owner: the domain that made it or last adopted it, or
-  the kernel. When a domain's heap is destroyed, the values it owns are
-  freed. `call_with` adopts the argument inside the domain and the result
-  outside, so a value always belongs to whoever holds it.
-- A handle that reached somebody without adoption (through a closure's
-  captures, a static, a channel) goes stale when its owner dies:
-  `try_with` returns `None`, `with` panics. Call `adopt()` on arrival, or
-  `Exchangeable::adopt` for a value with handles inside.
-- `Exchangeable` is implemented for numbers, arrays, tuples, `Option` and
-  `RRef`; the `exchangeable!` macro implements it for a struct. Do not
-  implement it for a type that owns heap memory.
-- The exchange heap keeps the memory it has taken and reuses it. Values can
-  be up to 4 MiB and need at most 16-byte alignment.
+- An `RRef<T>` (`kestrel_core::exchange`) is an owned handle to a value on the exchange heap. Moving the handle moves the value without copying it. Dropping the handle frees the value.
+- The value is reached inside a closure: `with` to read, `with_mut` to change. There is no way to get a reference that outlives the closure, on purpose.
+- Every value has an owner: the domain that made it or last adopted it, or the kernel. When a domain's heap is destroyed, the values it owns are freed. `call_with` adopts the argument inside the domain and the result outside, so a value always belongs to whoever holds it.
+- A handle that reached somebody without adoption (through a closure's captures, a static, a channel) goes stale when its owner dies: `try_with` returns `None`, `with` panics. Call `adopt()` on arrival, or `Exchangeable::adopt` for a value with handles inside.
+- `Exchangeable` is implemented for numbers, arrays, tuples, `Option` and `RRef`; the `exchangeable!` macro implements it for a struct. Do not implement it for a type that owns heap memory.
+- The exchange heap keeps the memory it has taken and reuses it. Values can be up to 4 MiB and need at most 16-byte alignment.
 - Do not use an `RRef` in an interrupt handler.
 
 ### Mechanism and policy
 
-If a piece of code makes a decision (which task runs next, which frame to hand
-out, when to flush), it is policy and belongs in a safe crate. The core offers
-the operation and validates its arguments.
+If a piece of code makes a decision (which task runs next, which frame to hand out, when to flush), it is policy and belongs in a safe crate. The core offers the operation and validates its arguments.
 
 ### Architectures
 
-- Code that depends on the processor or the machine lives in
-  `arch/<arch>/kernel/` and nowhere else. The generic core calls it
-  through the names listed in `kernel/core/src/arch.rs`, which every architecture
-  provides. The few things that exist on one architecture only (`IoPort` and
-  `IrqLine::isa` on x86-64, `IrqLine::spi` on AArch64) are compiled for it
-  alone.
-- Safe crates do not ask which architecture they run on, with two exceptions
-  in the self-test: the machine code of the user test program and the devices
-  used by the device tests.
-- Before the MMU is on (the AArch64 entry code), use position-independent
-  instructions only and read no data another processor may have written:
-  caches are off and its writes may not have reached memory.
-- Kernel pages are mapped global, so the flushes that follow a change to a
-  user address space leave them cached. After removing a kernel mapping,
-  call `vm::flush_kernel()` before the frame is given to anybody else.
-- On AArch64 a page-table change is followed by `arch::publish_tables()`
-  before the mapping is used, and code written into a frame by
-  `arch::sync_instruction_cache()` before it is executed. `mm::kspace` and
-  `mm::vm` do both; new code that edits tables has to as well. On x86-64
-  the two functions are empty.
-- Machines are described to the kernel by firmware tables: ACPI on x86-64, a
-  device tree on AArch64. A new machine is a new device tree (see `arch/arm64/boot/dts/`),
-  not new kernel code, as long as its interrupt controller, timer and console
-  are ones the core knows. What a boot loader leaves running and has to be
-  undone goes into `init/src/board.rs`.
+- Code that depends on the processor or the machine lives in `arch/<arch>/kernel/` and nowhere else. The generic core calls it through the names listed in `kernel/core/src/arch.rs`, which every architecture provides. The few things that exist on one architecture only (`IoPort` and `IrqLine::isa` on x86-64, `IrqLine::spi` on AArch64) are compiled for it alone.
+- Safe crates do not ask which architecture they run on, with two exceptions in the self-test: the machine code of the user test program and the devices used by the device tests.
+- Before the MMU is on (the AArch64 entry code), use position-independent instructions only and read no data another processor may have written: caches are off and its writes may not have reached memory.
+- Kernel pages are mapped global, so the flushes that follow a change to a user address space leave them cached. After removing a kernel mapping, call `vm::flush_kernel()` before the frame is given to anybody else.
+- On AArch64 a page-table change is followed by `arch::publish_tables()` before the mapping is used, and code written into a frame by `arch::sync_instruction_cache()` before it is executed. `mm::kspace` and `mm::vm` do both; new code that edits tables has to as well. On x86-64 the two functions are empty.
+- Machines are described to the kernel by firmware tables: ACPI on x86-64, a device tree on AArch64. A new machine is a new device tree (see `arch/arm64/boot/dts/`), not new kernel code, as long as its interrupt controller, timer and console are ones the core knows. What a boot loader leaves running and has to be undone goes into `init/src/board.rs`.
 
 ### Dependencies
 
-No external crates in the kernel or the loader, and no C code. `xtask` uses
-the host build of `kestrel-core` to check device trees with the kernel's own
-parser; it has no other dependency.
+No external crates in the kernel or the loader, and no C code. `xtask` uses the host build of `kestrel-core` to check device trees with the kernel's own parser; it has no other dependency.
 
 ### Style
 
 - `cargo fmt --all` before committing.
 - Comments explain why and state invariants.
-- Text inside `global_asm!` carries no comments; explain the assembly in Rust
-  comments above it.
+- Text inside `global_asm!` carries no comments; explain the assembly in Rust comments above it.
 - One logical change per commit, imperative subject line, a body that says why.
 
 ## 9. Testing
@@ -903,66 +588,30 @@ parser; it has no other dependency.
 | Rule audit | `tools/xtask/src/audit.rs` | `cargo xtask audit` |
 | Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
 
-Adding an in-kernel test: write a `fn name() -> Result<(), String>` in
-`selftest.rs` (the `check!` macro returns an error with a formatted message)
-and add it to the `TESTS` table. A test must pass on both architectures; if
-it needs machine code or a particular device, put that part into the
-per-architecture files next to `user.rs` and `device.rs`.
+Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest.rs` (the `check!` macro returns an error with a formatted message) and add it to the `TESTS` table. A test must pass on both architectures; if it needs machine code or a particular device, put that part into the per-architecture files next to `user.rs` and `device.rs`.
 
-`cargo xtask crash` is the test for what cannot be tested from inside: the
-guard page below every kernel stack and the stacks that fatal exceptions run
-on. It boots the kernel once per kind of crash and requires a panic report and
-the failure status. A kernel that hangs, resets or carries on fails it.
+`cargo xtask crash` is the test for what cannot be tested from inside: the guard page below every kernel stack and the stacks that fatal exceptions run on. It boots the kernel once per kind of crash and requires a panic report and the failure status. A kernel that hangs, resets or carries on fails it.
 
-Miri interprets the host tests and reports undefined behaviour in the unsafe
-code they exercise: out-of-bounds and use-after-free accesses, invalid values,
-data races, and violations of Rust's aliasing rules. It takes a few minutes.
-Run it after changing any `unsafe` code that has host tests. Install once with
-`rustup toolchain install nightly --component miri`; the kernel itself keeps
-building with the pinned stable toolchain.
+Miri interprets the host tests and reports undefined behaviour in the unsafe code they exercise: out-of-bounds and use-after-free accesses, invalid values, data races, and violations of Rust's aliasing rules. It takes a few minutes. Run it after changing any `unsafe` code that has host tests. Install once with `rustup toolchain install nightly --component miri`; the kernel itself keeps building with the pinned stable toolchain.
 
-Test harnesses that hand out addresses of host memory must keep the memory as
-raw pointers from `Box::into_raw`, not as boxes they later borrow: a pointer
-rebuilt from an address may only do what the original pointer could.
+Test harnesses that hand out addresses of host memory must keep the memory as raw pointers from `Box::into_raw`, not as boxes they later borrow: a pointer rebuilt from an address may only do what the original pointer could.
 
-Writing host tests for code that edits page tables: use page-aligned stand-ins
-for frames (`#[repr(align(4096))]`), because entries keep only the page-aligned
-part of an address.
+Writing host tests for code that edits page tables: use page-aligned stand-ins for frames (`#[repr(align(4096))]`), because entries keep only the page-aligned part of an address.
 
 ## 10. Debugging
 
-- Everything the kernel prints goes to the serial port (COM1, or the PL011 on
-  AArch64); `cargo xtask run` shows it. With a framebuffer console it goes to
-  the screen as well.
-- A kernel panic prints `*** KERNEL PANIC: ...`, including the register dump for
-  CPU exceptions, and stops QEMU with the failure status.
-- To attach GDB, run QEMU by hand with `-s -S` added to the command line that
-  `xtask` uses (see `qemu()` in `tools/xtask/src/main.rs`) and connect with
-  `target remote :1234`; the kernel ELF with symbols is
-  `target/x86_64-unknown-none/debug/kestrel`.
-- `-d int,cpu_reset -no-reboot` on the QEMU command line logs every interrupt
-  and is the quickest way to find a triple fault.
-- `llvm-objdump -d target/x86_64-unknown-none/debug/kestrel` to read the code at
-  a faulting `rip`.
-- For AArch64 the same applies with `qemu-system-aarch64` (see `qemu_aarch64()`)
-  and `target/aarch64-unknown-none-softfloat/debug/kestrel`. To look at what the
-  framebuffer console draws without a phone: dump the `virt` machine's device
-  tree (`-machine virt,gic-version=3,dumpdtb=virt.dtb`), add a reserved-memory
-  node and a `simple-framebuffer` node over a piece of RAM, boot with `-dtb`,
-  and save that memory from the QEMU monitor with `pmemsave`.
+- Everything the kernel prints goes to the serial port (COM1, or the PL011 on AArch64); `cargo xtask run` shows it. With a framebuffer console it goes to the screen as well.
+- A kernel panic prints `*** KERNEL PANIC: ...`, including the register dump for CPU exceptions, and stops QEMU with the failure status.
+- To attach GDB, run QEMU by hand with `-s -S` added to the command line that `xtask` uses (see `qemu()` in `tools/xtask/src/main.rs`) and connect with `target remote :1234`; the kernel ELF with symbols is `target/x86_64-unknown-none/debug/kestrel`.
+- `-d int,cpu_reset -no-reboot` on the QEMU command line logs every interrupt and is the quickest way to find a triple fault.
+- `llvm-objdump -d target/x86_64-unknown-none/debug/kestrel` to read the code at a faulting `rip`.
+- For AArch64 the same applies with `qemu-system-aarch64` (see `qemu_aarch64()`) and `target/aarch64-unknown-none-softfloat/debug/kestrel`. To look at what the framebuffer console draws without a phone: dump the `virt` machine's device tree (`-machine virt,gic-version=3,dumpdtb=virt.dtb`), add a reserved-memory node and a `simple-framebuffer` node over a piece of RAM, boot with `-dtb`, and save that memory from the QEMU monitor with `pmemsave`.
 
 ## 11. License
 
-Kestrel is licensed under the GNU General Public License, version 2 only
-(`GPL-2.0-only`). `COPYING` says so; the full text is in
-`LICENSES/preferred/GPL-2.0`. The architecture spec recommends this for the
-whole kernel because drivers translated from Linux are derivative works of
-GPLv2 code, and the project owner has confirmed it.
+Kestrel is licensed under the GNU General Public License, version 2 only (`GPL-2.0-only`). `COPYING` says so; the full text is in `LICENSES/preferred/GPL-2.0`. The architecture spec recommends this for the whole kernel because drivers translated from Linux are derivative works of GPLv2 code, and the project owner has confirmed it.
 
-Files start the way files in Linux do (Linux's
-`Documentation/process/license-rules.rst`): the SPDX license identifier on
-the first line, in the comment style of the file type, then the copyright.
-A Rust file you write:
+Files start the way files in Linux do (Linux's `Documentation/process/license-rules.rst`): the SPDX license identifier on the first line, in the comment style of the file type, then the copyright. A Rust file you write:
 
 ```
 // SPDX-License-Identifier: GPL-2.0-only
@@ -982,11 +631,7 @@ A Rust file you write:
 Credit goes to whoever did the work:
 
 - A file you wrote carries your copyright line.
-- A file derived from somebody else's work (a device tree written from
-  Linux's, a list taken from a vendor's sources) carries *their* copyright
-  lines, says what it is derived from and who wrote that, and gets an entry
-  in `CREDITS`. Do not put your own name on it in their place.
+- A file derived from somebody else's work (a device tree written from Linux's, a list taken from a vendor's sources) carries *their* copyright lines, says what it is derived from and who wrote that, and gets an entry in `CREDITS`. Do not put your own name on it in their place.
 - Generated files (`Cargo.lock`) and the license texts carry no header.
 
-`cargo xtask audit` checks every file git tracks: the first line, and a
-copyright line within the first 25 lines.
+`cargo xtask audit` checks every file git tracks: the first line, and a copyright line within the first 25 lines.

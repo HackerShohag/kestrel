@@ -4,21 +4,12 @@
 
 # Kestrel on the OnePlus 6
 
-**Status: boots and passes the whole self-test on a OnePlus 6** (first on
-2026-11-16, on a phone with OxygenOS installed and the boot loader unlocked;
-the boot loader reported applying overlay 23 of its `dtbo` partition,
-`androidboot.dtbo_idx=23`, which is the overlay of the mass-production
-hardware revision).
-The kernel starts all eight CPUs, shows its console on the screen, runs the
-self-test, prints `KESTREL-SELFTEST: PASS`, and restarts the phone two minutes
-later. The same kernel code passes the same test on QEMU's `virt` machine;
-only the device tree and the packaging are specific to the phone.
+**Status: boots and passes the whole self-test on a OnePlus 6** (first on 2026-11-16, on a phone with OxygenOS installed and the boot loader unlocked; the boot loader reported applying overlay 23 of its `dtbo` partition, `androidboot.dtbo_idx=23`, which is the overlay of the mass-production hardware revision). The kernel starts all eight CPUs, shows its console on the screen, runs the self-test, prints `KESTREL-SELFTEST: PASS`, and restarts the phone two minutes later. The same kernel code passes the same test on QEMU's `virt` machine; only the device tree and the packaging are specific to the phone.
 
 ## What you need
 
 - A OnePlus 6 (`enchilada`) with an unlocked boot loader.
-- `fastboot` on the computer, and for building: `dtc`, `gzip` and `mkbootimg`
-  (the one from the Android tools).
+- `fastboot` on the computer, and for building: `dtc`, `gzip` and `mkbootimg` (the one from the Android tools).
 
 ## Build and start
 
@@ -27,42 +18,27 @@ make oneplus-enchilada_defconfig
 make
 ```
 
-The first command configures the kernel for the phone (`.config` at the root
-of the tree, from `arch/arm64/configs/oneplus-enchilada_defconfig`). The
-second builds the AArch64 kernel, completes and compiles the device tree,
-checks it with the kernel's own parser, and writes
-`target/boards/oneplus-enchilada/boot.img`. Add `--release` for an optimised
-kernel. The command line comes from `CONFIG_CMDLINE` (`reboot=120` in the
-defconfig); change it with `scripts/config --set-str CMDLINE "reboot=600"` or `make menuconfig` (General setup), or for one build with `make XTASKFLAGS="--cmdline reboot=600"`.
+The first command configures the kernel for the phone (`.config` at the root of the tree, from `arch/arm64/configs/oneplus-enchilada_defconfig`). The second builds the AArch64 kernel, completes and compiles the device tree, checks it with the kernel's own parser, and writes `target/boards/oneplus-enchilada/boot.img`. Add `--release` for an optimised kernel. The command line comes from `CONFIG_CMDLINE` (`reboot=120` in the defconfig); change it with `scripts/config --set-str CMDLINE "reboot=600"` or `make menuconfig` (General setup), or for one build with `make XTASKFLAGS="--cmdline reboot=600"`.
 
-Put the phone into fastboot mode (power off, then hold volume up and power),
-connect it, note which slot it boots from, and start the image:
+Put the phone into fastboot mode (power off, then hold volume up and power), connect it, note which slot it boots from, and start the image:
 
 ```
 fastboot getvar current-slot
 fastboot boot target/boards/oneplus-enchilada/boot.img
 ```
 
-`fastboot boot` loads the image into RAM and starts it. No partition is
-written, and after the restart the phone boots what it booted before. Read
-"If the boot loader refuses the image" below before the first try.
+`fastboot boot` loads the image into RAM and starts it. No partition is written, and after the restart the phone boots what it booted before. Read "If the boot loader refuses the image" below before the first try.
 
 ## What you should see
 
-White text on black, filling the screen from the top and starting again at
-the top when it reaches the bottom; the newest text is the block that ends
-above the blank line. It ends with:
+White text on black, filling the screen from the top and starting again at the top when it reaches the bottom; the newest text is the block that ends above the blank line. It ends with:
 
 ```
 KESTREL-SELFTEST: PASS
 restarting in 120 s
 ```
 
-Three tests print `(no PL031 clock on this machine; not exercised)`: they
-need a device the phone does not have. The `[lock checker]` reports in the
-middle are provoked on purpose by the test of the lock-order checker. The
-command line the kernel prints has `androidboot.*` options after its own:
-the boot loader adds them, and the kernel ignores them.
+Three tests print `(no PL031 clock on this machine; not exercised)`: they need a device the phone does not have. The `[lock checker]` reports in the middle are provoked on purpose by the test of the lock-order checker. The command line the kernel prints has `androidboot.*` options after its own: the boot loader adds them, and the kernel ignores them.
 
 | What happens | What it means |
 | --- | --- |
@@ -76,65 +52,32 @@ the boot loader adds them, and the kernel ignores them.
 
 Two things about this phone's boot loader, learned the hard way.
 
-**It merges an overlay into every device tree.** While the phone's `dtbo`
-partition holds a valid overlay (it does on any phone with an Android-style
-system installed), the boot loader merges that overlay into the tree a boot
-image brings, and declines to boot if the tree lacks a label the overlay
-refers to. It still answers `OKAY` to `fastboot boot`; the phone just stays
-in fastboot mode. A plain mainline-style tree fails this way, which is why
-mainline distributions for this phone have their users erase `dtbo`.
+**It merges an overlay into every device tree.** While the phone's `dtbo` partition holds a valid overlay (it does on any phone with an Android-style system installed), the boot loader merges that overlay into the tree a boot image brings, and declines to boot if the tree lacks a label the overlay refers to. It still answers `OKAY` to `fastboot boot`; the phone just stays in fastboot mode. A plain mainline-style tree fails this way, which is why mainline distributions for this phone have their users erase `dtbo`.
 
-Kestrel's image does not need that. `cargo xtask bootimg` adds a
-`__symbols__` node with every label in `sdm845-oneplus-enchilada.overlay-labels`, all resolving to
-one node, `kestrel,overlay-sink`, that the kernel never looks at. The overlay
-merges, everything it adds or changes lands in that node, and the nodes the
-kernel reads stay as they were. The list holds the 246 labels that the
-overlays of all OxygenOS releases refer to; the file says how it was made.
-If a phone carries an overlay with a label that is not in the list (another
-system's `dtbo`, say), the image is refused, and the label has to be added.
-To check an overlay on the computer:
-`fdtoverlay -i target/boards/oneplus-enchilada/kestrel.dtb -o /dev/null <overlay>`.
+Kestrel's image does not need that. `cargo xtask bootimg` adds a `__symbols__` node with every label in `sdm845-oneplus-enchilada.overlay-labels`, all resolving to one node, `kestrel,overlay-sink`, that the kernel never looks at. The overlay merges, everything it adds or changes lands in that node, and the nodes the kernel reads stay as they were. The list holds the 246 labels that the overlays of all OxygenOS releases refer to; the file says how it was made. If a phone carries an overlay with a label that is not in the list (another system's `dtbo`, say), the image is refused, and the label has to be added. To check an overlay on the computer: `fdtoverlay -i target/boards/oneplus-enchilada/kestrel.dtb -o /dev/null <overlay>`.
 
-**A refused attempt can change the active slot.** After declining an image
-this boot loader can mark the slot it was going to boot as unbootable and
-switch to the other one. The phone then restarts into fastboot instead of
-its system. Nothing is lost; put the slot back with
+**A refused attempt can change the active slot.** After declining an image this boot loader can mark the slot it was going to boot as unbootable and switch to the other one. The phone then restarts into fastboot instead of its system. Nothing is lost; put the slot back with
 
 ```
 fastboot set_active a
 ```
 
-(or `b`: whichever `current-slot` showed before the attempt). A second
-attempt in the same fastboot session also behaves differently from a first;
-use `fastboot reboot bootloader` between attempts.
+(or `b`: whichever `current-slot` showed before the attempt). A second attempt in the same fastboot session also behaves differently from a first; use `fastboot reboot bootloader` between attempts.
 
 ## What is still unverified
 
-- **Other units and systems.** One phone has been tried. Hardware revisions
-  and systems other than OxygenOS may carry other overlays.
-- **Where the kernel is loaded.** The entry code needs the image at a 2 MiB
-  boundary plus `0x80000`, which is what the image header asks for and what
-  this boot loader does.
-- **The watchdog.** If the boot loader leaves it running the kernel stops it
-  (`init/src/board.rs`). Whether it was running has not been looked
-  at; the kernel ran for more than two minutes undisturbed either way.
+- **Other units and systems.** One phone has been tried. Hardware revisions and systems other than OxygenOS may carry other overlays.
+- **Where the kernel is loaded.** The entry code needs the image at a 2 MiB boundary plus `0x80000`, which is what the image header asks for and what this boot loader does.
+- **The watchdog.** If the boot loader leaves it running the kernel stops it (`init/src/board.rs`). Whether it was running has not been looked at; the kernel ran for more than two minutes undisturbed either way.
 
 ## No serial console
 
-The phone has a debug UART, but it is not in the device tree on purpose: its
-clock may be off when the boot loader hands over, and on this chip touching
-the registers of a peripheral without a clock hangs the bus. The screen is the
-console.
+The phone has a debug UART, but it is not in the device tree on purpose: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console.
 
 ## Where the numbers come from
 
-- Hardware addresses, reserved memory and identifiers: the Linux device tree
-  for this phone (`sdm845.dtsi`, `sdm845-oneplus-common.dtsi`,
-  `sdm845-oneplus-enchilada.dts`), in mainline and in the `sdm845-mainline`
-  fork that phone distributions ship; the two agree on everything used here.
-- Boot image layout (page size 4096, kernel offset `0x8000`, device tree
-  appended to the compressed kernel): what those distributions use for this
-  phone.
+- Hardware addresses, reserved memory and identifiers: the Linux device tree for this phone (`sdm845.dtsi`, `sdm845-oneplus-common.dtsi`, `sdm845-oneplus-enchilada.dts`), in mainline and in the `sdm845-mainline` fork that phone distributions ship; the two agree on everything used here.
+- Boot image layout (page size 4096, kernel offset `0x8000`, device tree appended to the compressed kernel): what those distributions use for this phone.
 - Overlay labels: OnePlus's published kernel sources for the phone.
 
 ## Files
@@ -144,5 +87,4 @@ console.
 - `arch/arm64/configs/oneplus-enchilada_defconfig`: the phone's configuration.
 - `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
 - `drivers/fbcon`: the console on the framebuffer.
-- `arch/arm64/kernel`: everything else the phone has in common
-  with QEMU's `virt` machine.
+- `arch/arm64/kernel`: everything else the phone has in common with QEMU's `virt` machine.
