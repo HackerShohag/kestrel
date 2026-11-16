@@ -6,7 +6,7 @@
 
 Kestrel is a framekernel written in Rust. All `unsafe` code is in one small crate, the trusted core, which provides mechanism only; everything else (scheduling, memory policy, isolation domains, drivers) is safe Rust on top of it. It runs on x86-64 and on AArch64, in QEMU and on a OnePlus 6 phone.
 
-It is being built in five stages. Stages 1 and 2 (the core, and the execution model: scheduler, async executor, allocators, RCU, capabilities) are done; Stage 3 (isolation domains and recovery from faults) is in progress: language domains with their own heaps, an exchange heap, supervised restart and Tier 2 domains (separate user-mode programs) are done; Tier 1 (IOMMU and protection keys) remains.
+It is being built in five stages. Stages 1 and 2 (the core, and the execution model: scheduler, async executor, allocators, RCU, capabilities) are done; Stage 3 (isolation domains and recovery from faults) is done too: language domains with their own heaps, an exchange heap, supervised restart, Tier 1 (device DMA confined by the IOMMU, VT-d or SMMUv3, and domain heaps kept apart by protection keys where the CPU has them) and Tier 2 (domains that are separate user-mode programs). Stage 4 (I/O stacks and the Linux ABI) is next.
 
 ## Try it
 

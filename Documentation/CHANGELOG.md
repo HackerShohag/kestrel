@@ -85,9 +85,31 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 3: isolation domains and recovery (continued)
 
+#### 2026-11-17: milestone 3.6, Tier 1; Stage 3 complete
+
+Stage 3's exit gate, "every injected fault in a test domain is recovered without reboot at each tier that the QEMU machine can emulate", is met: language domains (3.5), Tier 1 (below) and Tier 2 (3.7), on both architectures.
+
+Added
+
+- **PCI** (`kestrel_core::pci`): host bridges from ACPI MCFG or the device tree, enumeration through bridges, BAR sizing, BAR placement where no firmware did it. `PciFunction`, a claimed function: it reads configuration space and writes only what cannot move registers, steer interrupts, bypass the IOMMU or make new functions; its BARs are claimed through it. No function masters the bus at boot.
+- **DMA** (`kestrel_core::dma`): `DmaSpace`, `DmaBuffer`, `dma::faults`. A function masters the bus only while attached to a space, and reaches only that space's buffers. Destroying a space, or the end of its domain, stops its devices before any memory is freed.
+- **IOMMU drivers in the core**: VT-d on x86 (`arch/x86/kernel/iommu.rs`), SMMUv3 on AArch64 (`arch/arm64/kernel/iommu.rs`). Both start with nothing mapped.
+- **Protection keys** for domain heaps on x86 CPUs with PKS: a domain cannot read or write another live domain's heap; the attempt is its own fault. Per-task key rights, loaded on every switch.
+- `IoError::NoIommu`; `Domain::protection_key`; parsers for the MCFG, the DMAR and a host bridge's `ranges`, with host tests.
+- **QEMU machines**: `intel-iommu` on `q35`, `iommu=smmuv3` on `virt`, an `edu` test device on both.
+- **Tests.** PCI function handles; DMA through the device and back, writes outside buffers blocked and reported, DMA ending with its domain; protection keys; the Tier 1 exit gate (27 faults of up to five kinds recovered, with the device working again each time).
+
+Changed
+
+- The boot display no longer keeps bus mastering (nothing in the kernel uses the firmware's screen on x86).
+
+Known limits
+
+- No interrupt remapping or MSI; memory the firmware reserves for devices (RMRR) is not mapped; the SMMU's stream table covers buses 0 to 15; AArch64 has no protection keys; heaps that share one of the fifteen keys are not kept apart.
+
 #### 2026-11-17: milestone 3.7, Tier 2 domains
 
-A domain can now be a program of its own, running at user privilege in an address space nobody else uses. Whatever it does, it cannot reach kernel memory or run privileged instructions. Milestone 3.6 (Tier 1) is done after this one, because it needs PCI and an IOMMU that nothing else has needed yet.
+A domain can now be a program of its own, running at user privilege in an address space nobody else uses. Whatever it does, it cannot reach kernel memory or run privileged instructions. Milestone 3.6 (Tier 1) came after this one, because it needs PCI and an IOMMU that nothing else had needed.
 
 Added
 

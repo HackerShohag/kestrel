@@ -37,7 +37,7 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 
 Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
-**Stages 1 and 2 are complete; Stage 3 is in progress (3.6 is what remains).** Its milestones:
+**Stages 1, 2 and 3 are complete.** Stage 4 (I/O stacks and the Linux ABI) is next. Stage 3's milestones:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | done |
 | 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | done |
 | 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | done |
-| 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
+| 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | done |
 | 3.7 | Tier 2: domains in their own address space | done |
 
 **Two architectures.** The kernel runs on x86-64 (QEMU `q35`, UEFI) and on AArch64 (QEMU `virt`, and the OnePlus 6 phone, whose boot image runs on that phone as well). The port was done between milestones 3.1 and 3.2:
@@ -212,15 +212,17 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | --- | --- |
 | `boot` | `rust_entry`, access to `BootInfo`, memory map, command line, device tree |
 | `cpu` | Per-CPU areas (`CpuLocal`), CPU counts |
-| `acpi` | Table discovery and the MADT parser (host-testable; used on x86-64) |
+| `acpi` | Table discovery and the MADT, MCFG and DMAR parsers (host-testable; used on x86-64) |
 | `fdt` | Flattened device tree parser, and the boot memory map built from a tree (host-testable; used on AArch64) |
 | `irq` | Interrupt classification and dispatch; `IrqLine`, a device interrupt delivered to a task |
-| `io` | `IoPort` (x86-64) and `IoMem`: claimed, checked access to device registers |
+| `io` | `IoPort` (x86-64) and `IoMem`: claimed, checked access to device registers; the ranges the core reserves |
+| `pci` | PCI configuration space through ECAM, enumeration, BAR sizing and placement, `PciFunction`: a claimed function, with the writes to configuration space it may make (parsers host-testable) |
+| `dma` | `DmaSpace` and `DmaBuffer`: IO address spaces and the only memory devices may reach; IO page tables; DMA faults |
 | `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
 | `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks |
 | `arch` | The interface every architecture provides; the list is the module documentation of `kernel/core/src/arch.rs` |
 | `arch::x86::boot` | `_start`, platform bring-up (ACPI, APICs) |
-| `arch::x86::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features |
+| `arch::x86::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features, protection keys for kernel pages (PKS) |
 | `arch::x86::gdt` | Per-CPU GDT and TSS, fatal-exception stacks |
 | `arch::x86::idt` | IDT, shared by all CPUs |
 | `arch::x86::trap` | Per-vector entry stubs, `TrapFrame`, dispatch |
@@ -231,6 +233,7 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `arch::x86::timer` | Clock calibration against the PIT |
 | `arch::x86::smp` | Trampoline and start-up of the other processors |
 | `arch::x86::io`, `regs`, `serial` | Port I/O; control registers, MSRs, CPUID, TSC; 16550 UART |
+| `arch::x86::iommu` | VT-d: remapping units from the DMAR, root and context tables, invalidation, fault records |
 | `arch::arm64::boot` | The arm64 image header and entry assembly (EL2 to EL1, entry page tables, MMU on); builds `BootInfo` from the device tree; platform bring-up |
 | `arch::arm64::cpu` | The per-CPU pointer (`TPIDR_EL1`), the exception stack, privileged-access-never |
 | `arch::arm64::trap` | Exception vectors, `TrapFrame`, dispatch |
@@ -238,6 +241,7 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `arch::arm64::user` | `UserContext`, entry to EL0 and the way back |
 | `arch::arm64::fpu` | Save and restore of the vector registers |
 | `arch::arm64::intc` | GIC version 3: distributor, redistributors, CPU interface |
+| `arch::arm64::iommu` | SMMUv3: stream table, context descriptors, command and event queues |
 | `arch::arm64::timer` | The generic (virtual) timer |
 | `arch::arm64::smp` | PSCI: starting the other processors, restarting the machine |
 | `arch::arm64::regs`, `serial` | System registers; PL011 UART found through the device tree |
@@ -254,7 +258,7 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
 | `mm::heap` | The heap behind `alloc`: per-CPU object caches over slabs, whole frames for large requests, the `MemoryPolicy` hook |
 | `mm::pages` | Which pages of a heap's own address ranges are mapped and in use (host-testable) |
-| `mm::domain_heap` | `DomainHeap`: a heap with addresses of its own that can be thrown away whole; `in_kernel_heap`; which heap a task allocates from |
+| `mm::domain_heap` | `DomainHeap`: a heap with addresses of its own that can be thrown away whole, and with a protection key where the CPU has them; `in_kernel_heap`; which heap a task allocates from |
 | `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update; `lockdep`, the lock-order checker of debug builds |
 
 The modules marked host-testable also compile for the host, so their unit tests run with plain `cargo test` and can run under Miri. Machine-facing modules are compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
@@ -355,7 +359,7 @@ On x86-64:
    - the direct map: all physical memory (at least 4 GiB) at `PHYS_MAP_BASE` with 2 MiB pages, not executable,
    - the kernel image at its link address with per-segment permissions.
 3. The loader calls `ExitBootServices`, converts the UEFI memory map into sorted `MemoryRegion`s (boot-services memory becomes usable), fills `BootInfo`, enables `EFER.NXE`, loads CR3 and jumps to `_start` with `rdi` pointing at `BootInfo` in the direct map.
-4. `rust_entry` (in `kestrel-core`), on the boot CPU with interrupts masked: console, `BootInfo` validation, IDT and the boot CPU's GDT/TSS and per-CPU area, frame pool, kernel address space (the loader's identity mapping disappears here), CPU protection features, ACPI tables, local APIC and I/O APIC, clock calibration, periodic tick.
+4. `rust_entry` (in `kestrel-core`), on the boot CPU with interrupts masked: console, `BootInfo` validation, IDT and the boot CPU's GDT/TSS and per-CPU area, frame pool, kernel address space (the loader's identity mapping disappears here), CPU protection features (protection keys among them), ACPI tables, local APIC and I/O APIC, PCI enumeration (every function stops mastering the bus), the IOMMU (translation on, nothing mapped), clock calibration, periodic tick.
 5. The other processors are started one at a time. Each is woken with INIT and STARTUP interrupts, runs the trampoline copied to physical `0x8000` (real mode to long mode on temporary page tables), then enters `ap_entry` on its own guarded kernel stack, switches to the kernel address space, installs its own tables and per-CPU area, enables its local APIC and tick, and reports online.
 6. The boot CPU creates its idle task and a main task and switches to the main task for good; the loader's stack is not used again. The main task enables interrupts and runs the kernel's `main` on a guarded stack. The other CPUs are already running their idle tasks.
 
@@ -365,7 +369,7 @@ On AArch64 there is no loader of our own; steps 1 to 3 are replaced by:
 2. The entry assembly (`arch/arm64/kernel/boot.rs`) drops from EL2 to EL1 if it was entered in EL2, clears `.bss`, and builds entry page tables: the image at its link address, a direct map of the low 512 GiB, and an identity mapping needed only while the MMU comes on. It turns the MMU on and jumps to the link address.
 3. `early_entry` finds the console in the device tree, builds the memory map from the tree (`fdt::memory_map`: RAM minus reserved memory minus the image, the tree and an initial RAM disk), fills a `BootInfo`, and calls `rust_entry`.
 
-From there the flow is the one above, with the device tree in place of ACPI, the GIC in place of the APICs, the clock rate read from a register instead of measured, and the other processors started by a PSCI call to the firmware: each enters `secondary_start`, goes through the same entry tables to the kernel's own, and continues in `secondary_entry`.
+From there the flow is the one above, with the device tree in place of ACPI (it also gives the PCI host bridge and the SMMU), the GIC in place of the APICs, the clock rate read from a register instead of measured, and the other processors started by a PSCI call to the firmware: each enters `secondary_start`, goes through the same entry tables to the kernel's own, and continues in `secondary_entry`.
 
 ## 7. Memory layout
 
@@ -479,7 +483,29 @@ On AArch64 there are no ports; a device's registers are claimed with `IoMem` at 
 - Claims are exclusive and released on drop. The core refuses ranges it uses itself and ranges that could break the memory model; see `RESERVED_PORTS` and `is_device_memory` in `kernel/core/src/io.rs`.
 - Register accessors panic on an out-of-range or misaligned offset, like slice indexing.
 - The interrupt handler proper stays in the core and is tiny: count, wake the waiting task, acknowledge. Driver logic never runs in interrupt context.
-- Until the IOMMU is in use (Stage 3) a driver is trusted with its device's DMA capability. PCI configuration space is not reachable through `IoPort`; it will be mediated by the core when PCI support arrives (Stage 5).
+- PCI devices are claimed as functions (`PciFunction`) and their registers through them; DMA needs an IOMMU and a `DmaSpace`. See "PCI and DMA". Configuration space is never reachable through `IoPort` or `IoMem`.
+
+### PCI and DMA
+
+```rust
+let info = pci::find(0x1234, 0x11E8).ok_or("no device")?;   // vendor, device
+let function = PciFunction::claim(info.address)?;
+let registers = function.bar(0)?;                           // an IoMem
+let space = DmaSpace::new()?;                               // NoIommu without an IOMMU
+let buffer = space.allocate(4096, true)?;                   // zeroed, writable by the device
+space.attach(&function)?;
+function.set_bus_master(true)?;                             // only allowed inside a space
+registers.write64(DMA_ADDRESS, buffer.io_address());        // tell the device where
+buffer.read(0, &mut bytes);                                 // what it wrote
+```
+
+- The core enumerates PCI at boot (ACPI MCFG on x86, a `pci-host-ecam-generic` node in the device tree on AArch64), sizes the BARs, and assigns them from the host bridge's windows where no firmware did (QEMU `virt`). Every function stops mastering the bus.
+- `PciFunction` reads all of configuration space. It writes only the command and status registers of the header, and nothing inside MSI, MSI-X, ATS, PRI, PASID, SR-IOV or resizable-BAR capabilities (`Reserved`). The command register's bus-master bit is the core's: it follows `set_bus_master`, whatever is written. A BAR is claimed through its function; `IoMem::claim` refuses BAR ranges and configuration space.
+- A device reaches memory only through the IOMMU (VT-d on x86, SMMUv3 on AArch64), which the core switches on at boot with nothing mapped. What it may reach are the `DmaBuffer`s of the `DmaSpace` it is attached to: memory the core allocated for that alone, at IO addresses from 1 MiB up, with an unmapped page after each buffer. A request for anything else is blocked and shows up in `dma::faults()`.
+- Without an IOMMU (the OnePlus 6 at present, or a QEMU machine without one) there is no DMA: `DmaSpace::new` and `set_bus_master(true)` return `NoIommu`.
+- Spaces and buffers live in a table of the core's; the handles are names. Dropping a buffer unmaps and flushes before its memory is freed. Dropping a space, or the end of the domain that made it, stops its devices mastering the bus, detaches them and flushes first. A function claimed in a domain is revoked with it, like any claim. A handle that outlives what it names panics on use.
+- `DmaBuffer::read` and `write` copy; there is no reference into memory a device may change at any moment.
+- Not done yet: interrupt remapping and MSI (drivers wait on legacy lines), memory reserved by firmware for devices (RMRR), page-granular remapping of buffers into user space.
 
 ### Choosing a lock
 
@@ -542,6 +568,8 @@ What to do about it:
 - A domain's own state belongs in values the domain owns, not in statics: a static still points into the old heap after a restart.
 - A task spawned from inside a domain is a kernel object, but the closure it runs was allocated by the domain. Such a task must end before the domain does.
 - `DomainHeap::destroy` and `KStack::retire` wait for other CPUs to flush. Do not call them with a spin lock held.
+
+Protection keys (x86-64 with PKS; QEMU's TCG has it, this kind of host under KVM may not): every domain heap's pages carry one of fifteen keys, and a task inside a domain has every other heap's key closed. A read or write from one live domain into another's heap faults inside the gate and becomes the first domain's fault. The kernel outside domains has every key open; the allocator opens a heap's key while it works in that heap, so freeing into another domain's heap is fine. Every fifteenth heap shares a key, and the direct map has none, so this catches mistakes in domain code, not in the core. `Domain::protection_key()` is 0 where there are no keys.
 
 ### Services and their interfaces
 
@@ -685,6 +713,8 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 | Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest.rs` (the `check!` macro returns an error with a formatted message) and add it to the `TESTS` table. A test must pass on both architectures; if it needs machine code or a particular device, put that part into the per-architecture files next to `user.rs` and `device.rs`.
+
+The machines `xtask` boots are QEMU's `q35` with `intel-iommu` and `virt` with `iommu=smmuv3`, each with an `edu` device: a PCI test device with a DMA engine, which the PCI, DMA and Tier 1 tests drive. Tests that need something a machine lacks (the device, an IOMMU, protection keys, the Tier 2 program) say "not exercised" and pass. The Stage 3 exit gate is three tests: "supervision: every injected fault is recovered" (language domains), "tier 1: every injected fault is recovered" (a driver with a device and DMA) and the Tier 2 tests.
 
 `cargo xtask crash` is the test for what cannot be tested from inside: the guard page below every kernel stack and the stacks that fatal exceptions run on. It boots the kernel once per kind of crash and requires a panic report and the failure status. A kernel that hangs, resets or carries on fails it.
 
