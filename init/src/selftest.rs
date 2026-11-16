@@ -152,6 +152,22 @@ const TESTS: &[(&str, Test)] = &[
         "exchange heap: all CPUs at once",
         exchange::exchange_values_from_every_cpu,
     ),
+    (
+        "interfaces: a service keeps its state",
+        interfaces::a_service_keeps_its_state,
+    ),
+    (
+        "interfaces: a fault ends the state, a restart rebuilds it",
+        interfaces::a_fault_ends_the_state_and_restart_rebuilds_it,
+    ),
+    (
+        "interfaces: buffers move through an interface",
+        interfaces::an_interface_moves_buffers,
+    ),
+    (
+        "interfaces: callers on every CPU take turns",
+        interfaces::callers_on_every_cpu_take_turns,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -232,6 +248,7 @@ mod device;
 mod domains;
 mod exchange;
 mod futures;
+mod interfaces;
 mod memory;
 mod rcu;
 mod sync;
