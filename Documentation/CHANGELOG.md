@@ -85,6 +85,19 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.2, the core of the Linux ABI
+
+Added
+
+- **`kestrel-linux`** (`kernel/linux`): static Linux programs run in their own address space. ELF loading (fixed and position independent), the starting stack with the auxiliary vector, the system call tables of x86-64 and AArch64, about fifty system calls (I/O, files and directories, working directory, `brk`, `mmap`, `munmap`, `mprotect`, identity, time, sleep, TLS on x86-64, terminal `ioctl`s on the console, `getrandom`, `prlimit64`, exit), pages mapped on first touch, and the signal Linux would send for a fault. Host tests for the formats.
+- **`usr/linux-test`**: a static Linux program that checks the system calls; it passes on the host's Linux too, where it does not depend on Kestrel's files. The self-test runs it from the initramfs, and checks exit codes and `SIGSEGV`.
+
+### OnePlus 6
+
+#### 2026-11-17: a console over USB serial, in progress
+
+- `CONFIG_USB_CONSOLE`: the phone as a USB serial device carrying the kernel console, in the trusted core by exception and temporary (see `Documentation/arch/arm64/oneplus-enchilada.md`). It does not enumerate yet; the current build reports the PHY's and the controller's state on the screen. The read-only probe it grew out of is gone.
+
 #### 2026-11-17: milestone 4.1, the VFS and the initramfs
 
 Added

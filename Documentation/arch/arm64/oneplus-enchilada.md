@@ -74,6 +74,16 @@ fastboot set_active a
 
 The phone has a debug UART, but it is not in the device tree on purpose: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console.
 
+## Console over USB serial (temporary, in progress)
+
+`CONFIG_USB_CONSOLE` (on in this board's defconfig) makes the phone a USB serial device (CDC-ACM, `1209:0001`): plugged into a computer, the kernel console appears on `/dev/ttyACM0` (`cat /dev/ttyACM0`, or `screen /dev/ttyACM0`; the user needs to be in the `uucp` or `dialout` group). Everything printed since boot is kept until the computer opens the device, up to 64 KiB.
+
+It is a debugging aid, in the trusted core (`kernel/core/src/usbcon.rs`) by exception: the USB controller does DMA, and the kernel does not drive this phone's IOMMU yet. It goes once real drivers exist.
+
+What the boot loader leaves behind, as read on one phone: the USB power domain and the controller's clocks on (the USB 3 PHY's `com_aux` clock off), the DWC3 core (version 3.00a) configured for device mode but stopped, with its event buffer still pointing into ordinary RAM. The console resets it and runs at high speed only.
+
+State: the first build was not seen by the computer at all (no device attached). The current build powers the USB 2 PHY up if it was left powered down and prints the PHY's state and the controller's link state on the screen for the first 30 seconds; it has yet to run on the phone.
+
 ## Where the numbers come from
 
 - Hardware addresses, reserved memory and identifiers: the Linux device tree for this phone (`sdm845.dtsi`, `sdm845-oneplus-common.dtsi`, `sdm845-oneplus-enchilada.dts`), in mainline and in the `sdm845-mainline` fork that phone distributions ship; the two agree on everything used here.

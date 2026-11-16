@@ -42,7 +42,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | # | Milestone | State |
 | --- | --- | --- |
 | 4.1 | VFS (`fs/`): inodes, paths, mounts, open files, Linux errno values; a RAM file system; the initramfs | done |
-| 4.2 | Linux ABI core: static ELF programs in their own address space, the syscall tables of both architectures, memory and file calls | todo |
+| 4.2 | Linux ABI core: static ELF programs in their own address space, the syscall tables of both architectures, memory and file calls | done |
 | 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | todo |
 | 4.4 | Processes: `fork` with copy-on-write, `execve`, `wait4`, pipes, `dup`, signals | todo |
 | 4.5 | Exit gate: BusyBox `ash` from the initramfs | todo |
@@ -178,6 +178,7 @@ kernel/
   async/                kestrel-async: per-CPU executor for futures
   cap/                  kestrel-cap: capabilities
   domain/               kestrel-domain: isolation domains
+  linux/                kestrel-linux: the Linux ABI
 mm/                     kestrel-mem: memory policy
 drivers/
   fbcon/                kestrel-fbcon: text console on a framebuffer
@@ -187,6 +188,7 @@ lib/
   bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
 usr/
   selftest/             a user-mode program the self-test runs as a Tier 2 domain
+  linux-test/           a static Linux program the self-test runs from the initramfs
 tools/
   xtask/                build, run, test, crash, bootimg, audit, miri, configuration
 scripts/config          change .config from the command line, as in Linux
@@ -369,6 +371,35 @@ let usr = vfs.resolve(&root, "/usr/bin/..", true)?;      // a Location: where `.
 
 At boot, `init/src/rootfs.rs` makes a RAM file system the root and unpacks the initramfs into it (`boot::initrd()`: the file `\kestrel\initrd` next to the kernel on x86-64, the device tree's `linux,initrd-start` elsewhere). `cargo xtask` builds a small initramfs for every run (`target/initramfs.cpio`); `--initrd FILE` boots with another.
 
+### kernel/linux (kestrel-linux)
+
+Runs unmodified static Linux programs, in safe Rust. One thread per process so far; a process runs on the task that calls `Process::run`.
+
+| Module | Role |
+| --- | --- |
+| `elf` | Static executables, fixed or position independent; dynamic ones (with an interpreter) are refused (host tests) |
+| `stack` | The stack a program starts with: argc, argv, envp, the auxiliary vector (host tests) |
+| `abi` | What differs between x86-64 and AArch64: system call numbers, `struct stat`, `O_*` flags (host tests) |
+| `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect` |
+| `file` | `File`, what a descriptor refers to: VFS files, `/dev/console`, `/dev/null`, `/dev/zero`, a capture buffer; the descriptor table |
+| `process` | `Process::start` (load) and `run`; the system calls |
+
+```rust
+let output = Arc::new(Capture::default());
+let mut files = Files::default();
+files.add(Arc::new(Null), false)?;                // standard input
+files.add(output.clone(), false)?;                 // standard output
+files.add(output.clone(), false)?;                 // standard error
+let program = Program { path: "/usr/test/linux", arguments: &[b"linux"], environment: &[b"HOME=/"], files };
+let mut process = Process::start(rootfs::root(), rootfs::root().root(), program)?;
+let exit = process.run();                          // Exit::Code(n) or Exit::Signal(n)
+```
+
+- A new system call: add it to `abi::Call`, give it its number in both tables in `abi.rs` (AArch64 uses the generic table, which has only the `*at` forms), and handle it in `Process::dispatch`. Unknown numbers return `ENOSYS` and are logged.
+- User memory is reached only through `Memory::read`, `write` and `read_string`, which map pages on demand and turn a bad address into `EFAULT`.
+- A CPU exception the memory cannot resolve ends the process with the signal Linux would send (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGTRAP`). Signal delivery to handlers comes with milestone 4.4.
+- The wall clock starts at a fixed date at boot until there is a real clock to read.
+
 ### init
 
 The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, runs `selftest.rs`, and reports the result. No `unsafe`.
@@ -378,6 +409,10 @@ The self-test is the same on every architecture. What differs lives in `arch/<ar
 ### usr/selftest
 
 A freestanding program, `selftest-domain`, that the self-test runs as a Tier 2 domain. It is not part of the kernel image: `cargo xtask build` builds it for the kernel's target first and embeds the ELF file in the kernel (`KESTREL_TIER2_IMAGE`). It answers requests (add, checksum the mailbox, log, count) and misbehaves on request (write to address 0, read kernel memory, run a privileged instruction, spin, exit), so that the tests can check that each is contained. Its linker script `user.lds` places it at `0x400000`. It may use `unsafe`, because nothing trusts it.
+
+### usr/linux-test
+
+A no_std Rust program that uses Linux system calls only, so it runs on Linux as well (where it passes everything that does not depend on Kestrel's initramfs). `xtask` builds it for the kernel's target and puts it in the initramfs as `/usr/test/linux`; the self-test runs it and requires `linux-test: all passed`. Its checks are listed in its source; to add one, add it there.
 
 ### tools/xtask
 
