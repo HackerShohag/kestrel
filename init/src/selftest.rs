@@ -184,6 +184,15 @@ const TESTS: &[(&str, Test)] = &[
         "supervision: every injected fault is recovered",
         supervision::every_injected_fault_is_recovered,
     ),
+    (
+        "tier 2: a program serves requests",
+        tier2::a_program_serves_requests,
+    ),
+    (
+        "tier 2: its faults are contained",
+        tier2::its_faults_are_contained,
+    ),
+    ("tier 2: a hang is stopped", tier2::a_hang_is_stopped),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -269,6 +278,7 @@ mod memory;
 mod rcu;
 mod supervision;
 mod sync;
+mod tier2;
 mod timing;
 mod user;
 
