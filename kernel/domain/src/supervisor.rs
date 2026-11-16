@@ -29,7 +29,8 @@ use kestrel_core::sync::SpinLock;
 use kestrel_core::task::Task;
 use kestrel_core::time;
 
-use crate::{Domain, DomainError, Service, in_kernel_heap};
+use crate::tier2::Tier2;
+use crate::{DomainError, Service, in_kernel_heap};
 
 /// How a supervisor treats one service.
 #[derive(Clone, Copy, Debug)]
@@ -54,20 +55,54 @@ impl Default for Policy {
     }
 }
 
-/// What a supervisor needs from what it watches.
+/// What a supervisor needs from what it watches: services in language
+/// domains, and Tier 2 domains.
 pub trait Supervised: Send + Sync {
-    fn domain(&self) -> &Domain;
+    fn name(&self) -> &str;
+    fn is_alive(&self) -> bool;
+    /// Stop the calls older than `deadline`; return how many.
+    fn stop_overdue(&self, deadline: Duration) -> usize;
     fn restart(&self) -> Result<u64, DomainError>;
     fn set_supervised(&self, supervised: bool);
 }
 
 impl<S: Send + 'static> Supervised for Service<S> {
-    fn domain(&self) -> &Domain {
-        Service::domain(self)
+    fn name(&self) -> &str {
+        self.domain().name()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.domain().is_alive()
+    }
+
+    fn stop_overdue(&self, deadline: Duration) -> usize {
+        self.domain().stop_overdue(deadline)
     }
 
     fn restart(&self) -> Result<u64, DomainError> {
         Service::restart(self)
+    }
+
+    fn set_supervised(&self, supervised: bool) {
+        self.supervised.store(supervised, Ordering::Release);
+    }
+}
+
+impl Supervised for Tier2 {
+    fn name(&self) -> &str {
+        Tier2::name(self)
+    }
+
+    fn is_alive(&self) -> bool {
+        Tier2::is_alive(self)
+    }
+
+    fn stop_overdue(&self, deadline: Duration) -> usize {
+        Tier2::stop_overdue(self, deadline)
+    }
+
+    fn restart(&self) -> Result<u64, DomainError> {
+        Tier2::restart(self)
     }
 
     fn set_supervised(&self, supervised: bool) {
@@ -133,8 +168,8 @@ impl Supervisor {
         })
     }
 
-    /// Watch `service` with `policy`.
-    pub fn watch<S: Send + 'static>(&self, service: &Arc<Service<S>>, policy: Policy) {
+    /// Watch `service` (a `Service` or a `Tier2` domain) with `policy`.
+    pub fn watch<T: Supervised + 'static>(&self, service: &Arc<T>, policy: Policy) {
         let service: Arc<dyn Supervised> = service.clone();
         service.set_supervised(true);
         let watched = Watched {
@@ -186,10 +221,10 @@ impl Inner {
         });
         for (index, service, policy) in services {
             if let Some(deadline) = policy.deadline {
-                let stopped = service.domain().stop_overdue(deadline);
+                let stopped = service.stop_overdue(deadline);
                 self.stopped.fetch_add(stopped as u64, Ordering::Relaxed);
             }
-            if service.domain().is_alive() {
+            if service.is_alive() {
                 continue;
             }
             let now = time::now();
@@ -212,7 +247,7 @@ impl Inner {
                 self.given_up.fetch_add(1, Ordering::Relaxed);
                 kestrel_core::warn!(
                     "supervisor: {} failed too often; leaving it down",
-                    service.domain().name()
+                    service.name()
                 );
                 continue;
             }

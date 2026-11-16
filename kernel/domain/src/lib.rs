@@ -50,8 +50,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub mod inject;
 pub mod supervisor;
+pub mod tier2;
 
 pub use supervisor::{Policy, Supervisor};
+pub use tier2::Tier2;
 
 use alloc::vec::Vec;
 use core::time::Duration;
