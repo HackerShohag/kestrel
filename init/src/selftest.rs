@@ -209,6 +209,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: DMA ends with its domain",
         pci::dma_ends_with_its_domain,
     ),
+    (
+        "keys: domains are kept out of each other",
+        keys::domains_are_kept_out_of_each_other,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -290,6 +294,7 @@ mod domains;
 mod exchange;
 mod futures;
 mod interfaces;
+mod keys;
 mod memory;
 mod pci;
 mod rcu;
