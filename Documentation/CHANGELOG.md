@@ -1,7 +1,6 @@
-<!--
-SPDX-License-Identifier: GPL-2.0-only
-Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
--->
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
+<!-- Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com> -->
 
 # Changelog
 
@@ -21,6 +20,22 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
   header.
 
 ### Project
+
+#### 2026-11-16: license headers and credits as in Linux
+
+- Every file starts the way Linux files do: the SPDX identifier on the first
+  line in the comment style of its type, then the copyright
+  (`Documentation/DEVELOPERS_GUIDE.md`, section 11).
+- Files derived from other people's work credit them instead of carrying the
+  author's name: the OnePlus 6 device tree (derived from Linux's device trees
+  by Caleb Connolly and others, Copyright The Linux Foundation) and the list
+  of overlay labels (from OnePlus's kernel sources).
+- `CREDITS` names who did the work, in the format of Linux's.
+- `LICENSE` became `COPYING` and `LICENSES/preferred/GPL-2.0`, as in Linux.
+  The license text is now the verbatim FSF text; the copy before lacked its
+  last paragraph.
+- `cargo xtask audit` checks the header of every file git tracks, Markdown,
+  device trees and linker scripts included.
 
 #### 2026-11-16: architecture directories named as in Linux
 

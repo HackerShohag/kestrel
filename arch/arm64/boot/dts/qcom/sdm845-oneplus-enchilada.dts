@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
-
 /*
  * The OnePlus 6 (codename enchilada, Qualcomm SDM845) as far as Kestrel
  * needs to know it: memory, processors, interrupt controller, timer, the
  * display the boot loader leaves on, and the watchdog.
  *
- * The hardware values are those of the Linux device tree for this phone
- * (arch/arm64/boot/dts/qcom/sdm845.dtsi, sdm845-oneplus-common.dtsi and
- * sdm845-oneplus-enchilada.dts), written out here without the labels and
- * macros of that tree.
+ * Derived from the Linux device trees for this phone and its chip,
+ * arch/arm64/boot/dts/qcom/sdm845.dtsi, sdm845-oneplus-common.dtsi and
+ * sdm845-oneplus-enchilada.dts, whose hardware values are written out
+ * here without the labels and macros of those files:
+ *
+ * Copyright (c) 2018, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ *
+ * The OnePlus 6 files were written by Caleb Connolly and are maintained by
+ * David Heidelberg, Konrad Dybcio, Krzysztof Kozlowski, Dmitry Baryshkov,
+ * Casey Connolly, Gergo Koteles, Dylan Van Assche, Luca Weiss and others;
+ * see CREDITS.
  *
  * What is left out on purpose: the debug UART. Its clock may be off when
  * the boot loader hands over, and on this chip touching the registers of

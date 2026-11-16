@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
 # Labels that the device tree overlays of the OnePlus 6 and 6T refer to.
 #
 # The phone's boot loader merges the overlay in the phone's `dtbo` partition
@@ -6,11 +8,17 @@
 # Kestrel's tree a `__symbols__` entry for each label below, all pointing at
 # one node that the kernel ignores.
 #
-# The list is the union of the `__fixups__` of every sdm845, enchilada and
-# fajita overlay in OnePlus's published kernel sources
+# The labels are taken from OnePlus's device tree overlays for these phones,
+# in OnePlus's published kernel sources
 # (github.com/OnePlusOSS/android_kernel_oneplus_sdm845, branches
-# oneplus/SDM845_O_8.1, P_9.0, Q_10.0 and R_11.0), each built with
-# `cpp | dtc -@` and read with `fdtget -p <overlay> /__fixups__`.
+# oneplus/SDM845_O_8.1, P_9.0, Q_10.0 and R_11.0), which are based on
+# Qualcomm's SDM845 device trees:
+#
+# Copyright (c) 2017, The Linux Foundation. All rights reserved.
+#
+# The list is the union of the `__fixups__` of every sdm845, enchilada and
+# fajita overlay there, each built with `cpp | dtc -@` and read with
+# `fdtget -p <overlay> /__fixups__`.
 actuator_regulator
 apps_rsc
 aqt_intr_default

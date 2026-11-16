@@ -1,0 +1,14 @@
+Kestrel is provided under:
+
+	SPDX-License-Identifier: GPL-2.0-only
+
+Being under the terms of the GNU General Public License version 2 only,
+according with:
+
+	LICENSES/preferred/GPL-2.0
+
+Every file states its license in an SPDX identifier on its first line, and
+its copyright holders right after it. Files derived from the work of others
+name those others; see also CREDITS.
+
+All contributions to Kestrel are subject to this COPYING file.

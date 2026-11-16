@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Source-level checks for the rules in the architecture spec:
@@ -11,8 +12,11 @@
 //! 2. in `kestrel-core`, every `unsafe` block and `unsafe impl` is preceded
 //!    by a `SAFETY:` comment, and every `unsafe fn` states its contract;
 //! 3. `kestrel-core` stays under its line budget;
-//! 4. every source, manifest and linker-script file starts with the license
-//!    identifier and a copyright line.
+//! 4. every source, manifest, linker script, device tree and document
+//!    starts the way Linux files do: the SPDX license identifier on the
+//!    first line, in the comment style of the file type, and copyright
+//!    lines right after it, or after the description of the work the file
+//!    is derived from.
 //!
 //! The checks are textual. They complement the compiler, they do not
 //! replace it.
@@ -237,14 +241,51 @@ fn check_safety_comments(root: &Path, file: &Path, text: &str, problems: &mut Ve
 }
 
 /// What every file has to say in its first lines.
-const LICENSE_LINE: &str = "SPDX-License-Identifier: GPL-2.0-only";
-const COPYRIGHT_MARK: &str = "Copyright (C)";
-/// The header must be within this many lines of the top.
-const HEADER_LINES: usize = 4;
+const LICENSE: &str = "SPDX-License-Identifier: GPL-2.0-only";
+const COPYRIGHT_MARK: &str = "Copyright (";
+/// The copyright lines must start within this many lines of the top. A
+/// file derived from somebody else's work describes that first.
+const HEADER_LINES: usize = 25;
 
-/// Every hand-written file below `root`: Rust sources, manifests and
-/// linker scripts. Build output and the lock file are generated.
+/// The first line a file of this kind must have: the license identifier
+/// in the comment style Linux uses for the file type
+/// (`Documentation/process/license-rules.rst` there). `None` for files
+/// that carry no header: generated files and the license texts.
+fn license_line(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    match (name, extension) {
+        (".gitignore", _) | (_, "toml" | "overlay-labels") => Some(format!("# {LICENSE}")),
+        (_, "rs" | "dts" | "dtsi") => Some(format!("// {LICENSE}")),
+        (_, "lds") => Some(format!("/* {LICENSE} */")),
+        (_, "md") => Some(format!("<!-- {LICENSE} -->")),
+        _ => None,
+    }
+}
+
+/// Every hand-written file below `root` that carries a header: the files
+/// git tracks, or, outside a git checkout, every file in the tree except
+/// build output and hidden directories other than `.cargo`. Files without
+/// a header rule are left out.
 fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let tracked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
+    if let Some(output) = tracked {
+        let mut files: Vec<PathBuf> = output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| root.join(String::from_utf8_lossy(name).as_ref()))
+            .filter(|path| path.is_file() && license_line(path).is_some())
+            .collect();
+        files.sort();
+        return Ok(files);
+    }
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -255,15 +296,10 @@ fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
             if path.is_dir() {
-                // `.cargo` holds configuration; other hidden directories and
-                // the build output are not sources.
                 if name != "target" && (!name.starts_with('.') || name == ".cargo") {
                     pending.push(path);
                 }
-            } else if path
-                .extension()
-                .is_some_and(|ext| ext == "rs" || ext == "toml" || ext == "ld")
-            {
+            } else if license_line(&path).is_some() {
                 files.push(path);
             }
         }
@@ -274,12 +310,23 @@ fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     for file in licensed_files(root)? {
+        let Some(expected) = license_line(&file) else {
+            continue;
+        };
         let text = read(&file)?;
-        let head: Vec<&str> = text.lines().take(HEADER_LINES).collect();
-        let has = |needle: &str| head.iter().any(|line| line.contains(needle));
-        if !has(LICENSE_LINE) || !has(COPYRIGHT_MARK) {
+        if text.lines().next() != Some(expected.as_str()) {
             problems.push(format!(
-                "{}: missing the license header (`{LICENSE_LINE}` and a `{COPYRIGHT_MARK}` line)",
+                "{}: the first line must be `{expected}`",
+                relative(root, &file)
+            ));
+        }
+        if !text
+            .lines()
+            .take(HEADER_LINES)
+            .any(|line| line.contains(COPYRIGHT_MARK))
+        {
+            problems.push(format!(
+                "{}: no copyright line near the top: name who wrote it, or whose work it is derived from",
                 relative(root, &file)
             ));
         }

@@ -1,4 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
+
 <!-- Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com> -->
 
 # Kestrel
@@ -43,7 +44,8 @@ The tree follows the layout of the Linux source tree.
 | `init/` | The kernel image: `main` and the self-test |
 | `lib/` | Shared definitions; the loader-to-kernel protocol |
 | `tools/xtask/` | Build, run, test and audit tooling (`cargo xtask ...`) |
-| `Documentation/` | The developer's guide and the changelog |
+| `Documentation/` | The developer's guide, the changelog, and notes per machine (`arch/arm64/`) |
+| `COPYING`, `LICENSES/`, `CREDITS` | The license, its text, and who did the work |
 
 ## Read next
 
@@ -55,4 +57,5 @@ The tree follows the layout of the Linux source tree.
 
 ## License
 
-GPL-2.0-only; see `LICENSE`.
+GPL-2.0-only; see `COPYING`. `CREDITS` names the people and projects whose
+work Kestrel is made of or builds on.

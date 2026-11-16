@@ -1,0 +1,45 @@
+	This is a list of the people and projects whose work Kestrel is
+	made of or builds on. It is sorted by name and formatted like the
+	Linux kernel's CREDITS file, so that it can be read by the same
+	scripts. The fields are: name (N), email (E), web-address (W) and
+	description (D).
+
+----------
+
+N: Md. Abdullah Al Mamun (Shohag)
+E: HackerShohag@outlook.com
+D: Author and maintainer of Kestrel
+
+N: The authors of the Linux device trees for the OnePlus 6 and 6T
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+D: The hardware description that arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.dts
+D: is derived from: sdm845-oneplus-common.dtsi and sdm845-oneplus-enchilada.dts,
+D: written by Caleb Connolly, with work by David Heidelberg, Konrad Dybcio,
+D: Krzysztof Kozlowski, Dmitry Baryshkov, Casey Connolly, Gergo Koteles,
+D: Dylan Van Assche, Luca Weiss, Cedric Bellegarde, Sam Day, Antonio Rische,
+D: Arnaud Ferraris and others. Copyright (c) 2020, The Linux Foundation.
+
+N: The authors of the Linux device tree for the Qualcomm SDM845
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845.dtsi
+D: Memory map, reserved memory, processors, interrupt controller and timer
+D: of the SDM845, from sdm845.dtsi. Copyright (c) 2018, The Linux Foundation.
+
+N: OnePlus
+W: https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845
+D: The device tree overlays of the OnePlus 6 and 6T, whose labels are listed in
+D: arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.overlay-labels, based on
+D: Qualcomm's SDM845 device trees. Copyright (c) 2017, The Linux Foundation.
+
+N: The sdm845-mainline project and Nura (formerly postmarketOS)
+W: https://gitlab.com/sdm845-mainline/linux
+W: https://nura.eco
+D: The mainline kernel for SDM845 phones that the OnePlus 6 device tree was
+D: checked against, and the boot image layout for the phone (page size,
+D: load offsets, device tree appended to the kernel)
+
+N: The designs Kestrel follows
+D: Its architecture combines published work: Asterinas and its OSTD
+D: (framekernel, all unsafe code in one small crate), RedLeaf (language
+D: domains, the exchange heap, restart of domains), Theseus, Arrakis and IX,
+D: Barrelfish, Shenango and Caladan, Demikernel, LXDs and Nooks, and seL4.
+D: Kestrel uses their ideas, not their code.

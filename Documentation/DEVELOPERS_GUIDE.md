@@ -1,7 +1,6 @@
-<!--
-SPDX-License-Identifier: GPL-2.0-only
-Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
--->
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
+<!-- Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com> -->
 
 # Kestrel developer's guide
 
@@ -555,7 +554,7 @@ masked and without a lock. Larger requests take whole frames from the pool.
   comment starting within the 12 lines above it. Every `unsafe fn` documents its
   contract in a `# Safety` section.
 - `cargo xtask audit` checks all of this textually, plus the 20,000-line budget
-  (comment and blank lines are not counted) and the license header on every
+  (comment and blank lines are not counted) and the license header of every
   file (section 11).
 
 ### Soundness of the core API
@@ -953,17 +952,39 @@ part of an address.
 ## 11. License
 
 Kestrel is licensed under the GNU General Public License, version 2 only
-(`GPL-2.0-only`); the full text is in `LICENSE`. The architecture spec
-recommends this for the whole kernel because drivers translated from Linux are
-derivative works of GPLv2 code, and the project owner has confirmed it.
+(`GPL-2.0-only`). `COPYING` says so; the full text is in
+`LICENSES/preferred/GPL-2.0`. The architecture spec recommends this for the
+whole kernel because drivers translated from Linux are derivative works of
+GPLv2 code, and the project owner has confirmed it.
 
-Every source file, manifest and linker script starts with:
+Files start the way files in Linux do (Linux's
+`Documentation/process/license-rules.rst`): the SPDX license identifier on
+the first line, in the comment style of the file type, then the copyright.
+A Rust file you write:
 
 ```
 // SPDX-License-Identifier: GPL-2.0-only
-// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+// Copyright (C) 2026 Your Name <you@example.org>
+
+//! What this module is for.
 ```
 
-with the comment syntax of the file type (`#` in TOML, `/* */` in linker
-scripts, an HTML comment in Markdown). `cargo xtask audit` fails if a `.rs`,
-`.toml` or `.ld` file lacks the header, so add it when you create a file.
+| File type | First line |
+| --- | --- |
+| `.rs`, `.dts`, `.dtsi` | `// SPDX-License-Identifier: GPL-2.0-only` |
+| `.toml`, `.gitignore`, `.overlay-labels` | `# SPDX-License-Identifier: GPL-2.0-only` |
+| `.lds` | `/* SPDX-License-Identifier: GPL-2.0-only */`, then the copyright in a `/* */` block |
+| `.md` | `<!-- SPDX-License-Identifier: GPL-2.0-only -->` |
+
+Credit goes to whoever did the work:
+
+- A file you wrote carries your copyright line.
+- A file derived from somebody else's work (a device tree written from
+  Linux's, a list taken from a vendor's sources) carries *their* copyright
+  lines, says what it is derived from and who wrote that, and gets an entry
+  in `CREDITS`. Do not put your own name on it in their place.
+- Generated files (`Cargo.lock`) and the license texts carry no header.
+
+`cargo xtask audit` checks every file git tracks: the first line, and a
+copyright line within the first 25 lines.
