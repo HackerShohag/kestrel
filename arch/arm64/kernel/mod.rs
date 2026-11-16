@@ -18,6 +18,7 @@ pub(crate) mod context;
 pub(crate) mod cpu;
 pub(crate) mod fpu;
 pub(crate) mod intc;
+pub(crate) mod iommu;
 pub(crate) mod regs;
 pub(crate) mod serial;
 pub(crate) mod smp;

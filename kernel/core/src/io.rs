@@ -91,6 +91,7 @@ pub(crate) fn revoke(owner: u64) {
         .lock()
         .retain(|(_, _, claim)| revoke(claim));
     crate::pci::revoke(owner);
+    crate::dma::revoke(owner);
 }
 
 /// Device memory the core keeps from `IoMem::claim`: ranges it drives
@@ -115,6 +116,9 @@ pub enum IoError {
     Busy,
     /// No memory or address space to map the range.
     OutOfMemory,
+    /// The machine has no IOMMU that covers the device, so it may not
+    /// master the bus.
+    NoIommu,
 }
 
 /// I/O ports exist on x86 only.

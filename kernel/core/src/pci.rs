@@ -403,10 +403,18 @@ mod machine {
         info: FunctionInfo,
         config: Ecam,
         protected: Vec<(u16, u16)>,
-        /// Whether the core lets the function master the bus. Held while
-        /// configuration space is written, so that a write and a
-        /// revocation cannot interleave.
-        bus_master: SpinLock<bool>,
+        /// What the function may do with the bus. Held while configuration
+        /// space is written, so that a write and a revocation cannot
+        /// interleave.
+        master: SpinLock<Master>,
+    }
+
+    struct Master {
+        /// The DMA space the function's requests are translated through
+        /// (slot and generation in `dma`'s table).
+        space: Option<(usize, u64)>,
+        /// Whether the function masters the bus. Only while in a space.
+        enabled: bool,
     }
 
     struct Pci {
@@ -527,12 +535,8 @@ mod machine {
                     0 => {
                         let class = config.read32(0x08) >> 8;
                         // Decoding off while the BARs are sized; nothing
-                        // masters the bus until the core allows it. The boot
-                        // display may scan out of memory, so it keeps
-                        // mastering.
+                        // masters the bus until the core allows it.
                         let command = config.read16(COMMAND);
-                        let display = class >> 16 == 0x03;
-                        let keep = if display { COMMAND_BUS_MASTER } else { 0 };
                         config.write16(
                             COMMAND,
                             command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER),
@@ -547,9 +551,7 @@ mod machine {
                         });
                         config.write16(
                             COMMAND,
-                            command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER)
-                                | (command & keep)
-                                | decode,
+                            command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER) | decode,
                         );
                         let protected = protected_ranges(&config);
                         found.push(Function {
@@ -567,7 +569,10 @@ mod machine {
                             },
                             config,
                             protected,
-                            bus_master: SpinLock::new(display && command & COMMAND_BUS_MASTER != 0),
+                            master: SpinLock::new(Master {
+                                space: None,
+                                enabled: false,
+                            }),
                         });
                     }
                     1 => {
@@ -664,13 +669,13 @@ mod machine {
             if !write_allowed(offset, width, &function.protected) {
                 return Err(IoError::Reserved);
             }
-            let bus_master = function.bus_master.lock();
+            let master = function.master.lock();
             self.claim.check();
             // The bus-master bit is the lowest byte's bit 2 when the write
             // covers the command register.
             let value = if offset == COMMAND {
                 let bit = u32::from(COMMAND_BUS_MASTER);
-                value & !bit | if *bus_master { bit } else { 0 }
+                value & !bit | if master.enabled { bit } else { 0 }
             } else {
                 value
             };
@@ -706,12 +711,48 @@ mod machine {
                 .ok_or(IoError::BadRange)?;
             IoMem::claim_bar(bar.address as usize, bar.size as usize)
         }
+
+        /// Put the function in DMA space `space`, by calling `hardware`
+        /// with its segment and requester identifier. For
+        /// `DmaSpace::attach`.
+        pub(crate) fn attach(
+            &self,
+            space: (usize, u64),
+            hardware: impl FnOnce(u16, u16) -> bool,
+        ) -> Result<(), IoError> {
+            let function = self.function();
+            let mut master = function.master.lock();
+            self.claim.check();
+            let address = function.info.address;
+            if !hardware(address.segment, address.requester_id()) {
+                return Err(IoError::NoIommu);
+            }
+            master.space = Some(space);
+            Ok(())
+        }
+
+        /// Let the function master the bus, or stop it. It may only while
+        /// it is in a DMA space (`DmaSpace::attach`); otherwise this is
+        /// `NoIommu`.
+        pub fn set_bus_master(&self, enabled: bool) -> Result<(), IoError> {
+            let function = self.function();
+            let mut master = function.master.lock();
+            self.claim.check();
+            if enabled && master.space.is_none() {
+                return Err(IoError::NoIommu);
+            }
+            master.enabled = enabled;
+            let command = function.config.read16(COMMAND) & !COMMAND_BUS_MASTER;
+            let bit = if enabled { COMMAND_BUS_MASTER } else { 0 };
+            function.config.write16(COMMAND, command | bit);
+            Ok(())
+        }
     }
 
     impl Drop for PciFunction {
         fn drop(&mut self) {
             if !self.claim.is_revoked() {
-                stop_mastering(&pci().functions[self.index]);
+                leave(&pci().functions[self.index], None);
             }
             CLAIMS
                 .lock()
@@ -719,13 +760,32 @@ mod machine {
         }
     }
 
-    fn stop_mastering(function: &Function) {
-        let mut bus_master = function.bus_master.lock();
-        *bus_master = false;
+    /// Stop the function mastering the bus and take it out of its DMA
+    /// space: all of it, or only if it is in `only`.
+    fn leave(function: &Function, only: Option<(usize, u64)>) {
+        let mut master = function.master.lock();
+        if only.is_some() && master.space != only {
+            return;
+        }
+        master.enabled = false;
         let command = function.config.read16(COMMAND);
         function
             .config
             .write16(COMMAND, command & !COMMAND_BUS_MASTER);
+        if master.space.take().is_some() {
+            let address = function.info.address;
+            crate::arch::iommu::detach(address.segment, address.requester_id());
+        }
+    }
+
+    /// Take every function out of DMA space `space`, which is being
+    /// destroyed.
+    pub(crate) fn detach_space(space: (usize, u64)) {
+        if let Some(pci) = PCI.get() {
+            for function in &pci.functions {
+                leave(function, Some(space));
+            }
+        }
     }
 
     /// Revoke the functions that domain heap `owner` claimed: they stop
@@ -738,7 +798,7 @@ mod machine {
             let held = claim.owner() == owner;
             if held {
                 claim.revoke();
-                stop_mastering(&pci.functions[*index]);
+                leave(&pci.functions[*index], None);
             }
             !held
         });
@@ -746,9 +806,10 @@ mod machine {
 }
 
 #[cfg(target_os = "none")]
+#[cfg(target_os = "none")]
 pub use machine::{PciFunction, find, functions};
 #[cfg(target_os = "none")]
-pub(crate) use machine::{init, revoke};
+pub(crate) use machine::{detach_space, init, revoke};
 
 #[cfg(test)]
 mod tests {

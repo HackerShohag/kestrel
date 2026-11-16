@@ -45,6 +45,7 @@ pub(crate) extern "C" fn rust_entry(info: *const BootInfo) -> ! {
     mm::init(info);
     arch::init_platform();
     crate::pci::init();
+    crate::dma::init();
     time::init();
     time::start_tick();
     {

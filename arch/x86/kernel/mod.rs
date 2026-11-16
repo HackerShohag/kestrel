@@ -16,6 +16,7 @@ pub(crate) mod idt;
 pub(crate) mod intc;
 pub(crate) mod io;
 pub(crate) mod ioapic;
+pub(crate) mod iommu;
 pub(crate) mod regs;
 pub(crate) mod serial;
 pub(crate) mod smp;

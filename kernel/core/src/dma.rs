@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! DMA: memory that devices reach, confined by the IOMMU.
+//!
+//! A device that masters the bus reads and writes memory without the CPU.
+//! Without an IOMMU it reaches all of physical memory, so the core lets a
+//! PCI function master the bus only while its requests are translated by
+//! an IOMMU through an address space of the core's, a [`DmaSpace`]. What a
+//! space maps are [`DmaBuffer`]s, memory the core allocated for that and
+//! nothing else: whatever its driver tells it, a device cannot reach a Rust
+//! object, a page table or another domain's memory. A request for an
+//! address the space does not map is blocked and recorded ([`faults`]).
+//!
+//! The handles are names. Spaces and buffers live in a table of the core's,
+//! and a handle that outlives what it names panics on use. Destroying a
+//! space (dropping its handle, or the end of the domain that made it) first
+//! stops every function attached to it from mastering the bus and detaches
+//! it, then unmaps and frees everything. That is what makes a space safe to
+//! keep in a domain whose heap is thrown away without destructors.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch::iommu;
+use crate::io::IoError;
+use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, phys_to_virt};
+use crate::pci::PciFunction;
+use crate::sync::SpinLock;
+
+/// The first IO address handed out. Low, because simple devices drive
+/// only a few address bits (QEMU's `edu` device: 28).
+const IO_BASE: u64 = 0x10_0000;
+/// The largest buffer, in bytes.
+pub const MAX_BUFFER: usize = 1 << 20;
+/// A device reaches no more than 1 GiB of IO addresses in one space.
+const IO_LIMIT: u64 = 1 << 30;
+
+/// A request the IOMMU blocked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DmaFault {
+    /// The requester identifier of the function (bus, device, function).
+    pub requester: u16,
+    /// The IO address it asked for, to the page.
+    pub address: u64,
+    pub write: bool,
+}
+
+/// IO page tables, in the entry format of the architecture's IOMMU.
+struct IoTable {
+    root: usize,
+    levels: usize,
+}
+
+impl IoTable {
+    fn new() -> Option<IoTable> {
+        Some(IoTable {
+            root: frame::alloc_zeroed(0)?,
+            levels: iommu::levels(),
+        })
+    }
+
+    fn entry(table: usize, index: usize) -> *mut u64 {
+        (phys_to_virt(table) + index * 8) as *mut u64
+    }
+
+    fn read(table: usize, index: usize) -> u64 {
+        // SAFETY: `table` is a table frame of this tree, allocated by it and
+        // in the direct map; `index` is below 512. The IOMMU only reads it.
+        unsafe { Self::entry(table, index).read_volatile() }
+    }
+
+    fn write(table: usize, index: usize, value: u64) {
+        let entry = Self::entry(table, index);
+        // SAFETY: as in `read`. Only this tree writes its tables, under the
+        // lock of the space that owns it.
+        unsafe { entry.write_volatile(value) };
+        iommu::sync(entry as usize, 8);
+    }
+
+    fn index(address: u64, level: usize) -> usize {
+        (address >> (12 + 9 * level)) as usize & 511
+    }
+
+    /// Map the page at `address` to the frame at `paddr`.
+    fn map(&mut self, address: u64, paddr: usize, writable: bool) -> Option<()> {
+        let mut table = self.root;
+        for level in (1..self.levels).rev() {
+            let index = Self::index(address, level);
+            let entry = Self::read(table, index);
+            table = if entry & 1 != 0 {
+                (entry & iommu::ADDRESS_MASK) as usize
+            } else {
+                let next = frame::alloc_zeroed(0)?;
+                iommu::sync(phys_to_virt(next), PAGE_SIZE);
+                Self::write(table, index, iommu::table_entry(next));
+                next
+            };
+        }
+        Self::write(
+            table,
+            Self::index(address, 0),
+            iommu::leaf_entry(paddr, writable),
+        );
+        Some(())
+    }
+
+    /// Unmap the page at `address`. The IOMMU may still have it cached
+    /// until the space is flushed.
+    fn unmap(&mut self, address: u64) {
+        let mut table = self.root;
+        for level in (1..self.levels).rev() {
+            let entry = Self::read(table, Self::index(address, level));
+            if entry & 1 == 0 {
+                return;
+            }
+            table = (entry & iommu::ADDRESS_MASK) as usize;
+        }
+        Self::write(table, Self::index(address, 0), 0);
+    }
+
+    /// Free the tables. Nothing may use them any more.
+    fn free(self) {
+        fn free_level(table: usize, level: usize) {
+            if level > 0 {
+                for index in 0..512 {
+                    let entry = IoTable::read(table, index);
+                    if entry & 1 != 0 {
+                        free_level((entry & iommu::ADDRESS_MASK) as usize, level - 1);
+                    }
+                }
+            }
+            // SAFETY: the table frame belongs to this tree, which nothing
+            // uses any more (the caller's contract).
+            unsafe { frame::free(table, 0) };
+        }
+        free_level(self.root, self.levels - 1);
+    }
+}
+
+struct Buffer {
+    generation: u64,
+    address: u64,
+    frames: Vec<usize>,
+}
+
+struct Space {
+    generation: u64,
+    /// The domain heap that made it, or 0 for the kernel.
+    owner: u64,
+    hardware: iommu::Space,
+    table: IoTable,
+    /// The next IO address to hand out.
+    next: u64,
+    buffers: Vec<Option<Buffer>>,
+}
+
+static SPACES: SpinLock<Vec<Option<Space>>> = SpinLock::new(Vec::new());
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+static FAULTS: SpinLock<Vec<DmaFault>> = SpinLock::new(Vec::new());
+
+/// Find the IOMMU and switch translation on with nothing mapped. Runs once
+/// on the boot CPU, after PCI enumeration stopped every function from
+/// mastering the bus.
+pub(crate) fn init() {
+    iommu::init();
+}
+
+/// Whether the machine has an IOMMU the core drives.
+pub fn available() -> bool {
+    iommu::levels() > 0
+}
+
+/// The requests the IOMMU blocked since the last call, oldest first.
+pub fn faults() -> Vec<DmaFault> {
+    let mut faults = FAULTS.lock();
+    in_kernel_heap(|| iommu::take_faults(&mut faults));
+    core::mem::take(&mut *faults)
+}
+
+/// An address space for devices. Dropping the handle destroys it.
+pub struct DmaSpace {
+    slot: usize,
+    generation: u64,
+}
+
+/// Memory in a [`DmaSpace`] that its devices may read and write. Dropping
+/// the handle unmaps and frees it.
+pub struct DmaBuffer {
+    space: usize,
+    space_generation: u64,
+    slot: usize,
+    generation: u64,
+    address: u64,
+    len: usize,
+}
+
+fn space(spaces: &mut [Option<Space>], slot: usize, generation: u64) -> Option<&mut Space> {
+    spaces
+        .get_mut(slot)?
+        .as_mut()
+        .filter(|space| space.generation == generation)
+}
+
+impl DmaSpace {
+    /// A new space that maps nothing.
+    pub fn new() -> Result<DmaSpace, IoError> {
+        if !available() {
+            return Err(IoError::NoIommu);
+        }
+        // Who is asking, before the switch to the kernel heap.
+        let owner = crate::mm::domain_heap::current_owner();
+        in_kernel_heap(|| {
+            let mut spaces = SPACES.lock();
+            let slot = spaces
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or(spaces.len());
+            if slot >= iommu::max_spaces() {
+                return Err(IoError::OutOfMemory);
+            }
+            let table = IoTable::new().ok_or(IoError::OutOfMemory)?;
+            let Some(hardware) = iommu::create(slot as u16 + 1, table.root) else {
+                table.free();
+                return Err(IoError::OutOfMemory);
+            };
+            let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+            let space = Space {
+                generation,
+                owner,
+                hardware,
+                table,
+                next: IO_BASE,
+                buffers: Vec::new(),
+            };
+            if slot == spaces.len() {
+                spaces.push(Some(space));
+            } else {
+                spaces[slot] = Some(space);
+            }
+            Ok(DmaSpace { slot, generation })
+        })
+    }
+
+    /// Allocate `len` bytes of zeroed memory, mapped for the space's
+    /// devices at an IO address the core chooses. Read-only buffers are
+    /// for data that goes to the device.
+    pub fn allocate(&self, len: usize, writable: bool) -> Result<DmaBuffer, IoError> {
+        if len == 0 || len > MAX_BUFFER {
+            return Err(IoError::BadRange);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        in_kernel_heap(|| {
+            let mut spaces = SPACES.lock();
+            let space = space(&mut spaces, self.slot, self.generation)
+                .expect("this DMA space was destroyed");
+            // An unmapped page after each buffer catches a device that
+            // runs past its end.
+            let size = (pages as u64 + 1) * PAGE_SIZE as u64;
+            if space.next + size > IO_LIMIT {
+                return Err(IoError::OutOfMemory);
+            }
+            let address = space.next;
+            let mut frames = Vec::with_capacity(pages);
+            for page in 0..pages {
+                let mapped = frame::alloc_zeroed(0).and_then(|paddr| {
+                    frames.push(paddr);
+                    iommu::sync(phys_to_virt(paddr), PAGE_SIZE);
+                    space
+                        .table
+                        .map(address + (page * PAGE_SIZE) as u64, paddr, writable)
+                });
+                if mapped.is_none() {
+                    for page in 0..frames.len() {
+                        space.table.unmap(address + (page * PAGE_SIZE) as u64);
+                    }
+                    iommu::flush(space.hardware);
+                    release(&Buffer {
+                        generation: 0,
+                        address,
+                        frames,
+                    });
+                    return Err(IoError::OutOfMemory);
+                }
+            }
+            space.next += size;
+            let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+            let buffer = Buffer {
+                generation,
+                address,
+                frames,
+            };
+            let slot = match space.buffers.iter().position(Option::is_none) {
+                Some(slot) => {
+                    space.buffers[slot] = Some(buffer);
+                    slot
+                }
+                None => {
+                    space.buffers.push(Some(buffer));
+                    space.buffers.len() - 1
+                }
+            };
+            Ok(DmaBuffer {
+                space: self.slot,
+                space_generation: self.generation,
+                slot,
+                generation,
+                address,
+                len,
+            })
+        })
+    }
+
+    /// Translate `function`'s requests through this space from now on, and
+    /// let it master the bus when its driver asks
+    /// ([`PciFunction::set_bus_master`]). A function is in one space at a
+    /// time: attaching it elsewhere moves it.
+    pub fn attach(&self, function: &PciFunction) -> Result<(), IoError> {
+        let mut spaces = SPACES.lock();
+        let space =
+            space(&mut spaces, self.slot, self.generation).expect("this DMA space was destroyed");
+        let hardware = space.hardware;
+        function.attach((self.slot, self.generation), |segment, requester| {
+            iommu::attach(hardware, segment, requester)
+        })
+    }
+}
+
+impl Drop for DmaSpace {
+    fn drop(&mut self) {
+        destroy(self.slot, self.generation);
+    }
+}
+
+/// Destroy a space: its functions stop mastering the bus and leave it,
+/// then its buffers and tables go.
+fn destroy(slot: usize, generation: u64) {
+    let removed = {
+        let mut spaces = SPACES.lock();
+        match spaces.get_mut(slot) {
+            Some(entry)
+                if entry
+                    .as_ref()
+                    .is_some_and(|space| space.generation == generation) =>
+            {
+                entry.take()
+            }
+            _ => None,
+        }
+    };
+    let Some(space) = removed else {
+        return;
+    };
+    // No function translates through the space any more; after the flush
+    // nothing cached does either.
+    crate::pci::detach_space((slot, generation));
+    iommu::flush(space.hardware);
+    iommu::destroy(space.hardware);
+    for buffer in space.buffers.iter().flatten() {
+        release(buffer);
+    }
+    space.table.free();
+}
+
+/// Free a buffer's frames. No device may reach them any more: the space is
+/// detached from every function and flushed, or the pages were unmapped and
+/// the space flushed.
+fn release(buffer: &Buffer) {
+    for &paddr in &buffer.frames {
+        // SAFETY: the frame belongs to the buffer alone, and by the
+        // caller's contract no device reaches it.
+        unsafe { frame::free(paddr, 0) };
+    }
+}
+
+/// Destroy the spaces domain heap `owner` made. Called when the heap is
+/// destroyed.
+pub(crate) fn revoke(owner: u64) {
+    let doomed: Vec<(usize, u64)> = in_kernel_heap(|| {
+        SPACES
+            .lock()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, space)| {
+                space
+                    .as_ref()
+                    .filter(|space| space.owner == owner)
+                    .map(|space| (slot, space.generation))
+            })
+            .collect()
+    });
+    for (slot, generation) in doomed {
+        destroy(slot, generation);
+    }
+}
+
+impl DmaBuffer {
+    /// Where the space's devices find the buffer.
+    pub fn io_address(&self) -> u64 {
+        self.address
+    }
+
+    /// Length in bytes, as allocated.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer is empty. It never is.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Copy between the buffer at `offset` and `bytes`, one page at a time.
+    /// Panics if the range is outside the buffer or the buffer is gone.
+    fn copy(&self, offset: usize, len: usize, mut each: impl FnMut(usize, usize, usize)) {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
+            "DMA buffer access outside the buffer"
+        );
+        let mut spaces = SPACES.lock();
+        let buffer = space(&mut spaces, self.space, self.space_generation)
+            .and_then(|space| space.buffers.get(self.slot)?.as_ref())
+            .filter(|buffer| buffer.generation == self.generation)
+            .expect("this DMA buffer was freed with its space");
+        let mut done = 0;
+        while done < len {
+            let at = offset + done;
+            let within = at % PAGE_SIZE;
+            let chunk = (PAGE_SIZE - within).min(len - done);
+            each(
+                phys_to_virt(buffer.frames[at / PAGE_SIZE]) + within,
+                done,
+                chunk,
+            );
+            done += chunk;
+        }
+    }
+
+    /// Read `bytes.len()` bytes at `offset`.
+    pub fn read(&self, offset: usize, bytes: &mut [u8]) {
+        let target = bytes.as_mut_ptr();
+        self.copy(offset, bytes.len(), |source, done, len| {
+            // SAFETY: the source is inside the buffer's frame, which is held
+            // while the lock is; the target is inside `bytes`. The copy is
+            // opaque, so a device writing at the same time is not a data
+            // race in Rust's sense.
+            unsafe { crate::arch::copy_bytes(target.add(done), source as *const u8, len) }
+        });
+    }
+
+    /// Write `bytes` at `offset`.
+    pub fn write(&self, offset: usize, bytes: &[u8]) {
+        let source = bytes.as_ptr();
+        self.copy(offset, bytes.len(), |target, done, len| {
+            // SAFETY: as in `read`, the other way round.
+            unsafe { crate::arch::copy_bytes(target as *mut u8, source.add(done), len) }
+        });
+    }
+}
+
+impl Drop for DmaBuffer {
+    fn drop(&mut self) {
+        let mut spaces = SPACES.lock();
+        let Some(space) = space(&mut spaces, self.space, self.space_generation) else {
+            return;
+        };
+        let Some(entry) = space.buffers.get_mut(self.slot) else {
+            return;
+        };
+        if entry
+            .as_ref()
+            .is_none_or(|buffer| buffer.generation != self.generation)
+        {
+            return;
+        }
+        let buffer = entry.take().expect("checked above");
+        for page in 0..buffer.frames.len() {
+            space
+                .table
+                .unmap(buffer.address + (page * PAGE_SIZE) as u64);
+        }
+        // Once the flush is done no device reaches the frames.
+        iommu::flush(space.hardware);
+        release(&buffer);
+    }
+}
