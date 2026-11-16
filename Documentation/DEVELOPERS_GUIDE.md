@@ -57,7 +57,7 @@ loopback networking.
 | --- | --- | --- |
 | 3.1 | Panic recovery without unwinding; domains that contain a fault | done |
 | 3.2 | Per-domain heaps: a faulted domain's memory is reclaimed | done |
-| 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | todo |
+| 3.3 | Exchange heap and `RRef<T>`: passing owned data between domains | done |
 | 3.4 | Domain interfaces: proxies that check liveness and return `DomainFault` | todo |
 | 3.5 | Supervisor: detect, quiesce, restart, replay; fault-injection harness | todo |
 | 3.6 | Tier 1: IOMMU domains per driver, protection keys where available | todo |
@@ -293,6 +293,7 @@ AArch64 the kernel's entry code does, from the device tree. Constants: `PHYS_MAP
 | `panic` | Panic handler: hand a recoverable panic to `recover`, otherwise print and stop |
 | `power` | Stop the machine and report a result to QEMU; restart the machine |
 | `recover` | `catch`: run a closure on its own stack and turn a panic in it into `Err(Fault)` |
+| `exchange` | The exchange heap: `RRef<T>`, owned values that move between domains and are freed with the domain that holds them; `Exchangeable`, what may cross a boundary |
 | `mm::buddy` | Buddy allocator over a safe metadata array (host-testable) |
 | `mm::page_table` | Four-level page-table editor, generic over how tables are reached and over the entry format (`X86_64`, `AArch64`) (host-testable) |
 | `mm::frame` | The global frame pool built from the boot memory map, with a per-CPU cache of single frames |
@@ -371,6 +372,10 @@ it is inside the domain comes from that heap; a fault throws the whole heap
 away, without running a destructor, and a restart begins with an empty one.
 `memory()` reports what the heap holds; `with_memory_limit()` bounds it, and a
 call that needs more faults. See "Domains and their memory" under the rules.
+
+`Domain::call_with(argument, function)` is how data crosses: argument and
+result have to be `Exchangeable`, which plain data and `RRef`s are and `Box`
+and `Vec` are not.
 
 ### mm (kestrel-mem)
 
@@ -788,9 +793,8 @@ Which heap an allocation comes from:
 What to do about it:
 
 - What a domain hands out must not point into its heap if it is to be used
-  after the domain's next fault or restart. Pass plain values and copy what
-  must outlive the domain. (The exchange heap of milestone 3.3 is the proper
-  answer.)
+  after the domain's next fault or restart. Use `Domain::call_with`, whose
+  bounds enforce that, and put buffers on the exchange heap (below).
 - A structure the whole kernel shares must not grow in a domain's heap. If it
   grows under a spin lock it cannot; otherwise wrap the growth, or the
   service's entry point, in `in_kernel_heap`.
@@ -801,6 +805,43 @@ What to do about it:
   does.
 - `DomainHeap::destroy` and `KStack::retire` wait for other CPUs to flush.
   Do not call them with a spin lock held.
+
+### Passing data between domains
+
+```rust
+struct Request { sector: u64, buffer: RRef<[u8; 4096]> }
+kestrel_core::exchangeable!(Request { sector, buffer });
+
+fn read(mut request: Request) -> Request {          // runs inside the domain
+    request.buffer.with_mut(|bytes| bytes[0] = 1);
+    request
+}
+
+let request = Request { sector: 7, buffer: RRef::new([0; 4096]) };
+let done = driver.call_with(request, read)?;        // nothing was copied
+done.buffer.with(|bytes| assert_eq!(bytes[0], 1));
+```
+
+- An `RRef<T>` (`kestrel_core::exchange`) is an owned handle to a value on
+  the exchange heap. Moving the handle moves the value without copying it.
+  Dropping the handle frees the value.
+- The value is reached inside a closure: `with` to read, `with_mut` to
+  change. There is no way to get a reference that outlives the closure, on
+  purpose.
+- Every value has an owner: the domain that made it or last adopted it, or
+  the kernel. When a domain's heap is destroyed, the values it owns are
+  freed. `call_with` adopts the argument inside the domain and the result
+  outside, so a value always belongs to whoever holds it.
+- A handle that reached somebody without adoption (through a closure's
+  captures, a static, a channel) goes stale when its owner dies:
+  `try_with` returns `None`, `with` panics. Call `adopt()` on arrival, or
+  `Exchangeable::adopt` for a value with handles inside.
+- `Exchangeable` is implemented for numbers, arrays, tuples, `Option` and
+  `RRef`; the `exchangeable!` macro implements it for a struct. Do not
+  implement it for a type that owns heap memory.
+- The exchange heap keeps the memory it has taken and reuses it. Values can
+  be up to 4 MiB and need at most 16-byte alignment.
+- Do not use an `RRef` in an interrupt handler.
 
 ### Mechanism and policy
 

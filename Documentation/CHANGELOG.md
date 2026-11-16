@@ -49,6 +49,33 @@ at the top maps the tree. Entries below this one use the paths of their time.
 
 ### Stage 3: isolation domains and recovery (continued)
 
+#### 2026-11-16: milestone 3.3, the exchange heap
+
+Data crosses domain boundaries without being copied, and a domain that fails
+does not take what it was handed with it for good.
+
+Added
+
+- **`exchange::RRef<T>`**: an owned handle to a value on the exchange heap.
+  The value is reached inside a closure (`with`, `with_mut`); it is freed
+  when the handle is dropped, or when the domain heap that owns it is
+  destroyed.
+- **Safety without trusting the owner tag.** Handles carry a generation and
+  slot headers are never given back, so a stale handle is recognised and
+  refused; a value that is being looked at is pinned and outlives even its
+  owner until the look is over; a recovery gate releases the pins of the
+  frames it abandons.
+- **`exchange::Exchangeable`** and the **`exchangeable!`** macro: the types
+  that may cross a boundary, and how the handles inside a value change owner.
+- **`Domain::call_with(argument, function)`**: hands an exchangeable argument
+  to a plain function inside the domain and returns its exchangeable result.
+- **`exchange::stats()`**.
+- **Tests.** Basics and reuse; a buffer through a domain and back at the same
+  address; 201 values held in every way by a failing domain, all freed, ten
+  times, in constant memory; stale handles refused and harmless; a fault in
+  the middle of an update; a reader that outlasts the owner; all CPUs at
+  once. The self-test with these also passed on the OnePlus 6.
+
 #### 2026-11-16: milestone 3.2, domain heaps
 
 A fault no longer costs memory.
@@ -89,9 +116,8 @@ Changed
 
 Not yet
 
-- Values that cross a domain boundary still have to be plain or copied; the
-  exchange heap is milestone 3.3. Kernel services called from inside a domain
-  are not yet entered through interfaces that switch heaps (3.4).
+- Kernel services called from inside a domain are not yet entered through
+  interfaces that switch heaps (3.4).
 
 ### A second architecture: AArch64, and a phone
 
