@@ -261,6 +261,15 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
             // no spin lock and may be switched away from here. It resumes
             // by returning from this function.
             crate::task::preempt_if_needed();
+            // If a call it is in has been stopped meanwhile, it resumes in
+            // a function that panics there instead (see
+            // `recover::catch_abortable`), called as if from the
+            // interrupted instruction.
+            if let Some(landing) = crate::recover::abort_landing() {
+                frame.rdi = 0;
+                frame.rip = landing as u64;
+                frame.rsp = (frame.rsp & !0xF) - 8;
+            }
         }
     }
 }

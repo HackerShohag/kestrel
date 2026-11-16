@@ -14,7 +14,9 @@
 //! memory. Confining that needs the IOMMU, which arrives with the isolation
 //! tiers. Until then a driver holding a handle is trusted with its device.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kestrel_bootinfo::MemoryKind;
 
@@ -22,6 +24,59 @@ use crate::arch::intc;
 use crate::boot;
 use crate::mm::{PAGE_SIZE, align_down, align_up, kspace};
 use crate::sync::SpinLock;
+
+/// A claim on a range of ports or device memory: who holds it, and
+/// whether it has been taken away.
+///
+/// A claim made while the task is inside a domain belongs to that domain
+/// (its heap's identifier). When the domain's heap is destroyed, its
+/// claims are revoked: the range is free again for whoever restarts the
+/// driver, and a handle that survived the domain (one smuggled out of it)
+/// panics on its next use instead of reaching a device that may belong to
+/// somebody else by then.
+pub(crate) struct Claim {
+    owner: u64,
+    revoked: AtomicBool,
+}
+
+impl Claim {
+    fn new() -> Arc<Claim> {
+        // Who is claiming, asked before the switch to the kernel heap,
+        // which would make it look like the kernel.
+        let owner = crate::mm::domain_heap::current_owner();
+        crate::mm::in_kernel_heap(|| {
+            Arc::new(Claim {
+                owner,
+                revoked: AtomicBool::new(false),
+            })
+        })
+    }
+
+    /// Panic if the claim has been revoked.
+    fn check(&self) {
+        assert!(
+            !self.revoked.load(Ordering::Acquire),
+            "this device handle was revoked when the domain that claimed it ended"
+        );
+    }
+}
+
+/// Revoke every claim that domain heap `owner` holds. Called when the heap
+/// is destroyed.
+pub(crate) fn revoke(owner: u64) {
+    let revoke = |claim: &Arc<Claim>| {
+        let held = claim.owner == owner;
+        if held {
+            claim.revoked.store(true, Ordering::Release);
+        }
+        !held
+    };
+    MEMORY_CLAIMS.lock().retain(|(_, _, claim)| revoke(claim));
+    #[cfg(target_arch = "x86_64")]
+    ports::PORT_CLAIMS
+        .lock()
+        .retain(|(_, _, claim)| revoke(claim));
+}
 
 /// Why a range could not be claimed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,9 +94,10 @@ pub enum IoError {
 /// I/O ports exist on x86 only.
 #[cfg(target_arch = "x86_64")]
 mod ports {
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use super::IoError;
+    use super::{Claim, IoError};
     use crate::arch::io;
     use crate::sync::SpinLock;
 
@@ -69,7 +125,8 @@ mod ports {
         (0xF4, 0xF7),
     ];
 
-    static PORT_CLAIMS: SpinLock<Vec<(u16, u16)>> = SpinLock::new(Vec::new());
+    pub(super) static PORT_CLAIMS: SpinLock<Vec<(u16, u16, Arc<Claim>)>> =
+        SpinLock::new(Vec::new());
 
     fn overlaps<T: PartialOrd>(first: T, last: T, other_first: T, other_last: T) -> bool {
         first <= other_last && other_first <= last
@@ -79,6 +136,7 @@ mod ports {
     pub struct IoPort {
         base: u16,
         len: u16,
+        claim: Arc<Claim>,
     }
 
     impl IoPort {
@@ -94,15 +152,16 @@ mod ports {
             {
                 return Err(IoError::Reserved);
             }
+            let claim = Claim::new();
             let mut claims = PORT_CLAIMS.lock();
             if claims
                 .iter()
-                .any(|&(first, end)| overlaps(base, last, first, end))
+                .any(|&(first, end, _)| overlaps(base, last, first, end))
             {
                 return Err(IoError::Busy);
             }
-            claims.push((base, last));
-            Ok(IoPort { base, len })
+            claims.push((base, last, claim.clone()));
+            Ok(IoPort { base, len, claim })
         }
 
         /// First port of the range.
@@ -113,6 +172,7 @@ mod ports {
         /// The port at `offset`, after checking that an access of `width` bytes
         /// stays inside the range. Panics otherwise, like slice indexing.
         fn port(&self, offset: u16, width: u16) -> u16 {
+            self.claim.check();
             assert!(
                 offset.checked_add(width).is_some_and(|end| end <= self.len),
                 "port offset {offset} is outside the claimed range"
@@ -160,7 +220,11 @@ mod ports {
 
     impl Drop for IoPort {
         fn drop(&mut self) {
-            PORT_CLAIMS.lock().retain(|&(first, _)| first != self.base);
+            // A revoked claim is not in the table any more, and the range
+            // may belong to somebody else by now.
+            PORT_CLAIMS
+                .lock()
+                .retain(|(_, _, claim)| !Arc::ptr_eq(claim, &self.claim));
         }
     }
 }
@@ -168,7 +232,7 @@ mod ports {
 #[cfg(target_arch = "x86_64")]
 pub use ports::IoPort;
 
-static MEMORY_CLAIMS: SpinLock<Vec<(usize, usize)>> = SpinLock::new(Vec::new());
+static MEMORY_CLAIMS: SpinLock<Vec<(usize, usize, Arc<Claim>)>> = SpinLock::new(Vec::new());
 
 /// Whether physical range `start..end` may hold device registers: it must
 /// not touch RAM in any state, nor the interrupt controllers.
@@ -189,6 +253,7 @@ pub struct IoMem {
     /// Address of the first claimed byte in the kernel's address space.
     vaddr: usize,
     len: usize,
+    claim: Arc<Claim>,
 }
 
 impl IoMem {
@@ -203,20 +268,22 @@ impl IoMem {
         if !is_device_memory(first_page, end_page) {
             return Err(IoError::Reserved);
         }
+        let claim = Claim::new();
         let mut claims = MEMORY_CLAIMS.lock();
         if claims
             .iter()
-            .any(|&(start, stop)| first_page < stop && start < end_page)
+            .any(|&(start, stop, _)| first_page < stop && start < end_page)
         {
             return Err(IoError::Busy);
         }
         let base =
             kspace::map_device(first_page, end_page - first_page).ok_or(IoError::OutOfMemory)?;
-        claims.push((first_page, end_page));
+        claims.push((first_page, end_page, claim.clone()));
         Ok(IoMem {
             paddr,
             vaddr: base + (paddr - first_page),
             len,
+            claim,
         })
     }
 
@@ -238,6 +305,7 @@ impl IoMem {
     /// Address of the register at `offset`, after checking that an access
     /// of `width` bytes is inside the range and aligned. Panics otherwise.
     fn register(&self, offset: usize, width: usize) -> usize {
+        self.claim.check();
         assert!(
             offset.checked_add(width).is_some_and(|end| end <= self.len),
             "register offset {offset:#x} is outside the claimed range"
@@ -281,10 +349,11 @@ register_access!(read64, write64, u64);
 
 impl Drop for IoMem {
     fn drop(&mut self) {
-        // The mapping stays; nothing can reach it without a handle.
-        let first_page = align_down(self.paddr, PAGE_SIZE);
+        // The mapping stays; nothing can reach it without a handle. A
+        // revoked claim is not in the table any more, and the range may
+        // belong to somebody else by now.
         MEMORY_CLAIMS
             .lock()
-            .retain(|&(start, _)| start != first_page);
+            .retain(|(_, _, claim)| !Arc::ptr_eq(claim, &self.claim));
     }
 }

@@ -385,6 +385,9 @@ impl UserContext {
             ReturnReason::Interrupted
         };
         task::preempt_if_needed();
+        drop(irq);
+        // A call stopped while its task ran a user program ends here.
+        crate::recover::check_abort();
         reason
     }
 }

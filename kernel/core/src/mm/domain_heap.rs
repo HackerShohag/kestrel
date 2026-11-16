@@ -324,8 +324,13 @@ impl DomainHeap {
             state.depots = core::array::from_fn(Depot::new);
             core::mem::replace(&mut state.pages, PageSet::new())
         };
-        // What the domain owned on the exchange heap goes with it.
-        crate::exchange::reclaim(self.inner.id);
+        // What the domain owned on the exchange heap goes with it, and so
+        // do the devices and interrupt lines it claimed.
+        in_kernel_heap(|| {
+            crate::exchange::reclaim(self.inner.id);
+            crate::io::revoke(self.inner.id);
+            crate::irq::revoke(self.inner.id);
+        });
         in_kernel_heap(|| {
             // The frames can only be freed after every CPU has forgotten
             // the mappings, so they have to be remembered until then. If

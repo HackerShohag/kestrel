@@ -41,9 +41,15 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 use core::str;
 
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::arch::context::{gate_abort, gate_enter};
+use crate::cpu;
 use crate::mm::kspace::KStack;
+use crate::sync::{SpinLock, irq};
 use crate::task;
+use crate::task::Task;
 
 /// Longest panic message a [`Fault`] keeps.
 const MESSAGE_MAX: usize = 192;
@@ -133,6 +139,67 @@ pub(crate) struct Gate {
     /// panic on the way out is not recovered as well.
     aborting: bool,
     report: Option<Report>,
+    /// For a call made with [`catch_abortable`]: how it is stopped.
+    abort: Option<Arc<TokenState>>,
+    /// The gate this one is inside of, or null. The gates of a task form
+    /// a chain through its stacks, innermost first.
+    previous: *mut Gate,
+}
+
+/// A way to stop a call made with [`catch_abortable`] from outside: from
+/// another task, a watchdog, a supervisor.
+///
+/// After [`abort`](AbortToken::abort), the call ends with a fault as soon
+/// as its task is interrupted while running it with interrupts enabled
+/// and no preemption guard held, or wakes up from a wait inside it, or
+/// comes back from user mode inside it. A call that has finished is not
+/// affected. A call that never runs again (it waits for something that
+/// never comes and nobody wakes it) is woken once by `abort` and then
+/// ends at its next wait.
+#[derive(Clone)]
+pub struct AbortToken(Arc<TokenState>);
+
+struct TokenState {
+    requested: AtomicBool,
+    /// The task running the call, while it runs.
+    task: SpinLock<Option<Arc<Task>>>,
+}
+
+impl AbortToken {
+    pub fn new() -> AbortToken {
+        crate::mm::in_kernel_heap(|| {
+            AbortToken(Arc::new(TokenState {
+                requested: AtomicBool::new(false),
+                task: SpinLock::new(None),
+            }))
+        })
+    }
+
+    /// Ask the call to stop.
+    pub fn abort(&self) {
+        self.0.requested.store(true, Ordering::SeqCst);
+        // A task waiting inside the call is woken to notice.
+        let task = self.0.task.lock().clone();
+        if let Some(task) = task {
+            task.unpark();
+        }
+        // A task running the call notices at its next interrupt; with
+        // the tick switched off on idle-looking CPUs, make one happen.
+        for index in 0..cpu::count() {
+            cpu::kick(index);
+        }
+    }
+
+    /// Whether [`abort`](AbortToken::abort) was called.
+    pub fn is_requested(&self) -> bool {
+        self.0.requested.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for AbortToken {
+    fn default() -> AbortToken {
+        AbortToken::new()
+    }
 }
 
 extern "C" fn trampoline<B: FnMut()>(body: *mut u8) {
@@ -171,6 +238,31 @@ unsafe fn run_on<B: FnMut()>(gate: &mut Gate, stack_top: usize, body: &mut B) ->
 /// A panic while interrupts are masked, including one while a spin lock is
 /// held, is not recovered and stops the kernel.
 pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
+    run_gated(action, None)
+}
+
+/// Like [`catch`], and the call can also be stopped from outside with
+/// `token` (see [`AbortToken`]).
+///
+/// Stopping a call at an arbitrary instruction is only as sound as a
+/// panic there because of what `action` can reach: it is `'static`, and
+/// it is `Send`, so whatever it shares with code outside the call is
+/// `Sync`, which in this kernel means atomics, or data behind a lock.
+/// Spin-lock sections run with interrupts masked and are never stopped
+/// in; a blocking lock held by the stopped call stays locked, as after a
+/// panic. Without `Send`, an `Rc<Cell<T>>` shared with the caller could
+/// be left half-written.
+pub fn catch_abortable<R>(
+    token: &AbortToken,
+    action: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, Fault> {
+    run_gated(action, Some(token.0.clone()))
+}
+
+fn run_gated<R>(
+    action: impl FnOnce() -> R + 'static,
+    abort: Option<Arc<TokenState>>,
+) -> Result<R, Fault> {
     let Some(stack) = KStack::new() else {
         return Err(Fault::new("no memory for a recovery stack"));
     };
@@ -178,6 +270,8 @@ pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
         saved_sp: 0,
         aborting: false,
         report: None,
+        abort,
+        previous: core::ptr::null_mut(),
     };
     let mut result = None;
     let mut action = Some(action);
@@ -192,12 +286,19 @@ pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
         body();
         return result.ok_or_else(|| Fault::new("the action did not run"));
     };
+    gate.previous = state.previous();
+    if let Some(abort) = &gate.abort {
+        *abort.task.lock() = Some(Task::current());
+    }
     // SAFETY: the stack was just created for this call. If the call is
     // abandoned the stack is forgotten below and so never reused. `action`
     // is `'static`: the abandoned frames can only have touched state that
     // stays consistent or stays locked (see the module documentation).
     let faulted = unsafe { run_on(&mut gate, stack.top(), &mut body) };
     let (abandoned, kept) = task::leave_gate(state, faulted);
+    if let Some(abort) = &gate.abort {
+        *abort.task.lock() = None;
+    }
 
     if faulted {
         // SAFETY: these are the pins of the frames that were just
@@ -263,4 +364,54 @@ pub(crate) fn landing_for_fault() -> Option<usize> {
 /// See [`landing_for_fault`].
 extern "C" fn fault_landing(address: usize) -> ! {
     panic!("kernel fault at {address:#x}: there is no memory there, or it may not be used this way")
+}
+
+/// Whether the running task is inside a call that has been asked to stop,
+/// at a point where it may be stopped: no preemption guard held, and no
+/// panic already on its way out.
+fn abort_wanted() -> bool {
+    if task::preempt_guards() > 0 {
+        return false;
+    }
+    let mut gate = task::current_gate();
+    while !gate.is_null() {
+        // SAFETY: the gates on a task's chain belong to `catch` calls
+        // further up its stacks that have not returned, so they are
+        // alive; only this task touches them.
+        let current = unsafe { &*gate };
+        if current.aborting {
+            return false;
+        }
+        if current
+            .abort
+            .as_ref()
+            .is_some_and(|token| token.requested.load(Ordering::SeqCst))
+        {
+            return true;
+        }
+        gate = current.previous;
+    }
+    false
+}
+
+/// Where an interrupted task continues if a call it is in has been asked
+/// to stop: a function that panics, so that the innermost gate ends the
+/// call. The trap handler calls this on the way back to kernel code that
+/// ran with interrupts enabled, after any switch to another task.
+pub(crate) fn abort_landing() -> Option<usize> {
+    abort_wanted().then_some(aborted as extern "C" fn(usize) -> ! as usize)
+}
+
+/// Stop here if a call the running task is in has been asked to stop.
+/// Called where a task resumes after waiting, and after user mode.
+pub(crate) fn check_abort() {
+    if irq::enabled() && abort_wanted() {
+        aborted(0);
+    }
+}
+
+extern "C" fn aborted(_: usize) -> ! {
+    panic!(
+        "the call was stopped from outside: it ran past its deadline or its domain is being shut down"
+    )
 }

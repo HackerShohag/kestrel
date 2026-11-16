@@ -541,6 +541,9 @@ pub fn park() {
     current_of(cpu::local(&irq))
         .notified
         .store(false, Ordering::SeqCst);
+    drop(irq);
+    // Woken because the call it waits in is being stopped?
+    crate::recover::check_abort();
 }
 
 /// End the calling task.
@@ -621,6 +624,25 @@ pub(crate) struct GateState {
     /// Blocking locks held when the gate was entered.
     #[cfg(debug_assertions)]
     locks: usize,
+}
+
+impl GateState {
+    /// The gate that was innermost before this one.
+    pub(crate) fn previous(&self) -> *mut Gate {
+        self.previous
+    }
+}
+
+/// Number of preemption guards the running task holds; 0 before tasking
+/// starts.
+pub(crate) fn preempt_guards() -> usize {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return 0;
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    unsafe { (*current).no_preempt.load(Ordering::Relaxed) }
 }
 
 /// Make `gate` the innermost recovery gate of the calling task. Returns

@@ -287,10 +287,16 @@ pub(crate) fn handle_interrupt() {
 }
 
 /// Called by the entry assembly for an interrupt taken in kernel mode.
-extern "C" fn interrupt_dispatch(_frame: &mut TrapFrame) {
+extern "C" fn interrupt_dispatch(frame: &mut TrapFrame) {
     handle_interrupt();
     // The interrupted code ran with interrupts enabled, so it holds no
     // spin lock and may be switched away from here. It resumes by
     // returning from this function.
     crate::task::preempt_if_needed();
+    // If a call it is in has been stopped meanwhile, it resumes in a
+    // function that panics there instead (see `recover::catch_abortable`).
+    if let Some(landing) = crate::recover::abort_landing() {
+        frame.x[0] = 0;
+        frame.pc = landing as u64;
+    }
 }

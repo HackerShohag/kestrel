@@ -10,7 +10,7 @@
 //! (`arch::intc::classify`); what to do about it is decided here.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use crate::arch::intc;
@@ -98,6 +98,10 @@ struct Line {
     pending: AtomicU64,
     /// The task to wake when one arrives.
     waiter: SpinLock<Option<Waiter>>,
+    /// The domain heap that claimed the line, or 0 for the kernel.
+    owner: u64,
+    /// Set when the line was taken away because its domain ended.
+    revoked: AtomicBool,
 }
 
 static LINES: SpinLock<[Option<Arc<Line>>; intc::DEVICE_LINES]> =
@@ -134,6 +138,8 @@ impl IrqLine {
                 level_triggered,
                 pending: AtomicU64::new(0),
                 waiter: SpinLock::new(None),
+                owner: crate::mm::domain_heap::current_owner(),
+                revoked: AtomicBool::new(false),
             });
             lines[slot] = Some(line.clone());
             line
@@ -176,9 +182,19 @@ impl IrqLine {
         Self::claim(source, level_triggered, false)
     }
 
+    /// Panic if the line was taken away because the domain that claimed
+    /// it ended.
+    fn check(&self) {
+        assert!(
+            !self.line.revoked.load(Ordering::Acquire),
+            "this interrupt line was revoked when the domain that claimed it ended"
+        );
+    }
+
     /// Collect the interrupts that arrived since the last call, without
     /// blocking.
     pub fn take(&self) -> u64 {
+        self.check();
         self.line.pending.swap(0, Ordering::AcqRel)
     }
 
@@ -186,6 +202,7 @@ impl IrqLine {
     /// return how many did since the last call.
     pub fn wait(&self) -> u64 {
         loop {
+            self.check();
             let count = self.take();
             if count > 0 {
                 return count;
@@ -210,6 +227,7 @@ impl IrqLine {
     /// number of interrupts since the last call, or pending with the
     /// context's waker registered to be called on the next interrupt.
     pub fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u64> {
+        self.check();
         let count = self.take();
         if count > 0 {
             return Poll::Ready(count);
@@ -229,8 +247,42 @@ impl IrqLine {
 
 impl Drop for IrqLine {
     fn drop(&mut self) {
-        intc::set_line_masked(self.line.source, true);
-        LINES.lock()[self.line.slot] = None;
+        let mut lines = LINES.lock();
+        // A revoked line's slot may hold somebody else's line by now.
+        let slot = &mut lines[self.line.slot];
+        if slot
+            .as_ref()
+            .is_some_and(|line| Arc::ptr_eq(line, &self.line))
+        {
+            intc::set_line_masked(self.line.source, true);
+            *slot = None;
+        }
+    }
+}
+
+/// Take away every line that domain heap `owner` claimed: mask it, free
+/// its slot, and wake whoever waits on it, who finds it revoked. Called
+/// when the heap is destroyed.
+pub(crate) fn revoke(owner: u64) {
+    let mut revoked = alloc::vec::Vec::new();
+    {
+        let mut lines = LINES.lock();
+        for slot in lines.iter_mut() {
+            if slot.as_ref().is_some_and(|line| line.owner == owner)
+                && let Some(line) = slot.take()
+            {
+                intc::set_line_masked(line.source, true);
+                line.revoked.store(true, Ordering::Release);
+                revoked.push(line);
+            }
+        }
+    }
+    for line in revoked {
+        match line.waiter.lock().take() {
+            Some(Waiter::Task(task)) => task.unpark(),
+            Some(Waiter::Waker(waker)) => waker.wake(),
+            None => {}
+        }
     }
 }
 
