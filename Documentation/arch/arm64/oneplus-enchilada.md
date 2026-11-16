@@ -23,8 +23,8 @@ only the device tree and the packaging are specific to the phone.
 ## Build and start
 
 ```
-cargo xtask oneplus-enchilada_defconfig
-cargo xtask build
+make oneplus-enchilada_defconfig
+make
 ```
 
 The first command configures the kernel for the phone (`.config` at the root
@@ -33,8 +33,7 @@ second builds the AArch64 kernel, completes and compiles the device tree,
 checks it with the kernel's own parser, and writes
 `target/boards/oneplus-enchilada/boot.img`. Add `--release` for an optimised
 kernel. The command line comes from `CONFIG_CMDLINE` (`reboot=120` in the
-defconfig); change it with `cargo xtask config CMDLINE="reboot=600"` or
-`cargo xtask menuconfig`, or for one build with `--cmdline`.
+defconfig); change it with `scripts/config --set-str CMDLINE "reboot=600"` or `make menuconfig` (General setup), or for one build with `make XTASKFLAGS="--cmdline reboot=600"`.
 
 Put the phone into fastboot mode (power off, then hold volume up and power),
 connect it, note which slot it boots from, and start the image:

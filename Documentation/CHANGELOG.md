@@ -21,6 +21,16 @@ milestones of the roadmap in `DEVELOPERS_GUIDE.md`. Dates are ISO 8601.
 
 ### Project
 
+#### 2026-11-16: Linux's configuration tools
+
+- `make menuconfig`: a full-screen program that looks and works like Linux's, with menus, `[*]` options, choices, text input, help screens, search, Save, Load and the question on leaving. No library is needed: `stty` and ANSI escape codes.
+- Linux's other configuration targets, with Linux's behaviour: `config` (line by line), `oldconfig`, `olddefconfig`, `listnewconfig`, `defconfig` (by `ARCH`), `savedefconfig`, `allnoconfig`, `allyesconfig`, `alldefconfig`, and `scripts/config`.
+- A `Makefile` at the root, so that all of it, and building, works as `make TARGET`; `make help` lists the targets.
+- The `Kconfig` language gained what these need: `menu`, `choice`, `comment`, `select`, conditional defaults and expressions with `!`, `&&` and `||`. The options are now in Linux's menus (General setup, Platform selection, Device Drivers, Kernel hacking), and the board is a choice: `CONFIG_BOARD_Q35`, `CONFIG_BOARD_VIRT`, `CONFIG_BOARD_ONEPLUS_ENCHILADA`. `.config` is written with menu titles, as Linux writes it.
+- `Documentation/kbuild/kconfig.md` and `kconfig-language.md` describe it all.
+- Markdown files keep each paragraph on one line, so they read well at any width.
+- The build with the configuration system passed the self-test on the OnePlus 6.
+
 #### 2026-11-16: configuring the kernel, as in Linux
 
 - The kernel is configured before it is built: `cargo xtask <board>_defconfig`

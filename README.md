@@ -4,31 +4,25 @@
 
 # Kestrel
 
-Kestrel is a framekernel written in Rust. All `unsafe` code is in one small
-crate, the trusted core, which provides mechanism only; everything else
-(scheduling, memory policy, isolation domains, drivers) is safe Rust on top of
-it. It runs on x86-64 and on AArch64, in QEMU and on a OnePlus 6 phone.
+Kestrel is a framekernel written in Rust. All `unsafe` code is in one small crate, the trusted core, which provides mechanism only; everything else (scheduling, memory policy, isolation domains, drivers) is safe Rust on top of it. It runs on x86-64 and on AArch64, in QEMU and on a OnePlus 6 phone.
 
-It is being built in five stages. Stages 1 and 2 (the core, and the execution
-model: scheduler, async executor, allocators, RCU, capabilities) are done;
-Stage 3 (isolation domains and recovery from faults) is in progress.
+It is being built in five stages. Stages 1 and 2 (the core, and the execution model: scheduler, async executor, allocators, RCU, capabilities) are done; Stage 3 (isolation domains and recovery from faults) is in progress.
 
 ## Try it
 
-You need Rust through `rustup` and QEMU (`qemu-system-x86_64` with OVMF
-firmware, `qemu-system-aarch64`). The toolchain and targets are pinned in
-`rust-toolchain.toml` and install themselves on first use.
+You need Rust through `rustup` and QEMU (`qemu-system-x86_64` with OVMF firmware, `qemu-system-aarch64`). The toolchain and targets are pinned in `rust-toolchain.toml` and install themselves on first use.
 
-As with Linux, choose a board first; that writes `.config`:
+As with Linux, configure first, then build:
 
 ```
-cargo xtask defconfig                    # list the boards
-cargo xtask q35_defconfig                # PC in QEMU; or virt_defconfig, oneplus-enchilada_defconfig
-cargo xtask menuconfig                   # change options, if you like
-cargo xtask test                         # build, boot in QEMU, run the self-test
-cargo xtask run                          # boot with the console on the terminal
-cargo xtask build                        # for the OnePlus 6: its boot image
+make help                         # everything there is
+make q35_defconfig                # the PC that QEMU emulates; or virt_defconfig, oneplus-enchilada_defconfig
+make menuconfig                   # change options, if you like
+make test                         # build, boot in QEMU, run the self-test
+make run                          # boot with the console on the terminal
 ```
+
+`Documentation/kbuild/kconfig.md` explains the configuration; every `make` target is also `cargo xtask <target>`.
 
 ## Where things are
 
@@ -43,6 +37,7 @@ The tree follows the layout of the Linux source tree.
 | `arch/<arch>/selftest/` | The parts of the self-test that are machine code or need a particular device |
 | `arch/<arch>/configs/` | A defconfig per board |
 | `Kconfig`, `*/Kconfig` | The configuration options |
+| `Makefile`, `scripts/` | `make menuconfig` and the other familiar targets |
 | `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only place with `unsafe` |
 | `kernel/sched/`, `sync/`, `async/`, `cap/`, `domain/` | Scheduling policy, blocking primitives, the async executor, capabilities, isolation domains |
 | `mm/` | Memory policy |
@@ -55,13 +50,10 @@ The tree follows the layout of the Linux source tree.
 
 ## Read next
 
-- `Documentation/DEVELOPERS_GUIDE.md`: what a framekernel is, the roadmap,
-  building and testing, the boot flow, the memory layout, and the rules every
-  change has to follow.
+- `Documentation/DEVELOPERS_GUIDE.md`: what a framekernel is, the roadmap, building and testing, the boot flow, the memory layout, and the rules every change has to follow.
 - `Documentation/CHANGELOG.md`: what has been built, milestone by milestone.
 - `Documentation/arch/arm64/oneplus-enchilada.md`: running it on the phone.
 
 ## License
 
-GPL-2.0-only; see `COPYING`. `CREDITS` names the people and projects whose
-work Kestrel is made of or builds on.
+GPL-2.0-only; see `COPYING`. `CREDITS` names the people and projects whose work Kestrel is made of or builds on.
