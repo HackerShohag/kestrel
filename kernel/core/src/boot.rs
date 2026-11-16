@@ -6,7 +6,7 @@
 
 use core::{slice, str};
 
-use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryRegion};
+use kestrel_bootinfo::{BOOT_MAGIC, BOOT_VERSION, BootInfo, MemoryKind, MemoryRegion};
 
 use crate::fdt::Fdt;
 use crate::mm::phys_to_virt;
@@ -104,6 +104,26 @@ pub fn device_tree() -> Option<Fdt<'static>> {
         )
     };
     Fdt::new(blob)
+}
+
+/// The initial RAM disk the boot loader loaded, if any: on x86-64 the
+/// file `\kestrel\initrd` next to the kernel, elsewhere what the device
+/// tree's `chosen` node names.
+pub fn initrd() -> Option<&'static [u8]> {
+    let info = boot_info();
+    let (start, len) = (info.initrd, info.initrd_len);
+    let end = start.checked_add(len)?;
+    // Only memory the map says the loader kept, which is never reused.
+    let kept = memory_regions().iter().any(|region| {
+        region.kind == MemoryKind::LOADER && region.start <= start && end <= region.end()
+    });
+    if start == 0 || len == 0 || !kept {
+        return None;
+    }
+    // SAFETY: the bytes lie in one `LOADER` region of the memory map,
+    // which the kernel never reuses or writes, and RAM is in the direct
+    // map. The contents are untrusted data to the caller.
+    Some(unsafe { slice::from_raw_parts(phys_to_virt(start as usize) as *const u8, len as usize) })
 }
 
 /// The kernel command line, or an empty string.
