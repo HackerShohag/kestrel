@@ -7,8 +7,10 @@
 //! machine; without one they say so and pass.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::time::Duration;
 
+use kestrel_core::dma::{self, DmaSpace};
 use kestrel_core::io::{IoError, IoMem};
 use kestrel_core::pci::{self, COMMAND, COMMAND_BUS_MASTER, FunctionInfo, PciFunction};
 use kestrel_domain::Domain;
@@ -24,6 +26,14 @@ pub(super) mod edu {
     pub const FACTORIAL: usize = 0x08;
     pub const STATUS: usize = 0x20;
     pub const STATUS_COMPUTING: u32 = 1;
+    pub const DMA_SOURCE: usize = 0x80;
+    pub const DMA_DESTINATION: usize = 0x88;
+    pub const DMA_COUNT: usize = 0x90;
+    pub const DMA_COMMAND: usize = 0x98;
+    pub const DMA_START: u64 = 1;
+    pub const DMA_TO_MEMORY: u64 = 2;
+    /// Where the device's own buffer is, in its DMA commands.
+    pub const BUFFER: u64 = 0x4_0000;
 }
 
 pub(super) fn find_edu() -> Option<&'static FunctionInfo> {
@@ -135,6 +145,171 @@ pub fn functions_end_with_their_domain() -> Result<(), String> {
         registers.is_ok(),
         "the registers stayed claimed after the driver ended: {:?}",
         registers.as_ref().err()
+    );
+    Ok(())
+}
+
+/// Have the device copy `count` bytes from `source` to `destination` (one
+/// of them its own buffer) and wait until it is done.
+fn copy(registers: &IoMem, source: u64, destination: u64, count: u64, to_memory: bool) -> bool {
+    registers.write64(edu::DMA_SOURCE, source);
+    registers.write64(edu::DMA_DESTINATION, destination);
+    registers.write64(edu::DMA_COUNT, count);
+    let direction = if to_memory { edu::DMA_TO_MEMORY } else { 0 };
+    registers.write64(edu::DMA_COMMAND, edu::DMA_START | direction);
+    wait_until(Duration::from_secs(2), || {
+        registers.read64(edu::DMA_COMMAND) & edu::DMA_START == 0
+    })
+}
+
+fn no_iommu() -> Result<(), String> {
+    kestrel_core::kprintln!("        (no IOMMU on this machine; not exercised)");
+    Ok(())
+}
+
+pub fn dma_reaches_only_its_buffers() -> Result<(), String> {
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    if !dma::available() {
+        return no_iommu();
+    }
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    check!(
+        function.set_bus_master(true).err() == Some(IoError::NoIommu),
+        "the device could master the bus outside a DMA space"
+    );
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    let source = space.allocate(4096, false).map_err(error("a buffer"))?;
+    let target = space.allocate(4096, true).map_err(error("a buffer"))?;
+    // Read-only and never used by the device: an IOMMU may apply a cached
+    // translation's permissions without recording a fault (QEMU's VT-d
+    // does), so the write test needs a page it has to look up.
+    let untouched = space.allocate(4096, false).map_err(error("a buffer"))?;
+    // Another space with a buffer at the same IO address as `source`.
+    let other = DmaSpace::new().map_err(error("a second DMA space"))?;
+    let elsewhere = other.allocate(4096, true).map_err(error("a buffer"))?;
+    let pattern: Vec<u8> = (0..4096).map(|index| (index * 7 % 251) as u8).collect();
+    source.write(0, &pattern);
+    untouched.write(0, &pattern);
+    elsewhere.write(0, &[0xAA; 4096]);
+
+    space
+        .attach(&function)
+        .map_err(error("attaching the device"))?;
+    function
+        .set_bus_master(true)
+        .map_err(error("bus mastering"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    let _ = dma::faults();
+
+    // Through the device and back.
+    check!(
+        copy(&registers, source.io_address(), edu::BUFFER, 4096, false)
+            && copy(&registers, edu::BUFFER, target.io_address(), 4096, true),
+        "the device did not finish copying"
+    );
+    let mut back = alloc::vec![0; 4096];
+    target.read(0, &mut back);
+    check!(
+        back == pattern,
+        "the data did not come back through the device"
+    );
+
+    // Past the end of a buffer, and into a buffer it may only read.
+    let requester = info.address.requester_id();
+    for (what, address) in [
+        ("past a buffer", target.io_address() + 4096),
+        ("into a read-only buffer", untouched.io_address()),
+    ] {
+        check!(
+            copy(&registers, edu::BUFFER, address, 4096, true),
+            "the device did not finish a write {what}"
+        );
+        let reported = wait_until(Duration::from_secs(1), || {
+            dma::faults()
+                .iter()
+                .any(|fault| fault.requester == requester && fault.write)
+        });
+        check!(reported, "a write {what} was not reported");
+    }
+    let mut unchanged = alloc::vec![0; 4096];
+    untouched.read(0, &mut unchanged);
+    check!(unchanged == pattern, "the read-only buffer was written");
+    // A cached read-only translation refuses writes as well.
+    check!(
+        copy(&registers, edu::BUFFER, source.io_address(), 4096, true),
+        "the device did not finish a write into the buffer it read"
+    );
+    source.read(0, &mut unchanged);
+    check!(
+        unchanged == pattern,
+        "the buffer the device read was written"
+    );
+    elsewhere.read(0, &mut unchanged);
+    check!(
+        unchanged.iter().all(|&byte| byte == 0xAA),
+        "a buffer of another space was written"
+    );
+
+    // Without its space the device stops.
+    drop(space);
+    check!(
+        function.read16(COMMAND) & COMMAND_BUS_MASTER == 0,
+        "the device still masters the bus after its space went"
+    );
+    check!(
+        function.set_bus_master(true).err() == Some(IoError::NoIommu),
+        "the device could master the bus after its space went"
+    );
+    drop(target);
+    Ok(())
+}
+
+pub fn dma_ends_with_its_domain() -> Result<(), String> {
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    if !dma::available() {
+        return no_iommu();
+    }
+    let address = info.address;
+    let frames = kestrel_core::mm::frame::stats().free;
+    for _ in 0..5 {
+        let domain = Domain::new("edu driver");
+        let started = domain.call(move || {
+            let (Ok(function), Ok(space)) = (PciFunction::claim(address), DmaSpace::new()) else {
+                return false;
+            };
+            let Ok(buffer) = space.allocate(64 << 10, true) else {
+                return false;
+            };
+            if space.attach(&function).is_err() || function.set_bus_master(true).is_err() {
+                return false;
+            }
+            core::mem::forget((function, space, buffer));
+            true
+        });
+        check!(
+            matches!(started, Ok(true)),
+            "the driver could not set up DMA"
+        );
+        let _ = domain.call(|| panic!("the driver fails"));
+        let function = PciFunction::claim(address);
+        check!(function.is_ok(), "the device stayed claimed");
+        let function = function.map_err(|_| String::new())?;
+        check!(
+            function.read16(COMMAND) & COMMAND_BUS_MASTER == 0
+                && function.set_bus_master(true).err() == Some(IoError::NoIommu),
+            "the device kept its DMA after its driver ended"
+        );
+    }
+    let now = kestrel_core::mm::frame::stats().free;
+    check!(
+        now + 16 >= frames,
+        "the drivers' DMA memory was not freed: {} frames fewer",
+        frames.saturating_sub(now)
     );
     Ok(())
 }

@@ -525,7 +525,7 @@ fn find_ovmf() -> Result<(PathBuf, PathBuf)> {
 fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
     let mut command = Command::new(Arch::Aarch64.qemu());
     command
-        .args(["-machine", "virt,gic-version=3"])
+        .args(["-machine", "virt,gic-version=3,iommu=smmuv3"])
         // A PCI test device with a DMA engine, for the self-test.
         .args(["-device", "edu"])
         .args(["-smp", &options.smp.to_string()])
@@ -565,6 +565,9 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
     let mut command = Command::new("qemu-system-x86_64");
     command
         .args(["-machine", "q35"])
+        // VT-d, so that devices can be given DMA; before the devices it
+        // translates for.
+        .args(["-device", "intel-iommu"])
         .args(["-smp", &options.smp.to_string()])
         .args(["-m", &format!("{}M", options.memory_mib)])
         .args([

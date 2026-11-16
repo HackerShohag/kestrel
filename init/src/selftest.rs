@@ -201,6 +201,14 @@ const TESTS: &[(&str, Test)] = &[
         "pci: functions end with their domain",
         pci::functions_end_with_their_domain,
     ),
+    (
+        "dma: a device reaches only its buffers",
+        pci::dma_reaches_only_its_buffers,
+    ),
+    (
+        "dma: DMA ends with its domain",
+        pci::dma_ends_with_its_domain,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
