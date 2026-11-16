@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+#
+# The targets a kernel developer expects: `make menuconfig`, `make
+# <board>_defconfig`, `make`, `make help`. Each runs `cargo xtask`, which
+# does the work; the two are interchangeable.
+#
+#   ARCH=x86|arm64        for `defconfig`: the architecture whose default
+#                         board to configure; for the targets that build:
+#                         use that architecture's QEMU board for this
+#                         command only, without touching .config
+#   XTASKFLAGS="..."      more options for the targets that build, for
+#                         example XTASKFLAGS="--release --smp 8 --kvm"
+#
+
+XTASK := cargo xtask
+ifneq ($(ARCH),)
+ARCHFLAGS := --arch $(ARCH)
+endif
+
+CONFIG_TARGETS := config menuconfig oldconfig olddefconfig listnewconfig \
+	savedefconfig allnoconfig allyesconfig alldefconfig
+BUILD_TARGETS := build run test crash bootimg
+
+.PHONY: all help check clean mrproper distclean defconfig audit miri \
+	$(CONFIG_TARGETS) $(BUILD_TARGETS)
+
+all: build
+
+$(CONFIG_TARGETS):
+	@$(XTASK) $@
+
+defconfig:
+	@$(XTASK) defconfig $(ARCHFLAGS)
+
+%_defconfig:
+	@$(XTASK) $@
+
+$(BUILD_TARGETS):
+	@$(XTASK) $@ $(ARCHFLAGS) $(XTASKFLAGS)
+
+audit miri help:
+	@$(XTASK) $@
+
+check:
+	cargo test -p kestrel-core
+	cargo test -p kestrel-fbcon
+	cargo test -p xtask
+
+clean:
+	cargo clean
+
+mrproper distclean: clean
+	rm -f .config .config.old defconfig
