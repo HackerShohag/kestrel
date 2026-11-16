@@ -2,6 +2,10 @@
 
 # Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
+menu "Device Drivers"
+
+menu "Graphics support"
+
 config FB_CONSOLE
 	bool "Console on the boot loader's framebuffer"
 	default y
@@ -10,3 +14,23 @@ config FB_CONSOLE
 	  loader leaves on and describes in the device tree (drivers/fbcon).
 	  On a phone that is the only console there is. Machines without one
 	  are not affected.
+
+endmenu
+
+menu "Watchdog Timer Support"
+
+config QCOM_WDT
+	bool "Stop the Qualcomm watchdog the boot loader left running"
+	depends on ARM64
+	help
+	  Qualcomm boot loaders can start the kernel with the application
+	  processor's watchdog counting. Nothing in the kernel feeds it, so
+	  it would reset the machine a little later. With this option the
+	  kernel finds the watchdog in the device tree and switches it off
+	  first thing (init/src/board.rs).
+
+	  Say Y for Qualcomm phones and boards.
+
+endmenu
+
+endmenu

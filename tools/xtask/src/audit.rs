@@ -254,10 +254,12 @@ const HEADER_LINES: usize = 25;
 fn license_line(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let script = path.parent().is_some_and(|dir| dir.ends_with("scripts"));
     match (name, extension) {
-        (".gitignore" | "Kconfig", _) | (_, "toml" | "overlay-labels") => {
+        (".gitignore" | "Makefile", _) | (_, "toml" | "overlay-labels") => {
             Some(format!("# {LICENSE}"))
         }
+        _ if name.starts_with("Kconfig") || script => Some(format!("# {LICENSE}")),
         (_, "rs" | "dts" | "dtsi") => Some(format!("// {LICENSE}")),
         (_, "lds") => Some(format!("/* {LICENSE} */")),
         (_, "md") => Some(format!("<!-- {LICENSE} -->")),
@@ -316,7 +318,10 @@ fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), 
             continue;
         };
         let text = read(&file)?;
-        if text.lines().next() != Some(expected.as_str()) {
+        // A script starts with the interpreter; the identifier goes on the
+        // second line then, as in Linux.
+        let first = text.lines().find(|line| !line.starts_with("#!"));
+        if first != Some(expected.as_str()) {
             problems.push(format!(
                 "{}: the first line must be `{expected}`",
                 relative(root, &file)

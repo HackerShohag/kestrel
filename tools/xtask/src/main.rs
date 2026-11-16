@@ -4,27 +4,11 @@
 
 //! Build, run, test and audit tooling for Kestrel.
 //!
-//! Like Linux, the kernel is configured before it is built: choose a board,
-//! which writes `.config` at the root of the tree, then build. See
-//! `config.rs` and the `Kconfig` files.
-//!
-//! ```text
-//! cargo xtask NAME_defconfig     configure for a board (or: defconfig NAME;
-//!                                without a name, list the boards)
-//! cargo xtask menuconfig         change options interactively
-//! cargo xtask config [SYM=VAL]   show the configuration, or change options
-//! cargo xtask savedefconfig      write the minimal configuration to ./defconfig
-//!
-//! cargo xtask build              build what .config describes: an image for
-//!                                QEMU, or a boot image for a real machine
-//! cargo xtask run                boot in QEMU, console on the terminal
-//! cargo xtask test               boot in QEMU and check the self-test
-//! cargo xtask crash              boot with deliberate crashes; each must end
-//!                                in a panic report
-//! cargo xtask bootimg            build, for a board that needs a boot image
-//! cargo xtask audit              check the unsafe rules and the headers
-//! cargo xtask miri               the core's host tests under Miri
-//! ```
+//! Like Linux, the kernel is configured before it is built, with the same
+//! targets: `make menuconfig` (or `cargo xtask menuconfig`), `make
+//! <board>_defconfig`, and so on; the `Makefile` at the root runs this
+//! program. `cargo xtask help` lists everything. The configuration targets
+//! are described in `Documentation/kbuild/kconfig.md`.
 //!
 //! Options for the commands that build:
 //!
@@ -41,6 +25,7 @@ mod config;
 mod fat;
 mod image;
 mod kconfig;
+mod menuconfig;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -167,20 +152,22 @@ fn main() -> ExitCode {
                 _ => bootimg(&options),
             }
         }
-        "defconfig" => config::defconfig(&root, options.rest.first().map(String::as_str)),
-        name if name.ends_with("_defconfig") => config::defconfig(&root, Some(name)),
-        "config" => config::config(&root, &options.rest),
-        "menuconfig" => config::menuconfig(&root),
+        "defconfig" => config::defconfig(&root, options.defconfig.as_deref(), None),
+        name if name.ends_with("_defconfig") => config::defconfig(&root, Some(name), None),
+        "config" => config::conf(&root, config::Ask::All),
+        "oldconfig" => config::conf(&root, config::Ask::New),
+        "olddefconfig" => config::olddefconfig(&root),
+        "listnewconfig" => config::listnewconfig(&root),
         "savedefconfig" => config::savedefconfig(&root),
+        "allnoconfig" => config::all(&root, config::All::No),
+        "allyesconfig" => config::all(&root, config::All::Yes),
+        "alldefconfig" => config::all(&root, config::All::Default),
+        "menuconfig" => menuconfig::menuconfig(&root),
+        "setconfig" => config::setconfig(&root, &options.rest),
         "audit" => audit::run(&root),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
-            println!(
-                "usage: cargo xtask <NAME_defconfig|defconfig|menuconfig|config|savedefconfig>\n       \
-                 cargo xtask <build|run|test|crash|bootimg> [--defconfig NAME | --arch x86|arm64] \
-                 [--release] [--cmdline TEXT] [--smp N] [--mem MIB] [--kvm] [--cpu MODEL]\n       \
-                 cargo xtask <audit|miri>"
-            );
+            help(&root);
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -192,6 +179,62 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `help`: what can be done, in the shape of Linux's `make help`.
+fn help(root: &Path) {
+    println!(
+        "Kestrel: run as `make TARGET` or `cargo xtask TARGET`.
+
+Configuration targets:
+  config          - Update current config utilising a line-oriented program
+  menuconfig      - Update current config utilising a menu based program
+  oldconfig       - Update current config utilising a provided .config as base
+  olddefconfig    - Same as oldconfig but sets new symbols to their default value
+                    without prompting
+  listnewconfig   - List new options
+  defconfig       - New config with default from ARCH supplied defconfig
+                    (ARCH=x86: q35, ARCH=arm64: virt)
+  savedefconfig   - Save current config as ./defconfig (minimal config)
+  allnoconfig     - New config where all options are answered with no
+  allyesconfig    - New config where all options are accepted with yes
+  alldefconfig    - New config with all symbols set to default
+  scripts/config  - Change options in .config from the command line
+
+Board configurations:"
+    );
+    for (name, machine) in config::defconfigs(root) {
+        println!(
+            "  {name:<28} - {} [{}]",
+            machine.description,
+            machine.arch.dir()
+        );
+    }
+    println!(
+        "
+Building and running (they read .config):
+  all, build      - Build what .config describes: an image for QEMU, or the
+                    boot image of a real machine
+  run             - Boot in QEMU with the console on the terminal
+  test            - Boot in QEMU and check that the self-test passes
+  crash           - Boot with deliberate crashes; each must end in a panic report
+  bootimg         - Build, for a board that needs a boot image
+
+Checks:
+  audit           - The unsafe rules, the core's size budget, the file headers
+  miri            - The core's host tests under Miri
+  check           - Host tests of the core, the console and the Kconfig reader
+
+Cleaning:
+  clean           - Remove the build output (target/)
+  mrproper        - clean, and remove .config, .config.old and ./defconfig
+
+Options for the targets that build (make: XTASKFLAGS=\"...\", or ARCH=):
+  --defconfig NAME | --arch x86|arm64   configure this command only
+  --release   --cmdline TEXT   --smp N   --mem MIB   --kvm   --cpu MODEL
+
+Documentation/kbuild/kconfig.md describes all of it."
+    );
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {

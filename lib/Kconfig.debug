@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+menu "Kernel hacking"
+
+config DEBUG_KERNEL
+	bool "Debug build"
+	default y
+	help
+	  Build with debug assertions and few optimisations, which also arms
+	  the lock-order checker. Say N for a release build, the same as
+	  `--release`.
+
+config SELFTEST
+	bool "Run the self-test at boot"
+	default y
+	help
+	  The kernel runs its self-test once it is up and reports PASS or
+	  FAIL. `make test` needs it. Without it the kernel has nothing to
+	  run yet and stops right after booting.
+
+endmenu

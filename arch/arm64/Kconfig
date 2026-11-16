@@ -5,16 +5,4 @@
 config ARM64
 	bool
 	help
-	  The 64-bit ARM architecture (AArch64). Set from the board.
-
-config QCOM_WDT
-	bool "Stop the Qualcomm watchdog the boot loader left running"
-	depends on ARM64
-	help
-	  Qualcomm boot loaders can start the kernel with the application
-	  processor's watchdog counting. Nothing in the kernel feeds it, so
-	  it would reset the machine a little later. With this option the
-	  kernel finds the watchdog in the device tree and switches it off
-	  first thing (init/src/board.rs).
-
-	  Say Y for Qualcomm phones and boards.
+	  The 64-bit ARM architecture (AArch64). Selected by the board.

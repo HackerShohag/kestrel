@@ -2,13 +2,53 @@
 
 # Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-config BOARD
-	string "Board"
+menu "Platform selection"
+
+choice
+	prompt "Board"
+	default BOARD_Q35
 	help
 	  The machine the kernel is built for. It decides the architecture,
-	  and what `cargo xtask build` produces: an image that QEMU boots
-	  (q35, virt) or a boot image for a real machine (oneplus-enchilada).
-	  Start from the board's defconfig: `cargo xtask <board>_defconfig`.
+	  and what `make` produces: an image that QEMU boots, or the boot
+	  image of a real machine. Each board has a defconfig to start from:
+	  `make <board>_defconfig`.
+
+config BOARD_Q35
+	bool "QEMU q35 PC (x86)"
+	select X86
+	help
+	  A PC as QEMU emulates it, with UEFI firmware (OVMF). The kernel is
+	  started by Kestrel's own UEFI loader. `make run` and `make test`
+	  boot it.
+
+config BOARD_VIRT
+	bool "QEMU virt machine (arm64)"
+	select ARM64
+	help
+	  QEMU's generic ARM machine with a GICv3 interrupt controller. QEMU
+	  loads the kernel image directly. `make run` and `make test` boot
+	  it.
+
+config BOARD_ONEPLUS_ENCHILADA
+	bool "OnePlus 6 (enchilada)"
+	select ARM64
+	help
+	  The OnePlus 6 phone (Qualcomm SDM845). `make` produces a boot image
+	  to start with `fastboot boot`; see
+	  Documentation/arch/arm64/oneplus-enchilada.md.
+
+endchoice
+
+config BOARD
+	string
+	default "q35" if BOARD_Q35
+	default "virt" if BOARD_VIRT
+	default "oneplus-enchilada" if BOARD_ONEPLUS_ENCHILADA
+	help
+	  The name of the board, as the build tooling and the kernel's
+	  banner use it. Set from the choice above.
+
+endmenu
 
 source "arch/x86/Kconfig"
 source "arch/arm64/Kconfig"

@@ -28,6 +28,14 @@ use kestrel_core::bootinfo::MemoryKind;
 use kestrel_core::power::{self, ExitCode};
 use kestrel_core::{boot, info, kprintln, mm};
 
+// Without the self-test, nothing in the image uses these services yet.
+// They stay linked so that the image is made of the same crates whatever
+// the configuration.
+#[cfg(not(CONFIG_SELFTEST))]
+use {
+    kestrel_async as _, kestrel_cap as _, kestrel_domain as _, kestrel_mem as _, kestrel_sync as _,
+};
+
 kestrel_core::kernel_main!(main);
 
 fn main() {

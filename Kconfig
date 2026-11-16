@@ -3,12 +3,15 @@
 # Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 #
-# Kestrel configuration. Read by `cargo xtask` (menuconfig, defconfig and
-# every build) and by the build script of the kernel image, which turns the
-# options into `CONFIG_*` cfgs for the Rust code, as Linux does.
+# Kestrel configuration, in the language of Linux's Kconfig files (the
+# subset Kestrel understands is described in
+# Documentation/kbuild/kconfig-language.md). Read by `make menuconfig` and
+# the other configuration targets, and by the build script of the kernel
+# image, which turns the options into `CONFIG_*` cfgs for the Rust code.
 #
-mainmenu "Kestrel Configuration"
+mainmenu "Kestrel/$(ARCH) $(KERNELVERSION) Kernel Configuration"
 
-source "arch/Kconfig"
 source "init/Kconfig"
+source "arch/Kconfig"
 source "drivers/Kconfig"
+source "lib/Kconfig.debug"

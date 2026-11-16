@@ -2,32 +2,20 @@
 
 # Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
+menu "General setup"
+
+config LOCALVERSION
+	string "Local version - append to kernel release"
+	help
+	  Appended to the version in the kernel's banner, to tell builds
+	  apart. Example: "-test" makes it "Kestrel 0.1.0-test".
+
 config CMDLINE
-	string "Kernel command line"
+	string "Default kernel command line"
 	help
 	  The command line given to the kernel: written into the boot image,
 	  the boot partition of the UEFI loader, or QEMU's -append. Boot
 	  loaders may add to it. The kernel understands reboot=SECONDS
 	  (restart that long after the self-test) and crash=KIND.
 
-config LOCALVERSION
-	string "Local version"
-	help
-	  Appended to the version in the kernel's banner, to tell builds
-	  apart.
-
-config DEBUG_KERNEL
-	bool "Debug build"
-	default y
-	help
-	  Build without optimisations beyond the basic ones and with debug
-	  assertions, which also arms the lock-order checker. Say N for a
-	  release build, the same as `--release`.
-
-config SELFTEST
-	bool "Run the self-test at boot"
-	default y
-	help
-	  The kernel runs its self-test once it is up and reports PASS or
-	  FAIL. `cargo xtask test` needs it. Without it the kernel has
-	  nothing to run yet and stops right after booting.
+endmenu
