@@ -24,9 +24,13 @@
 //! good for as long as that incarnation lives and not a moment longer.
 //! Using it afterwards is not memory corruption: the address leads
 //! nowhere, so the access is a kernel fault, which ends the caller's
-//! domain call if it is in one and the kernel otherwise. Until the exchange
-//! heap exists, pass plain values out of a domain and copy what must
-//! outlive it.
+//! domain call if it is in one and the kernel otherwise.
+//!
+//! Data that is to cross the boundary and stay usable goes on the exchange
+//! heap (`kestrel_core::exchange::RRef`) and through
+//! [`Domain::call_with`], which accepts only what may cross. An `RRef`
+//! belongs to the domain that holds it: it is freed if that domain faults,
+//! and it survives the domain it came from.
 //!
 //! What a fault still leaves behind (see `kestrel_core::recover`): locks
 //! the abandoned call held stay locked. Domains should therefore keep
@@ -42,6 +46,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use kestrel_core::exchange::Exchangeable;
 use kestrel_core::mm::{DomainHeap, in_kernel_heap};
 use kestrel_core::recover::{self, Fault};
 use kestrel_core::sync::SpinLock;
@@ -210,6 +215,31 @@ impl Domain {
         }
         incarnation.leave();
         outcome.map_err(DomainError::Fault)
+    }
+
+    /// Call `action` inside the domain with `argument`, and get its
+    /// result back, where both are values that may cross a domain
+    /// boundary ([`Exchangeable`]).
+    ///
+    /// This is the way to hand data to a domain and take data from it.
+    /// `action` is a plain function, so nothing gets in except the
+    /// argument; the bound keeps out what points into a heap that could
+    /// die. Exchange values (`RRef`) in the argument become the domain's
+    /// on the way in, so that they are freed if the domain faults while
+    /// it has them, and those in the result become the caller's on the
+    /// way out, so that they survive the domain.
+    pub fn call_with<A, R>(&self, argument: A, action: fn(A) -> R) -> Result<R, DomainError>
+    where
+        A: Exchangeable,
+        R: Exchangeable,
+    {
+        let mut result = self.call(move || {
+            let mut argument = argument;
+            argument.adopt();
+            action(argument)
+        })?;
+        result.adopt();
+        Ok(result)
     }
 
     /// Accept calls again, as a new incarnation of the domain with an
