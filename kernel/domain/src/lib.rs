@@ -227,13 +227,17 @@ impl Domain {
     /// Each ends with a fault, which ends the incarnation. Returns how
     /// many were stopped.
     pub fn stop_overdue(&self, deadline: Duration) -> usize {
+        // Read before the lock: a call that starts in between began after
+        // `now`, so its age saturates to zero rather than underflowing.
         let now = time::now();
         let incarnation = self.current.lock().clone();
         let overdue: Vec<AbortToken> = incarnation
             .running
             .lock()
             .iter()
-            .filter(|(_, token, started)| now - *started > deadline && !token.is_requested())
+            .filter(|(_, token, started)| {
+                now.saturating_sub(*started) > deadline && !token.is_requested()
+            })
             .map(|(_, token, _)| token.clone())
             .collect();
         overdue.iter().for_each(AbortToken::abort);

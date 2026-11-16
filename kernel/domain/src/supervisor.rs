@@ -198,7 +198,9 @@ impl Inner {
                 let Some(entry) = watched.get_mut(index) else {
                     continue;
                 };
-                entry.restarts.retain(|&at| now - at < policy.window);
+                entry
+                    .restarts
+                    .retain(|&at| now.saturating_sub(at) < policy.window);
                 if entry.restarts.len() >= policy.max_restarts {
                     entry.given_up = true;
                     false
