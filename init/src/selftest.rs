@@ -213,6 +213,10 @@ const TESTS: &[(&str, Test)] = &[
         "keys: domains are kept out of each other",
         keys::domains_are_kept_out_of_each_other,
     ),
+    (
+        "tier 1: every injected fault is recovered",
+        tier1::every_injected_fault_is_recovered,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -300,6 +304,7 @@ mod pci;
 mod rcu;
 mod supervision;
 mod sync;
+mod tier1;
 mod tier2;
 mod timing;
 mod user;
