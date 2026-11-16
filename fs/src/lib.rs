@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! `kestrel-vfs`: the virtual file system.
+//!
+//! - `inode`: what a file system provides ([`Inode`]).
+//! - `vfs`: paths, mounts and open files ([`Vfs`], [`OpenFile`]).
+//! - `ramfs`: a file system in memory.
+//! - `cpio`: the initramfs format.
+//! - `errno`: error numbers with Linux's values.
+//!
+//! All of it is safe code and pure logic, tested on the host.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod cpio;
+pub mod errno;
+pub mod inode;
+pub mod ramfs;
+pub mod vfs;
+
+pub use errno::{Errno, Result};
+pub use inode::{DirEntry, FileType, Inode, Metadata};
+pub use vfs::{Location, OpenFile, OpenOptions, Vfs, Whence};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    fn tree() -> (Vfs, Arc<Location>) {
+        let vfs = Vfs::new(ramfs::new());
+        let root = vfs.root();
+        (vfs, root)
+    }
+
+    fn write(vfs: &Vfs, at: &Arc<Location>, path: &str, data: &[u8]) {
+        let options = OpenOptions {
+            write: true,
+            create: true,
+            truncate: true,
+            permissions: 0o644,
+            ..OpenOptions::default()
+        };
+        let file = vfs.open(at, path, options).unwrap();
+        assert_eq!(file.write(data).unwrap(), data.len());
+    }
+
+    fn read(vfs: &Vfs, at: &Arc<Location>, path: &str) -> Vec<u8> {
+        let options = OpenOptions {
+            read: true,
+            ..OpenOptions::default()
+        };
+        let file = vfs.open(at, path, options).unwrap();
+        let mut data = Vec::new();
+        let mut chunk = [0; 7];
+        loop {
+            let read = file.read(&mut chunk).unwrap();
+            if read == 0 {
+                return data;
+            }
+            data.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    fn mkdir(vfs: &Vfs, at: &Arc<Location>, path: &str) {
+        vfs.make_node(at, path, FileType::Directory, 0o755, (0, 0))
+            .unwrap();
+    }
+
+    #[test]
+    fn files_hold_what_is_written() {
+        let (vfs, root) = tree();
+        write(&vfs, &root, "/hello", b"hello, world");
+        assert_eq!(read(&vfs, &root, "hello"), b"hello, world");
+        // Writing past the end leaves a hole of zeros.
+        let file = vfs
+            .open(
+                &root,
+                "/hello",
+                OpenOptions {
+                    read: true,
+                    write: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+        file.seek(20, Whence::Start).unwrap();
+        file.write(b"!").unwrap();
+        assert_eq!(vfs.stat(&root, "/hello", true).unwrap().size, 21);
+        assert_eq!(&read(&vfs, &root, "/hello")[12..20], &[0; 8]);
+        // Appending writes at the end whatever the offset.
+        let append = OpenOptions {
+            write: true,
+            append: true,
+            ..OpenOptions::default()
+        };
+        let file = vfs.open(&root, "/hello", append).unwrap();
+        file.write(b"?").unwrap();
+        assert_eq!(read(&vfs, &root, "/hello").last(), Some(&b'?'));
+        // Truncating on open empties it.
+        write(&vfs, &root, "/hello", b"x");
+        assert_eq!(read(&vfs, &root, "/hello"), b"x");
+        assert_eq!(file.seek(-1, Whence::Start), Err(Errno::EINVAL));
+        assert_eq!(file.read(&mut [0; 1]), Err(Errno::EBADF));
+    }
+
+    #[test]
+    fn open_follows_its_options() {
+        let (vfs, root) = tree();
+        let read_only = OpenOptions {
+            read: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            vfs.open(&root, "/missing", read_only).err(),
+            Some(Errno::ENOENT)
+        );
+        let create = OpenOptions {
+            write: true,
+            create: true,
+            exclusive: true,
+            ..OpenOptions::default()
+        };
+        assert!(vfs.open(&root, "/new", create).is_ok());
+        assert_eq!(vfs.open(&root, "/new", create).err(), Some(Errno::EEXIST));
+        mkdir(&vfs, &root, "/dir");
+        let write_only = OpenOptions {
+            write: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            vfs.open(&root, "/dir", write_only).err(),
+            Some(Errno::EISDIR)
+        );
+        let directory = OpenOptions {
+            read: true,
+            directory: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            vfs.open(&root, "/new", directory).err(),
+            Some(Errno::ENOTDIR)
+        );
+        assert!(vfs.open(&root, "/dir", directory).is_ok());
+        assert_eq!(
+            vfs.open(&root, "/new/x", create).err(),
+            Some(Errno::ENOTDIR)
+        );
+        assert_eq!(
+            vfs.open(&root, "/nowhere/x", create).err(),
+            Some(Errno::ENOENT)
+        );
+    }
+
+    #[test]
+    fn paths_resolve_like_linux() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/usr");
+        mkdir(&vfs, &root, "/usr/bin");
+        write(&vfs, &root, "/usr/bin/sh", b"#!");
+        vfs.symlink(&root, "usr/bin", "/bin").unwrap();
+        vfs.symlink(&root, "../bin/sh", "/usr/sh").unwrap();
+        vfs.symlink(&root, "/loop", "/loop").unwrap();
+        assert_eq!(read(&vfs, &root, "/bin/sh"), b"#!");
+        assert_eq!(read(&vfs, &root, "/usr/sh"), b"#!");
+        assert_eq!(read(&vfs, &root, "/usr/bin/../../usr/./bin//sh"), b"#!");
+        // `..` from the root stays there.
+        assert_eq!(read(&vfs, &root, "/../../usr/bin/sh"), b"#!");
+        // Relative to a starting directory.
+        let usr = vfs.resolve(&root, "/usr", true).unwrap();
+        assert_eq!(read(&vfs, &usr, "bin/sh"), b"#!");
+        assert_eq!(vfs.resolve(&root, "/loop", true).err(), Some(Errno::ELOOP));
+        assert_eq!(
+            vfs.stat(&root, "/bin", false).unwrap().kind,
+            FileType::Symlink
+        );
+        assert_eq!(
+            vfs.stat(&root, "/bin", true).unwrap().kind,
+            FileType::Directory
+        );
+        assert_eq!(
+            vfs.stat(&root, "/bin/", false).unwrap().kind,
+            FileType::Directory
+        );
+        assert_eq!(
+            vfs.resolve(&root, "/usr/bin/sh/", true).err(),
+            Some(Errno::ENOTDIR)
+        );
+        assert_eq!(
+            vfs.resolve(&root, "/usr/bin/sh/x", true).err(),
+            Some(Errno::ENOTDIR)
+        );
+        assert_eq!(vfs.resolve(&root, "", true).err(), Some(Errno::ENOENT));
+        let long: String = core::iter::repeat_n('a', 256).collect();
+        assert_eq!(
+            vfs.resolve(&root, &long, true).err(),
+            Some(Errno::ENAMETOOLONG)
+        );
+    }
+
+    #[test]
+    fn names_come_and_go() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/d");
+        write(&vfs, &root, "/d/f", b"1");
+        assert_eq!(
+            vfs.make_node(&root, "/d", FileType::Directory, 0o755, (0, 0))
+                .err(),
+            Some(Errno::EEXIST)
+        );
+        assert_eq!(
+            vfs.make_node(&root, "/", FileType::Directory, 0o755, (0, 0))
+                .err(),
+            Some(Errno::EEXIST)
+        );
+        assert_eq!(vfs.unlink(&root, "/d", true), Err(Errno::ENOTEMPTY));
+        assert_eq!(vfs.unlink(&root, "/d", false), Err(Errno::EISDIR));
+        assert_eq!(vfs.unlink(&root, "/d/f", true), Err(Errno::ENOTDIR));
+        vfs.link(&root, "/d/f", "/g").unwrap();
+        assert_eq!(vfs.stat(&root, "/g", true).unwrap().links, 2);
+        vfs.unlink(&root, "/d/f", false).unwrap();
+        assert_eq!(read(&vfs, &root, "/g"), b"1");
+        assert_eq!(vfs.stat(&root, "/g", true).unwrap().links, 1);
+        vfs.unlink(&root, "/d", true).unwrap();
+        assert_eq!(vfs.stat(&root, "/d", true).err(), Some(Errno::ENOENT));
+        assert_eq!(vfs.stat(&root, "/", true).unwrap().links, 2);
+    }
+
+    #[test]
+    fn directories_list_their_entries() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/d");
+        write(&vfs, &root, "/d/b", b"");
+        write(&vfs, &root, "/d/a", b"");
+        let directory = OpenOptions {
+            read: true,
+            directory: true,
+            ..OpenOptions::default()
+        };
+        let file = vfs.open(&root, "/d", directory).unwrap();
+        // Two at a time, as a small buffer would take them.
+        let mut names = Vec::new();
+        loop {
+            let mut room = 2;
+            let entries = file
+                .read_dir(|_| {
+                    room -= 1;
+                    room >= 0
+                })
+                .unwrap();
+            if entries.is_empty() {
+                break;
+            }
+            names.extend(entries.into_iter().map(|entry| entry.name));
+        }
+        assert_eq!(names, [".", "..", "a", "b"]);
+        assert_eq!(vfs.stat(&root, "/d", true).unwrap().links, 2);
+    }
+
+    #[test]
+    fn mounts_are_crossed_both_ways() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/mnt");
+        write(&vfs, &root, "/outside", b"out");
+        let other = ramfs::new();
+        vfs.mount(&root, "/mnt", other.clone()).unwrap();
+        write(&vfs, &root, "/mnt/inside", b"in");
+        assert!(other.lookup("inside").is_ok());
+        assert_eq!(read(&vfs, &root, "/mnt/../outside"), b"out");
+        let inside = vfs.resolve(&root, "/mnt", true).unwrap();
+        assert_eq!(read(&vfs, &inside, "../outside"), b"out");
+        assert_eq!(vfs.unlink(&root, "/mnt", true), Err(Errno::EBUSY));
+        let deep = vfs.resolve(&root, "/mnt/inside", true).unwrap();
+        assert_eq!(vfs.path_of(&deep).unwrap(), "/mnt/inside");
+        assert_eq!(vfs.path_of(&root).unwrap(), "/");
+        // A different device inside.
+        assert_ne!(
+            vfs.stat(&root, "/mnt", true).unwrap().device,
+            vfs.stat(&root, "/", true).unwrap().device
+        );
+        // A second mount on top hides the first, and `..` still leads out.
+        vfs.mount(&root, "/mnt", ramfs::new()).unwrap();
+        assert_eq!(
+            vfs.stat(&root, "/mnt/inside", true).err(),
+            Some(Errno::ENOENT)
+        );
+        assert_eq!(read(&vfs, &root, "/mnt/../outside"), b"out");
+    }
+
+    /// A newc member, as `cpio -o -H newc` writes it.
+    fn member(archive: &mut Vec<u8>, name: &str, inode: u32, mode: u32, links: u32, data: &[u8]) {
+        let fields = [
+            inode,
+            mode,
+            0,
+            0,
+            links,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            0,
+        ];
+        archive.extend_from_slice(b"070701");
+        for field in fields {
+            archive.extend_from_slice(alloc::format!("{field:08X}").as_bytes());
+        }
+        archive.extend_from_slice(name.as_bytes());
+        archive.push(0);
+        while !archive.len().is_multiple_of(4) {
+            archive.push(0);
+        }
+        archive.extend_from_slice(data);
+        while !archive.len().is_multiple_of(4) {
+            archive.push(0);
+        }
+    }
+
+    #[test]
+    fn the_initramfs_unpacks() {
+        let mut archive = Vec::new();
+        member(&mut archive, ".", 1, 0o040755, 2, b"");
+        member(&mut archive, "bin", 2, 0o040755, 2, b"");
+        member(&mut archive, "bin/busybox", 3, 0o100755, 2, b"");
+        member(&mut archive, "bin/ash", 3, 0o100755, 2, b"ELF...");
+        member(&mut archive, "bin/sh", 4, 0o120777, 1, b"busybox");
+        member(&mut archive, "init", 5, 0o100700, 1, b"#!/bin/sh\n");
+        member(&mut archive, "dev", 6, 0o040755, 2, b"");
+        let mut console = Vec::new();
+        member(&mut console, "dev/console", 7, 0o020600, 1, b"");
+        // The device numbers are fields 9 and 10.
+        console[6 + 8 * 9..6 + 8 * 11].copy_from_slice(b"0000000500000001");
+        archive.extend_from_slice(&console);
+        member(&mut archive, "TRAILER!!!", 0, 0, 1, b"");
+        archive.extend_from_slice(&[0; 512]);
+
+        let (vfs, root) = tree();
+        assert_eq!(cpio::unpack(&vfs, &root, &archive).unwrap(), 8);
+        assert_eq!(read(&vfs, &root, "/bin/busybox"), b"ELF...");
+        assert_eq!(read(&vfs, &root, "/bin/sh"), b"ELF...");
+        assert_eq!(vfs.stat(&root, "/bin/ash", true).unwrap().links, 2);
+        let init = vfs.stat(&root, "/init", true).unwrap();
+        assert_eq!((init.kind, init.permissions), (FileType::Regular, 0o700));
+        let console = vfs.stat(&root, "/dev/console", true).unwrap();
+        assert_eq!((console.kind, console.rdev), (FileType::CharDevice, (5, 1)));
+
+        // A second archive on top replaces files and keeps directories.
+        let mut more = Vec::new();
+        member(&mut more, "init", 9, 0o100755, 1, b"new");
+        member(&mut more, "TRAILER!!!", 0, 0, 1, b"");
+        cpio::unpack(&vfs, &root, &more).unwrap();
+        assert_eq!(read(&vfs, &root, "/init"), b"new");
+
+        // A damaged archive is an error, not a panic, wherever it is cut.
+        for cut in 0..archive.len().min(400) {
+            let (vfs, root) = tree();
+            let _ = cpio::unpack(&vfs, &root, &archive[..cut]);
+        }
+        let (vfs, root) = tree();
+        assert_eq!(
+            cpio::unpack(&vfs, &root, b"070707 old binary format"),
+            Err(Errno::EINVAL)
+        );
+    }
+}

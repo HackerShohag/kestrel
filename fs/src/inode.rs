@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! What a file system provides: inodes.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use crate::errno::{Errno, Result};
+
+/// What an inode is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileType {
+    Regular,
+    Directory,
+    Symlink,
+    CharDevice,
+    BlockDevice,
+    Fifo,
+    Socket,
+}
+
+impl FileType {
+    /// The type bits of a mode, as in `st_mode`.
+    pub fn mode_bits(self) -> u32 {
+        match self {
+            FileType::Fifo => 0o010000,
+            FileType::CharDevice => 0o020000,
+            FileType::Directory => 0o040000,
+            FileType::BlockDevice => 0o060000,
+            FileType::Regular => 0o100000,
+            FileType::Symlink => 0o120000,
+            FileType::Socket => 0o140000,
+        }
+    }
+
+    /// The type a mode's type bits name.
+    pub fn from_mode(mode: u32) -> Option<FileType> {
+        Some(match mode & 0o170000 {
+            0o010000 => FileType::Fifo,
+            0o020000 => FileType::CharDevice,
+            0o040000 => FileType::Directory,
+            0o060000 => FileType::BlockDevice,
+            0o100000 => FileType::Regular,
+            0o120000 => FileType::Symlink,
+            0o140000 => FileType::Socket,
+            _ => return None,
+        })
+    }
+
+    /// The type as `getdents64` reports it (`DT_*`).
+    pub fn dirent_type(self) -> u8 {
+        match self {
+            FileType::Fifo => 1,
+            FileType::CharDevice => 2,
+            FileType::Directory => 4,
+            FileType::BlockDevice => 6,
+            FileType::Regular => 8,
+            FileType::Symlink => 10,
+            FileType::Socket => 12,
+        }
+    }
+}
+
+/// What `stat` reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Metadata {
+    /// Which file system: the `st_dev` of the inode.
+    pub device: u64,
+    pub inode: u64,
+    pub kind: FileType,
+    /// Permission bits, without the type.
+    pub permissions: u16,
+    pub links: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    /// For a device file: the device it stands for, major and minor.
+    pub rdev: (u32, u32),
+}
+
+/// One entry of a directory.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DirEntry {
+    pub name: String,
+    pub inode: u64,
+    pub kind: FileType,
+}
+
+/// A file, directory, link or device node of some file system. Every
+/// operation has a default that fails the way Linux does for an inode of
+/// the wrong kind, so a file system implements what applies.
+pub trait Inode: Send + Sync {
+    fn metadata(&self) -> Metadata;
+
+    fn kind(&self) -> FileType {
+        self.metadata().kind
+    }
+
+    /// Read at `offset` into `buffer`; 0 at the end.
+    fn read_at(&self, _offset: u64, _buffer: &mut [u8]) -> Result<usize> {
+        Err(self.not_a_file())
+    }
+
+    /// Write `data` at `offset`, growing the file if needed.
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        Err(self.not_a_file())
+    }
+
+    /// Make the file `len` bytes long.
+    fn truncate(&self, _len: u64) -> Result<()> {
+        Err(self.not_a_file())
+    }
+
+    /// The entry `name` of a directory. Never `.` or `..`, which the VFS
+    /// handles.
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Make a new entry `name` in a directory: a file, a directory, a FIFO
+    /// or a device node (`rdev`).
+    fn create(
+        &self,
+        _name: &str,
+        _kind: FileType,
+        _permissions: u16,
+        _rdev: (u32, u32),
+    ) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Make a symbolic link `name` that points at `target`.
+    fn symlink(&self, _name: &str, _target: &str) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Give `inode`, which must be of the same file system, a new name.
+    fn link(&self, _name: &str, _inode: &Arc<dyn Inode>) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Remove the name `name`; with `directory`, only an empty directory,
+    /// otherwise anything but a directory.
+    fn unlink(&self, _name: &str, _directory: bool) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// The `index`th entry, `.` and `..` first; `None` past the end.
+    fn read_dir(&self, _index: usize) -> Result<Option<DirEntry>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Where a symbolic link points.
+    fn read_link(&self) -> Result<String> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Lets a caller find out whether two handles are the same inode, and
+    /// a file system get its own type back.
+    fn as_any(&self) -> &dyn core::any::Any;
+
+    #[doc(hidden)]
+    fn not_a_file(&self) -> Errno {
+        if self.kind() == FileType::Directory {
+            Errno::EISDIR
+        } else {
+            Errno::EINVAL
+        }
+    }
+}

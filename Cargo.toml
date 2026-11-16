@@ -7,6 +7,7 @@ resolver = "3"
 members = [
     "arch/x86/boot/uefi",
     "drivers/fbcon",
+    "fs",
     "init",
     "kernel/async",
     "kernel/cap",
@@ -35,6 +36,7 @@ kestrel-cap = { path = "kernel/cap" }
 kestrel-core = { path = "kernel/core" }
 kestrel-domain = { path = "kernel/domain" }
 kestrel-fbcon = { path = "drivers/fbcon" }
+kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }
 kestrel-sync = { path = "kernel/sync" }

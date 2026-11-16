@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Paths, mounts and open files.
+//!
+//! A [`Location`] is an inode together with the location it was reached
+//! from. That is all `..` needs, also across a mount: the root of a
+//! mounted file system was reached from the directory the mount point is
+//! in. There is no cache of names; every lookup asks the file system.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use kestrel_core::sync::SpinLock;
+
+use crate::errno::{Errno, Result};
+use crate::inode::{DirEntry, FileType, Inode, Metadata};
+
+/// How many symbolic links one resolution may follow.
+pub const SYMLINK_MAX: usize = 40;
+/// The longest path.
+pub const PATH_MAX: usize = 4096;
+
+/// An inode, and how it was reached.
+pub struct Location {
+    inode: Arc<dyn Inode>,
+    parent: Option<Arc<Location>>,
+}
+
+impl Location {
+    pub fn inode(&self) -> &Arc<dyn Inode> {
+        &self.inode
+    }
+
+    /// The location this one was reached from; the root is its own.
+    pub fn parent(self: &Arc<Self>) -> Arc<Location> {
+        self.parent.clone().unwrap_or_else(|| self.clone())
+    }
+
+    fn identity(&self) -> (u64, u64) {
+        let metadata = self.inode.metadata();
+        (metadata.device, metadata.inode)
+    }
+}
+
+/// A mount: the (device, inode) of the directory it covers, and the root
+/// of what is mounted there.
+type Mount = ((u64, u64), Arc<dyn Inode>);
+
+/// The file system tree: a root and what is mounted where.
+pub struct Vfs {
+    root: Arc<Location>,
+    /// Mount points by (device, inode), and the root mounted there.
+    mounts: SpinLock<Vec<Mount>>,
+}
+
+/// How a file is opened: the parts of `open`'s flags the VFS acts on. The
+/// Linux ABI translates its architecture's `O_*` bits into this.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct OpenOptions {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub create: bool,
+    pub exclusive: bool,
+    pub truncate: bool,
+    pub directory: bool,
+    pub no_follow: bool,
+    /// Permission bits for a file `create` makes.
+    pub permissions: u16,
+}
+
+impl Vfs {
+    /// A tree whose root is the root directory `root` of some file system.
+    pub fn new(root: Arc<dyn Inode>) -> Vfs {
+        Vfs {
+            root: Arc::new(Location {
+                inode: root,
+                parent: None,
+            }),
+            mounts: SpinLock::new(Vec::new()),
+        }
+    }
+
+    pub fn root(&self) -> Arc<Location> {
+        self.root.clone()
+    }
+
+    /// Mount the file system whose root directory is `root` on the
+    /// directory at `path`.
+    pub fn mount(&self, start: &Arc<Location>, path: &str, root: Arc<dyn Inode>) -> Result<()> {
+        let point = self.resolve(start, path, true)?;
+        if point.inode.kind() != FileType::Directory || root.kind() != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        // `point` is what is visible there, so a second mount stacks on
+        // the first, as in Linux.
+        self.mounts.lock().push((point.identity(), root));
+        Ok(())
+    }
+
+    /// What is mounted on `inode` (the last of mounts stacked on top of
+    /// each other), or `inode` itself.
+    fn crossed(&self, mut inode: Arc<dyn Inode>) -> Arc<dyn Inode> {
+        let mounts = self.mounts.lock();
+        while inode.kind() == FileType::Directory {
+            let metadata = inode.metadata();
+            let identity = (metadata.device, metadata.inode);
+            match mounts.iter().rev().find(|(at, _)| *at == identity) {
+                Some((_, root)) => inode = root.clone(),
+                None => break,
+            }
+        }
+        inode
+    }
+
+    /// Where `path` leads from `start` (relative paths) or the root. With
+    /// `follow`, a symbolic link at the end is followed too.
+    pub fn resolve(
+        &self,
+        start: &Arc<Location>,
+        path: &str,
+        follow: bool,
+    ) -> Result<Arc<Location>> {
+        let mut links = 0;
+        self.walk(start, path, follow, &mut links)
+    }
+
+    fn walk(
+        &self,
+        start: &Arc<Location>,
+        path: &str,
+        follow: bool,
+        links: &mut usize,
+    ) -> Result<Arc<Location>> {
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if path.len() > PATH_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let mut here = if path.starts_with('/') {
+            self.root.clone()
+        } else {
+            start.clone()
+        };
+        let components: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        // A trailing slash asks for a directory, and follows a link to one.
+        let trailing_slash = path.ends_with('/');
+        for (index, &name) in components.iter().enumerate() {
+            let last = index + 1 == components.len();
+            if here.inode.kind() != FileType::Directory {
+                return Err(Errno::ENOTDIR);
+            }
+            match name {
+                "." => continue,
+                ".." => {
+                    here = here.parent();
+                    continue;
+                }
+                _ => {}
+            }
+            if name.len() > crate::ramfs::NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            let inode = self.crossed(here.inode.lookup(name)?);
+            if inode.kind() == FileType::Symlink && (!last || follow || trailing_slash) {
+                *links += 1;
+                if *links > SYMLINK_MAX {
+                    return Err(Errno::ELOOP);
+                }
+                let target = inode.read_link()?;
+                here = self.walk(&here, &target, true, links)?;
+                continue;
+            }
+            here = Arc::new(Location {
+                inode,
+                parent: Some(here),
+            });
+        }
+        if trailing_slash && here.inode.kind() != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(here)
+    }
+
+    /// The directory `path` names an entry of, and the entry's name. A
+    /// path that ends in `.` or `..` names no entry: `EINVAL` (callers that
+    /// make something report `EEXIST` instead, as Linux does).
+    pub fn resolve_parent<'a>(
+        &self,
+        start: &Arc<Location>,
+        path: &'a str,
+    ) -> Result<(Arc<Location>, &'a str)> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            // The root itself.
+            return Err(if path.is_empty() {
+                Errno::ENOENT
+            } else {
+                Errno::EEXIST
+            });
+        }
+        let (directory, name) = match trimmed.rfind('/') {
+            Some(at) => (&trimmed[..at], &trimmed[at + 1..]),
+            None => ("", trimmed),
+        };
+        let directory = match directory {
+            "" if trimmed.starts_with('/') => self.root.clone(),
+            "" => start.clone(),
+            directory => self.resolve(start, directory, true)?,
+        };
+        if directory.inode.kind() != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if name == "." || name == ".." {
+            return Err(Errno::EINVAL);
+        }
+        Ok((directory, name))
+    }
+
+    /// Open (and with `create`, make) the file at `path`.
+    pub fn open(
+        &self,
+        start: &Arc<Location>,
+        path: &str,
+        options: OpenOptions,
+    ) -> Result<OpenFile> {
+        let location = match self.resolve(start, path, !options.no_follow) {
+            Ok(_) if options.create && options.exclusive => return Err(Errno::EEXIST),
+            Ok(location) => location,
+            Err(Errno::ENOENT) if options.create => {
+                let (directory, name) = self.resolve_parent(start, path)?;
+                let inode =
+                    directory
+                        .inode
+                        .create(name, FileType::Regular, options.permissions, (0, 0))?;
+                Arc::new(Location {
+                    inode,
+                    parent: Some(directory),
+                })
+            }
+            Err(error) => return Err(error),
+        };
+        let kind = location.inode.kind();
+        if options.no_follow && kind == FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        if options.directory && kind != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if kind == FileType::Directory && options.write {
+            return Err(Errno::EISDIR);
+        }
+        if options.truncate && options.write && kind == FileType::Regular {
+            location.inode.truncate(0)?;
+        }
+        Ok(OpenFile {
+            location,
+            options,
+            offset: SpinLock::new(0),
+        })
+    }
+
+    /// Make a directory, FIFO or device node at `path`.
+    pub fn make_node(
+        &self,
+        start: &Arc<Location>,
+        path: &str,
+        kind: FileType,
+        permissions: u16,
+        rdev: (u32, u32),
+    ) -> Result<Arc<dyn Inode>> {
+        let (directory, name) = self
+            .resolve_parent(start, path)
+            .map_err(|error| match error {
+                Errno::EINVAL => Errno::EEXIST,
+                other => other,
+            })?;
+        directory.inode.create(name, kind, permissions, rdev)
+    }
+
+    /// Make a symbolic link at `path` that points at `target`.
+    pub fn symlink(&self, start: &Arc<Location>, target: &str, path: &str) -> Result<()> {
+        let (directory, name) = self.resolve_parent(start, path)?;
+        directory.inode.symlink(name, target).map(|_| ())
+    }
+
+    /// Give the file at `existing` the new name `path`.
+    pub fn link(&self, start: &Arc<Location>, existing: &str, path: &str) -> Result<()> {
+        let target = self.resolve(start, existing, false)?;
+        let (directory, name) = self.resolve_parent(start, path)?;
+        directory.inode.link(name, &target.inode)
+    }
+
+    /// Remove the name `path`; with `directory`, an empty directory.
+    pub fn unlink(&self, start: &Arc<Location>, path: &str, directory: bool) -> Result<()> {
+        let (parent, name) = self.resolve_parent(start, path)?;
+        if directory {
+            // The directory itself, not what may be mounted on it.
+            let metadata = parent.inode.lookup(name)?.metadata();
+            let identity = (metadata.device, metadata.inode);
+            if self.mounts.lock().iter().any(|(at, _)| *at == identity) {
+                return Err(Errno::EBUSY);
+            }
+        }
+        parent.inode.unlink(name, directory)
+    }
+
+    /// What `stat` (with `follow`) or `lstat` reports for `path`.
+    pub fn stat(&self, start: &Arc<Location>, path: &str, follow: bool) -> Result<Metadata> {
+        Ok(self.resolve(start, path, follow)?.inode.metadata())
+    }
+
+    /// The path of `location` from the root, as `getcwd` reports it.
+    pub fn path_of(&self, location: &Arc<Location>) -> Result<String> {
+        let mut names = Vec::new();
+        let mut here = location.clone();
+        while let Some(parent) = here.parent.clone() {
+            let identity = here.identity();
+            let mut index = 2;
+            let name = loop {
+                let Some(entry) = parent.inode.read_dir(index)? else {
+                    return Err(Errno::ENOENT);
+                };
+                let child = self.crossed(parent.inode.lookup(&entry.name)?);
+                let metadata = child.metadata();
+                if (metadata.device, metadata.inode) == identity {
+                    break entry.name;
+                }
+                index += 1;
+            };
+            names.push(name);
+            here = parent;
+        }
+        if names.is_empty() {
+            return Ok(String::from("/"));
+        }
+        let mut path = String::new();
+        for name in names.iter().rev() {
+            path.push('/');
+            path.push_str(name);
+        }
+        Ok(path)
+    }
+}
+
+/// Where a seek is measured from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Whence {
+    Start,
+    Current,
+    End,
+}
+
+/// An open file: what a file descriptor refers to. Descriptors that were
+/// duplicated share one, and with it the offset.
+pub struct OpenFile {
+    location: Arc<Location>,
+    options: OpenOptions,
+    offset: SpinLock<u64>,
+}
+
+impl OpenFile {
+    pub fn location(&self) -> &Arc<Location> {
+        &self.location
+    }
+
+    pub fn inode(&self) -> &Arc<dyn Inode> {
+        &self.location.inode
+    }
+
+    pub fn options(&self) -> OpenOptions {
+        self.options
+    }
+
+    /// Read at the offset and move it on.
+    pub fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        if !self.options.read {
+            return Err(Errno::EBADF);
+        }
+        let mut offset = self.offset.lock();
+        let read = self.location.inode.read_at(*offset, buffer)?;
+        *offset += read as u64;
+        Ok(read)
+    }
+
+    /// Write at the offset (at the end, when opened for appending) and
+    /// move it on.
+    pub fn write(&self, data: &[u8]) -> Result<usize> {
+        if !self.options.write {
+            return Err(Errno::EBADF);
+        }
+        let mut offset = self.offset.lock();
+        if self.options.append {
+            *offset = self.location.inode.metadata().size;
+        }
+        let written = self.location.inode.write_at(*offset, data)?;
+        *offset += written as u64;
+        Ok(written)
+    }
+
+    /// Read at `position` without moving the offset.
+    pub fn read_at(&self, position: u64, buffer: &mut [u8]) -> Result<usize> {
+        if !self.options.read {
+            return Err(Errno::EBADF);
+        }
+        self.location.inode.read_at(position, buffer)
+    }
+
+    /// Move the offset; returns the new one.
+    pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
+        let kind = self.location.inode.kind();
+        if matches!(kind, FileType::Fifo | FileType::Socket) {
+            return Err(Errno::ESPIPE);
+        }
+        let mut current = self.offset.lock();
+        let base = match whence {
+            Whence::Start => 0,
+            Whence::Current => *current as i64,
+            Whence::End => self.location.inode.metadata().size as i64,
+        };
+        let new = base
+            .checked_add(offset)
+            .filter(|&new| new >= 0)
+            .ok_or(Errno::EINVAL)?;
+        *current = new as u64;
+        Ok(*current)
+    }
+
+    /// The next directory entries, for `getdents64`: the offset counts
+    /// entries. `fits` says whether one more entry fits the caller's
+    /// buffer; reading stops at the first that does not.
+    pub fn read_dir(&self, mut fits: impl FnMut(&DirEntry) -> bool) -> Result<Vec<DirEntry>> {
+        let mut offset = self.offset.lock();
+        let mut entries = Vec::new();
+        while let Some(entry) = self.location.inode.read_dir(*offset as usize)? {
+            if !fits(&entry) {
+                break;
+            }
+            entries.push(entry);
+            *offset += 1;
+        }
+        Ok(entries)
+    }
+}

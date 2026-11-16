@@ -62,6 +62,7 @@ dependencies = [
  "kestrel-mem",
  "kestrel-sched",
  "kestrel-sync",
+ "kestrel-vfs",
 ]
 
 [[package]]
@@ -89,6 +90,13 @@ dependencies = [
 [[package]]
 name = "kestrel-usr-selftest"
 version = "0.1.0"
+
+[[package]]
+name = "kestrel-vfs"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+]
 
 [[package]]
 name = "xtask"

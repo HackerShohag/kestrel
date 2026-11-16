@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! A file system in memory: what the initramfs is unpacked into, and the
+//! root file system until there is a disk.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kestrel_core::sync::SpinLock;
+
+use crate::errno::{Errno, Result};
+use crate::inode::{DirEntry, FileType, Inode, Metadata};
+
+/// The longest name a directory entry may have.
+pub const NAME_MAX: usize = 255;
+/// The largest file, so that one file cannot take all memory by a single
+/// write far past its end.
+pub const FILE_MAX: u64 = 1 << 30;
+
+static DEVICES: AtomicU64 = AtomicU64::new(1);
+
+struct Shared {
+    device: u64,
+    next_inode: AtomicU64,
+}
+
+enum Content {
+    File(Vec<u8>),
+    Directory {
+        entries: BTreeMap<String, Arc<RamInode>>,
+        parent: Weak<RamInode>,
+    },
+    Link(String),
+    Node,
+}
+
+struct State {
+    content: Content,
+    permissions: u16,
+    links: u32,
+    /// Set when a directory is being removed: nothing can be added to it
+    /// any more.
+    removed: bool,
+}
+
+/// A file, directory, link or node of a RAM file system.
+pub struct RamInode {
+    shared: Arc<Shared>,
+    inode: u64,
+    kind: FileType,
+    rdev: (u32, u32),
+    state: SpinLock<State>,
+    this: Weak<RamInode>,
+}
+
+/// Make a new RAM file system and return its root directory.
+pub fn new() -> Arc<dyn Inode> {
+    let shared = Arc::new(Shared {
+        device: DEVICES.fetch_add(1, Ordering::Relaxed),
+        next_inode: AtomicU64::new(1),
+    });
+    RamInode::make(&shared, FileType::Directory, 0o755, (0, 0), Weak::new())
+}
+
+impl RamInode {
+    fn make(
+        shared: &Arc<Shared>,
+        kind: FileType,
+        permissions: u16,
+        rdev: (u32, u32),
+        parent: Weak<RamInode>,
+    ) -> Arc<RamInode> {
+        let content = match kind {
+            FileType::Regular => Content::File(Vec::new()),
+            FileType::Directory => Content::Directory {
+                entries: BTreeMap::new(),
+                parent,
+            },
+            FileType::Symlink => Content::Link(String::new()),
+            _ => Content::Node,
+        };
+        Arc::new_cyclic(|this| RamInode {
+            shared: shared.clone(),
+            inode: shared.next_inode.fetch_add(1, Ordering::Relaxed),
+            kind,
+            rdev,
+            state: SpinLock::new(State {
+                content,
+                permissions: permissions & 0o7777,
+                links: if kind == FileType::Directory { 2 } else { 1 },
+                removed: false,
+            }),
+            this: this.clone(),
+        })
+    }
+
+    /// The entry `name` of this directory, as a RAM inode.
+    fn lookup_own(&self, name: &str) -> Result<Arc<RamInode>> {
+        let state = self.state.lock();
+        let Content::Directory { entries, .. } = &state.content else {
+            return Err(Errno::ENOTDIR);
+        };
+        entries.get(name).cloned().ok_or(Errno::ENOENT)
+    }
+
+    fn own(inode: &Arc<dyn Inode>) -> Option<Arc<RamInode>> {
+        let ram = inode.as_any().downcast_ref::<RamInode>()?;
+        ram.this.upgrade()
+    }
+
+    fn check_name(name: &str) -> Result<()> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(Errno::EINVAL);
+        }
+        if name.len() > NAME_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        Ok(())
+    }
+
+    /// Add `child` as `name` to this directory.
+    fn insert(&self, name: &str, child: Arc<RamInode>) -> Result<()> {
+        Self::check_name(name)?;
+        let mut state = self.state.lock();
+        if state.removed {
+            return Err(Errno::ENOENT);
+        }
+        let Content::Directory { entries, .. } = &mut state.content else {
+            return Err(Errno::ENOTDIR);
+        };
+        if entries.contains_key(name) {
+            return Err(Errno::EEXIST);
+        }
+        let subdirectory = child.kind == FileType::Directory;
+        entries.insert(name.to_string(), child);
+        if subdirectory {
+            state.links += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Inode for RamInode {
+    fn metadata(&self) -> Metadata {
+        let state = self.state.lock();
+        let size = match &state.content {
+            Content::File(data) => data.len() as u64,
+            Content::Link(target) => target.len() as u64,
+            Content::Directory { entries, .. } => entries.len() as u64,
+            Content::Node => 0,
+        };
+        Metadata {
+            device: self.shared.device,
+            inode: self.inode,
+            kind: self.kind,
+            permissions: state.permissions,
+            links: state.links,
+            uid: 0,
+            gid: 0,
+            size,
+            rdev: self.rdev,
+        }
+    }
+
+    fn kind(&self) -> FileType {
+        self.kind
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let state = self.state.lock();
+        let Content::File(data) = &state.content else {
+            return Err(self.not_a_file());
+        };
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let len = buffer.len().min(data.len() - start);
+        buffer[..len].copy_from_slice(&data[start..start + len]);
+        Ok(len)
+    }
+
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
+        let end = offset.checked_add(bytes.len() as u64).ok_or(Errno::EFBIG)?;
+        if end > FILE_MAX {
+            return Err(Errno::EFBIG);
+        }
+        let mut state = self.state.lock();
+        let Content::File(data) = &mut state.content else {
+            return Err(self.not_a_file());
+        };
+        let (start, end) = (offset as usize, end as usize);
+        if data.len() < end {
+            data.try_reserve(end - data.len())
+                .map_err(|_| Errno::ENOSPC)?;
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn truncate(&self, len: u64) -> Result<()> {
+        if len > FILE_MAX {
+            return Err(Errno::EFBIG);
+        }
+        let mut state = self.state.lock();
+        let Content::File(data) = &mut state.content else {
+            return Err(self.not_a_file());
+        };
+        let len = len as usize;
+        if data.len() < len {
+            data.try_reserve(len - data.len())
+                .map_err(|_| Errno::ENOSPC)?;
+        }
+        data.resize(len, 0);
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        let state = self.state.lock();
+        let Content::Directory { entries, .. } = &state.content else {
+            return Err(Errno::ENOTDIR);
+        };
+        entries
+            .get(name)
+            .map(|child| child.clone() as Arc<dyn Inode>)
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn create(
+        &self,
+        name: &str,
+        kind: FileType,
+        permissions: u16,
+        rdev: (u32, u32),
+    ) -> Result<Arc<dyn Inode>> {
+        if kind == FileType::Symlink {
+            return Err(Errno::EINVAL);
+        }
+        let child = RamInode::make(&self.shared, kind, permissions, rdev, self.this.clone());
+        self.insert(name, child.clone())?;
+        Ok(child)
+    }
+
+    fn symlink(&self, name: &str, target: &str) -> Result<Arc<dyn Inode>> {
+        if target.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        let child = RamInode::make(&self.shared, FileType::Symlink, 0o777, (0, 0), Weak::new());
+        child.state.lock().content = Content::Link(target.to_string());
+        self.insert(name, child.clone())?;
+        Ok(child)
+    }
+
+    fn link(&self, name: &str, inode: &Arc<dyn Inode>) -> Result<()> {
+        let target = RamInode::own(inode)
+            .filter(|target| Arc::ptr_eq(&target.shared, &self.shared))
+            .ok_or(Errno::EXDEV)?;
+        if target.kind == FileType::Directory {
+            return Err(Errno::EPERM);
+        }
+        self.insert(name, target.clone())?;
+        target.state.lock().links += 1;
+        Ok(())
+    }
+
+    fn unlink(&self, name: &str, directory: bool) -> Result<()> {
+        // Never two inodes' locks at once: the child is checked under its
+        // own lock, then the name removed under the parent's.
+        let child = self.lookup_own(name)?;
+        match (directory, child.kind == FileType::Directory) {
+            (true, false) => return Err(Errno::ENOTDIR),
+            (false, true) => return Err(Errno::EISDIR),
+            (true, true) => {
+                let mut state = child.state.lock();
+                let empty = matches!(&state.content, Content::Directory { entries, .. } if entries.is_empty());
+                if !empty {
+                    return Err(Errno::ENOTEMPTY);
+                }
+                state.removed = true;
+            }
+            (false, false) => {}
+        }
+        let removed = {
+            let mut state = self.state.lock();
+            let Content::Directory { entries, .. } = &mut state.content else {
+                return Err(Errno::ENOTDIR);
+            };
+            // Still the same inode under that name?
+            let same = entries
+                .get(name)
+                .is_some_and(|found| Arc::ptr_eq(found, &child));
+            if same {
+                entries.remove(name);
+                if directory {
+                    state.links -= 1;
+                }
+            }
+            same
+        };
+        let mut state = child.state.lock();
+        if !removed {
+            state.removed = false;
+            return Err(Errno::ENOENT);
+        }
+        state.links = if directory {
+            0
+        } else {
+            state.links.saturating_sub(1)
+        };
+        Ok(())
+    }
+
+    fn read_dir(&self, index: usize) -> Result<Option<DirEntry>> {
+        let state = self.state.lock();
+        let Content::Directory { entries, parent } = &state.content else {
+            return Err(Errno::ENOTDIR);
+        };
+        let entry = match index {
+            0 => DirEntry {
+                name: ".".to_string(),
+                inode: self.inode,
+                kind: FileType::Directory,
+            },
+            1 => DirEntry {
+                name: "..".to_string(),
+                inode: parent.upgrade().map_or(self.inode, |parent| parent.inode),
+                kind: FileType::Directory,
+            },
+            _ => match entries.iter().nth(index - 2) {
+                Some((name, child)) => DirEntry {
+                    name: name.clone(),
+                    inode: child.inode,
+                    kind: child.kind,
+                },
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(entry))
+    }
+
+    fn read_link(&self) -> Result<String> {
+        match &self.state.lock().content {
+            Content::Link(target) => Ok(target.clone()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
