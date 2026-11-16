@@ -9,10 +9,11 @@
 //! ranges somebody else holds. With a handle, safe code can read and write
 //! device registers and nothing else.
 //!
-//! What a handle cannot guarantee yet: a device with bus-master capability
-//! can be programmed through its registers to write anywhere in physical
-//! memory. Confining that needs the IOMMU, which arrives with the isolation
-//! tiers. Until then a driver holding a handle is trusted with its device.
+//! A device that masters the bus could be programmed through its registers
+//! to write anywhere in physical memory. PCI functions master the bus only
+//! when the core lets them (see `pci`). Devices that are not PCI and can
+//! master the bus are not claimable, or are trusted with their memory
+//! until the IOMMU confines them.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,7 +41,7 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    fn new() -> Arc<Claim> {
+    pub(crate) fn new() -> Arc<Claim> {
         // Who is claiming, asked before the switch to the kernel heap,
         // which would make it look like the kernel.
         let owner = crate::mm::domain_heap::current_owner();
@@ -53,11 +54,24 @@ impl Claim {
     }
 
     /// Panic if the claim has been revoked.
-    fn check(&self) {
+    pub(crate) fn check(&self) {
         assert!(
-            !self.revoked.load(Ordering::Acquire),
+            !self.is_revoked(),
             "this device handle was revoked when the domain that claimed it ended"
         );
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// The domain heap that made the claim, or 0 for the kernel.
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
     }
 }
 
@@ -67,7 +81,7 @@ pub(crate) fn revoke(owner: u64) {
     let revoke = |claim: &Arc<Claim>| {
         let held = claim.owner == owner;
         if held {
-            claim.revoked.store(true, Ordering::Release);
+            claim.revoke();
         }
         !held
     };
@@ -76,6 +90,18 @@ pub(crate) fn revoke(owner: u64) {
     ports::PORT_CLAIMS
         .lock()
         .retain(|(_, _, claim)| revoke(claim));
+    crate::pci::revoke(owner);
+}
+
+/// Device memory the core keeps from `IoMem::claim`: ranges it drives
+/// itself, such as PCI configuration space, and the registers behind PCI
+/// BARs, which are claimed through their function instead (`bar` set).
+static RESERVED: SpinLock<Vec<(usize, usize, bool)>> = SpinLock::new(Vec::new());
+
+/// Keep `start..end` from being claimed directly. With `bar`, it can still
+/// be claimed through `PciFunction::bar`.
+pub(crate) fn reserve(start: usize, end: usize, bar: bool) {
+    RESERVED.lock().push((start, end, bar));
 }
 
 /// Why a range could not be claimed.
@@ -234,16 +260,22 @@ pub use ports::IoPort;
 
 static MEMORY_CLAIMS: SpinLock<Vec<(usize, usize, Arc<Claim>)>> = SpinLock::new(Vec::new());
 
-/// Whether physical range `start..end` may hold device registers: it must
-/// not touch RAM in any state, nor the interrupt controllers.
-fn is_device_memory(start: usize, end: usize) -> bool {
+/// Whether physical range `start..end` may hold device registers that
+/// safe code drives: it must not touch RAM in any state, nor the interrupt
+/// controllers, nor what the core reserved. `through_function` is set for
+/// a claim of a PCI BAR made through its function.
+fn is_device_memory(start: usize, end: usize, through_function: bool) -> bool {
     let ram = boot::memory_regions().iter().any(|region| {
         region.kind != MemoryKind::RESERVED
             && region.kind != MemoryKind::MMIO
             && (region.start as usize) < end
             && start < region.end() as usize
     });
-    !ram && !intc::owns_memory(start, end)
+    let reserved = RESERVED
+        .lock()
+        .iter()
+        .any(|&(first, stop, bar)| first < end && start < stop && !(bar && through_function));
+    !ram && !reserved && !intc::owns_memory(start, end)
 }
 
 /// A claimed range of memory-mapped device registers. Dropping the handle
@@ -259,13 +291,22 @@ pub struct IoMem {
 impl IoMem {
     /// Claim `len` bytes of device memory at physical address `paddr`.
     pub fn claim(paddr: usize, len: usize) -> Result<IoMem, IoError> {
+        Self::claim_with(paddr, len, false)
+    }
+
+    /// Claim the registers behind a PCI BAR, for `PciFunction::bar`.
+    pub(crate) fn claim_bar(paddr: usize, len: usize) -> Result<IoMem, IoError> {
+        Self::claim_with(paddr, len, true)
+    }
+
+    fn claim_with(paddr: usize, len: usize, bar: bool) -> Result<IoMem, IoError> {
         let end = paddr
             .checked_add(len)
             .filter(|&end| len > 0 && end <= 1 << 52)
             .ok_or(IoError::BadRange)?;
         // Mappings are whole pages, so the check covers whole pages too.
         let (first_page, end_page) = (align_down(paddr, PAGE_SIZE), align_up(end, PAGE_SIZE));
-        if !is_device_memory(first_page, end_page) {
+        if !is_device_memory(first_page, end_page, bar) {
             return Err(IoError::Reserved);
         }
         let claim = Claim::new();

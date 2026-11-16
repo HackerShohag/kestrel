@@ -141,6 +141,39 @@ pub fn parse_madt(table: &[u8]) -> Option<Madt> {
     Some(madt)
 }
 
+/// A window onto PCI configuration space listed in the MCFG: buses
+/// `start_bus` to `end_bus` of `segment`, one MiB each from `base`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct McfgEntry {
+    pub base: u64,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+/// Parse an MCFG (signature `MCFG`), header included. Malformed entries are
+/// left out.
+pub fn parse_mcfg(table: &[u8]) -> Vec<McfgEntry> {
+    if table.get(..4) != Some(b"MCFG".as_slice()) {
+        return Vec::new();
+    }
+    // Eight reserved bytes follow the header, then entries of 16 bytes.
+    table
+        .get(SDT_HEADER + 8..)
+        .unwrap_or(&[])
+        .chunks_exact(16)
+        .filter_map(|entry| {
+            Some(McfgEntry {
+                base: u64_at(entry, 0)?,
+                segment: u16_at(entry, 8)?,
+                start_bus: entry[10],
+                end_bus: entry[11],
+            })
+        })
+        .filter(|entry| entry.start_bus <= entry.end_bus && entry.base != 0)
+        .collect()
+}
+
 /// A table found through the root table: signature and contents.
 pub type Table<'a> = ([u8; 4], &'a [u8]);
 
@@ -317,6 +350,32 @@ mod tests {
         assert!(!madt.isa_route(0).level_triggered());
         assert!(madt.isa_route(9).level_triggered() && madt.isa_route(9).active_low());
         assert_eq!(madt.isa_route(4).gsi, 4);
+    }
+
+    #[test]
+    fn parses_mcfg_entries() {
+        let mut body = vec![0u8; 8];
+        let mut entry = |base: u64, segment: u16, start: u8, end: u8| {
+            body.extend_from_slice(&base.to_le_bytes());
+            body.extend_from_slice(&segment.to_le_bytes());
+            body.extend_from_slice(&[start, end, 0, 0, 0, 0]);
+        };
+        entry(0xB000_0000, 0, 0, 0xFF);
+        entry(0xC000_0000, 1, 5, 2);
+        entry(0, 2, 0, 1);
+        let mut table = sdt(b"MCFG", &body);
+        table.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            parse_mcfg(&table),
+            vec![McfgEntry {
+                base: 0xB000_0000,
+                segment: 0,
+                start_bus: 0,
+                end_bus: 0xFF
+            }]
+        );
+        assert!(parse_mcfg(&sdt(b"APIC", &body)).is_empty());
+        assert!(parse_mcfg(&table[..20]).is_empty());
     }
 
     #[test]

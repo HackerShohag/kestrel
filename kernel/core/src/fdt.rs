@@ -226,6 +226,13 @@ impl<'a> Node<'a> {
             .map(|(_, value)| value)
     }
 
+    /// How many cells an address takes in the address space this node is
+    /// in: its parent's `#address-cells`. A bus node's `ranges` uses it for
+    /// the parent's side of each entry.
+    pub fn parent_address_cells(&self) -> u32 {
+        self.address_cells
+    }
+
     /// Property `name` as one 32-bit number.
     pub fn u32(&self, name: &str) -> Option<u32> {
         be32(self.property(name)?, 0)
