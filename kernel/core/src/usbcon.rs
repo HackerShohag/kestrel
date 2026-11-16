@@ -1,0 +1,781 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! A console over USB serial (CDC-ACM), for phones with no serial port.
+//!
+//! **A temporary debugging aid.** It lives in the core, against the rule
+//! that drivers are safe crates, because the USB controller (a Synopsys
+//! DWC3) moves data by DMA and the phones it is for have no IOMMU the
+//! kernel drives: its DMA can only be trusted to code that only ever
+//! points it at memory of its own. It goes once real drivers (an SMMU
+//! driver and a USB stack in safe crates) exist, or once it has served its
+//! purpose. It is deliberately small: one CDC-ACM function at high speed,
+//! output only, polled.
+//!
+//! It takes over the controller as the boot loader left it: powered,
+//! clocked, its PHY set up. The clocks are checked first, because on these
+//! chips touching an unclocked block hangs the bus. The controller does
+//! not snoop the CPU caches, so its memory (event buffer, transfer
+//! descriptors, buffers) is mapped uncached and touched with volatile
+//! accesses only.
+//!
+//! Everything the console prints since boot goes into a ring
+//! ([`feed`]); [`poll`], called often by a kernel task, handles the
+//! controller's events and sends what the ring holds once a host has
+//! configured the device. On the host it is `/dev/ttyACM0`.
+
+use crate::mm::{PAGE_SIZE, frame, kspace, phys_to_virt};
+use crate::sync::SpinLock;
+
+/// Global registers of the DWC3 core.
+const GSNPSID: usize = 0xC120;
+const GCTL: usize = 0xC110;
+const GEVNTADRLO: usize = 0xC400;
+const GEVNTADRHI: usize = 0xC404;
+const GEVNTSIZ: usize = 0xC408;
+const GEVNTCOUNT: usize = 0xC40C;
+/// Device registers.
+const DCFG: usize = 0xC700;
+const DCTL: usize = 0xC704;
+const DEVTEN: usize = 0xC708;
+const DSTS: usize = 0xC70C;
+const DALEPENA: usize = 0xC720;
+
+const DCTL_RUN_STOP: u32 = 1 << 31;
+const DCTL_CSFTRST: u32 = 1 << 30;
+const DSTS_HALTED: u32 = 1 << 22;
+const DCFG_LPM_CAPABLE: u32 = 1 << 22;
+const GEVNTSIZ_INTMASK: u32 = 1 << 31;
+
+/// Endpoint commands.
+const DEPCMD_SETEPCONFIG: u32 = 1;
+const DEPCMD_SETTRANSFRESOURCE: u32 = 2;
+const DEPCMD_SETSTALL: u32 = 4;
+const DEPCMD_STARTTRANSFER: u32 = 6;
+const DEPCMD_ENDTRANSFER: u32 = 8;
+const DEPCMD_DEPSTARTCFG: u32 = 9;
+const DEPCMD_ACTIVE: u32 = 1 << 10;
+/// With an end-transfer command: take the transfer's resources back now.
+const DEPCMD_FORCE_REMOVE: u32 = 1 << 11;
+
+/// Transfer descriptor control bits and types.
+const TRB_HWO: u32 = 1 << 0;
+const TRB_LST: u32 = 1 << 1;
+const TRB_IOC: u32 = 1 << 11;
+const TRB_ISP_IMI: u32 = 1 << 10;
+const TRB_NORMAL: u32 = 1 << 4;
+const TRB_SETUP: u32 = 2 << 4;
+const TRB_STATUS2: u32 = 3 << 4;
+const TRB_STATUS3: u32 = 4 << 4;
+const TRB_DATA: u32 = 5 << 4;
+
+/// Events.
+const DEVICE_DISCONNECT: u32 = 0;
+const DEVICE_RESET: u32 = 1;
+const ENDPOINT_TRANSFER_COMPLETE: u32 = 1;
+const ENDPOINT_TRANSFER_NOT_READY: u32 = 3;
+const CONTROL_STATUS_PHASE: u32 = 2;
+
+/// Qualcomm's glue: telling the controller a host's power is present.
+const QSCRATCH_HS_PHY_CTRL: usize = 0x10;
+const QSCRATCH_SS_PHY_CTRL: usize = 0x30;
+const UTMI_OTG_VBUS_VALID: u32 = 1 << 20;
+const SW_SESSVLD_SEL: u32 = 1 << 28;
+const LANE0_PWR_PRESENT: u32 = 1 << 24;
+
+/// The clock controller: the USB power domain and the clocks without
+/// which the controller's registers hang the bus (sdm845 offsets, from
+/// Linux's `gcc-sdm845.c`).
+const GCC_USB30_PRIM_GDSC: usize = 0xF004;
+const GCC_NEEDED: [usize; 3] = [0xF00C, 0x502C, 0x8201C];
+
+/// The USB 2 PHY (QUSB2, version 2): its power-down register and the bits
+/// Linux clears to power it up, and the status register with core-ready.
+const PHY_PORT_POWERDOWN: usize = 0x210;
+const PHY_DISABLE_BITS: u32 = 1 << 5 | 1 << 1 | 1 << 0;
+const PHY_PLL_STATUS: usize = 0x1A0;
+const PHY_CORE_READY: u32 = 1 << 0;
+
+/// What `init` found and did, for the log while the console is brought up.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Findings {
+    /// The PHY's power-down register and PLL status as the boot loader
+    /// left them.
+    pub phy_powerdown: u32,
+    pub phy_status: u32,
+    /// The PLL status after powering the PHY up, if it had to be.
+    pub phy_status_after: Option<u32>,
+}
+
+static FINDINGS: SpinLock<Findings> = SpinLock::new(Findings {
+    phy_powerdown: 0,
+    phy_status: 0,
+    phy_status_after: None,
+});
+
+/// What `init` found.
+pub fn findings() -> Findings {
+    *FINDINGS.lock()
+}
+
+/// The controller's state, for the log: device status (connection speed,
+/// link state, halted), device control, and events seen so far.
+pub fn state() -> Option<(u32, u32, u64)> {
+    let device = DEVICE.lock();
+    let device = device.as_ref()?;
+    Some((device.core.read(DSTS), device.core.read(DCTL), device.seen))
+}
+
+/// Physical endpoints: number times two, plus one for IN.
+const EP0_OUT: usize = 0;
+const EP0_IN: usize = 1;
+const NOTIFY_IN: usize = 3;
+const DATA_OUT: usize = 4;
+const DATA_IN: usize = 5;
+const BULK_PACKET: u32 = 512;
+
+/// The layout of the DMA page: event buffer elsewhere, this page holds the
+/// two descriptors and the control buffer.
+const TRB_EP0: usize = 0x000;
+const TRB_DATA_IN: usize = 0x040;
+const CONTROL_BUFFER: usize = 0x100;
+const CONTROL_BUFFER_LEN: usize = 0x200;
+const EVENT_BUFFER_LEN: usize = PAGE_SIZE;
+/// The buffer bulk transfers go out of.
+const OUT_PAGES: usize = 4;
+const OUT_LEN: usize = OUT_PAGES * PAGE_SIZE;
+
+/// What the console has printed and the host has not been sent yet.
+const RING_LEN: usize = 64 * 1024;
+
+struct Ring {
+    bytes: [u8; RING_LEN],
+    /// Total written and total taken; the difference is what it holds.
+    written: usize,
+    taken: usize,
+}
+
+static RING: SpinLock<Ring> = SpinLock::new(Ring {
+    bytes: [0; RING_LEN],
+    written: 0,
+    taken: 0,
+});
+
+/// Keep `bytes` for the host. When the ring is full the oldest output is
+/// dropped. Called by the console with its lock held.
+pub(crate) fn feed(bytes: &[u8]) {
+    let mut ring = RING.lock();
+    for &byte in bytes {
+        let at = ring.written % RING_LEN;
+        ring.bytes[at] = byte;
+        ring.written += 1;
+    }
+    if ring.written - ring.taken > RING_LEN {
+        ring.taken = ring.written - RING_LEN;
+    }
+}
+
+/// Feed from the panic path, which must not wait: skipped if the ring is
+/// busy.
+pub(crate) fn feed_emergency(bytes: &[u8]) {
+    if let Some(mut ring) = RING.try_lock() {
+        for &byte in bytes {
+            let at = ring.written % RING_LEN;
+            ring.bytes[at] = byte;
+            ring.written += 1;
+        }
+        if ring.written - ring.taken > RING_LEN {
+            ring.taken = ring.written - RING_LEN;
+        }
+    }
+}
+
+/// Uncached memory the controller reads and writes.
+#[derive(Clone, Copy)]
+struct Dma {
+    vaddr: usize,
+    paddr: usize,
+}
+
+impl Dma {
+    /// Allocate `pages` zeroed pages, write the zeros out of the caches,
+    /// and map them uncached. The frames are never freed.
+    fn new(pages: usize) -> Option<Dma> {
+        let order = pages.next_power_of_two().trailing_zeros() as usize;
+        let paddr = frame::alloc_zeroed(order)?;
+        crate::arch::clean_invalidate_data_cache(phys_to_virt(paddr), PAGE_SIZE << order);
+        let vaddr = kspace::map_device(paddr, pages * PAGE_SIZE)?;
+        Some(Dma { vaddr, paddr })
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: the offset is inside this mapping (callers use the fixed
+        // layout above) and aligned; the memory belongs to this console
+        // alone.
+        unsafe { ((self.vaddr + offset) as *const u32).read_volatile() }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        // SAFETY: as in `read32`.
+        unsafe { ((self.vaddr + offset) as *mut u32).write_volatile(value) }
+    }
+
+    fn read8(&self, offset: usize) -> u8 {
+        // SAFETY: as in `read32`, for one byte.
+        unsafe { ((self.vaddr + offset) as *const u8).read_volatile() }
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        // SAFETY: as in `read32`, for one byte.
+        unsafe { ((self.vaddr + offset) as *mut u8).write_volatile(value) }
+    }
+}
+
+/// Registers mapped as device memory.
+#[derive(Clone, Copy)]
+struct Registers(usize);
+
+impl Registers {
+    fn read(&self, offset: usize) -> u32 {
+        // SAFETY: the offset is one of the block's registers, inside the
+        // range mapped and reserved for it; its clocks were checked.
+        unsafe { ((self.0 + offset) as *const u32).read_volatile() }
+    }
+
+    fn write(&self, offset: usize, value: u32) {
+        // SAFETY: as in `read`. What the writes make the controller do with
+        // memory is confined to this module's own DMA pages.
+        unsafe { ((self.0 + offset) as *mut u32).write_volatile(value) }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Control {
+    /// Waiting for a setup packet.
+    Setup,
+    /// A data stage in this direction is running.
+    DataIn,
+    DataOut,
+    /// Waiting for the host to start the status stage.
+    Status {
+        three_stage: bool,
+    },
+    /// The status stage is running.
+    Finishing,
+}
+
+struct Device {
+    core: Registers,
+    page: Dma,
+    events: Dma,
+    out: Dma,
+    event_offset: usize,
+    control: Control,
+    configured: bool,
+    sending: bool,
+    /// The bytes of the transfer in flight, to take from the ring when it
+    /// completes.
+    in_flight: usize,
+    /// The running transfer of each endpoint, by its resource index: what
+    /// ending it names.
+    resources: [Option<u32>; 6],
+    /// Events handled so far.
+    seen: u64,
+}
+
+static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
+
+/// Wait for a register to say something, a bounded number of times.
+fn wait(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..10_000_000 {
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+fn device_tree_reg(compatible: &str) -> Option<(usize, usize)> {
+    let tree = crate::boot::device_tree()?;
+    let node = tree.compatible(compatible)?;
+    let (address, len) = node.reg().next()?;
+    Some((address as usize, len as usize))
+}
+
+fn map(address: usize, len: usize) -> Option<Registers> {
+    let start = address & !(PAGE_SIZE - 1);
+    let end = (address + len).next_multiple_of(PAGE_SIZE);
+    crate::io::reserve(start, end, false);
+    let base = kspace::map_device(start, end - start)?;
+    Some(Registers(base + (address - start)))
+}
+
+/// Take over the controller, if the machine has one, clocked, in the
+/// device tree. Returns what happened, for the log.
+pub fn init() -> Result<(), &'static str> {
+    let (gcc, gcc_len) = device_tree_reg("qcom,gcc-sdm845").ok_or("no clock controller")?;
+    let (core, core_len) = device_tree_reg("snps,dwc3").ok_or("no DWC3 controller")?;
+    let (glue, glue_len) = device_tree_reg("qcom,dwc3").ok_or("no Qualcomm glue")?;
+    let (phy, phy_len) = device_tree_reg("qcom,sdm845-qusb2-phy").ok_or("no USB 2 PHY")?;
+    // The clock controller is only read; the probe of the clocks maps it
+    // without reserving it.
+    let start = gcc & !(PAGE_SIZE - 1);
+    let clocks = Registers(
+        kspace::map_device(start, (gcc + gcc_len).next_multiple_of(PAGE_SIZE) - start)
+            .ok_or("no address space")?
+            + (gcc - start),
+    );
+    let powered = clocks.read(GCC_USB30_PRIM_GDSC) & 1 << 31 != 0;
+    let clocked = GCC_NEEDED
+        .iter()
+        .all(|&offset| clocks.read(offset) & 1 << 31 == 0);
+    if !powered || !clocked {
+        return Err("the boot loader left the USB controller without power or clocks");
+    }
+    // The PHY's register interface runs on this clock.
+    if clocks.read(0x6A004) & 1 << 31 != 0 {
+        return Err("the USB PHY's register clock is off");
+    }
+    let core = map(core, core_len).ok_or("no address space")?;
+    let glue = map(glue, glue_len).ok_or("no address space")?;
+    let phy = map(phy, phy_len).ok_or("no address space")?;
+    {
+        let mut findings = FINDINGS.lock();
+        findings.phy_powerdown = phy.read(PHY_PORT_POWERDOWN);
+        findings.phy_status = phy.read(PHY_PLL_STATUS);
+        // Powered down at hand-over: power it up as Linux does, trusting
+        // the boot loader's tuning and supplies to be still in place.
+        if findings.phy_powerdown & PHY_DISABLE_BITS != 0 {
+            phy.write(
+                PHY_PORT_POWERDOWN,
+                findings.phy_powerdown & !PHY_DISABLE_BITS,
+            );
+            wait(|| phy.read(PHY_PLL_STATUS) & PHY_CORE_READY != 0);
+            findings.phy_status_after = Some(phy.read(PHY_PLL_STATUS));
+        }
+    }
+    if core.read(GSNPSID) >> 16 != 0x5533 {
+        return Err("not a DWC3 core");
+    }
+    let page = Dma::new(1).ok_or("no memory")?;
+    let events = Dma::new(1).ok_or("no memory")?;
+    let out = Dma::new(OUT_PAGES).ok_or("no memory")?;
+
+    // The host's power is there, whatever the PHY reports.
+    glue.write(
+        QSCRATCH_HS_PHY_CTRL,
+        glue.read(QSCRATCH_HS_PHY_CTRL) | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL,
+    );
+    glue.write(
+        QSCRATCH_SS_PHY_CTRL,
+        glue.read(QSCRATCH_SS_PHY_CTRL) | LANE0_PWR_PRESENT,
+    );
+
+    // Stop and reset the device side; it forgets the boot loader's event
+    // buffer, address and endpoints.
+    core.write(DCTL, core.read(DCTL) & !DCTL_RUN_STOP);
+    if !wait(|| core.read(DSTS) & DSTS_HALTED != 0) {
+        return Err("the controller does not halt");
+    }
+    core.write(DCTL, DCTL_CSFTRST);
+    if !wait(|| core.read(DCTL) & DCTL_CSFTRST == 0) {
+        return Err("the controller does not finish its reset");
+    }
+    // Device mode.
+    core.write(GCTL, core.read(GCTL) & !(3 << 12) | 2 << 12);
+
+    core.write(GEVNTADRLO, events.paddr as u32);
+    core.write(GEVNTADRHI, (events.paddr >> 32) as u32);
+    // Polled: the interrupt stays masked.
+    core.write(GEVNTSIZ, GEVNTSIZ_INTMASK | EVENT_BUFFER_LEN as u32);
+    core.write(GEVNTCOUNT, core.read(GEVNTCOUNT));
+    // High speed, address 0, no link power management.
+    core.write(DCFG, core.read(DCFG) & !(7 | 0x7F << 3 | DCFG_LPM_CAPABLE));
+    // Disconnect, reset, connection done.
+    core.write(DEVTEN, 0b111);
+
+    let mut device = Device {
+        core,
+        page,
+        events,
+        out,
+        event_offset: 0,
+        control: Control::Setup,
+        configured: false,
+        sending: false,
+        in_flight: 0,
+        resources: [None; 6],
+        seen: 0,
+    };
+    device.command(EP0_OUT, DEPCMD_DEPSTARTCFG, [0, 0, 0], 0)?;
+    device.enable(EP0_OUT, 0, 64, 0)?;
+    device.enable(EP0_IN, 0, 64, 0)?;
+    device.start_setup()?;
+    core.write(
+        DCTL,
+        core.read(DCTL) & !(DCTL_CSFTRST | 0xF << 1 | 0xF << 5) | DCTL_RUN_STOP,
+    );
+    if !wait(|| core.read(DSTS) & DSTS_HALTED == 0) {
+        return Err("the controller does not start");
+    }
+    *DEVICE.lock() = Some(device);
+    Ok(())
+}
+
+/// Handle what happened since the last call, and send what the ring holds.
+pub fn poll() {
+    let mut device = DEVICE.lock();
+    if let Some(device) = device.as_mut() {
+        device.events();
+        device.send();
+    }
+}
+
+/// Whether a host has configured the device: someone is listening.
+pub fn connected() -> bool {
+    DEVICE
+        .lock()
+        .as_ref()
+        .is_some_and(|device| device.configured)
+}
+
+impl Device {
+    /// Run endpoint command `command` on physical endpoint `endpoint`.
+    fn command(
+        &mut self,
+        endpoint: usize,
+        command: u32,
+        parameters: [u32; 3],
+        high: u32,
+    ) -> Result<u32, &'static str> {
+        let base = 0xC800 + endpoint * 0x10;
+        let core = self.core;
+        core.write(base + 0x08, parameters[0]);
+        core.write(base + 0x04, parameters[1]);
+        core.write(base, parameters[2]);
+        core.write(base + 0x0C, command | DEPCMD_ACTIVE | high << 16);
+        if !wait(|| core.read(base + 0x0C) & DEPCMD_ACTIVE == 0) {
+            return Err("an endpoint command did not finish");
+        }
+        let result = core.read(base + 0x0C);
+        if result >> 12 & 0xF != 0 {
+            return Err("an endpoint command failed");
+        }
+        Ok(result)
+    }
+
+    /// Configure physical endpoint `endpoint` of `kind` (0 control, 2
+    /// bulk, 3 interrupt) and enable it.
+    fn enable(
+        &mut self,
+        endpoint: usize,
+        kind: u32,
+        packet: u32,
+        interval: u32,
+    ) -> Result<(), &'static str> {
+        let fifo = if endpoint & 1 == 1 {
+            (endpoint as u32 >> 1) << 17
+        } else {
+            0
+        };
+        let p0 = kind << 1 | packet << 3 | fifo;
+        // Transfer complete and not ready events, the endpoint number.
+        let p1 =
+            1 << 8 | 1 << 10 | (endpoint as u32) << 25 | interval.saturating_sub(1).min(13) << 16;
+        self.command(endpoint, DEPCMD_SETEPCONFIG, [p0, p1, 0], 0)?;
+        self.command(endpoint, DEPCMD_SETTRANSFRESOURCE, [1, 0, 0], 0)?;
+        let enabled = self.core.read(DALEPENA);
+        self.core.write(DALEPENA, enabled | 1 << endpoint);
+        Ok(())
+    }
+
+    /// Write a transfer descriptor at `offset` of the DMA page and start
+    /// it on `endpoint`.
+    fn transfer(
+        &mut self,
+        endpoint: usize,
+        offset: usize,
+        buffer: usize,
+        len: usize,
+        control: u32,
+    ) -> Result<(), &'static str> {
+        let page = self.page;
+        page.write32(offset, buffer as u32);
+        page.write32(offset + 4, (buffer >> 32) as u32);
+        page.write32(offset + 8, len as u32);
+        page.write32(offset + 12, control | TRB_LST | TRB_IOC | TRB_HWO);
+        let trb = page.paddr + offset;
+        let result = self.command(
+            endpoint,
+            DEPCMD_STARTTRANSFER,
+            [(trb >> 32) as u32, trb as u32, 0],
+            0,
+        )?;
+        self.resources[endpoint] = Some(result >> 16 & 0x7F);
+        Ok(())
+    }
+
+    /// End the transfer running on `endpoint`, if there is one.
+    fn end(&mut self, endpoint: usize) {
+        if let Some(resource) = self.resources[endpoint].take() {
+            let _ = self.command(
+                endpoint,
+                DEPCMD_ENDTRANSFER | DEPCMD_FORCE_REMOVE,
+                [0, 0, 0],
+                resource,
+            );
+        }
+    }
+
+    fn start_setup(&mut self) -> Result<(), &'static str> {
+        self.control = Control::Setup;
+        let buffer = self.page.paddr + CONTROL_BUFFER;
+        self.transfer(EP0_OUT, TRB_EP0, buffer, 8, TRB_SETUP | TRB_ISP_IMI)
+    }
+
+    fn stall(&mut self) {
+        let _ = self.command(EP0_OUT, DEPCMD_SETSTALL, [0, 0, 0], 0);
+        let _ = self.start_setup();
+    }
+
+    fn events(&mut self) {
+        let count = self.core.read(GEVNTCOUNT) as usize & 0xFFFC;
+        let mut done = 0;
+        while done < count {
+            let event = self.events.read32(self.event_offset);
+            self.event_offset = (self.event_offset + 4) % EVENT_BUFFER_LEN;
+            done += 4;
+            self.seen += 1;
+            if event & 1 == 1 {
+                self.device_event(event >> 8 & 0xF);
+            } else {
+                let endpoint = (event >> 1 & 0x1F) as usize;
+                self.endpoint_event(endpoint, event >> 6 & 0xF, event >> 12 & 0xF);
+            }
+        }
+        if count > 0 {
+            self.core.write(GEVNTCOUNT, count as u32);
+        }
+    }
+
+    fn device_event(&mut self, kind: u32) {
+        if kind == DEVICE_DISCONNECT || kind == DEVICE_RESET {
+            self.end(DATA_IN);
+            // A control transfer cut short starts over with a setup stage;
+            // the setup stage itself is still waiting.
+            if self.control != Control::Setup {
+                self.end(EP0_OUT);
+                self.end(EP0_IN);
+                let _ = self.start_setup();
+            }
+            self.configured = false;
+            self.sending = false;
+            self.in_flight = 0;
+            let core = self.core;
+            core.write(DCFG, core.read(DCFG) & !(0x7F << 3));
+            core.write(DALEPENA, 0b11);
+        }
+        // Connection done needs nothing: the speed is high speed, as set.
+    }
+
+    fn endpoint_event(&mut self, endpoint: usize, kind: u32, status: u32) {
+        if kind == ENDPOINT_TRANSFER_COMPLETE {
+            self.resources[endpoint] = None;
+        }
+        match (endpoint, kind, self.control) {
+            (EP0_OUT, ENDPOINT_TRANSFER_COMPLETE, Control::Setup) => self.setup(),
+            (EP0_IN, ENDPOINT_TRANSFER_COMPLETE, Control::DataIn)
+            | (EP0_OUT, ENDPOINT_TRANSFER_COMPLETE, Control::DataOut) => {
+                self.control = Control::Status { three_stage: true };
+            }
+            (EP0_OUT | EP0_IN, ENDPOINT_TRANSFER_NOT_READY, Control::Status { three_stage })
+                if status & 3 == CONTROL_STATUS_PHASE =>
+            {
+                self.control = Control::Finishing;
+                let kind = if three_stage {
+                    TRB_STATUS3
+                } else {
+                    TRB_STATUS2
+                };
+                let buffer = self.page.paddr + CONTROL_BUFFER;
+                if self.transfer(endpoint, TRB_EP0, buffer, 0, kind).is_err() {
+                    self.stall();
+                }
+            }
+            (EP0_OUT | EP0_IN, ENDPOINT_TRANSFER_COMPLETE, Control::Finishing) => {
+                let _ = self.start_setup();
+            }
+            (DATA_IN, ENDPOINT_TRANSFER_COMPLETE, _) => {
+                let mut ring = RING.lock();
+                ring.taken = (ring.taken + self.in_flight).min(ring.written);
+                self.in_flight = 0;
+                self.sending = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Answer the setup packet in the control buffer.
+    fn setup(&mut self) {
+        let page = self.page;
+        let byte = |index: usize| page.read8(CONTROL_BUFFER + index);
+        let (kind, request) = (byte(0), byte(1));
+        let value = u16::from(byte(2)) | u16::from(byte(3)) << 8;
+        let length = usize::from(byte(6)) | usize::from(byte(7)) << 8;
+        let reply: Option<&[u8]> = match (kind, request) {
+            // GET_STATUS: self-powered, nothing else.
+            (0x80, 0x00) => Some(&[1, 0]),
+            (0x81 | 0x82, 0x00) => Some(&[0, 0]),
+            // GET_DESCRIPTOR.
+            (0x80, 0x06) => match (value >> 8, value & 0xFF) {
+                (1, _) => Some(&DEVICE_DESCRIPTOR),
+                (2, _) => Some(&CONFIGURATION),
+                (3, 0) => Some(&[4, 3, 0x09, 0x04]),
+                (3, 1) => Some(&MANUFACTURER),
+                (3, 2) => Some(&PRODUCT),
+                (3, 3) => Some(&SERIAL),
+                _ => None,
+            },
+            // GET_CONFIGURATION.
+            (0x80, 0x08) => Some(if self.configured { &[1] } else { &[0] }),
+            // GET_LINE_CODING: 115200 8N1, whatever was set.
+            (0xA1, 0x21) => Some(&[0x00, 0xC2, 0x01, 0x00, 0, 0, 8]),
+            _ => None,
+        };
+        if let Some(reply) = reply {
+            let len = reply.len().min(length).min(CONTROL_BUFFER_LEN);
+            for (index, &byte) in reply[..len].iter().enumerate() {
+                page.write8(CONTROL_BUFFER + index, byte);
+            }
+            self.control = Control::DataIn;
+            if self
+                .transfer(EP0_IN, TRB_EP0, page.paddr + CONTROL_BUFFER, len, TRB_DATA)
+                .is_err()
+            {
+                self.stall();
+            }
+            return;
+        }
+        let accepted = match (kind, request) {
+            // SET_ADDRESS: takes effect now, the status stage follows.
+            (0x00, 0x05) => {
+                let core = self.core;
+                core.write(
+                    DCFG,
+                    core.read(DCFG) & !(0x7F << 3) | u32::from(value & 0x7F) << 3,
+                );
+                true
+            }
+            // SET_CONFIGURATION.
+            (0x00, 0x09) => self.configure(value == 1).is_ok(),
+            // SET_FEATURE, CLEAR_FEATURE, SET_INTERFACE: nothing to do.
+            (0x00..=0x02, 0x01 | 0x03) | (0x01, 0x0B) => true,
+            // SET_LINE_CODING: its seven bytes come in a data stage.
+            (0x21, 0x20) => {
+                self.control = Control::DataOut;
+                // OUT transfers are whole packets.
+                if self
+                    .transfer(EP0_OUT, TRB_EP0, page.paddr + CONTROL_BUFFER, 64, TRB_DATA)
+                    .is_err()
+                {
+                    self.stall();
+                }
+                return;
+            }
+            // SET_CONTROL_LINE_STATE, SEND_BREAK.
+            (0x21, 0x22 | 0x23) => true,
+            _ => false,
+        };
+        if accepted && length == 0 {
+            self.control = Control::Status { three_stage: false };
+        } else {
+            self.stall();
+        }
+    }
+
+    /// Set up the function's endpoints (or take them away).
+    fn configure(&mut self, on: bool) -> Result<(), &'static str> {
+        if !on {
+            self.configured = false;
+            self.core.write(DALEPENA, 0b11);
+            return Ok(());
+        }
+        // Transfer resources for every endpoint after the control one.
+        self.command(EP0_OUT, DEPCMD_DEPSTARTCFG, [0, 0, 0], 2)?;
+        self.enable(NOTIFY_IN, 3, 16, 9)?;
+        self.enable(DATA_OUT, 2, BULK_PACKET, 0)?;
+        self.enable(DATA_IN, 2, BULK_PACKET, 0)?;
+        self.configured = true;
+        self.sending = false;
+        Ok(())
+    }
+
+    /// Start sending what the ring holds, if nothing is in flight.
+    fn send(&mut self) {
+        if !self.configured || self.sending {
+            return;
+        }
+        let ring = RING.lock();
+        let mut len = (ring.written - ring.taken).min(OUT_LEN);
+        // A transfer that ends on a whole packet would leave the host
+        // waiting for more: keep the last byte for the next one.
+        if len > 1 && len.is_multiple_of(BULK_PACKET as usize) {
+            len -= 1;
+        }
+        if len == 0 {
+            return;
+        }
+        for index in 0..len {
+            let byte = ring.bytes[(ring.taken + index) % RING_LEN];
+            self.out.write8(index, byte);
+        }
+        drop(ring);
+        let buffer = self.out.paddr;
+        if self
+            .transfer(DATA_IN, TRB_DATA_IN, buffer, len, TRB_NORMAL)
+            .is_ok()
+        {
+            self.sending = true;
+            self.in_flight = len;
+        }
+    }
+}
+
+/// A string descriptor of ASCII text, at compile time.
+const fn string<const N: usize>(text: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    out[0] = N as u8;
+    out[1] = 3;
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        out[2 + 2 * index] = bytes[index];
+        index += 1;
+    }
+    out
+}
+
+const MANUFACTURER: [u8; 16] = string("Kestrel");
+const PRODUCT: [u8; 32] = string("Kestrel console");
+const SERIAL: [u8; 10] = string("0001");
+
+/// USB 2.0, class from the interfaces, 64-byte control packets, the
+/// pid.codes test identifiers 1209:0001.
+const DEVICE_DESCRIPTOR: [u8; 18] = [
+    18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+];
+
+/// One configuration: an association of the CDC-ACM control interface
+/// (with its functional descriptors and notification endpoint 0x81) and
+/// the data interface (bulk 0x02 out, 0x82 in).
+const CONFIGURATION: [u8; 75] = [
+    9, 2, 75, 0, 2, 1, 0, 0xC0, 50, // Interface association: interfaces 0 and 1, CDC ACM.
+    8, 11, 0, 2, 2, 2, 1, 0, // Interface 0: communications, ACM, AT commands, one endpoint.
+    9, 4, 0, 0, 1, 2, 2, 1, 0, // Header (CDC 1.10), call management, ACM, union.
+    5, 0x24, 0x00, 0x10, 0x01, 5, 0x24, 0x01, 0x00, 1, 4, 0x24, 0x02, 0x02, 5, 0x24, 0x06, 0, 1,
+    // Notification endpoint 0x81: interrupt, 16 bytes, every 2^8 frames.
+    7, 5, 0x81, 3, 16, 0, 9, // Interface 1: CDC data, two endpoints.
+    9, 4, 1, 0, 2, 0x0A, 0, 0, 0, 7, 5, 0x02, 2, 0x00, 0x02, 0, 7, 5, 0x82, 2, 0x00, 0x02, 0,
+];

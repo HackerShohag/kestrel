@@ -200,6 +200,25 @@ pub(crate) fn sync_instruction_cache(vaddr: usize, len: usize) {
     }
 }
 
+/// Write back and drop the data cache lines over `len` bytes at `vaddr`,
+/// for memory a device that does not snoop the caches is about to use
+/// through another, uncached mapping.
+pub(crate) fn clean_invalidate_data_cache(vaddr: usize, len: usize) {
+    /// The smallest cache line any CPU of this architecture can have.
+    const LINE: usize = 16;
+    let end = vaddr + len;
+    let mut line = vaddr & !(LINE - 1);
+    while line < end {
+        // SAFETY: cleaning and invalidating a line writes its data back to
+        // memory first, so no data changes. Callers pass ranges inside the
+        // direct map.
+        unsafe { asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags)) }
+        line += LINE;
+    }
+    // SAFETY: a barrier only orders the maintenance before what follows.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) }
+}
+
 /// Whether the machine is QEMU's `virt` board, where the emulator can be
 /// asked to exit.
 static EMULATED: AtomicBool = AtomicBool::new(false);

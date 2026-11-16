@@ -22,8 +22,6 @@ mod board;
 mod rootfs;
 #[cfg(CONFIG_SELFTEST)]
 mod selftest;
-#[cfg(CONFIG_QCOM_USB_PROBE)]
-mod usbprobe;
 
 use core::time::Duration;
 
@@ -64,11 +62,9 @@ fn main() {
         Err(error) => kestrel_core::warn!("no console on the framebuffer: {error:?}"),
     }
     report_memory();
+    #[cfg(CONFIG_USB_CONSOLE)]
+    start_usb_console();
     rootfs::mount();
-    #[cfg(CONFIG_QCOM_USB_PROBE)]
-    let usb = usbprobe::report();
-    #[cfg(CONFIG_QCOM_USB_PROBE)]
-    kprintln!("{}", usb);
 
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message
@@ -78,9 +74,6 @@ fn main() {
     }
 
     let code = run_selftest();
-    // Again at the end, where it is still on the screen.
-    #[cfg(CONFIG_QCOM_USB_PROBE)]
-    kprintln!("{}", usb);
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.
@@ -90,6 +83,47 @@ fn main() {
         power::reset()
     }
     power::exit(code)
+}
+
+/// Make the phone a USB serial device and keep it answering (temporary,
+/// see `CONFIG_USB_CONSOLE`).
+#[cfg(CONFIG_USB_CONSOLE)]
+fn start_usb_console() {
+    use kestrel_core::usbcon;
+    match usbcon::init() {
+        Ok(()) => {
+            info!("console over USB serial: plug the phone in, read /dev/ttyACM0");
+            let found = usbcon::findings();
+            info!(
+                "usb: PHY power-down {:#x}, status {:#x}, after power-up {:?}",
+                found.phy_powerdown, found.phy_status, found.phy_status_after
+            );
+            let poller = kestrel_sched::spawn("usb console", || {
+                let mut ticks = 0u32;
+                loop {
+                    usbcon::poll();
+                    kestrel_sched::sleep(Duration::from_millis(2));
+                    // While the console is brought up: its state now and
+                    // then, on the screen.
+                    ticks += 1;
+                    if ticks % 1500 == 0
+                        && ticks <= 15_000
+                        && let Some((status, control, events)) = usbcon::state()
+                    {
+                        info!(
+                            "usb: DSTS {status:#x} (link state {}), DCTL {control:#x}, {events} events, connected {}",
+                            status >> 18 & 0xF,
+                            usbcon::connected()
+                        );
+                    }
+                }
+            });
+            if poller.is_none() {
+                kestrel_core::warn!("console over USB serial: no task to run it");
+            }
+        }
+        Err(why) => kestrel_core::warn!("no console over USB serial: {why}"),
+    }
 }
 
 /// Run the self-test and say how it went.

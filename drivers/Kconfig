@@ -17,6 +17,24 @@ config FB_CONSOLE
 
 endmenu
 
+menu "USB support"
+
+config USB_CONSOLE
+	bool "Console over USB serial (temporary debugging aid)"
+	depends on ARM64
+	help
+	  Make the phone a USB serial device (CDC-ACM) and send the kernel
+	  console to it: /dev/ttyACM0 on the computer it is plugged into.
+	  For Qualcomm phones whose boot loader leaves the USB controller
+	  (a Synopsys DWC3) powered and clocked, such as the OnePlus 6.
+
+	  The code is in the trusted core (kernel/core/src/usbcon.rs), an
+	  exception to the rule that drivers are safe crates, because the
+	  controller's DMA cannot be confined without an IOMMU driver. It is
+	  temporary: it goes once real drivers exist.
+
+endmenu
+
 menu "Watchdog Timer Support"
 
 config QCOM_WDT

@@ -40,6 +40,8 @@ struct Console {
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.serial.write_str(text)?;
+        #[cfg(target_arch = "aarch64")]
+        crate::usbcon::feed(text.as_bytes());
         match SINK.get() {
             Some(sink) => sink.write(text),
             None => {
@@ -95,6 +97,8 @@ struct Emergency;
 impl Write for Emergency {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         Serial.write_str(text)?;
+        #[cfg(target_arch = "aarch64")]
+        crate::usbcon::feed_emergency(text.as_bytes());
         if let Some(sink) = SINK.get() {
             sink.write(text);
         }

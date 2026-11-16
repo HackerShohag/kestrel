@@ -55,6 +55,8 @@ pub mod recover;
 pub mod task;
 #[cfg(target_os = "none")]
 pub mod time;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub mod usbcon;
 
 /// Declare the kernel's main function.
 ///
