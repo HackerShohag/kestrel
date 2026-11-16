@@ -29,6 +29,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize
 use crate::arch::context::{context_switch, initial_stack_pointer};
 use crate::arch::fpu::{self, FpuState};
 use crate::cpu::{self, CpuLocal};
+use crate::exchange::PinFrame;
 use crate::mm::domain_heap::Inner as DomainHeapInner;
 use crate::mm::kspace::KStack;
 use crate::recover::Gate;
@@ -79,6 +80,9 @@ pub struct Task {
     /// The domain heap the task allocates from, or null for the kernel
     /// heap. Only touched by the task itself.
     heap: AtomicPtr<DomainHeapInner>,
+    /// The innermost exchange value the task is looking at; the pins form
+    /// a chain through the task's stack. Only touched by the task itself.
+    pins: AtomicPtr<PinFrame>,
     /// The blocking locks the task holds, for the lock-order checker. Only
     /// touched by the task itself, with interrupts masked.
     #[cfg(debug_assertions)]
@@ -261,6 +265,7 @@ impl Task {
             no_preempt: AtomicUsize::new(0),
             gate: AtomicPtr::new(core::ptr::null_mut()),
             heap: AtomicPtr::new(core::ptr::null_mut()),
+            pins: AtomicPtr::new(core::ptr::null_mut()),
             #[cfg(debug_assertions)]
             lock_stack: crate::sync::lockdep::LockStack::new(),
         }))
@@ -610,6 +615,8 @@ pub(crate) struct GateState {
     no_preempt: usize,
     /// The heap the task allocated from when the gate was entered.
     heap: *mut DomainHeapInner,
+    /// The task's innermost pin when the gate was entered.
+    pins: *mut PinFrame,
     /// Blocking locks held when the gate was entered.
     #[cfg(debug_assertions)]
     locks: usize,
@@ -629,6 +636,7 @@ pub(crate) fn enter_gate(gate: *mut Gate) -> Option<GateState> {
         previous: task.gate.swap(gate, Ordering::Relaxed),
         no_preempt: task.no_preempt.load(Ordering::Relaxed),
         heap: task.heap.load(Ordering::Relaxed),
+        pins: task.pins.load(Ordering::Relaxed),
         #[cfg(debug_assertions)]
         locks: task.lock_stack.len(),
     })
@@ -636,21 +644,40 @@ pub(crate) fn enter_gate(gate: *mut Gate) -> Option<GateState> {
 
 /// Undo [`enter_gate`]. After a fault, also forget the guards that were
 /// taken inside the abandoned call: their destructors will never run.
-pub(crate) fn leave_gate(state: GateState, faulted: bool) {
+///
+/// Returns the pins of the abandoned frames as a chain: its top, and the
+/// frame at which it ends (the task's innermost pin again). The caller
+/// releases them while the abandoned stack is still mapped.
+pub(crate) fn leave_gate(state: GateState, faulted: bool) -> (*const PinFrame, *const PinFrame) {
     let irq = IrqGuard::new();
     let current = cpu::local(&irq).current.get();
     // SAFETY: `enter_gate` returned a state, so a task is running, and it
     // is the same task: a gate is entered and left by one task.
     let task = unsafe { &*current };
     task.gate.store(state.previous, Ordering::Relaxed);
-    if faulted {
-        task.no_preempt.store(state.no_preempt, Ordering::SeqCst);
-        // The frames that had switched heaps are gone; whoever keeps the
-        // heap of that moment alive is further down the stack.
-        task.heap.store(state.heap, Ordering::Relaxed);
-        #[cfg(debug_assertions)]
-        task.lock_stack.truncate(state.locks);
+    if !faulted {
+        return (core::ptr::null(), core::ptr::null());
     }
+    task.no_preempt.store(state.no_preempt, Ordering::SeqCst);
+    // The frames that had switched heaps are gone; whoever keeps the
+    // heap of that moment alive is further down the stack.
+    task.heap.store(state.heap, Ordering::Relaxed);
+    #[cfg(debug_assertions)]
+    task.lock_stack.truncate(state.locks);
+    let abandoned = task.pins.swap(state.pins, Ordering::Relaxed);
+    (abandoned, state.pins)
+}
+
+/// Make `frame` the calling task's innermost pin and return the one it
+/// was. Before tasking starts there is no chain and nothing to abandon.
+pub(crate) fn swap_pins(frame: *const PinFrame) -> *const PinFrame {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    unsafe { (*current).pins.swap(frame.cast_mut(), Ordering::Relaxed) }
 }
 
 /// The innermost recovery gate of the calling task, or null.

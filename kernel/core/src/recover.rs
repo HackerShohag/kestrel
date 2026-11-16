@@ -196,9 +196,12 @@ pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
     // is `'static`: the abandoned frames can only have touched state that
     // stays consistent or stays locked (see the module documentation).
     let faulted = unsafe { run_on(&mut gate, stack.top(), &mut body) };
-    task::leave_gate(state, faulted);
+    let (abandoned, kept) = task::leave_gate(state, faulted);
 
     if faulted {
+        // SAFETY: these are the pins of the frames that were just
+        // abandoned, on a stack that is retired only after this.
+        unsafe { crate::exchange::release_abandoned(abandoned, kept) };
         stack.retire();
         // Back on the caller's stack, in an ordinary context: allocating
         // is fine again.

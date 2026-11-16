@@ -36,6 +36,8 @@ pub mod console;
 #[cfg(target_os = "none")]
 pub mod cpu;
 #[cfg(target_os = "none")]
+pub mod exchange;
+#[cfg(target_os = "none")]
 pub mod io;
 #[cfg(target_os = "none")]
 pub mod irq;

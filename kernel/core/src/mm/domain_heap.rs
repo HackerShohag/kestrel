@@ -35,7 +35,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::kspace::{self, DOMAIN_AREA_BASE, DOMAIN_AREA_END};
 use super::pages::{PageSet, SEGMENT_PAGES};
@@ -43,6 +43,9 @@ use super::slab::{CLASSES, Depot, class_for};
 use super::{PAGE_SIZE, frame, vm};
 use crate::sync::{SpinLock, irq};
 use crate::task;
+
+/// Identifier of the next heap.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Next address to hand out. It only grows.
 static NEXT_ADDRESS: AtomicUsize = AtomicUsize::new(DOMAIN_AREA_BASE);
@@ -66,6 +69,9 @@ struct State {
 
 /// A heap as the allocator and the tasks inside it see it.
 pub(crate) struct Inner {
+    /// Names the heap as the owner of exchange values. Never 0, which is
+    /// the kernel, and never reused.
+    id: u64,
     state: SpinLock<State>,
     /// Most pages the heap may have mapped at once.
     limit: usize,
@@ -203,6 +209,15 @@ pub(crate) fn current<'a>() -> Option<&'a Inner> {
     unsafe { task::current_heap().as_ref() }
 }
 
+/// Who owns an exchange value created by the calling task right now: the
+/// identifier of the domain heap it is inside, or 0 for the kernel. Unlike
+/// [`current`] this does not depend on whether interrupts are masked: a
+/// domain that makes a value while holding a spin lock still owns it.
+pub(crate) fn current_owner() -> u64 {
+    // SAFETY: as in `current`.
+    unsafe { task::current_heap().as_ref() }.map_or(0, |heap| heap.id)
+}
+
 /// Whether `pointer` lies in the area domain heaps take addresses from.
 pub(crate) fn contains(pointer: *mut u8) -> bool {
     (DOMAIN_AREA_BASE..DOMAIN_AREA_END).contains(&(pointer as usize))
@@ -248,6 +263,7 @@ impl DomainHeap {
     pub fn new(limit_bytes: usize) -> DomainHeap {
         let inner = in_kernel_heap(|| {
             Arc::new_cyclic(|this| Inner {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 state: SpinLock::new(State {
                     alive: true,
                     pages: PageSet::new(),
@@ -287,8 +303,9 @@ impl DomainHeap {
     }
 
     /// Take the heap out of existence: every page it holds goes back to
-    /// the system and every address in it stops meaning anything. No
-    /// destructor of anything in the heap runs.
+    /// the system and every address in it stops meaning anything, and the
+    /// exchange values it owns are freed. No destructor of anything in
+    /// the heap runs.
     ///
     /// Using a pointer into the heap afterwards is a page fault. A task
     /// that is still inside [`run`](DomainHeap::run) finds that it cannot
@@ -306,6 +323,8 @@ impl DomainHeap {
             state.depots = core::array::from_fn(Depot::new);
             core::mem::replace(&mut state.pages, PageSet::new())
         };
+        // What the domain owned on the exchange heap goes with it.
+        crate::exchange::reclaim(self.inner.id);
         in_kernel_heap(|| {
             // The frames can only be freed after every CPU has forgotten
             // the mappings, so they have to be remembered until then. If
