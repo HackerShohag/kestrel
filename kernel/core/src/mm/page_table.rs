@@ -44,6 +44,17 @@ impl PteFlags {
     /// neither reordered nor repeated.
     pub const NO_CACHE: Self = Self(1 << 4);
 
+    /// The protection key the mapping carries, 0 to 15. Key 0 is the
+    /// default; on an architecture without keys every mapping has it.
+    pub const fn key(key: u8) -> Self {
+        Self(((key & 0xF) as u64) << 8)
+    }
+
+    /// The protection key of the mapping.
+    pub const fn key_of(self) -> u8 {
+        (self.0 >> 8 & 0xF) as u8
+    }
+
     /// Whether every flag in `other` is set in `self`.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -107,6 +118,9 @@ impl X86_64 {
     const CACHE_DISABLE: u64 = 1 << 4;
     const HUGE: u64 = 1 << 7;
     const GLOBAL: u64 = 1 << 8;
+    /// The protection key of a leaf, used by supervisor pages when
+    /// protection keys for them (PKS) are on.
+    const KEY_SHIFT: u32 = 59;
     const NO_EXECUTE: u64 = 1 << 63;
 }
 
@@ -151,11 +165,11 @@ impl EntryFormat for X86_64 {
         if flags.has(PteFlags::NO_CACHE) {
             entry |= Self::CACHE_DISABLE;
         }
-        entry
+        entry | u64::from(flags.key_of()) << Self::KEY_SHIFT
     }
 
     fn flags(entry: u64) -> PteFlags {
-        let mut flags = PteFlags::NONE;
+        let mut flags = PteFlags::key((entry >> Self::KEY_SHIFT & 0xF) as u8);
         for (bit, flag) in [
             (Self::WRITABLE, PteFlags::WRITABLE),
             (Self::USER, PteFlags::USER),
@@ -892,6 +906,14 @@ mod tests {
                 assert!(X86_64::is_leaf(X86_64::leaf(paddr, flags, level), level));
                 assert!(AArch64::is_leaf(AArch64::leaf(paddr, flags, level), level));
             }
+        }
+        // Protection keys exist on x86-64, and stay out of the address.
+        for key in 0..16 {
+            let flags = RW | PteFlags::key(key);
+            let entry = X86_64::leaf(0x4000_0000, flags, 1);
+            assert_eq!(X86_64::flags(entry), flags);
+            assert_eq!(X86_64::address(entry), 0x4000_0000);
+            assert_eq!(entry >> 59 & 0xF, u64::from(key));
         }
         for format_table in [X86_64::table(0x5000, false), AArch64::table(0x5000, true)] {
             assert_eq!(format_table & 0xFFFF_FFFF_F000, 0x5000);

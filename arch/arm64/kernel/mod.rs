@@ -28,6 +28,15 @@ pub mod user;
 
 pub(crate) use boot::{init_platform, platform_cpu_count};
 
+/// Protection keys for kernel pages: this port has none (the permission
+/// overlays of Armv8.9 are not used).
+pub(crate) fn protection_keys() -> bool {
+    false
+}
+
+/// Without protection keys there are no rights to set.
+pub(crate) fn set_key_rights(_rights: u32) {}
+
 /// No low memory is set aside: nothing on this architecture needs it.
 pub(crate) const LOW_MEMORY_RESERVED: usize = 0;
 

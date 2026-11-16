@@ -30,6 +30,15 @@
 //!
 //! Inside a heap, small objects come from slabs and large ones are runs of
 //! whole pages, both behind one spin lock.
+//!
+//! Where the CPU has protection keys for kernel pages (PKS on x86-64), a
+//! heap's pages carry a key of their own, one of fifteen, and a task inside
+//! [`DomainHeap::run`] has every other heap's key closed. A pointer from
+//! one live domain into another's heap then faults like a pointer into a
+//! dead one, instead of reaching memory the domain does not own. Heaps that
+//! share a key (every fifteenth) are not kept apart this way, and the
+//! direct map, through which the core reaches every frame, carries no
+//! key: the keys stop mistakes in domain code, not the core.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -47,6 +56,33 @@ use crate::task;
 
 /// Identifier of the next heap.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Rights to protection keys that close keys 1 to 15: access and write
+/// disable for each, key 0 (everything that is not a domain heap) open.
+const ALL_HEAP_KEYS_CLOSED: u32 = 0xFFFF_FFFC;
+
+/// The rights to protection keys of code inside a heap with key `key`.
+fn rights_inside(key: u8) -> u32 {
+    if key == 0 {
+        0
+    } else {
+        ALL_HEAP_KEYS_CLOSED & !(3 << (2 * key))
+    }
+}
+
+/// Run `action` with key `key` open, as the allocator does when it works
+/// on a heap's own pages on behalf of whoever frees into it.
+fn with_key_open<R>(key: u8, action: impl FnOnce() -> R) -> R {
+    let rights = task::key_rights();
+    let closed = 3 << (2 * key);
+    if key == 0 || rights & closed == 0 {
+        return action();
+    }
+    let previous = task::swap_key_rights(rights & !closed);
+    let result = action();
+    task::swap_key_rights(previous);
+    result
+}
 
 /// Next address to hand out. It only grows.
 static NEXT_ADDRESS: AtomicUsize = AtomicUsize::new(DOMAIN_AREA_BASE);
@@ -73,6 +109,8 @@ pub(crate) struct Inner {
     /// Names the heap as the owner of exchange values. Never 0, which is
     /// the kernel, and never reused.
     id: u64,
+    /// The protection key of the heap's pages; 0 without protection keys.
+    key: u8,
     state: SpinLock<State>,
     /// Most pages the heap may have mapped at once.
     limit: usize,
@@ -119,12 +157,12 @@ fn new_segment(heap: &Inner, pages: usize) -> Option<usize> {
     Some(base)
 }
 
-/// Put memory behind the page at `address`.
-fn map_page(address: usize) -> bool {
+/// Put memory behind the page at `address`, with protection key `key`.
+fn map_page(address: usize, key: u8) -> bool {
     let Some(paddr) = frame::alloc(0) else {
         return false;
     };
-    if kspace::map_page(address, paddr) {
+    if kspace::map_keyed_page(address, paddr, key) {
         return true;
     }
     // SAFETY: the frame was just allocated and is mapped nowhere.
@@ -136,6 +174,10 @@ impl Inner {
     /// Allocate for `layout`, or return null: when the heap is destroyed,
     /// at its limit, or the system is out of memory.
     pub(crate) fn alloc(&self, layout: Layout) -> *mut u8 {
+        with_key_open(self.key, || self.alloc_open(layout))
+    }
+
+    fn alloc_open(&self, layout: Layout) -> *mut u8 {
         let mut state = self.state.lock();
         if !state.alive {
             return ptr::null_mut();
@@ -148,7 +190,7 @@ impl Inner {
                     align,
                     self.limit,
                     &mut |segment| new_segment(self, segment),
-                    &mut map_page,
+                    &mut |address| map_page(address, self.key),
                 )
                 .map(|address| address as *mut u8)
         };
@@ -171,6 +213,15 @@ impl Inner {
     /// # Safety
     /// `pointer` must be such a block of this heap, no longer used.
     unsafe fn free(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwarded from the caller.
+        with_key_open(self.key, || unsafe { self.free_open(pointer, layout) })
+    }
+
+    /// [`free`](Inner::free) with the heap's key open.
+    ///
+    /// # Safety
+    /// As for `free`.
+    unsafe fn free_open(&self, pointer: *mut u8, layout: Layout) {
         let mut state = self.state.lock();
         if !state.alive {
             // The whole heap is gone, this block with it.
@@ -263,8 +314,15 @@ impl DomainHeap {
     /// takes none until something is allocated from it.
     pub fn new(limit_bytes: usize) -> DomainHeap {
         let inner = in_kernel_heap(|| {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let key = if crate::arch::protection_keys() {
+                1 + ((id - 1) % 15) as u8
+            } else {
+                0
+            };
             Arc::new_cyclic(|this| Inner {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                id,
+                key,
                 state: SpinLock::new(State {
                     alive: true,
                     pages: PageSet::new(),
@@ -287,9 +345,16 @@ impl DomainHeap {
         // This frame keeps the heap alive while the task points at it.
         let heap = self.inner.clone();
         let previous = task::swap_heap(Arc::as_ptr(&heap));
+        let rights = task::swap_key_rights(rights_inside(heap.key));
         let result = action();
+        task::swap_key_rights(rights);
         task::swap_heap(previous);
         result
+    }
+
+    /// The protection key of the heap's pages; 0 where the CPU has none.
+    pub fn protection_key(&self) -> u8 {
+        self.inner.key
     }
 
     /// How much memory the heap uses.

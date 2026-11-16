@@ -309,9 +309,9 @@ pub(crate) fn map_device(paddr: usize, len: usize) -> Option<usize> {
 
 /// Map the frame at `paddr` at `vaddr` as ordinary kernel data. Returns
 /// `false` if there is no memory for page tables or the page is mapped
-/// already.
-pub(crate) fn map_page(vaddr: usize, paddr: usize) -> bool {
-    let flags = PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE;
+/// already. The mapping carries protection key `key` (0: none).
+pub(crate) fn map_keyed_page(vaddr: usize, paddr: usize, key: u8) -> bool {
+    let flags = PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE | PteFlags::key(key);
     let mapped = KERNEL
         .lock()
         .as_mut()

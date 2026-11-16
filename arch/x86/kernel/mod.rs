@@ -25,6 +25,7 @@ pub mod trap;
 pub mod user;
 
 pub(crate) use boot::{init_platform, platform_cpu_count};
+pub(crate) use cpu::{protection_keys, set_key_rights};
 
 /// Physical memory below this address is never handed to the frame pool:
 /// firmware data lives there, and starting the other CPUs needs pages of it.

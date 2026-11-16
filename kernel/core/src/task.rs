@@ -25,8 +25,11 @@ use core::any::Any;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::{self, ManuallyDrop};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
+use crate::arch;
 use crate::arch::context::{context_switch, initial_stack_pointer};
 use crate::arch::fpu::{self, FpuState};
 use crate::cpu::{self, CpuLocal};
@@ -81,6 +84,10 @@ pub struct Task {
     /// The domain heap the task allocates from, or null for the kernel
     /// heap. Only touched by the task itself.
     heap: AtomicPtr<DomainHeapInner>,
+    /// The task's rights to protection keys, in the architecture's
+    /// format; 0 opens every key. Loaded into the CPU whenever the task
+    /// runs. Only touched by the task itself.
+    keys: AtomicU32,
     /// The innermost exchange value the task is looking at; the pins form
     /// a chain through the task's stack. Only touched by the task itself.
     pins: AtomicPtr<PinFrame>,
@@ -266,6 +273,7 @@ impl Task {
             no_preempt: AtomicUsize::new(0),
             gate: AtomicPtr::new(core::ptr::null_mut()),
             heap: AtomicPtr::new(core::ptr::null_mut()),
+            keys: AtomicU32::new(0),
             pins: AtomicPtr::new(core::ptr::null_mut()),
             #[cfg(debug_assertions)]
             lock_stack: crate::sync::lockdep::LockStack::new(),
@@ -465,6 +473,10 @@ fn switch(irq: &IrqGuard, after: After) {
 /// Complete the switch that brought the CPU to the calling context: carry
 /// out what was recorded for the task that was left.
 fn finish_switch(irq: &IrqGuard) {
+    // The task now running brings its own rights to protection keys.
+    let current = cpu::local(irq).current.get();
+    // SAFETY: the slot holds a strong reference to the running task.
+    arch::set_key_rights(unsafe { (*current).keys.load(Ordering::Relaxed) });
     let Some((previous, after)) = cpu::local(irq).switch_prev.take() else {
         return;
     };
@@ -619,6 +631,8 @@ pub(crate) struct GateState {
     no_preempt: usize,
     /// The heap the task allocated from when the gate was entered.
     heap: *mut DomainHeapInner,
+    /// Its rights to protection keys then.
+    keys: u32,
     /// The task's innermost pin when the gate was entered.
     pins: *mut PinFrame,
     /// Blocking locks held when the gate was entered.
@@ -659,6 +673,7 @@ pub(crate) fn enter_gate(gate: *mut Gate) -> Option<GateState> {
         previous: task.gate.swap(gate, Ordering::Relaxed),
         no_preempt: task.no_preempt.load(Ordering::Relaxed),
         heap: task.heap.load(Ordering::Relaxed),
+        keys: task.keys.load(Ordering::Relaxed),
         pins: task.pins.load(Ordering::Relaxed),
         #[cfg(debug_assertions)]
         locks: task.lock_stack.len(),
@@ -685,6 +700,8 @@ pub(crate) fn leave_gate(state: GateState, faulted: bool) -> (*const PinFrame, *
     // The frames that had switched heaps are gone; whoever keeps the
     // heap of that moment alive is further down the stack.
     task.heap.store(state.heap, Ordering::Relaxed);
+    task.keys.store(state.keys, Ordering::Relaxed);
+    arch::set_key_rights(state.keys);
     #[cfg(debug_assertions)]
     task.lock_stack.truncate(state.locks);
     let abandoned = task.pins.swap(state.pins, Ordering::Relaxed);
@@ -738,6 +755,33 @@ pub(crate) fn swap_heap(heap: *const DomainHeapInner) -> *const DomainHeapInner 
     }
     // SAFETY: the slot holds a strong reference to the running task.
     unsafe { (*current).heap.swap(heap.cast_mut(), Ordering::Relaxed) }
+}
+
+/// The calling task's rights to protection keys; 0 before tasking starts.
+pub(crate) fn key_rights() -> u32 {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return 0;
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    unsafe { (*current).keys.load(Ordering::Relaxed) }
+}
+
+/// Give the calling task the rights `rights` to protection keys, at once
+/// and whenever it runs from now on, and return the ones it had. Before
+/// tasking starts this does nothing.
+pub(crate) fn swap_key_rights(rights: u32) -> u32 {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if current.is_null() {
+        return 0;
+    }
+    // SAFETY: the slot holds a strong reference to the running task.
+    let previous = unsafe { (*current).keys.swap(rights, Ordering::Relaxed) };
+    // Interrupts are masked, so the task cannot move between the two.
+    arch::set_key_rights(rights);
+    previous
 }
 
 /// Record a quiescent state for the calling CPU if the task running on it

@@ -12,6 +12,7 @@ use core::arch::asm;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::offset_of;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::gdt::{self, CpuTables};
 use super::{idt, regs, user};
@@ -105,9 +106,18 @@ pub(crate) fn local_ptr() -> *const CpuLocal {
     cpu
 }
 
+/// Whether protection keys for supervisor pages (PKS) are on. Decided by
+/// the boot CPU; the others follow it.
+static PROTECTION_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Whether protection keys for kernel pages are on.
+pub(crate) fn protection_keys() -> bool {
+    PROTECTION_KEYS.load(Ordering::Relaxed)
+}
+
 /// Turn on the protection features this CPU supports: global pages,
-/// supervisor-mode execution and access prevention, and user-mode
-/// instruction prevention.
+/// supervisor-mode execution and access prevention, user-mode instruction
+/// prevention, and protection keys for supervisor pages.
 ///
 /// Access prevention can stay on for good because the core reaches user
 /// memory only through the direct map, never through user addresses.
@@ -124,6 +134,12 @@ pub(crate) fn enable_protections() {
         if features.ecx & (1 << 2) != 0 {
             cr4 |= regs::CR4_UMIP;
         }
+        // The boot CPU runs first, before any other CPU reads the flag.
+        let boot = crate::cpu::online_count() == 0;
+        if features.ecx & (1 << 31) != 0 && (boot || protection_keys()) {
+            cr4 |= regs::CR4_PKS;
+            PROTECTION_KEYS.store(true, Ordering::Relaxed);
+        }
     }
     // SAFETY: each bit is set only if CPUID reports the feature. The kernel
     // maps nothing of its own as user-accessible, so the supervisor-mode
@@ -131,5 +147,17 @@ pub(crate) fn enable_protections() {
     unsafe {
         regs::write_cr0(regs::read_cr0() | regs::CR0_WRITE_PROTECT);
         regs::write_cr4(cr4);
+    }
+    set_key_rights(0);
+}
+
+/// Give this CPU the access rights `rights` to the protection keys of
+/// supervisor pages: two bits per key, access disable and write disable,
+/// key 0 lowest. Without protection keys this does nothing.
+pub(crate) fn set_key_rights(rights: u32) {
+    if protection_keys() {
+        // SAFETY: the MSR exists because PKS is on. Taking rights away only
+        // makes accesses fault; the core decides which keys are closed.
+        unsafe { regs::wrmsr(regs::MSR_PKRS, u64::from(rights)) }
     }
 }

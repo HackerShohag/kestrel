@@ -249,6 +249,13 @@ impl Domain {
         overdue.len()
     }
 
+    /// The protection key of the current incarnation's heap: 0 where the
+    /// CPU has none, and then domains are not kept out of each other's
+    /// memory by the hardware.
+    pub fn protection_key(&self) -> u8 {
+        self.current.lock().clone().heap.protection_key()
+    }
+
     /// Memory use of the current incarnation's heap.
     pub fn memory(&self) -> DomainMemory {
         let incarnation = self.current.lock().clone();

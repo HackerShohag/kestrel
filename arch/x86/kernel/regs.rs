@@ -72,8 +72,11 @@ pub(crate) const CR4_UMIP: usize = 1 << 11;
 pub(crate) const CR4_OSXSAVE: usize = 1 << 18;
 pub(crate) const CR4_SMEP: usize = 1 << 20;
 pub(crate) const CR4_SMAP: usize = 1 << 21;
+pub(crate) const CR4_PKS: usize = 1 << 24;
 
 pub(crate) const MSR_APIC_BASE: u32 = 0x1B;
+/// Access rights of the protection keys of supervisor pages.
+pub(crate) const MSR_PKRS: u32 = 0x6E1;
 pub(crate) const MSR_X2APIC_BASE: u32 = 0x800;
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 pub(crate) const MSR_STAR: u32 = 0xC000_0081;
