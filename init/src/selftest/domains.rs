@@ -538,6 +538,11 @@ pub fn calls_in_flight_keep_their_heap() -> Result<(), String> {
                         break;
                     }
                     Err(DomainError::Fault(_)) => break,
+                    // A language domain never refuses a call.
+                    Err(DomainError::Refused(_)) => {
+                        damaged.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         })

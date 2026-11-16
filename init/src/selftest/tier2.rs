@@ -77,6 +77,16 @@ pub fn a_program_serves_requests() -> Result<(), String> {
         matches!(word(&domain, [99, 0, 0, 0]), Ok(u64::MAX)),
         "an unknown request was not refused"
     );
+    // Too much data is the caller's mistake: refused, and the program is
+    // untouched (it does not count it as a request).
+    let too_much = alloc::vec![0u8; 4097];
+    check!(
+        matches!(
+            domain.call([op::CHECKSUM, 4097, 0, 0], &too_much),
+            Err(DomainError::Refused(_))
+        ) && domain.is_alive(),
+        "an oversized request was not refused cleanly"
+    );
     let count = word(&domain, [op::COUNT, 0, 0, 0]);
     check!(
         matches!(count, Ok(5)),

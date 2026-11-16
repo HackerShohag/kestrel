@@ -257,14 +257,15 @@ impl Tier2 {
     /// Send the request `words`, with `data` in the mailbox, and return the
     /// reply and the mailbox's first `data.len()` bytes afterwards. A
     /// program that takes an exception, exits or is stopped is gone; it
-    /// answers `Dead` until restarted.
+    /// answers `Dead` until restarted. More than a page of data is
+    /// `Refused`.
     pub fn call(&self, words: [u64; 4], data: &[u8]) -> Result<([u64; 4], Vec<u8>), DomainError> {
+        // The caller's mistake, not the program's: it stays as it is.
+        if data.len() > PAGE_SIZE {
+            return Err(DomainError::Refused("more data than the mailbox holds"));
+        }
         let mut slot = self.process.lock();
         let mut process = slot.take().ok_or(DomainError::Dead)?;
-        if data.len() > PAGE_SIZE {
-            *slot = Some(process);
-            return Err(self.failed("a request larger than the mailbox"));
-        }
         let _ = process.mailbox.write_bytes(0, data);
         // The request replaces the first four argument registers; the
         // others keep what the program had in them, as for any system

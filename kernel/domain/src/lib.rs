@@ -83,6 +83,9 @@ pub enum DomainError {
     Dead,
     /// The call panicked. The domain is now faulted.
     Fault(Fault),
+    /// The request was refused before it reached the domain, for the
+    /// reason given. The domain is unaffected.
+    Refused(&'static str),
 }
 
 /// One life of a domain, from its creation or a restart to its fault or
