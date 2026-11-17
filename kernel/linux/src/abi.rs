@@ -114,6 +114,19 @@ pub enum Call {
     /// every architecture, above Linux's.
     KqSetup,
     KqEnter,
+    Rename,
+    Renameat,
+    Renameat2,
+    Chmod,
+    Fchmod,
+    Fchmodat,
+    Chown,
+    Fchown,
+    Lchown,
+    Fchownat,
+    Utimensat,
+    Statfs,
+    Fstatfs,
     Alarm,
     Getitimer,
     Setitimer,
@@ -258,11 +271,22 @@ pub fn call(number: u64) -> Option<Call> {
         266 => Symlinkat,
         86 => Link,
         265 => Linkat,
-        // chmod, fchmod, chown, fchown, lchown, fchmodat, fchownat, fsync,
-        // fdatasync, alarm, setuid, setgid, setreuid, setregid, setresuid,
-        // setresgid, getgroups, setgroups, utimensat.
-        90 | 91 | 92 | 93 | 94 | 268 | 260 | 105 | 106 | 113 | 114 | 117 | 119 | 115 | 116
-        | 280 => Ignored,
+        // setuid, setgid, setreuid, setregid, setresuid, setresgid,
+        // getgroups, setgroups.
+        105 | 106 | 113 | 114 | 117 | 119 | 115 | 116 => Ignored,
+        82 => Rename,
+        264 => Renameat,
+        316 => Renameat2,
+        90 => Chmod,
+        91 => Fchmod,
+        268 => Fchmodat,
+        92 => Chown,
+        93 => Fchown,
+        94 => Lchown,
+        260 => Fchownat,
+        280 => Utimensat,
+        137 => Statfs,
+        138 => Fstatfs,
         _ => return None,
     })
 }
@@ -342,10 +366,18 @@ pub fn call(number: u64) -> Option<Call> {
         46 => Ftruncate,
         36 => Symlinkat,
         37 => Linkat,
-        // fchmod, fchmodat, fchownat, fchown, fsync, fdatasync, setgid,
-        // setuid, setreuid, setregid, setresuid, setresgid, getgroups,
-        // setgroups, utimensat.
-        52 | 53 | 54 | 55 | 144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 | 88 => Ignored,
+        // setgid, setuid, setreuid, setregid, setresuid, setresgid,
+        // getgroups, setgroups.
+        144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 => Ignored,
+        38 => Renameat,
+        276 => Renameat2,
+        52 => Fchmod,
+        53 => Fchmodat,
+        54 => Fchownat,
+        55 => Fchown,
+        88 => Utimensat,
+        43 => Statfs,
+        44 => Fstatfs,
         71 => Sendfile,
         102 => Getitimer,
         103 => Setitimer,
@@ -444,6 +476,15 @@ pub fn stat(metadata: &Metadata) -> [u8; STAT_SIZE] {
         put(48, &metadata.size.to_le_bytes());
         put(56, &u64::from(block_size).to_le_bytes());
         put(64, &blocks.to_le_bytes());
+    }
+    // The times are at the same places on both.
+    for (at, time) in [
+        (72, metadata.times.accessed),
+        (88, metadata.times.modified),
+        (104, metadata.times.changed),
+    ] {
+        put(at, &time.as_secs().to_le_bytes());
+        put(at + 8, &u64::from(time.subsec_nanos()).to_le_bytes());
     }
     #[cfg(target_arch = "aarch64")]
     {

@@ -64,6 +64,8 @@ fn main() {
     report_memory();
     #[cfg(CONFIG_USB_CONSOLE)]
     start_usb_console();
+    // Files get their times from the wall clock.
+    kestrel_vfs::inode::set_clock(kestrel_linux::process::wall_clock);
     rootfs::mount();
     rootfs::mount_data();
     if boot::cmdline()

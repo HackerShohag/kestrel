@@ -167,6 +167,7 @@ fn device(major: u32, minor: u32) -> Metadata {
         gid: 0,
         size: 0,
         rdev: (major, minor),
+        times: kestrel_vfs::Times::default(),
     }
 }
 

@@ -102,6 +102,7 @@ fn metadata(pipe: &Pipe) -> Metadata {
         gid: 0,
         size: 0,
         rdev: (0, 0),
+        times: kestrel_vfs::Times::default(),
     }
 }
 

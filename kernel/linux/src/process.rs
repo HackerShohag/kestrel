@@ -18,7 +18,7 @@ use core::time::Duration;
 use kestrel_core::arch::user::{ReturnReason, UserContext};
 use kestrel_core::mm::vm::{self, VmPerms};
 use kestrel_core::time;
-use kestrel_vfs::{Errno, FileType, Location, Result, Vfs, Whence};
+use kestrel_vfs::{Change, Errno, FileType, Location, Result, Vfs, Whence};
 
 use crate::abi::{self, Call};
 use crate::alarm;
@@ -66,6 +66,22 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 /// The wall clock at boot: 2026-11-17 00:00 UTC, until there is a real
 /// clock to read.
 const BOOT_EPOCH: u64 = 1_794_873_600;
+
+/// The wall clock: the fixed date the kernel starts at, plus the time since
+/// boot, until there is a real-time clock to read. File times use it too.
+pub fn wall_clock() -> Duration {
+    Duration::from_secs(BOOT_EPOCH) + time::now()
+}
+
+/// `chown`'s owner and group; -1 leaves one as it is.
+fn owner(uid: u64, gid: u64) -> Change {
+    let id = |value: u64| (value as u32 != u32::MAX).then_some(value as u32);
+    Change {
+        uid: id(uid),
+        gid: id(gid),
+        ..Change::default()
+    }
+}
 
 static RANDOM: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
@@ -651,6 +667,66 @@ impl Process {
             )
             .expect("waiting gives a result"),
             Call::Sync => self.vfs.sync_all().map(|()| 0),
+            Call::Rename => {
+                let (old, new) = (self.path(a[0])?, self.path(a[1])?);
+                self.vfs
+                    .rename(&self.cwd, &old, &self.cwd, &new)
+                    .map(|()| 0)
+            }
+            Call::Renameat => self.rename(a[0], a[1], a[2], a[3], 0),
+            Call::Renameat2 => self.rename(a[0], a[1], a[2], a[3], a[4]),
+            Call::Chmod => self.change(
+                AT_FDCWD,
+                a[0],
+                0,
+                Change {
+                    permissions: Some(a[1] as u16),
+                    ..Change::default()
+                },
+            ),
+            Call::Fchmod => self.change(
+                a[0],
+                0,
+                AT_EMPTY_PATH,
+                Change {
+                    permissions: Some(a[1] as u16),
+                    ..Change::default()
+                },
+            ),
+            Call::Fchmodat => self.change(
+                a[0],
+                a[1],
+                a[3],
+                Change {
+                    permissions: Some(a[2] as u16),
+                    ..Change::default()
+                },
+            ),
+            Call::Chown => self.change(AT_FDCWD, a[0], 0, owner(a[1], a[2])),
+            Call::Fchown => self.change(a[0], 0, AT_EMPTY_PATH, owner(a[1], a[2])),
+            Call::Lchown => self.change(AT_FDCWD, a[0], AT_SYMLINK_NOFOLLOW, owner(a[1], a[2])),
+            Call::Fchownat => self.change(a[0], a[1], a[4], owner(a[2], a[3])),
+            Call::Utimensat => {
+                let change = self.times_change(a[2])?;
+                // A null path: the descriptor itself (`futimens`).
+                let flags = if a[1] == 0 {
+                    a[3] | AT_EMPTY_PATH
+                } else {
+                    a[3]
+                };
+                self.change(a[0], a[1], flags, change)
+            }
+            Call::Statfs => {
+                let path = self.path(a[0])?;
+                let location = self.vfs.resolve(&self.cwd, &path, true)?;
+                let stats = location.inode().statfs()?;
+                self.write_statfs(a[1], &stats)
+            }
+            Call::Fstatfs => {
+                let file = self.files.get(a[0])?;
+                let stats = file.vfs().ok_or(Errno::ENOSYS)?.inode().statfs()?;
+                self.write_statfs(a[1], &stats)
+            }
             Call::Alarm => {
                 let after = (a[0] != 0).then(|| (Duration::from_secs(a[0]), Duration::ZERO));
                 let old = alarm::set(self.shared.pid, after);
@@ -1184,6 +1260,112 @@ impl Process {
             }
             Call::Exit | Call::ExitGroup | Call::RtSigreturn => unreachable!("handled before"),
         }
+    }
+
+    /// `renameat2`. `RENAME_NOREPLACE` is honoured; `RENAME_EXCHANGE` and
+    /// `RENAME_WHITEOUT` are refused, as by file systems that lack them.
+    fn rename(
+        &mut self,
+        old_directory: u64,
+        old: u64,
+        new_directory: u64,
+        new: u64,
+        flags: u64,
+    ) -> Result<u64> {
+        const RENAME_NOREPLACE: u64 = 1;
+        if flags & !RENAME_NOREPLACE != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let (old, new) = (self.path(old)?, self.path(new)?);
+        let (from, to) = (self.base(old_directory)?, self.base(new_directory)?);
+        if flags & RENAME_NOREPLACE != 0 && self.vfs.stat(&to, &new, false).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        self.vfs.rename(&from, &old, &to, &new).map(|()| 0)
+    }
+
+    /// Change the attributes of what `path` names from `directory`, or of
+    /// `directory` itself with `AT_EMPTY_PATH` and an empty path.
+    fn change(&mut self, directory: u64, path: u64, flags: u64, change: Change) -> Result<u64> {
+        let path = if path == 0 {
+            String::new()
+        } else {
+            self.path(path)?
+        };
+        let inode = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            if directory == AT_FDCWD {
+                self.cwd.inode().clone()
+            } else {
+                self.files
+                    .get(directory)?
+                    .vfs()
+                    .ok_or(Errno::EPERM)?
+                    .inode()
+                    .clone()
+            }
+        } else {
+            let base = self.base(directory)?;
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            self.vfs.resolve(&base, &path, follow)?.inode().clone()
+        };
+        inode.set_attributes(&change).map(|()| 0)
+    }
+
+    /// The times `utimensat` asks for: none means now for both, and each
+    /// `struct timespec` may say `UTIME_NOW` or `UTIME_OMIT`.
+    fn times_change(&mut self, address: u64) -> Result<Change> {
+        const UTIME_NOW: i64 = (1 << 30) - 1;
+        const UTIME_OMIT: i64 = (1 << 30) - 2;
+        let now = wall_clock();
+        if address == 0 {
+            return Ok(Change {
+                accessed: Some(now),
+                modified: Some(now),
+                ..Change::default()
+            });
+        }
+        let mut bytes = [0u8; 32];
+        self.memory.read(address, &mut bytes)?;
+        let time = |at: usize| -> Result<Option<Duration>> {
+            let seconds = i64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+            let nanoseconds =
+                i64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("8 bytes"));
+            match nanoseconds {
+                UTIME_NOW => Ok(Some(now)),
+                UTIME_OMIT => Ok(None),
+                0..1_000_000_000 if seconds >= 0 => {
+                    Ok(Some(Duration::new(seconds as u64, nanoseconds as u32)))
+                }
+                _ => Err(Errno::EINVAL),
+            }
+        };
+        Ok(Change {
+            accessed: time(0)?,
+            modified: time(16)?,
+            ..Change::default()
+        })
+    }
+
+    /// A `struct statfs`, the same on both architectures.
+    fn write_statfs(&mut self, address: u64, stats: &kestrel_vfs::FsStats) -> Result<u64> {
+        let mut out = [0u8; 120];
+        let fields = [
+            stats.kind,
+            stats.block_size,
+            stats.blocks,
+            stats.free_blocks,
+            stats.free_blocks,
+            stats.files,
+            stats.free_files,
+            0,
+            stats.name_max,
+            stats.block_size,
+        ];
+        for (index, value) in fields.iter().enumerate() {
+            out[8 * index..8 * index + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        self.memory.write(address, &out)?;
+        Ok(0)
     }
 
     /// A `struct itimerval`: the interval, then what is left.

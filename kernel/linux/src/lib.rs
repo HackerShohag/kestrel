@@ -176,6 +176,7 @@ mod tests {
             gid: 0,
             size: 1000,
             rdev: (0, 0),
+            times: kestrel_vfs::Times::default(),
         };
         let stat = abi::stat(&metadata);
         assert_eq!(stat.len(), abi::STAT_SIZE);

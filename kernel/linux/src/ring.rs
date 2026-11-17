@@ -335,6 +335,7 @@ impl File for Kq {
             gid: 0,
             size: self.layout.size() as u64,
             rdev: (0, 0),
+            times: kestrel_vfs::Times::default(),
         }
     }
 
