@@ -58,6 +58,8 @@ mod nr {
     pub const ACCEPT4: u64 = 288;
     pub const PPOLL: u64 = 271;
     pub const GETITIMER: u64 = 36;
+    pub const FUTEX: u64 = 202;
+    pub const GETTID: u64 = 186;
     pub const RENAMEAT: u64 = 264;
     pub const FCHMODAT: u64 = 268;
     pub const UTIMENSAT: u64 = 280;
@@ -122,6 +124,8 @@ mod nr {
     pub const ACCEPT4: u64 = 242;
     pub const PPOLL: u64 = 73;
     pub const GETITIMER: u64 = 102;
+    pub const FUTEX: u64 = 98;
+    pub const GETTID: u64 = 178;
     pub const RENAMEAT: u64 = 38;
     pub const FCHMODAT: u64 = 53;
     pub const UTIMENSAT: u64 = 88;
@@ -1010,6 +1014,175 @@ fn timers(checks: &mut Checks) {
     }
 }
 
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+const THREADS: usize = 4;
+const ROUNDS: u64 = 100_000;
+
+static COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static TIDS: [core::sync::atomic::AtomicU32; THREADS + 1] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; THREADS + 1];
+static OWN_TID: [core::sync::atomic::AtomicU64; THREADS + 1] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; THREADS + 1];
+static mut STACKS: [[u64; 4096]; THREADS + 1] = [[0; 4096]; THREADS + 1];
+
+fn futex(
+    word: &core::sync::atomic::AtomicU32,
+    operation: u64,
+    value: u32,
+    timeout: *const u64,
+) -> i64 {
+    syscall(
+        nr::FUTEX,
+        [
+            word.as_ptr() as u64,
+            operation,
+            u64::from(value),
+            timeout as u64,
+            0,
+            0,
+        ],
+    )
+}
+
+/// Each thread adds to the counter, and says who it is.
+extern "C" fn counting(index: u64) -> i32 {
+    for _ in 0..ROUNDS {
+        COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    OWN_TID[index as usize].store(
+        call(nr::GETTID, 0, 0, 0) as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    0
+}
+
+/// Sleeps on WORD until it is not 0.
+extern "C" fn sleeping(_: u64) -> i32 {
+    use core::sync::atomic::Ordering;
+    while WORD.load(Ordering::Acquire) == 0 {
+        futex(&WORD, FUTEX_WAIT, 0, core::ptr::null());
+    }
+    0
+}
+
+/// Start `run(index)` as a thread of this process, as `pthread_create`
+/// does; its identifier goes to `TIDS[index]` and is cleared, with a
+/// futex wake, when it ends.
+fn spawn(run: extern "C" fn(u64) -> i32, index: usize) -> i64 {
+    const FLAGS: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x20_0000;
+    // SAFETY: each stack is used by one thread at a time; the top two
+    // words hand the function and its argument to `thread_clone`.
+    unsafe {
+        let stack = &raw mut STACKS[index] as *mut u64;
+        let top = stack.add(4096);
+        top.sub(1).write(index as u64);
+        top.sub(2).write(run as usize as u64);
+        let tid = TIDS[index].as_ptr() as u64;
+        thread_clone(FLAGS, top.sub(2) as u64, tid, tid, 0)
+    }
+}
+
+/// Wait for thread `index` to end, as `pthread_join` does.
+fn join(index: usize) {
+    use core::sync::atomic::Ordering;
+    loop {
+        let tid = TIDS[index].load(Ordering::Acquire);
+        if tid == 0 {
+            return;
+        }
+        futex(&TIDS[index], FUTEX_WAIT, tid, core::ptr::null());
+    }
+}
+
+/// Threads: shared memory, their own identifiers, `futex` waits and wakes,
+/// and joining on the identifier word the kernel clears.
+fn threads(checks: &mut Checks) {
+    use core::sync::atomic::Ordering;
+    let me = call(nr::GETPID, 0, 0, 0);
+    let main_tid = call(nr::GETTID, 0, 0, 0);
+    let mut started = true;
+    for index in 0..THREADS {
+        started &= spawn(counting, index) > 0;
+    }
+    for index in 0..THREADS {
+        join(index);
+    }
+    let distinct = (0..THREADS).all(|index| {
+        let tid = OWN_TID[index].load(Ordering::Relaxed);
+        tid != 0
+            && tid != main_tid as u64
+            && (0..index).all(|other| OWN_TID[other].load(Ordering::Relaxed) != tid)
+    });
+    checks.check(
+        "threads share memory",
+        started
+            && COUNTER.load(Ordering::Relaxed) == THREADS as u64 * ROUNDS
+            && distinct
+            && me == main_tid,
+        "four threads did not each add to one counter under their own identifiers",
+    );
+    // A stale value and a timeout.
+    let timeout = [0u64, 10_000_000];
+    let stale = futex(&WORD, FUTEX_WAIT, 7, core::ptr::null()) == -11;
+    let timed = futex(&WORD, FUTEX_WAIT, 0, timeout.as_ptr()) == -110;
+    // A sleeper woken.
+    let spawned = spawn(sleeping, THREADS) > 0;
+    let pause = [0u64, 20_000_000];
+    call(nr::NANOSLEEP, pause.as_ptr() as u64, 0, 0);
+    WORD.store(1, Ordering::Release);
+    futex(&WORD, FUTEX_WAKE, 1, core::ptr::null());
+    join(THREADS);
+    checks.check(
+        "futex",
+        stale && timed && spawned && call(nr::GETPID, 0, 0, 0) == me,
+        "futex did not refuse a stale value, time out, or wake a sleeper",
+    );
+}
+
+// `thread_clone(flags, stack, parent_tid, child_tid, tls)`: `clone` for a
+// thread. The child finds its function and argument on its new stack,
+// calls the function and exits the thread with what it returned.
+#[cfg(target_arch = "x86_64")]
+global_asm!(
+    ".globl thread_clone",
+    "thread_clone:",
+    "mov r10, rcx",
+    "mov eax, 56",
+    "syscall",
+    "test rax, rax",
+    "jnz 2f",
+    "pop rax",
+    "pop rdi",
+    "call rax",
+    "mov edi, eax",
+    "mov eax, 60",
+    "syscall",
+    "ud2",
+    "2:",
+    "ret",
+);
+
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".globl thread_clone",
+    "thread_clone:",
+    "mov x5, x3",
+    "mov x3, x4",
+    "mov x4, x5",
+    "mov x8, #220",
+    "svc #0",
+    "cbnz x0, 2f",
+    "ldp x9, x0, [sp], #16",
+    "blr x9",
+    "mov x8, #93",
+    "svc #0",
+    "brk #0",
+    "2:",
+    "ret",
+);
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -1273,6 +1446,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     disk_files(&mut checks);
     network(&mut checks);
     timers(&mut checks);
+    threads(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -1342,6 +1516,7 @@ global_asm!(
 unsafe extern "C" {
     fn _start();
     fn restorer();
+    fn thread_clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64;
 }
 
 #[panic_handler]
