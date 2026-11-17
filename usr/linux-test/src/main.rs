@@ -45,6 +45,9 @@ mod nr {
     pub const READLINKAT: u64 = 267;
     pub const GETRANDOM: u64 = 318;
     pub const CLONE: u64 = 56;
+    pub const FSYNC: u64 = 74;
+    pub const PREAD64: u64 = 17;
+    pub const SYNC: u64 = 162;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
@@ -88,6 +91,9 @@ mod nr {
     pub const READLINKAT: u64 = 78;
     pub const GETRANDOM: u64 = 278;
     pub const CLONE: u64 = 220;
+    pub const FSYNC: u64 = 82;
+    pub const PREAD64: u64 = 67;
+    pub const SYNC: u64 = 81;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const EXECVE: u64 = 221;
     pub const WAIT4: u64 = 260;
@@ -609,6 +615,42 @@ fn rings(checks: &mut Checks) {
     call(nr::CLOSE, queue, 0, 0);
 }
 
+/// A file on `/data`, Kestrel's log-structured file system: written,
+/// made durable, read back. Skipped where there is no `/data` (Linux).
+fn disk_files(checks: &mut Checks) {
+    let mut status = [0u8; 160];
+    if stat("/data", &mut status) != 0 {
+        return;
+    }
+    let fd = open("/data/linux-test", 0o102, 0o644);
+    let data = [0x5au8; 10_000];
+    let wrote = fd >= 0 && write(fd as u64, &data) == 10_000;
+    let synced = call(nr::FSYNC, fd as u64, 0, 0) == 0 && call(nr::SYNC, 0, 0, 0) == 0;
+    let mut back = [0u8; 10_000];
+    let read = syscall(
+        nr::PREAD64,
+        [fd as u64, back.as_mut_ptr() as u64, 10_000, 0, 0, 0],
+    );
+    call(nr::CLOSE, fd as u64, 0, 0);
+    let mut buffer = [0; 128];
+    let removed = call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/data/linux-test", &mut buffer),
+        0,
+    ) == 0;
+    let mut ends = [0i32; 2];
+    call(nr::PIPE2, ends.as_mut_ptr() as u64, 0, 0);
+    let pipe_refused = call(nr::FSYNC, ends[0] as u64, 0, 0) == -22;
+    call(nr::CLOSE, ends[0] as u64, 0, 0);
+    call(nr::CLOSE, ends[1] as u64, 0, 0);
+    checks.check(
+        "files on /data",
+        wrote && synced && read == 10_000 && back == data && removed && pipe_refused,
+        "a file on /data did not write, sync, read back and go",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -869,6 +911,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
 
     processes(&mut checks);
     rings(&mut checks);
+    disk_files(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {
