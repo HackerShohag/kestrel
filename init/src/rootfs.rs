@@ -70,6 +70,71 @@ pub fn mount_data() {
     }
 }
 
+/// Mount `/dev` (the device nodes, made here rather than taken from the
+/// initramfs), `/proc` and `/sys`, as Linux's early boot does.
+pub fn mount_system() {
+    let vfs = root();
+    let top = vfs.root();
+    let result = (|| -> kestrel_vfs::Result<()> {
+        for directory in ["/dev", "/proc", "/sys"] {
+            if vfs.stat(&top, directory, true).is_err() {
+                vfs.make_node(&top, directory, FileType::Directory, 0o755, (0, 0))?;
+            }
+        }
+        vfs.mount(&top, "/dev", ramfs::new())?;
+        for (rdev, name) in kestrel_linux::file::DEVICES {
+            let path = alloc::format!("/dev/{name}");
+            let permissions = if name == "console" { 0o600 } else { 0o666 };
+            vfs.make_node(&top, &path, FileType::CharDevice, permissions, rdev)?;
+            let node = vfs.stat(&top, &path, true)?;
+            kestrel_linux::file::register_node(rdev, node.device, node.inode);
+        }
+        vfs.symlink(&top, "/proc/self/fd", "/dev/fd")?;
+        for (fd, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
+            vfs.symlink(
+                &top,
+                &alloc::format!("/proc/self/fd/{fd}"),
+                &alloc::format!("/dev/{name}"),
+            )?;
+        }
+        vfs.mount(&top, "/proc", kestrel_linux::procfs::new(vfs))?;
+        vfs.mount(&top, "/sys", ramfs::new())?;
+        for directory in [
+            "/sys/devices",
+            "/sys/devices/system",
+            "/sys/devices/system/cpu",
+            "/sys/kernel",
+        ] {
+            vfs.make_node(&top, directory, FileType::Directory, 0o755, (0, 0))?;
+        }
+        let cpus = cpu::present_count();
+        let list = if cpus > 1 {
+            alloc::format!("0-{}\n", cpus - 1)
+        } else {
+            alloc::string::String::from("0\n")
+        };
+        for name in ["online", "possible", "present"] {
+            let options = kestrel_vfs::OpenOptions {
+                write: true,
+                create: true,
+                permissions: 0o444,
+                ..kestrel_vfs::OpenOptions::default()
+            };
+            vfs.open(
+                &top,
+                &alloc::format!("/sys/devices/system/cpu/{name}"),
+                options,
+            )?
+            .write(list.as_bytes())?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => info!("/dev, /proc and /sys mounted"),
+        Err(error) => warn!("/dev, /proc or /sys: {error:?}"),
+    }
+}
+
 /// The file system at `/data`, if it was mounted.
 pub fn data() -> Option<&'static Lfs> {
     DATA.get()

@@ -1183,6 +1183,92 @@ global_asm!(
     "ret",
 );
 
+/// Read a whole small file; how many bytes.
+fn slurp(name: &str, into: &mut [u8]) -> usize {
+    let fd = open(name, 0, 0);
+    if fd < 0 {
+        return 0;
+    }
+    let len = read_to_end(fd as u64, into.len(), into);
+    call(nr::CLOSE, fd as u64, 0, 0);
+    len
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// `/proc`, `/dev` and `/sys`, where Linux has them. Skipped without
+/// `/proc/self` (not every Linux machine mounts it).
+fn system_files(checks: &mut Checks) {
+    let mut buffer = [0; 128];
+    let mut link = [0u8; 32];
+    let len = syscall(
+        nr::READLINKAT,
+        [
+            AT_FDCWD,
+            path("/proc/self", &mut buffer),
+            link.as_mut_ptr() as u64,
+            32,
+            0,
+            0,
+        ],
+    );
+    if len <= 0 {
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut pid = call(nr::GETPID, 0, 0, 0) as u64;
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (pid % 10) as u8;
+        pid /= 10;
+        if pid == 0 {
+            break;
+        }
+    }
+    let own = &link[..len as usize] == &digits[at..];
+    let mut text = [0u8; 2048];
+    let cmdline = slurp("/proc/self/cmdline", &mut text);
+    let arguments = text[..cmdline].starts_with(b"linux\0hello\0world\0");
+    let mounts = slurp("/proc/mounts", &mut text);
+    let mounted = contains(&text[..mounts], b" /proc proc ") && contains(&text[..mounts], b" / ");
+    let status = slurp("/proc/self/status", &mut text);
+    let described =
+        contains(&text[..status], b"Name:\tlinux") && contains(&text[..status], b"Threads:\t1");
+    let out_len = syscall(
+        nr::READLINKAT,
+        [
+            AT_FDCWD,
+            path("/proc/self/fd/0", &mut buffer),
+            link.as_mut_ptr() as u64,
+            32,
+            0,
+            0,
+        ],
+    );
+    let fd_link = out_len > 0;
+    checks.check(
+        "/proc",
+        own && arguments && mounted && described && fd_link,
+        "/proc/self, cmdline, mounts, status or fd/ is wrong",
+    );
+    let mut random = [0u8; 16];
+    let urandom = slurp("/dev/urandom", &mut random) == 16 && random != [0; 16];
+    let full = open("/dev/full", 1, 0);
+    let refused = full >= 0 && write(full as u64, b"x") == -28;
+    call(nr::CLOSE, full as u64, 0, 0);
+    let online = slurp("/sys/devices/system/cpu/online", &mut text);
+    checks.check(
+        "/dev and /sys",
+        urandom && refused && online >= 2 && text[0] == b'0',
+        "/dev/urandom, /dev/full or /sys/devices/system/cpu/online is wrong",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -1447,6 +1533,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     network(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
+    system_files(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {

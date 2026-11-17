@@ -67,6 +67,7 @@ fn main() {
     // Files get their times from the wall clock.
     kestrel_vfs::inode::set_clock(kestrel_linux::process::wall_clock);
     rootfs::mount();
+    rootfs::mount_system();
     rootfs::mount_data();
     if boot::cmdline()
         .split_whitespace()
@@ -191,7 +192,7 @@ fn run_init(path: &'static str) -> ExitCode {
         files,
     };
     info!("running {path}");
-    let mut process = match Process::start(vfs, vfs.root(), program) {
+    let process = match Process::start(vfs, vfs.root(), program) {
         Ok(process) => process,
         Err(error) => {
             kestrel_core::warn!("cannot run {path}: {error:?}");

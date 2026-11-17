@@ -81,7 +81,7 @@ pub fn a_program_reads_the_terminal() -> Result<(), String> {
         environment: &[],
         files,
     };
-    let mut process = Process::start(vfs, vfs.root(), program).map_err(error)?;
+    let process = Process::start(vfs, vfs.root(), program).map_err(error)?;
     kestrel_core::kprintln!("KESTREL-TYPE");
     let exit = process.run();
     let text = String::from_utf8_lossy(&output.contents()).into_owned();

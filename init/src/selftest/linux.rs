@@ -41,7 +41,7 @@ fn run(arguments: &[&[u8]]) -> Result<Option<(Exit, Vec<u8>)>, String> {
         environment: &environment,
         files,
     };
-    let mut process = Process::start(vfs, vfs.root(), program)
+    let process = Process::start(vfs, vfs.root(), program)
         .map_err(|error| alloc::format!("starting {PATH}: {error:?}"))?;
     let exit = process.run();
     Ok(Some((exit, output.contents())))
