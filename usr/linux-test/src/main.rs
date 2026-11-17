@@ -9,7 +9,8 @@
 //! `FAIL NAME: what`, and exits with the number of failures after a last
 //! line `linux-test: N failures` (or `all passed`). `segv` writes to an
 //! unmapped address; `exit N` exits with N; `read` reads a line from the
-//! terminal on standard input and prints it after `got: `.
+//! terminal on standard input and prints it after `got: `. The checks fork
+//! children, and one runs this program again with `exit 7`.
 
 #![no_std]
 #![no_main]
@@ -43,6 +44,18 @@ mod nr {
     pub const UNLINKAT: u64 = 263;
     pub const READLINKAT: u64 = 267;
     pub const GETRANDOM: u64 = 318;
+    pub const CLONE: u64 = 56;
+    pub const EXECVE: u64 = 59;
+    pub const WAIT4: u64 = 61;
+    pub const KILL: u64 = 62;
+    pub const GETPID: u64 = 39;
+    pub const GETPPID: u64 = 110;
+    pub const PIPE2: u64 = 293;
+    pub const RT_SIGACTION: u64 = 13;
+    pub const RT_SIGPROCMASK: u64 = 14;
+    pub const RT_SIGSUSPEND: u64 = 130;
+    pub const SETPGID: u64 = 109;
+    pub const GETPGID: u64 = 121;
     pub const MODE_OFFSET: usize = 24;
 }
 
@@ -73,6 +86,18 @@ mod nr {
     pub const UNLINKAT: u64 = 35;
     pub const READLINKAT: u64 = 78;
     pub const GETRANDOM: u64 = 278;
+    pub const CLONE: u64 = 220;
+    pub const EXECVE: u64 = 221;
+    pub const WAIT4: u64 = 260;
+    pub const KILL: u64 = 129;
+    pub const GETPID: u64 = 172;
+    pub const GETPPID: u64 = 173;
+    pub const PIPE2: u64 = 59;
+    pub const RT_SIGACTION: u64 = 134;
+    pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGSUSPEND: u64 = 133;
+    pub const SETPGID: u64 = 154;
+    pub const GETPGID: u64 = 155;
     pub const MODE_OFFSET: usize = 16;
 }
 
@@ -196,6 +221,207 @@ fn stat(text: &str, out: &mut [u8; 160]) -> i64 {
             0,
         ],
     )
+}
+
+const SIGCHLD: u64 = 17;
+const SIGUSR1: u64 = 10;
+const SIGUSR2: u64 = 12;
+const SIGTERM: u64 = 15;
+const SA_RESTORER: u64 = 0x0400_0000;
+
+/// `fork`, as C libraries make it: `clone` with only the exit signal.
+fn fork() -> i64 {
+    syscall(nr::CLONE, [SIGCHLD, 0, 0, 0, 0, 0])
+}
+
+/// Wait for `pid`; its status.
+fn wait(pid: i64) -> Option<u32> {
+    let mut status = 0u32;
+    let got = syscall(nr::WAIT4, [pid as u64, &raw mut status as u64, 0, 0, 0, 0]);
+    (got == pid).then_some(status)
+}
+
+/// The signal the handlers saw last.
+static mut CAUGHT: u64 = 0;
+
+extern "C" fn handler(number: i32) {
+    // SAFETY: one thread; the handler only runs between system calls.
+    unsafe { (&raw mut CAUGHT).write_volatile(number as u64) };
+}
+
+/// Catch `number` with `handler`, returning through `restorer` if set
+/// (through the kernel's trampoline if not, as AArch64 C libraries do).
+fn catch(number: u64, with_restorer: bool) -> bool {
+    let action = [
+        handler as *const () as u64,
+        if with_restorer { SA_RESTORER } else { 0 },
+        if with_restorer {
+            restorer as *const () as u64
+        } else {
+            0
+        },
+        0,
+    ];
+    syscall(
+        nr::RT_SIGACTION,
+        [number, action.as_ptr() as u64, 0, 8, 0, 0],
+    ) == 0
+}
+
+fn caught() -> u64 {
+    // SAFETY: as in `handler`.
+    unsafe { (&raw const CAUGHT).read_volatile() }
+}
+
+/// What a forked child changes stays in the child.
+static mut SHARED_WORD: u64 = 1;
+
+/// `fork`, `wait4`, `execve`, pipes, signals, process groups.
+fn processes(checks: &mut Checks) {
+    let me = call(nr::GETPID, 0, 0, 0);
+    let child = fork();
+    if child == 0 {
+        // SAFETY: one thread; this is the child's own copy.
+        unsafe { (&raw mut SHARED_WORD).write_volatile(2) };
+        let parent_ok = call(nr::GETPPID, 0, 0, 0) == me;
+        exit(if parent_ok {
+            40 + unsafe { (&raw const SHARED_WORD).read_volatile() }
+        } else {
+            1
+        });
+    }
+    let status = wait(child);
+    // SAFETY: as above, the parent's copy.
+    let untouched = unsafe { (&raw const SHARED_WORD).read_volatile() } == 1;
+    checks.check(
+        "fork and wait",
+        child > me && status == Some(42 << 8) && untouched,
+        "the child did not exit 42 on its own copy of memory",
+    );
+    checks.check(
+        "no more children",
+        syscall(nr::WAIT4, [u64::MAX, 0, 0, 0, 0, 0]) == -10,
+        "wait4 without children did not fail with ECHILD",
+    );
+
+    let mut ends = [0i32; 2];
+    let piped = call(nr::PIPE2, ends.as_mut_ptr() as u64, 0, 0) == 0;
+    let (reader, writer) = (ends[0] as u64, ends[1] as u64);
+    let child = fork();
+    if child == 0 {
+        call(nr::CLOSE, reader, 0, 0);
+        write(writer, b"through ");
+        write(writer, b"a pipe");
+        exit(0);
+    }
+    call(nr::CLOSE, writer, 0, 0);
+    let mut got = [0u8; 32];
+    let mut len = 0;
+    loop {
+        let read = call(
+            nr::READ,
+            reader,
+            got[len..].as_mut_ptr() as u64,
+            (32 - len) as u64,
+        );
+        if read <= 0 {
+            break;
+        }
+        len += read as usize;
+    }
+    call(nr::CLOSE, reader, 0, 0);
+    checks.check(
+        "pipe",
+        piped && &got[..len] == b"through a pipe" && wait(child) == Some(0),
+        "what the child wrote did not come through, then end",
+    );
+
+    let child = fork();
+    if child == 0 {
+        let mut buffer = [0; 128];
+        let program = path("/usr/test/linux", &mut buffer);
+        let arguments = [
+            b"linux\0".as_ptr() as u64,
+            b"exit\0".as_ptr() as u64,
+            b"7\0".as_ptr() as u64,
+            0,
+        ];
+        let environment = [0u64];
+        call(
+            nr::EXECVE,
+            program,
+            arguments.as_ptr() as u64,
+            environment.as_ptr() as u64,
+        );
+        exit(99);
+    }
+    checks.check(
+        "execve",
+        wait(child) == Some(7 << 8),
+        "the new program did not exit 7",
+    );
+
+    let handled = catch(SIGUSR1, true) && call(nr::KILL, me as u64, SIGUSR1, 0) == 0;
+    checks.check(
+        "signal handler",
+        handled && caught() == SIGUSR1,
+        "SIGUSR1 did not reach its handler",
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        let handled = catch(SIGUSR2, false) && call(nr::KILL, me as u64, SIGUSR2, 0) == 0;
+        checks.check(
+            "sigreturn trampoline",
+            handled && caught() == SIGUSR2,
+            "SIGUSR2 did not come back",
+        );
+    }
+    let _ = SIGUSR2;
+
+    // Blocked, the signal waits; unblocked, it is delivered.
+    let set = 1u64 << (SIGUSR1 - 1);
+    // SAFETY: as in `handler`.
+    unsafe { (&raw mut CAUGHT).write_volatile(0) };
+    let blocked = syscall(nr::RT_SIGPROCMASK, [0, &raw const set as u64, 0, 8, 0, 0]) == 0;
+    call(nr::KILL, me as u64, SIGUSR1, 0);
+    let held = caught() == 0;
+    syscall(nr::RT_SIGPROCMASK, [1, &raw const set as u64, 0, 8, 0, 0]);
+    checks.check(
+        "blocked signals",
+        blocked && held && caught() == SIGUSR1,
+        "a blocked signal was not held, then delivered",
+    );
+
+    let child = fork();
+    if child == 0 {
+        let none = 0u64;
+        loop {
+            call(nr::RT_SIGSUSPEND, &raw const none as u64, 8, 0);
+        }
+    }
+    let killed = call(nr::KILL, child as u64, SIGTERM, 0) == 0;
+    checks.check(
+        "kill",
+        killed && wait(child) == Some(SIGTERM as u32),
+        "a waiting child did not die of SIGTERM",
+    );
+
+    let child = fork();
+    if child == 0 {
+        let own = call(nr::SETPGID, 0, 0, 0) == 0;
+        exit(
+            if own && call(nr::GETPGID, 0, 0, 0) == call(nr::GETPID, 0, 0, 0) {
+                0
+            } else {
+                1
+            },
+        );
+    }
+    checks.check(
+        "process groups",
+        wait(child) == Some(0),
+        "setpgid(0, 0) did not lead a new group",
+    );
 }
 
 fn monotonic() -> u64 {
@@ -456,6 +682,8 @@ extern "C" fn program_main(stack: *const u64) -> ! {
         "an unknown call did not fail with ENOSYS",
     );
 
+    processes(&mut checks);
+
     #[cfg(target_arch = "x86_64")]
     {
         static mut TLS: [u64; 2] = [0x7E57_0001, 0];
@@ -502,8 +730,28 @@ global_asm!(
     "brk #0",
 );
 
+// Where a signal handler returns: `rt_sigreturn`.
+#[cfg(target_arch = "x86_64")]
+global_asm!(
+    ".globl restorer",
+    "restorer:",
+    "mov eax, 15",
+    "syscall",
+    "ud2"
+);
+
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".globl restorer",
+    "restorer:",
+    "mov x8, #139",
+    "svc #0",
+    "brk #0",
+);
+
 unsafe extern "C" {
     fn _start();
+    fn restorer();
 }
 
 #[panic_handler]
