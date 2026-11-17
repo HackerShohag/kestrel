@@ -40,6 +40,10 @@ pub trait Surface {
     /// Paint the rectangle that starts at (`x`, `y`). The part of it that
     /// lies outside the surface is ignored.
     fn fill(&self, x: usize, y: usize, width: usize, height: usize, color: Color);
+
+    /// Move the pixel lines `top..top + height` up by `by` lines, and paint
+    /// the `by` lines that come free at the bottom with `background`.
+    fn scroll(&self, top: usize, height: usize, by: usize, background: Color);
 }
 
 /// The console is laid out for at least this many characters per line,
@@ -201,13 +205,18 @@ impl<S: Surface> TextConsole<S> {
         }
     }
 
-    /// Start the next line, at the top again after the last one. The new
-    /// line and the one after it are blanked.
+    /// Start the next line. On the last line, everything moves up a line
+    /// and the new one is the last line again, as on a terminal.
     fn new_line(&self, column: &mut usize, row: &mut usize) {
         *column = 0;
-        *row = (*row + 1) % self.rows;
-        self.clear_row(*row);
-        self.clear_row((*row + 1) % self.rows);
+        if *row + 1 < self.rows {
+            *row += 1;
+            self.clear_row(*row);
+        } else {
+            let height = CELL_HEIGHT * self.scale;
+            self.surface
+                .scroll(self.top, self.rows * height, height, self.background);
+        }
     }
 
     /// Show `lines` from the top of a blank surface, cut to its size. The
@@ -294,6 +303,19 @@ mod tests {
                     pixels[row * self.width + column] = color;
                 }
             }
+        }
+
+        fn scroll(&self, top: usize, height: usize, by: usize, background: Color) {
+            let end = (top + height).min(self.height);
+            {
+                let mut pixels = self.pixels.borrow_mut();
+                for line in top..end.saturating_sub(by) {
+                    let (to, from) = (line * self.width, (line + by) * self.width);
+                    pixels.copy_within(from..from + self.width, to);
+                }
+            }
+            let free = end.saturating_sub(by).max(top);
+            self.fill(0, free, self.width, end - free, background);
         }
     }
 
@@ -401,18 +423,28 @@ mod tests {
     }
 
     #[test]
-    fn the_bottom_wraps_to_the_top() {
+    fn the_bottom_line_pushes_the_others_up() {
         let console = small();
         console.write("one\ntwo\nthree\nfour");
         assert_eq!(console.position(), (4, 3));
-        // The line after the last is the first: it was blanked as the gap.
-        assert!(!console.lit(0, 0) && console.lit(0, 1));
+        let first = console.cell(0, 0);
+        let second = console.cell(0, 1);
 
-        console.write("\nfive");
-        assert_eq!(console.position(), (4, 0));
-        assert!(console.lit(0, 0));
-        // The old second line is the gap now; the third is still there.
-        assert!(!console.lit(0, 1) && console.lit(0, 2) && console.lit(0, 3));
+        // A new line on the last row moves every line up one: "two" is
+        // where "one" was, and the last row is blank for "five".
+        console.write("\n");
+        assert_eq!(console.position(), (0, 3));
+        assert_eq!(console.cell(0, 0), second);
+        assert_ne!(console.cell(0, 0), first);
+        assert!(!console.lit(0, 3));
+        console.write("five");
+        assert!(console.lit(0, 3));
+        assert_eq!(console.position(), (4, 3));
+
+        // A long line goes on at the bottom too.
+        console.write(&"x".repeat(25));
+        assert_eq!(console.position(), (9, 3));
+        assert!(console.lit(0, 3) && console.lit(8, 3) && !console.lit(9, 3));
 
         console.clear();
         assert!((0..4).all(|row| !console.lit(0, row)));

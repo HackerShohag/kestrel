@@ -87,6 +87,40 @@ struct Framebuffer {
     /// Bytes from the start of one line to the start of the next.
     stride: usize,
     format: Format,
+    /// What the screen shows, a line of pixels at a time, in ordinary
+    /// cached memory: scrolling moves these lines and writes the result
+    /// out once, instead of reading the screen back.
+    shadow: SpinLock<Vec<Vec<u32>>>,
+}
+
+impl Framebuffer {
+    /// The shadow, unless somebody holds it for long: the panic path must
+    /// not wait for an output that the code that panicked may be in.
+    fn shadow(&self) -> Option<kestrel_core::sync::SpinLockGuard<'_, Vec<Vec<u32>>>> {
+        for _ in 0..1_000_000 {
+            if let Some(shadow) = self.shadow.try_lock() {
+                return Some(shadow);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Write pixels `from..to` of line `line` out of `pixels`.
+    fn put(&self, line: usize, from: usize, to: usize, pixels: &[u32]) {
+        let start = line * self.stride;
+        match self.format {
+            Format::Rgb565 => {
+                for column in from..to {
+                    self.memory
+                        .write16(start + 2 * column, pixels[column - from] as u16);
+                }
+            }
+            _ => self
+                .memory
+                .write32_slice(start + 4 * from, &pixels[..to - from]),
+        }
+    }
 }
 
 impl Surface for Framebuffer {
@@ -100,14 +134,40 @@ impl Surface for Framebuffer {
 
     fn fill(&self, x: usize, y: usize, width: usize, height: usize, color: Color) {
         let value = self.format.encode(color);
-        for line in y..y.saturating_add(height).min(self.height) {
-            let start = line * self.stride;
-            for column in x..x.saturating_add(width).min(self.width) {
-                match self.format {
-                    Format::Rgb565 => self.memory.write16(start + 2 * column, value as u16),
-                    _ => self.memory.write32(start + 4 * column, value),
+        let (from, to) = (x.min(self.width), x.saturating_add(width).min(self.width));
+        let lines = y.min(self.height)..y.saturating_add(height).min(self.height);
+        match self.shadow() {
+            Some(mut shadow) => {
+                for line in lines {
+                    shadow[line][from..to].fill(value);
+                    self.put(line, from, to, &shadow[line][from..to]);
                 }
             }
+            None => {
+                let run = alloc::vec![value; to - from];
+                for line in lines {
+                    self.put(line, from, to, &run);
+                }
+            }
+        }
+    }
+
+    fn scroll(&self, top: usize, height: usize, by: usize, background: Color) {
+        let end = top.saturating_add(height).min(self.height);
+        let top = top.min(end);
+        let Some(mut shadow) = self.shadow() else {
+            // Without the shadow the picture cannot be moved: clear it.
+            self.fill(0, top, self.width, end - top, background);
+            return;
+        };
+        let by = by.min(end - top);
+        let value = self.format.encode(background);
+        shadow[top..end].rotate_left(by);
+        for line in &mut shadow[end - by..end] {
+            line.fill(value);
+        }
+        for line in top..end {
+            self.put(line, 0, self.width, &shadow[line]);
         }
     }
 }
@@ -234,13 +294,18 @@ pub fn init() -> Result<(usize, usize), Error> {
         return Err(Error::BadDescription);
     }
 
-    let memory = IoMem::claim(address, len).map_err(Error::Memory)?;
+    // Write-combining where the framebuffer is reserved RAM, as on
+    // phones: drawing, and above all scrolling, is many times faster.
+    let memory = IoMem::claim_write_combining(address, len)
+        .or_else(|_| IoMem::claim(address, len))
+        .map_err(Error::Memory)?;
     let framebuffer = Framebuffer {
         memory,
         width,
         height,
         stride,
         format,
+        shadow: SpinLock::new((0..height).map(|_| alloc::vec![0; width]).collect()),
     };
     let console = TextConsole::new(framebuffer).ok_or(Error::TooSmall)?;
     let size = (console.columns(), console.rows());
