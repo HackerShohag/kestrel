@@ -83,6 +83,13 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 `cargo xtask audit` finds the crates through the workspace manifest and counts `kernel/core` plus every `arch/<arch>/kernel` as the trusted core. A `README.md` at the top maps the tree. Entries below this one use the paths of their time.
 
+### OnePlus 6
+
+#### 2026-11-17: the Stage 4 build on the phone
+
+- The self-test passes on the phone (95 tests), BusyBox's shell script among them. The phone has no keyboard, so the tests that need typing say "not exercised". Read over the USB serial console.
+- The first attempt ran the initramfs's placeholder `/init` instead of the self-test, because the boot loader appends `init=/init`. That is why the first program is named with `rdinit=`.
+
 ### Stage 4: I/O stacks and the Linux ABI
 
 #### 2026-11-17: milestone 4.5, BusyBox's shell (the Stage 4 exit gate)
