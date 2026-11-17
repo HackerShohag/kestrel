@@ -127,6 +127,131 @@ pub fn state() -> Option<(u32, u32, u64)> {
     Some((device.core.read(DSTS), device.core.read(DCTL), device.seen))
 }
 
+/// How the SMMU in front of the controller treats its stream, as the boot
+/// loader left it: read only, for the log.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SmmuState {
+    /// Global configuration: bit 0 lets every stream through untranslated,
+    /// bit 10 faults streams no mapping matches.
+    pub configuration: u32,
+    /// How many stream-matching entries there are and how many are valid.
+    pub entries: u32,
+    pub valid: u32,
+    /// The entry that matches the stream, its stream-to-context register,
+    /// and for a translating one the context bank's attributes, control
+    /// register and fault status.
+    pub matched: Option<(u32, u32)>,
+    pub context: Option<(u32, u32, u32)>,
+}
+
+/// The stream identifier of the USB controller.
+const USB_STREAM: u32 = 0x740;
+
+/// Read how the SMMU treats the USB controller's stream.
+pub fn smmu_state() -> Result<SmmuState, &'static str> {
+    let (base, len) = device_tree_reg("arm,mmu-500").ok_or("no SMMU in the device tree")?;
+    let smmu = map(base, len).ok_or("no address space")?;
+    let mut state = SmmuState {
+        configuration: smmu.read(0x0),
+        ..SmmuState::default()
+    };
+    let (id0, id1) = (smmu.read(0x20), smmu.read(0x24));
+    state.entries = id0 & 0xFF;
+    let page_shift = if id1 & 1 << 31 != 0 { 16 } else { 12 };
+    let pages = 1usize << ((id1 >> 28 & 7) + 1);
+    for index in 0..state.entries {
+        let smr = smmu.read(0x800 + 4 * index as usize);
+        if smr & 1 << 31 == 0 {
+            continue;
+        }
+        state.valid += 1;
+        let (id, mask) = (smr & 0xFFFF, smr >> 16 & 0x7FFF);
+        if state.matched.is_none() && (USB_STREAM ^ id) & !mask & 0xFFFF == 0 {
+            let s2cr = smmu.read(0xC00 + 4 * index as usize);
+            state.matched = Some((index, s2cr));
+            if s2cr >> 16 & 3 == 0 {
+                let bank = (s2cr & 0xFF) as usize;
+                let cbar = smmu.read((1 << page_shift) + 4 * bank);
+                let context = (pages + bank) << page_shift;
+                if context + 0x60 <= len {
+                    state.context = Some((cbar, smmu.read(context), smmu.read(context + 0x58)));
+                }
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// What [`open_stream`] did.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamSetup {
+    /// The stream-matching entry used, and its stream-to-context register
+    /// as read back.
+    pub entry: u32,
+    pub s2cr: u32,
+    /// The context bank that stands in for bypass, when the firmware
+    /// turns bypass into fault.
+    pub bank: Option<u32>,
+}
+
+/// Let the USB controller's DMA through the SMMU untranslated, as Linux
+/// does on these chips (`arm-smmu-qcom.c`): a stream-matching entry for
+/// the stream, set to bypass; where the hypervisor turns a written bypass
+/// into fault, a context bank with translation off instead. The boot
+/// loader leaves unmatched streams faulting, and such a fault takes the
+/// phone down.
+pub fn open_stream() -> Result<StreamSetup, &'static str> {
+    let (base, len) = device_tree_reg("arm,mmu-500").ok_or("no SMMU in the device tree")?;
+    let smmu = map(base, len).ok_or("no address space")?;
+    let (id0, id1) = (smmu.read(0x20), smmu.read(0x24));
+    let (entries, banks) = (id0 & 0xFF, id1 & 0xFF);
+    let page_shift = if id1 & 1 << 31 != 0 { 16 } else { 12 };
+    let pages = 1usize << ((id1 >> 28 & 7) + 1);
+    let smr = |index: u32| 0x800 + 4 * index as usize;
+    let s2cr = |index: u32| 0xC00 + 4 * index as usize;
+    let mut free = None;
+    let bank = banks
+        .checked_sub(1)
+        .ok_or("the SMMU has no context banks")?;
+    for index in 0..entries {
+        let entry = smmu.read(smr(index));
+        if entry & 1 << 31 == 0 {
+            free.get_or_insert(index);
+            continue;
+        }
+        let (id, mask) = (entry & 0xFFFF, entry >> 16 & 0x7FFF);
+        if (USB_STREAM ^ id) & !mask & 0xFFFF == 0 {
+            return Err("the USB stream is mapped already");
+        }
+        let target = smmu.read(s2cr(index));
+        if target >> 16 & 3 == 0 && target & 0xFF == bank {
+            return Err("the last context bank is in use");
+        }
+    }
+    let index = free.ok_or("no free stream-matching entry")?;
+    smmu.write(s2cr(index), 1 << 16);
+    let mut back = smmu.read(s2cr(index));
+    let mut emulated = None;
+    if back >> 16 & 3 != 1 {
+        // Stage 1 with stage 2 bypassed, and stage 1 switched off.
+        smmu.write((1 << page_shift) + 4 * bank as usize, 1 << 16);
+        let context = (pages + bank as usize) << page_shift;
+        if context + 4 > len {
+            return Err("the context bank is outside the SMMU's registers");
+        }
+        smmu.write(context, 0);
+        smmu.write(s2cr(index), bank);
+        back = smmu.read(s2cr(index));
+        emulated = Some(bank);
+    }
+    smmu.write(smr(index), 1 << 31 | USB_STREAM);
+    Ok(StreamSetup {
+        entry: index,
+        s2cr: back,
+        bank: emulated,
+    })
+}
+
 /// Physical endpoints: number times two, plus one for IN.
 const EP0_OUT: usize = 0;
 const EP0_IN: usize = 1;

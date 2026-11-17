@@ -74,6 +74,9 @@ fn main() {
     }
 
     let code = run_selftest();
+    // Again at the end, where it is still on the screen.
+    #[cfg(CONFIG_USB_CONSOLE)]
+    report_smmu();
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.
@@ -85,11 +88,39 @@ fn main() {
     power::exit(code)
 }
 
+/// How the SMMU treats the USB controller's DMA, on the screen (temporary,
+/// see `CONFIG_USB_CONSOLE`).
+#[cfg(CONFIG_USB_CONSOLE)]
+fn report_smmu() {
+    match kestrel_core::usbcon::smmu_state() {
+        Ok(smmu) => info!(
+            "usb: SMMU sCR0 {:#x}, {} of {} stream entries valid, USB stream entry {:x?}, context {:x?}",
+            smmu.configuration, smmu.valid, smmu.entries, smmu.matched, smmu.context
+        ),
+        Err(why) => kestrel_core::warn!("usb: SMMU not read: {why}"),
+    }
+}
+
 /// Make the phone a USB serial device and keep it answering (temporary,
 /// see `CONFIG_USB_CONSOLE`).
 #[cfg(CONFIG_USB_CONSOLE)]
 fn start_usb_console() {
     use kestrel_core::usbcon;
+    report_smmu();
+    // Running the controller made the phone crash once (its DMA through
+    // the SMMU, most likely): only when asked on the command line.
+    if option("usbcon").is_none() {
+        info!("usb: console not started (add `usbcon` to the command line)");
+        return;
+    }
+    match usbcon::open_stream() {
+        Ok(setup) => info!("usb: SMMU stream open: {setup:x?}"),
+        Err(why) => {
+            kestrel_core::warn!("usb: SMMU stream not opened ({why}); console not started");
+            return;
+        }
+    }
+    report_smmu();
     match usbcon::init() {
         Ok(()) => {
             info!("console over USB serial: plug the phone in, read /dev/ttyACM0");

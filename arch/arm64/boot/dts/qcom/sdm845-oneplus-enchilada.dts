@@ -293,6 +293,16 @@
 		reg = <0 0x00100000 0 0x1f0000>;
 	};
 
+	/*
+	 * The application processors' SMMU (an Arm MMU-500), through which
+	 * the USB controller's DMA goes (stream 0x740). Kestrel only reads
+	 * it so far.
+	 */
+	iommu@15000000 {
+		compatible = "qcom,sdm845-smmu-500", "arm,mmu-500";
+		reg = <0 0x15000000 0 0x80000>;
+	};
+
 	/* The USB 2 PHY of the USB-C port. */
 	phy@88e2000 {
 		compatible = "qcom,sdm845-qusb2-phy", "qcom,qusb2-v2-phy";
