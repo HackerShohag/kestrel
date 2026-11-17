@@ -319,7 +319,13 @@ fn overlay_sink(labels: &[String]) -> String {
 
 /// Package the flat kernel image at `kernel` for `board`. Returns the
 /// path of the boot image.
-pub fn package(root: &Path, board: &Board, kernel: &Path, cmdline: &str) -> Result<PathBuf> {
+pub fn package(
+    root: &Path,
+    board: &Board,
+    kernel: &Path,
+    cmdline: &str,
+    initramfs: &Path,
+) -> Result<PathBuf> {
     let base = root.join("arch/arm64/boot/dts").join(board.dts);
     let source = base.with_extension("dts");
     let out = root.join("target/boards").join(board.name);
@@ -362,10 +368,9 @@ pub fn package(root: &Path, board: &Board, kernel: &Path, cmdline: &str) -> Resu
     let with_tree = path("Image.gz-dtb");
     fs::write(&with_tree, combined).map_err(|e| e.to_string())?;
 
-    // The kernel has no use for an initial RAM disk, but boot images are
-    // rarely built without one, so there is a token one.
-    let ramdisk = path("ramdisk");
-    fs::write(&ramdisk, b"Kestrel has no initial RAM disk.\n").map_err(|e| e.to_string())?;
+    // The boot loader loads the ramdisk and names it in the device tree:
+    // the same initramfs QEMU boots with.
+    let ramdisk = initramfs.to_path_buf();
 
     let image = path("boot.img");
     run(

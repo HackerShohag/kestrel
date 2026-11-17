@@ -428,7 +428,7 @@ fn build(options: &Options) -> Result<PathBuf> {
             return Ok(flat);
         };
         let cmdline = options.cmdline.as_deref().unwrap_or("");
-        let image = board::package(&root, board, &flat, cmdline)?;
+        let image = board::package(&root, board, &flat, cmdline, &initrd)?;
         println!("xtask: boot image for {}: {}", board.name, image.display());
         println!("xtask: command line: {cmdline:?}");
         println!("xtask: to try it: fastboot boot {}", image.display());
