@@ -120,6 +120,14 @@ impl Memory {
         Ok(start)
     }
 
+    /// Every region: start, end, and what it allows.
+    pub fn regions(&self) -> Vec<(u64, u64, Protection)> {
+        self.regions
+            .iter()
+            .map(|(&start, region)| (start, region.end, region.protection))
+            .collect()
+    }
+
     /// The region that holds `address`.
     fn region(&self, address: u64) -> Option<(u64, Region)> {
         let (&start, region) = self.regions.range(..=address).next_back()?;

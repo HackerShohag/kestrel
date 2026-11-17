@@ -59,6 +59,8 @@ pub mod poll;
 #[cfg(target_os = "none")]
 pub mod process;
 #[cfg(target_os = "none")]
+pub mod procfs;
+#[cfg(target_os = "none")]
 pub mod ring;
 #[cfg(target_os = "none")]
 pub mod socket;

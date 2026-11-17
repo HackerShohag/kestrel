@@ -88,7 +88,7 @@ fn owner(uid: u64, gid: u64) -> Change {
 static RANDOM: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 /// Bytes that are hard to guess from outside, not cryptographic.
-fn random_bytes(out: &mut [u8]) {
+pub(crate) fn random_bytes(out: &mut [u8]) {
     for chunk in out.chunks_mut(8) {
         let mut x = RANDOM.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
             ^ time::now().as_nanos() as u64;
@@ -114,6 +114,7 @@ pub struct Program<'a> {
 /// taken for one step and never across a wait: a thread blocked in `read`
 /// holds nothing the others need.
 pub struct Group {
+    vfs: &'static Vfs,
     memory: SpinLock<Memory>,
     files: SpinLock<Files>,
     cwd: SpinLock<Arc<Location>>,
@@ -124,6 +125,7 @@ pub struct Group {
 
 impl Group {
     fn new(
+        vfs: &'static Vfs,
         memory: Memory,
         files: Files,
         cwd: Arc<Location>,
@@ -131,6 +133,7 @@ impl Group {
         umask: u32,
     ) -> Arc<Group> {
         Arc::new(Group {
+            vfs,
             memory: SpinLock::new(memory),
             files: SpinLock::new(files),
             cwd: SpinLock::new(cwd),
@@ -143,6 +146,50 @@ impl Group {
     pub fn memory(&self) -> &SpinLock<Memory> {
         &self.memory
     }
+}
+
+impl family::Inspect for Group {
+    fn files(&self) -> Vec<(usize, String)> {
+        let files = self.files.lock().entries();
+        files
+            .into_iter()
+            .map(|(fd, file)| (fd, file.describe(self.vfs)))
+            .collect()
+    }
+
+    fn cwd(&self) -> String {
+        let cwd = self.cwd.lock().clone();
+        self.vfs.path_of(&cwd).unwrap_or_else(|_| String::from("/"))
+    }
+
+    fn maps(&self) -> Vec<(u64, u64, [u8; 4])> {
+        let regions = self.memory.lock().regions();
+        regions
+            .into_iter()
+            .map(|(start, end, protection)| {
+                let perms = match protection.0 {
+                    None => *b"---p",
+                    Some(perms) => [
+                        b'r',
+                        if perms.write { b'w' } else { b'-' },
+                        if perms.execute { b'x' } else { b'-' },
+                        b'p',
+                    ],
+                };
+                (start, end, perms)
+            })
+            .collect()
+    }
+}
+
+/// Let `/proc` see `group` and what `shared` runs.
+fn publish(shared: &Shared, group: &Arc<Group>, path: &str, arguments: &[&[u8]]) {
+    let inspect: Arc<dyn family::Inspect> = group.clone();
+    shared.set_inspect(Arc::downgrade(&inspect));
+    shared.set_command(family::Command {
+        path: String::from(path),
+        arguments: arguments.iter().map(|argument| argument.to_vec()).collect(),
+    });
 }
 
 /// A thread of a process; a process starts as one.
@@ -333,15 +380,12 @@ impl Process {
         let shared = Shared::new_root();
         let thread = shared.new_thread(0);
         let vm = loaded.memory.vm.clone();
+        let actions = [Action::default(); signal::NSIG as usize];
+        let group = Group::new(vfs, loaded.memory, program.files, cwd, actions, 0o022);
+        publish(&shared, &group, program.path, program.arguments);
         Ok(Process {
             vfs,
-            group: Group::new(
-                loaded.memory,
-                program.files,
-                cwd,
-                [Action::default(); signal::NSIG as usize],
-                0o022,
-            ),
+            group,
             vm,
             context: loaded.context,
             shared,
@@ -380,7 +424,28 @@ impl Process {
     }
 
     /// Run the program until it exits or is killed.
-    pub fn run(&mut self) -> Exit {
+    ///
+    /// The thread is consumed: what it holds is dropped before anyone
+    /// hears it ended. As on Linux, a parent woken by `wait4` finds the
+    /// child's memory freed and its descriptors closed.
+    pub fn run(mut self) -> Exit {
+        let exit = self.run_thread();
+        let shared = self.shared.clone();
+        let thread = self.thread.clone();
+        let group = Arc::downgrade(&self.group);
+        drop(self);
+        if shared.thread_exited(&thread) == 0 {
+            // The other threads dropped their part before saying they
+            // ended; nothing should hold the group now.
+            while group.strong_count() > 0 {
+                kestrel_sched::sleep(Duration::from_millis(1));
+            }
+            shared.exit(exit);
+        }
+        exit
+    }
+
+    fn run_thread(&mut self) -> Exit {
         self.thread.attach();
         let exit = loop {
             if let Some(exit) = self.deliver_signals() {
@@ -424,11 +489,7 @@ impl Process {
         // The CPU lets go of the address space, so that it goes with the
         // process.
         vm::leave_user_space();
-        let exit = self.shared.group_exit().unwrap_or(exit);
-        if self.shared.thread_exited(&self.thread) == 0 {
-            self.shared.exit(exit);
-        }
-        exit
+        self.shared.group_exit().unwrap_or(exit)
     }
 
     /// Deliver the signals that are pending and not blocked: run their
@@ -572,14 +633,17 @@ impl Process {
             let vm = memory.vm.clone();
             let files = self.files().clone();
             let actions = *self.group.actions.lock();
-            let group = Group::new(memory, files, self.cwd(), actions, self.umask());
+            let group = Group::new(self.vfs, memory, files, self.cwd(), actions, self.umask());
             let shared = Shared::new_child(&self.shared);
             shared.set_ignored(signal::ignored(&actions));
+            let inspect: Arc<dyn family::Inspect> = group.clone();
+            shared.set_inspect(Arc::downgrade(&inspect));
+            shared.set_command(self.shared.command());
             (group, shared, vm)
         };
         let child_thread = shared.new_thread(self.thread.blocked());
         let id = u64::from(child_thread.tid);
-        let mut child = Process {
+        let child = Process {
             vfs: self.vfs,
             group,
             vm,
@@ -638,6 +702,7 @@ impl Process {
         }
         self.vm = loaded.memory.vm.clone();
         *self.group.memory.lock() = loaded.memory;
+        publish(&self.shared, &self.group, &path, &arguments);
         self.context = loaded.context;
         self.files().close_on_exec_all();
         // Handlers are code of the old program; ignoring stays.
@@ -1010,10 +1075,14 @@ impl Process {
                     2 => Whence::End,
                     _ => return Err(Errno::EINVAL),
                 };
-                self.files().get(a[0])?.seek(a[1] as i64, whence)
+                // The table is not held across the call: the file's own
+                // locks come after it elsewhere (reading /proc).
+                let file = self.files().get(a[0])?;
+                file.seek(a[1] as i64, whence)
             }
             Call::Fstat => {
-                let metadata = self.files().get(a[0])?.metadata();
+                let file = self.files().get(a[0])?;
+                let metadata = file.metadata();
                 self.memory().write(a[1], &abi::stat(&metadata))?;
                 Ok(0)
             }
@@ -1105,6 +1174,21 @@ impl Process {
                 Ok(u64::from(self.thread.tid))
             }
             Call::Futex => self.futex(a),
+            // Every CPU, and nothing to set yet: placement is the
+            // scheduler's.
+            Call::SchedGetaffinity => {
+                let len = (a[1] as usize).min(128);
+                if len < 8 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut mask = alloc::vec![0u8; 8];
+                for index in 0..kestrel_core::cpu::present_count().min(64) {
+                    mask[index / 8] |= 1 << (index % 8);
+                }
+                self.memory().write(a[2], &mask)?;
+                Ok(8)
+            }
+            Call::SchedSetaffinity => Ok(0),
             Call::SetRobustList => Ok(0),
             Call::RtSigaction => {
                 let number = u8::try_from(a[0])
@@ -1288,7 +1372,12 @@ impl Process {
             }
             Call::Sysinfo => {
                 let mut info = [0u8; 112];
+                let frames = kestrel_core::mm::frame::stats();
                 info[..8].copy_from_slice(&time::now().as_secs().to_le_bytes());
+                info[32..40].copy_from_slice(&(frames.total as u64 * 4096).to_le_bytes());
+                info[40..48].copy_from_slice(&(frames.free as u64 * 4096).to_le_bytes());
+                let processes = family::processes().len() as u16;
+                info[80..82].copy_from_slice(&processes.to_le_bytes());
                 info[104..108].copy_from_slice(&1u32.to_le_bytes());
                 self.memory().write(a[0], &info)?;
                 Ok(0)
@@ -1924,7 +2013,8 @@ impl Process {
     fn stat(&mut self, directory: u64, path: u64, out: u64, flags: u64) -> Result<u64> {
         let path = self.path(path)?;
         let metadata = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            self.files().get(directory)?.metadata()
+            let file = self.files().get(directory)?;
+            file.metadata()
         } else {
             let base = self.base(directory)?;
             self.vfs
@@ -2027,7 +2117,8 @@ impl Process {
                 } else {
                     0
                 };
-                Ok(self.files().get(fd)?.access_mode() | nonblocking)
+                let file = self.files().get(fd)?;
+                Ok(file.access_mode() | nonblocking)
             }
             F_SETFL => self
                 .files()

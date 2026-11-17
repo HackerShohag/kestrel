@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! `/proc`: the processes and the kernel, as files made when they are
+//! read.
+//!
+//! Each process has a directory with `cmdline`, `comm`, `stat`, `status`,
+//! `maps`, the links `cwd` and `exe`, and `fd/` with a link for each
+//! descriptor. `self` points at the reader's own. At the top are
+//! `mounts`, `meminfo`, `cpuinfo`, `uptime`, `loadavg`, `version` and
+//! `filesystems`, in the formats Linux uses, so that `ps`, `df`, `free`,
+//! `tty` and C libraries read them as they would on Linux.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use kestrel_core::{cpu, mm, time};
+use kestrel_vfs::{DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times, Vfs};
+
+use crate::family::{self, Shared};
+
+/// `PROC_SUPER_MAGIC`.
+pub const MAGIC: u64 = 0x9fa0;
+const DEVICE: u64 = 0x5052_4f43;
+
+const GLOBALS: [&str; 7] = [
+    "cpuinfo",
+    "filesystems",
+    "loadavg",
+    "meminfo",
+    "mounts",
+    "uptime",
+    "version",
+];
+const PER_PROCESS: [(&str, FileType); 8] = [
+    ("cmdline", FileType::Regular),
+    ("comm", FileType::Regular),
+    ("cwd", FileType::Symlink),
+    ("exe", FileType::Symlink),
+    ("fd", FileType::Directory),
+    ("maps", FileType::Regular),
+    ("stat", FileType::Regular),
+    ("status", FileType::Regular),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Node {
+    Root,
+    SelfLink,
+    Global(usize),
+    Process(u32),
+    /// One of `PER_PROCESS`.
+    Entry(u32, usize),
+    Fd(u32, usize),
+}
+
+pub struct ProcInode {
+    vfs: &'static Vfs,
+    node: Node,
+}
+
+/// The root of a `/proc` showing the processes and the mounts of `vfs`.
+pub fn new(vfs: &'static Vfs) -> Arc<dyn Inode> {
+    Arc::new(ProcInode {
+        vfs,
+        node: Node::Root,
+    })
+}
+
+/// The name of a file system, by its `statfs` magic number.
+fn fs_name(magic: u64) -> &'static str {
+    match magic {
+        0x8584_58f6 => "ramfs",
+        0x4b4c_4653 => "kestrel-lfs",
+        MAGIC => "proc",
+        _ => "unknown",
+    }
+}
+
+fn process(pid: u32) -> Result<Arc<Shared>> {
+    family::find(pid).ok_or(Errno::ENOENT)
+}
+
+/// What `comm` shows: the program's name, at most 15 bytes.
+fn comm(shared: &Shared) -> String {
+    let command = shared.command();
+    let name = command.path.rsplit('/').next().unwrap_or("");
+    let mut name = String::from(name);
+    name.truncate(15);
+    name
+}
+
+impl ProcInode {
+    fn at(&self, node: Node) -> Arc<dyn Inode> {
+        Arc::new(ProcInode {
+            vfs: self.vfs,
+            node,
+        })
+    }
+
+    fn kind(&self) -> FileType {
+        match self.node {
+            Node::Root | Node::Process(_) => FileType::Directory,
+            Node::SelfLink | Node::Fd(..) => FileType::Symlink,
+            Node::Global(_) => FileType::Regular,
+            Node::Entry(_, index) => PER_PROCESS[index].1,
+        }
+    }
+
+    fn number(&self) -> u64 {
+        match self.node {
+            Node::Root => 1,
+            Node::SelfLink => 2,
+            Node::Global(index) => 3 + index as u64,
+            Node::Process(pid) => u64::from(pid) << 16,
+            Node::Entry(pid, index) => u64::from(pid) << 16 | (1 + index as u64),
+            Node::Fd(pid, fd) => u64::from(pid) << 16 | 0x8000 | fd as u64,
+        }
+    }
+
+    /// A file's contents, made now.
+    fn contents(&self) -> Result<String> {
+        let mut out = String::new();
+        match self.node {
+            Node::Global(index) => self.global(GLOBALS[index], &mut out),
+            Node::Entry(pid, index) => {
+                let shared = process(pid)?;
+                match PER_PROCESS[index].0 {
+                    "cmdline" => {
+                        for argument in shared.command().arguments {
+                            out.push_str(&String::from_utf8_lossy(&argument));
+                            out.push('\0');
+                        }
+                    }
+                    "comm" => {
+                        let _ = writeln!(out, "{}", comm(&shared));
+                    }
+                    "status" => {
+                        let state = if shared.is_zombie() {
+                            "Z (zombie)"
+                        } else {
+                            "S (sleeping)"
+                        };
+                        let _ = write!(
+                            out,
+                            "Name:\t{}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
+                            comm(&shared),
+                            state,
+                            shared.parent_pid(),
+                            shared.thread_count()
+                        );
+                    }
+                    "stat" => {
+                        let state = if shared.is_zombie() { 'Z' } else { 'S' };
+                        let size: u64 = shared.inspect().map_or(0, |inspect| {
+                            inspect
+                                .maps()
+                                .iter()
+                                .map(|(start, end, _)| end - start)
+                                .sum()
+                        });
+                        // The 52 fields of proc(5); what is not kept is 0.
+                        let _ = write!(
+                            out,
+                            "{pid} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 0 {size} 0",
+                            comm(&shared),
+                            shared.parent_pid(),
+                            shared.group(),
+                            shared.session(),
+                            shared.thread_count()
+                        );
+                        out.push_str(&" 0".repeat(52 - 23));
+                        out.push('\n');
+                    }
+                    "maps" => {
+                        for (start, end, perms) in shared
+                            .inspect()
+                            .map(|inspect| inspect.maps())
+                            .unwrap_or_default()
+                        {
+                            let _ = writeln!(
+                                out,
+                                "{start:08x}-{end:08x} {} 00000000 00:00 0",
+                                core::str::from_utf8(&perms).unwrap_or("----")
+                            );
+                        }
+                    }
+                    _ => return Err(Errno::EINVAL),
+                }
+            }
+            _ => return Err(Errno::EISDIR),
+        }
+        Ok(out)
+    }
+
+    fn global(&self, name: &str, out: &mut String) {
+        match name {
+            "mounts" => {
+                for (at, root) in self.vfs.mounts() {
+                    let kind = fs_name(root.statfs().map_or(0, |stats| stats.kind));
+                    let _ = writeln!(out, "{kind} {at} {kind} rw 0 0");
+                }
+            }
+            "meminfo" => {
+                let frames = mm::frame::stats();
+                let total = frames.total * 4;
+                let free = frames.free * 4;
+                let _ = write!(
+                    out,
+                    "MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n"
+                );
+            }
+            "cpuinfo" => {
+                for index in 0..cpu::present_count() {
+                    let _ = writeln!(
+                        out,
+                        "processor\t: {index}\nmodel name\t: Kestrel {}\n",
+                        crate::abi::MACHINE_NAME
+                    );
+                }
+            }
+            "uptime" => {
+                let now = time::now();
+                let _ = writeln!(
+                    out,
+                    "{}.{:02} 0.00",
+                    now.as_secs(),
+                    now.subsec_millis() / 10
+                );
+            }
+            "loadavg" => {
+                let processes = family::processes();
+                let last = processes
+                    .iter()
+                    .map(|process| process.pid)
+                    .max()
+                    .unwrap_or(0);
+                let _ = writeln!(out, "0.00 0.00 0.00 1/{} {last}", processes.len());
+            }
+            "version" => out.push_str("Linux version 6.6.0-kestrel (kestrel) #1 SMP\n"),
+            "filesystems" => out.push_str("nodev\tramfs\nnodev\tproc\n\tkestrel-lfs\n"),
+            _ => {}
+        }
+    }
+}
+
+impl Inode for ProcInode {
+    fn metadata(&self) -> Metadata {
+        let kind = self.kind();
+        Metadata {
+            device: DEVICE,
+            inode: self.number(),
+            kind,
+            permissions: match kind {
+                FileType::Directory => 0o555,
+                FileType::Symlink => 0o777,
+                _ => 0o444,
+            },
+            links: 1,
+            uid: 0,
+            gid: 0,
+            // Made when read: the size is not known, as on Linux.
+            size: 0,
+            rdev: (0, 0),
+            times: Times::default(),
+        }
+    }
+
+    fn kind(&self) -> FileType {
+        ProcInode::kind(self)
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let contents = self.contents()?;
+        let bytes = contents.as_bytes();
+        let start = (offset as usize).min(bytes.len());
+        let len = (bytes.len() - start).min(buffer.len());
+        buffer[..len].copy_from_slice(&bytes[start..start + len]);
+        Ok(len)
+    }
+
+    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
+        match self.node {
+            Node::Root => {
+                if name == "self" {
+                    return Ok(self.at(Node::SelfLink));
+                }
+                if let Some(index) = GLOBALS.iter().position(|&global| global == name) {
+                    return Ok(self.at(Node::Global(index)));
+                }
+                let pid: u32 = name.parse().map_err(|_| Errno::ENOENT)?;
+                process(pid)?;
+                Ok(self.at(Node::Process(pid)))
+            }
+            Node::Process(pid) => {
+                let index = PER_PROCESS
+                    .iter()
+                    .position(|&(entry, _)| entry == name)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::Entry(pid, index)))
+            }
+            Node::Entry(pid, index) if PER_PROCESS[index].0 == "fd" => {
+                let fd: usize = name.parse().map_err(|_| Errno::ENOENT)?;
+                let files = process(pid)?
+                    .inspect()
+                    .map(|inspect| inspect.files())
+                    .unwrap_or_default();
+                files
+                    .iter()
+                    .find(|(open, _)| *open == fd)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::Fd(pid, fd)))
+            }
+            _ => Err(Errno::ENOTDIR),
+        }
+    }
+
+    fn read_dir(&self, index: usize) -> Result<Option<DirEntry>> {
+        let mut entries: Vec<(String, u64, FileType)> = alloc::vec![
+            (String::from("."), self.number(), FileType::Directory),
+            (String::from(".."), 1, FileType::Directory),
+        ];
+        match self.node {
+            Node::Root => {
+                entries.push((String::from("self"), 2, FileType::Symlink));
+                for (offset, name) in GLOBALS.iter().enumerate() {
+                    entries.push((String::from(*name), 3 + offset as u64, FileType::Regular));
+                }
+                for process in family::processes() {
+                    entries.push((
+                        alloc::format!("{}", process.pid),
+                        u64::from(process.pid) << 16,
+                        FileType::Directory,
+                    ));
+                }
+            }
+            Node::Process(pid) => {
+                for (offset, (name, kind)) in PER_PROCESS.iter().enumerate() {
+                    entries.push((
+                        String::from(*name),
+                        u64::from(pid) << 16 | (1 + offset as u64),
+                        *kind,
+                    ));
+                }
+            }
+            Node::Entry(pid, slot) if PER_PROCESS[slot].0 == "fd" => {
+                for (fd, _) in process(pid)?
+                    .inspect()
+                    .map(|inspect| inspect.files())
+                    .unwrap_or_default()
+                {
+                    entries.push((
+                        alloc::format!("{fd}"),
+                        u64::from(pid) << 16 | 0x8000 | fd as u64,
+                        FileType::Symlink,
+                    ));
+                }
+            }
+            _ => return Err(Errno::ENOTDIR),
+        }
+        Ok(entries
+            .into_iter()
+            .nth(index)
+            .map(|(name, inode, kind)| DirEntry { name, inode, kind }))
+    }
+
+    fn read_link(&self) -> Result<String> {
+        match self.node {
+            Node::SelfLink => {
+                let me = family::current().ok_or(Errno::ENOENT)?;
+                Ok(alloc::format!("{}", me.pid))
+            }
+            Node::Entry(pid, index) => {
+                let shared = process(pid)?;
+                match PER_PROCESS[index].0 {
+                    "cwd" => Ok(shared
+                        .inspect()
+                        .map(|inspect| inspect.cwd())
+                        .ok_or(Errno::ENOENT)?),
+                    "exe" => Ok(shared.command().path),
+                    _ => Err(Errno::EINVAL),
+                }
+            }
+            Node::Fd(pid, fd) => {
+                let files = process(pid)?
+                    .inspect()
+                    .map(|inspect| inspect.files())
+                    .unwrap_or_default();
+                files
+                    .into_iter()
+                    .find(|(open, _)| *open == fd)
+                    .map(|(_, target)| target)
+                    .ok_or(Errno::ENOENT)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn statfs(&self) -> Result<FsStats> {
+        Ok(FsStats {
+            kind: MAGIC,
+            block_size: 4096,
+            name_max: 255,
+            ..FsStats::default()
+        })
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}

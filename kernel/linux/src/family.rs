@@ -11,6 +11,7 @@
 //! first, then child.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -49,8 +50,28 @@ struct State {
     exit: Option<Exit>,
 }
 
+/// What `/proc` shows of a process that the process table does not hold:
+/// its open files, working directory and memory. The process's threads
+/// share one; the table keeps only a weak reference.
+pub trait Inspect: Send + Sync {
+    /// Each descriptor and what it refers to (a path, `pipe:[N]`...).
+    fn files(&self) -> Vec<(usize, String)>;
+    fn cwd(&self) -> String;
+    /// Its memory regions: start, end, and `rwxp` permissions.
+    fn maps(&self) -> Vec<(u64, u64, [u8; 4])>;
+}
+
+/// What a process runs: the program's path and its arguments.
+#[derive(Clone, Default)]
+pub struct Command {
+    pub path: String,
+    pub arguments: Vec<Vec<u8>>,
+}
+
 /// What other processes and the kernel see of a process.
 pub struct Shared {
+    inspect: SpinLock<Option<Weak<dyn Inspect>>>,
+    command: SpinLock<Command>,
     pub pid: u32,
     state: SpinLock<State>,
     /// Signals sent to the process and not yet delivered: any of its
@@ -212,6 +233,8 @@ impl Shared {
             threads: SpinLock::new(Vec::new()),
             group_exit: SpinLock::new(None),
             children_changed: WaitQueue::new(),
+            inspect: SpinLock::new(None),
+            command: SpinLock::new(Command::default()),
         });
         if let Some(parent) = parent {
             parent.state.lock().children.push(shared.clone());
@@ -259,6 +282,36 @@ impl Shared {
         let mut threads = self.threads.lock();
         threads.retain(|other| !Arc::ptr_eq(other, thread));
         threads.len()
+    }
+
+    pub fn set_inspect(&self, inspect: Weak<dyn Inspect>) {
+        *self.inspect.lock() = Some(inspect);
+    }
+
+    pub fn inspect(&self) -> Option<Arc<dyn Inspect>> {
+        self.inspect.lock().as_ref().and_then(Weak::upgrade)
+    }
+
+    pub fn set_command(&self, command: Command) {
+        *self.command.lock() = command;
+    }
+
+    pub fn command(&self) -> Command {
+        self.command.lock().clone()
+    }
+
+    /// Whether it has ended and waits to be collected.
+    pub fn is_zombie(&self) -> bool {
+        self.state.lock().exit.is_some()
+    }
+
+    /// The identifiers of its threads.
+    pub fn thread_ids(&self) -> Vec<u32> {
+        self.threads
+            .lock()
+            .iter()
+            .map(|thread| thread.tid)
+            .collect()
     }
 
     /// How many threads it has.
@@ -465,6 +518,11 @@ pub fn current_thread() -> Option<Arc<Thread>> {
 /// The process the calling task runs, if it runs one.
 pub fn current() -> Option<Arc<Shared>> {
     current_thread().and_then(|thread| thread.process())
+}
+
+/// Every process, by identifier.
+pub fn processes() -> Vec<Arc<Shared>> {
+    TABLE.lock().values().filter_map(Weak::upgrade).collect()
 }
 
 /// The thread with identifier `tid`, if it exists.

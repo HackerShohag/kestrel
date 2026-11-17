@@ -62,6 +62,17 @@ pub trait File: Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// What `/proc/<pid>/fd/<n>` points at: a path, or a name such as
+    /// `pipe:[N]` for what has none.
+    fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> String {
+        let metadata = self.metadata();
+        match metadata.kind {
+            FileType::Fifo => alloc::format!("pipe:[{}]", metadata.inode),
+            FileType::Socket => alloc::format!("socket:[{}]", metadata.inode),
+            _ => String::from("anon_inode:[kestrel]"),
+        }
+    }
+
     /// The socket this is, for the socket calls.
     fn socket(&self) -> Option<&crate::socket::SocketFile> {
         None
@@ -131,6 +142,11 @@ impl File for VfsFile {
         self.0.inode().sync()
     }
 
+    fn describe(&self, vfs: &kestrel_vfs::Vfs) -> String {
+        vfs.path_of(self.0.location())
+            .unwrap_or_else(|_| String::from("(deleted)"))
+    }
+
     fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         self.0.seek(offset, whence)
     }
@@ -156,10 +172,35 @@ impl File for VfsFile {
     }
 }
 
+/// The device files there are: number and name under `/dev`.
+pub const DEVICES: [((u32, u32), &str); 7] = [
+    ((5, 1), "console"),
+    ((5, 0), "tty"),
+    ((1, 3), "null"),
+    ((1, 5), "zero"),
+    ((1, 7), "full"),
+    ((1, 8), "random"),
+    ((1, 9), "urandom"),
+];
+
+/// The node each device has in `/dev`: its file system and inode, which an
+/// open device reports too, so that `ttyname` and `tty` find it there.
+static NODES: SpinLock<alloc::collections::BTreeMap<(u32, u32), (u64, u64)>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+pub fn register_node(rdev: (u32, u32), device: u64, inode: u64) {
+    NODES.lock().insert(rdev, (device, inode));
+}
+
 fn device(major: u32, minor: u32) -> Metadata {
+    let (device, inode) = NODES
+        .lock()
+        .get(&(major, minor))
+        .copied()
+        .unwrap_or((0, u64::from(major) << 32 | u64::from(minor)));
     Metadata {
-        device: 0,
-        inode: u64::from(major) << 32 | u64::from(minor),
+        device,
+        inode,
         kind: FileType::CharDevice,
         permissions: 0o666,
         links: 1,
@@ -205,6 +246,46 @@ impl File for Console {
             ..Readiness::ALWAYS
         }
     }
+
+    fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> String {
+        String::from("/dev/console")
+    }
+}
+
+/// `/dev/full`: reads zeros, and is always full.
+pub struct Full;
+
+impl File for Full {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        buffer.fill(0);
+        Ok(buffer.len())
+    }
+
+    fn write(&self, _data: &[u8]) -> Result<usize> {
+        Err(Errno::ENOSPC)
+    }
+
+    fn metadata(&self) -> Metadata {
+        device(1, 7)
+    }
+}
+
+/// `/dev/random` and `/dev/urandom`: the bytes `getrandom` gives.
+pub struct Random(pub u32);
+
+impl File for Random {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        crate::process::random_bytes(buffer);
+        Ok(buffer.len())
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        Ok(data.len())
+    }
+
+    fn metadata(&self) -> Metadata {
+        device(1, self.0)
+    }
 }
 
 /// `/dev/null`.
@@ -248,6 +329,8 @@ pub fn open_device(rdev: (u32, u32)) -> Result<Arc<dyn File>> {
         (5, 0) | (5, 1) | (4, _) => Arc::new(Console),
         (1, 3) => Arc::new(Null),
         (1, 5) => Arc::new(Zero),
+        (1, 7) => Arc::new(Full),
+        (1, minor @ (8 | 9)) => Arc::new(Random(minor)),
         _ => return Err(Errno::ENXIO),
     })
 }
@@ -391,6 +474,15 @@ impl Files {
             .and_then(|fd| self.0.get_mut(fd))
             .ok_or(Errno::EBADF)?;
         slot.take().map(|_| ()).ok_or(Errno::EBADF)
+    }
+
+    /// Every open descriptor and its file.
+    pub fn entries(&self) -> Vec<(usize, Arc<dyn File>)> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(fd, entry)| Some((fd, entry.as_ref()?.file.clone())))
+            .collect()
     }
 
     /// `execve`: close every descriptor marked close-on-exec.
