@@ -9,6 +9,7 @@ members = [
     "block",
     "drivers/fbcon",
     "fs",
+    "fs/lfs",
     "init",
     "kernel/async",
     "kernel/cap",
@@ -39,6 +40,7 @@ kestrel-bootinfo = { path = "lib/bootinfo" }
 kestrel-cap = { path = "kernel/cap" }
 kestrel-core = { path = "kernel/core" }
 kestrel-domain = { path = "kernel/domain" }
+kestrel-lfs = { path = "fs/lfs" }
 kestrel-linux = { path = "kernel/linux" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-vfs = { path = "fs" }

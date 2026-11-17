@@ -11,6 +11,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-blk"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-sync",
+ "kestrel-vfs",
+]
+
+[[package]]
 name = "kestrel-boot"
 version = "0.1.0"
 dependencies = [
@@ -55,14 +64,25 @@ name = "kestrel-kernel"
 version = "0.1.0"
 dependencies = [
  "kestrel-async",
+ "kestrel-blk",
  "kestrel-cap",
  "kestrel-core",
  "kestrel-domain",
  "kestrel-fbcon",
+ "kestrel-lfs",
  "kestrel-linux",
  "kestrel-mem",
  "kestrel-sched",
  "kestrel-sync",
+ "kestrel-vfs",
+]
+
+[[package]]
+name = "kestrel-lfs"
+version = "0.1.0"
+dependencies = [
+ "kestrel-blk",
+ "kestrel-core",
  "kestrel-vfs",
 ]
 
