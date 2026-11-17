@@ -56,6 +56,7 @@ mod nr {
     pub const GETSOCKNAME: u64 = 51;
     pub const GETPEERNAME: u64 = 52;
     pub const ACCEPT4: u64 = 288;
+    pub const SOCKETPAIR: u64 = 53;
     pub const PPOLL: u64 = 271;
     pub const GETITIMER: u64 = 36;
     pub const FUTEX: u64 = 202;
@@ -130,6 +131,7 @@ mod nr {
     pub const RECVFROM: u64 = 207;
     pub const SHUTDOWN: u64 = 210;
     pub const ACCEPT4: u64 = 242;
+    pub const SOCKETPAIR: u64 = 199;
     pub const PPOLL: u64 = 73;
     pub const GETITIMER: u64 = 102;
     pub const FUTEX: u64 = 98;
@@ -1399,6 +1401,106 @@ fn event_files(checks: &mut Checks) {
     );
 }
 
+/// A `struct sockaddr_un` for `name`; its length.
+fn unix_address(name: &[u8], out: &mut [u8; 110]) -> u64 {
+    out.fill(0);
+    out[..2].copy_from_slice(&1u16.to_le_bytes());
+    out[2..2 + name.len()].copy_from_slice(name);
+    (2 + name.len() + usize::from(name.first() != Some(&0))) as u64
+}
+
+/// Unix domain stream sockets: a pair, a path, an abstract name.
+fn unix_sockets(checks: &mut Checks) {
+    const AF_UNIX: u64 = 1;
+    let mut pair = [0i32; 2];
+    let paired = syscall(
+        nr::SOCKETPAIR,
+        [AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr() as u64, 0, 0],
+    ) == 0;
+    let (a, b) = (pair[0] as u64, pair[1] as u64);
+    let mut got = [0u8; 8];
+    let there = write(a, b"ping") == 4
+        && call(nr::READ, b, got.as_mut_ptr() as u64, 8) == 4
+        && &got[..4] == b"ping";
+    let back = write(b, b"pong") == 4
+        && call(nr::READ, a, got.as_mut_ptr() as u64, 8) == 4
+        && &got[..4] == b"pong";
+    call(nr::CLOSE, a, 0, 0);
+    let ended = call(nr::READ, b, got.as_mut_ptr() as u64, 8) == 0;
+    // MSG_NOSIGNAL: a closed peer is EPIPE, without SIGPIPE.
+    let broken = syscall(nr::SENDTO, [b, b"x".as_ptr() as u64, 1, 0x4000, 0, 0]) == -32;
+    call(nr::CLOSE, b, 0, 0);
+    checks.check(
+        "socketpair",
+        paired && there && back && ended && broken,
+        "a Unix socket pair did not carry data both ways and end",
+    );
+
+    let mut address = [0u8; 110];
+    let len = unix_address(b"/tmp/linux-test.sock", &mut address);
+    let server = call(nr::SOCKET, AF_UNIX, SOCK_STREAM, 0) as u64;
+    let listening = call(nr::BIND, server, address.as_ptr() as u64, len) == 0
+        && call(nr::LISTEN, server, 4, 0) == 0;
+    let mut status = [0u8; 160];
+    let node = stat("/tmp/linux-test.sock", &mut status) == 0
+        && u32::from_le_bytes(
+            status[nr::MODE_OFFSET..nr::MODE_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        ) & 0o170000
+            == 0o140000;
+    let child = fork();
+    if child == 0 {
+        let client = call(nr::SOCKET, AF_UNIX, SOCK_STREAM, 0) as u64;
+        let ok = call(nr::CONNECT, client, address.as_ptr() as u64, len) == 0
+            && write(client, b"over a path") == 11;
+        exit(if ok { 0 } else { 1 });
+    }
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let mut message = [0u8; 16];
+    let read = if accepted >= 0 {
+        read_to_end(accepted as u64, 11, &mut message)
+    } else {
+        0
+    };
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    call(nr::CLOSE, server, 0, 0);
+    let mut buffer = [0; 128];
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test.sock", &mut buffer),
+        0,
+    );
+    checks.check(
+        "unix sockets on a path",
+        listening
+            && node
+            && read == 11
+            && &message[..11] == b"over a path"
+            && wait(child) == Some(0),
+        "a child did not connect to a Unix socket on a path and be heard",
+    );
+
+    let len = unix_address(b"\0linux-test", &mut address);
+    let server = call(nr::SOCKET, AF_UNIX, SOCK_STREAM, 0) as u64;
+    let bound = call(nr::BIND, server, address.as_ptr() as u64, len) == 0
+        && call(nr::LISTEN, server, 4, 0) == 0;
+    let client = call(nr::SOCKET, AF_UNIX, SOCK_STREAM, 0) as u64;
+    let connected = call(nr::CONNECT, client, address.as_ptr() as u64, len) == 0;
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let taken = call(nr::SOCKET, AF_UNIX, SOCK_STREAM, 0) as u64;
+    let refused = call(nr::BIND, taken, address.as_ptr() as u64, len) == -98;
+    for fd in [server, client, accepted as u64, taken] {
+        call(nr::CLOSE, fd, 0, 0);
+    }
+    checks.check(
+        "unix sockets on an abstract name",
+        bound && connected && accepted >= 0 && refused,
+        "an abstract Unix socket name did not connect, or was taken twice",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -1665,6 +1767,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     threads(&mut checks);
     system_files(&mut checks);
     event_files(&mut checks);
+    unix_sockets(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {

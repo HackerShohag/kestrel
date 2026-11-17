@@ -89,6 +89,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The Unix domain socket this is, for the socket calls.
+    fn unix(&self) -> Option<&crate::unix::UnixSocket> {
+        None
+    }
+
     /// The socket this is, for the socket calls.
     fn socket(&self) -> Option<&crate::socket::SocketFile> {
         None
@@ -118,7 +123,7 @@ pub trait File: Send + Sync {
 }
 
 /// What `poll` reports of a file.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Readiness {
     pub readable: bool,
     pub writable: bool,

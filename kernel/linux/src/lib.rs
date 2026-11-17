@@ -66,6 +66,8 @@ pub mod procfs;
 pub mod ring;
 #[cfg(target_os = "none")]
 pub mod socket;
+#[cfg(target_os = "none")]
+pub mod unix;
 
 #[cfg(test)]
 mod tests {

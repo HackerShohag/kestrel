@@ -45,6 +45,7 @@ const EPOLL_EVENT: usize = 16;
 use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::socket::SocketFile;
 use crate::stack::{self, Start};
+use crate::unix::{self, UnixSocket};
 use kestrel_net::{Endpoint, Kind};
 
 pub use crate::family::Exit;
@@ -971,7 +972,48 @@ impl Process {
                 Ok(0)
             }
             Call::Socket => self.socket(a[0], a[1], a[2]),
-            Call::Socketpair => Err(Errno::EAFNOSUPPORT),
+            Call::Socketpair => {
+                const AF_UNIX: u64 = 1;
+                if a[0] != AF_UNIX {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                if a[1] & 0xf != 1 {
+                    return Err(Errno::EPROTONOSUPPORT);
+                }
+                let (first, second) = UnixSocket::pair();
+                let first = self.add_file(Arc::new(first), a[1])?;
+                let second = match self.add_file(Arc::new(second), a[1]) {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        let _ = { self.files().close(first) };
+                        return Err(error);
+                    }
+                };
+                let mut out = [0u8; 8];
+                out[..4].copy_from_slice(&(first as i32).to_le_bytes());
+                out[4..].copy_from_slice(&(second as i32).to_le_bytes());
+                self.memory().write(a[3], &out)?;
+                Ok(0)
+            }
+            // A Unix domain socket answers these itself.
+            Call::Bind
+            | Call::Listen
+            | Call::Accept
+            | Call::Accept4
+            | Call::Connect
+            | Call::Getsockname
+            | Call::Getpeername
+            | Call::Sendto
+            | Call::Recvfrom
+            | Call::Sendmsg
+            | Call::Recvmsg
+            | Call::Shutdown
+            | Call::Setsockopt
+            | Call::Getsockopt
+                if self.is_unix(a[0]) =>
+            {
+                self.unix_call(call, a)
+            }
             Call::Bind => {
                 let endpoint = self.read_sockaddr(a[1], a[2])?;
                 self.with_socket(a[0], |socket| socket.socket().bind(endpoint))
@@ -1810,6 +1852,159 @@ impl Process {
         Ok(0)
     }
 
+    fn is_unix(&self, fd: u64) -> bool {
+        let file = self.files().get(fd);
+        file.is_ok_and(|file| file.unix().is_some())
+    }
+
+    /// A `struct sockaddr_un`: a path, or a NUL and an abstract name.
+    fn read_sockaddr_un(&mut self, address: u64, len: u64) -> Result<unix::Name> {
+        const AF_UNIX: u16 = 1;
+        let len = (len as usize).min(110);
+        if len <= 2 {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = alloc::vec![0u8; len];
+        self.memory().read(address, &mut bytes)?;
+        if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_UNIX {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        let mut name = bytes.split_off(2);
+        // A path ends at its NUL; an abstract name is all its bytes.
+        if name.first() != Some(&0)
+            && let Some(end) = name.iter().position(|&byte| byte == 0)
+        {
+            name.truncate(end);
+        }
+        if name.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        Ok(name)
+    }
+
+    fn write_sockaddr_un(&mut self, address: u64, len_at: u64, name: &[u8]) -> Result<()> {
+        if address == 0 || len_at == 0 {
+            return Ok(());
+        }
+        let mut bytes = alloc::vec![1u8, 0];
+        bytes.extend_from_slice(name);
+        if !name.is_empty() && name[0] != 0 {
+            bytes.push(0);
+        }
+        let mut len = [0u8; 4];
+        self.memory().read(len_at, &mut len)?;
+        let room = (u32::from_le_bytes(len) as usize).min(bytes.len());
+        self.memory().write(address, &bytes[..room])?;
+        self.memory()
+            .write(len_at, &(bytes.len() as u32).to_le_bytes())
+    }
+
+    /// The socket calls on a Unix domain socket.
+    fn unix_call(&mut self, call: Call, a: [u64; 6]) -> Result<u64> {
+        const MSG_DONTWAIT: u64 = 0x40;
+        const MSG_NOSIGNAL: u64 = 0x4000;
+        let file = self.files().get(a[0])?;
+        let socket = file.unix().ok_or(Errno::ENOTSOCK)?;
+        let nonblocking = self.files().nonblocking(a[0]);
+        match call {
+            Call::Bind => {
+                let name = self.read_sockaddr_un(a[1], a[2])?;
+                let permissions = (0o777 & !self.umask()) as u16;
+                socket
+                    .bind(self.vfs, &self.cwd(), name, permissions)
+                    .map(|()| 0)
+            }
+            Call::Listen => socket.listen(a[1] as usize).map(|()| 0),
+            Call::Accept | Call::Accept4 => {
+                let flags = if call == Call::Accept4 { a[3] } else { 0 };
+                let accepted = socket.accept(nonblocking)?;
+                let fd = self.add_file(Arc::new(accepted), flags)?;
+                self.write_sockaddr_un(a[1], a[2], &[])?;
+                Ok(fd)
+            }
+            Call::Connect => {
+                let name = self.read_sockaddr_un(a[1], a[2])?;
+                socket.connect(self.vfs, &self.cwd(), name).map(|()| 0)
+            }
+            Call::Getsockname => {
+                let (own, _) = socket.names();
+                self.write_sockaddr_un(a[1], a[2], &own).map(|()| 0)
+            }
+            Call::Getpeername => {
+                let peer = socket.names().1.ok_or(Errno::ENOTCONN)?;
+                self.write_sockaddr_un(a[1], a[2], &peer).map(|()| 0)
+            }
+            Call::Sendto | Call::Sendmsg => {
+                let (data, flags) = if call == Call::Sendto {
+                    let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
+                    self.memory().read(a[1], &mut data)?;
+                    (data, a[3])
+                } else {
+                    let mut data = Vec::new();
+                    for (base, len) in self.iovecs(a[1])? {
+                        let start = data.len();
+                        data.resize((start + len).min(io::MAX_TRANSFER), 0);
+                        let end = data.len();
+                        self.memory().read(base, &mut data[start..end])?;
+                    }
+                    (data, a[2])
+                };
+                let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
+                socket
+                    .send(&data, nonblocking, flags & MSG_NOSIGNAL != 0)
+                    .map(|len| len as u64)
+            }
+            Call::Recvfrom => {
+                let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
+                let len = socket.recv(&mut data, nonblocking || a[3] & MSG_DONTWAIT != 0)?;
+                self.memory().write(a[1], &data[..len])?;
+                if a[4] != 0 {
+                    self.write_sockaddr_un(a[4], a[5], &[])?;
+                }
+                Ok(len as u64)
+            }
+            Call::Recvmsg => {
+                let iovecs = self.iovecs(a[1])?;
+                let total = iovecs
+                    .iter()
+                    .map(|&(_, len)| len)
+                    .sum::<usize>()
+                    .min(io::MAX_TRANSFER);
+                let mut data = alloc::vec![0; total];
+                let len = socket.recv(&mut data, nonblocking || a[2] & MSG_DONTWAIT != 0)?;
+                let mut done = 0;
+                for (base, room) in iovecs {
+                    let chunk = room.min(len - done);
+                    self.memory().write(base, &data[done..done + chunk])?;
+                    done += chunk;
+                    if done == len {
+                        break;
+                    }
+                }
+                // No address, no control messages, no flags.
+                self.memory().write(a[1] + 8, &0u32.to_le_bytes())?;
+                self.memory().write(a[1] + 40, &0u64.to_le_bytes())?;
+                self.memory().write(a[1] + 48, &0u32.to_le_bytes())?;
+                Ok(len as u64)
+            }
+            Call::Shutdown => {
+                if a[1] > 2 {
+                    return Err(Errno::EINVAL);
+                }
+                socket.shutdown(a[1] != 0).map(|()| 0)
+            }
+            Call::Setsockopt => Ok(0),
+            Call::Getsockopt => {
+                const SO_TYPE: u64 = 3;
+                let answer: i32 = if a[1] == 1 && a[2] == SO_TYPE { 1 } else { 0 };
+                self.memory().write(a[3], &answer.to_le_bytes())?;
+                self.memory().write(a[4], &4u32.to_le_bytes())?;
+                Ok(0)
+            }
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
     /// Run `action` on the socket at `fd`; `ENOTSOCK` if it is not one.
     fn with_socket<R>(&self, fd: u64, action: impl FnOnce(&SocketFile) -> Result<R>) -> Result<R> {
         let file = self.files().get(fd)?;
@@ -1818,9 +2013,17 @@ impl Process {
 
     /// `socket`: IPv4 streams (TCP) and datagrams (UDP).
     fn socket(&mut self, domain: u64, kind: u64, protocol: u64) -> Result<u64> {
+        const AF_UNIX: u64 = 1;
         const AF_INET: u64 = 2;
         const SOCK_STREAM: u64 = 1;
         const SOCK_DGRAM: u64 = 2;
+        if domain == AF_UNIX {
+            // Streams only so far.
+            return match kind & 0xf {
+                SOCK_STREAM => self.add_file(Arc::new(UnixSocket::new()), kind),
+                _ => Err(Errno::EPROTONOSUPPORT),
+            };
+        }
         if domain != AF_INET {
             return Err(Errno::EAFNOSUPPORT);
         }
