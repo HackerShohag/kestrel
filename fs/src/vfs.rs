@@ -101,6 +101,22 @@ impl Vfs {
         Ok(())
     }
 
+    /// `sync`: make every mounted file system durable. All are tried; the
+    /// first error is returned.
+    pub fn sync_all(&self) -> Result<()> {
+        let mut roots: Vec<Arc<dyn Inode>> = alloc::vec![self.root.inode.clone()];
+        roots.extend(self.mounts.lock().iter().map(|(_, root)| root.clone()));
+        let mut result = Ok(());
+        for root in &roots {
+            // Every file system is synced, even after one has failed.
+            let synced = root.sync();
+            if result.is_ok() {
+                result = synced;
+            }
+        }
+        result
+    }
+
     /// What is mounted on `inode` (the last of mounts stacked on top of
     /// each other), or `inode` itself.
     fn crossed(&self, mut inode: Arc<dyn Inode>) -> Arc<dyn Inode> {

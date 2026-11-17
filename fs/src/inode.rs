@@ -159,6 +159,12 @@ pub trait Inode: Send + Sync {
 
     /// Lets a caller find out whether two handles are the same inode, and
     /// a file system get its own type back.
+    /// Make what was written to this file system durable: `fsync`, `sync`.
+    /// File systems in memory have nothing to do.
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn as_any(&self) -> &dyn core::any::Any;
 
     #[doc(hidden)]
