@@ -92,6 +92,17 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.6, `kq` queues
+
+Added
+
+- **`kq` queues**, Kestrel's own I/O interface (the spec's kernel-ring path): `kq_setup` (call 1000) maps a submission ring and a completion ring into the program, and `kq_enter` (1001) submits a batch and waits for completions. Operations: nop, read, write (at the file position or at an offset), close, timeout. An operation on a file that would make it wait is kept and retried, so completions come in the order operations finish. The developer's guide describes the format.
+- The kernel trusts nothing in a queue's memory: it keeps its own indices, checks the program's, and reaches the region only through its own frame handles.
+- **POSIX on the same path**: `read`, `write`, `pread64`, `pwrite64` (new) and `close` run through the executor queues use, waiting where a queue only tries.
+- Files can be tried without waiting (`try_read`, `try_write`), implemented by pipes and the terminal.
+- `ETIME`, and `OpenFile::write_at` in the VFS.
+- The Linux test program checks a batch of seven operations, a read that waits, a corrupted ring, and that a queue belongs to its process.
+
 #### 2026-11-17: milestone 4.5, BusyBox's shell (the Stage 4 exit gate)
 
 Added

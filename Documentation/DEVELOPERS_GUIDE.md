@@ -46,7 +46,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | done |
 | 4.4 | Processes: `fork`, `execve`, `wait4`, process groups, pipes, signals | done |
 | 4.5 | Exit gate: BusyBox `ash` from the initramfs | done |
-| 4.6 | `kq`: native submission and completion rings | todo |
+| 4.6 | `kq`: native submission and completion rings | done |
 | 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | todo |
 | 4.8 | TCP/IP on loopback, sockets | todo |
 | 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; an LTP subset | todo |
@@ -397,6 +397,9 @@ Runs unmodified static Linux programs, in safe Rust. One thread per process so f
 | `signal` | Signal numbers, default actions, `struct sigaction` (host tests) |
 | `pipe` | Pipes: a 64 KiB buffer between a reading and a writing end |
 | `poll` | `poll` and `ppoll`. Files report their `readiness`; pipes and the terminal call `poll::notify` when it changes |
+| `kq` | The format of `kq` queues: header, submissions, completions, operations (host tests) |
+| `ring` | `kq` queues: `kq_setup`, `kq_enter`, operations kept while their file would make them wait |
+| `io` | `io::execute`: carrying out an operation, for a queue (`Mode::Try`) or a POSIX call (`Mode::Wait`) |
 | `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
 | `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
 
@@ -418,6 +421,28 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 - A wait a program makes has to end with `EINTR` when a signal comes: check `family::interrupted()` in the wait's condition (`Shared::send` unparks the process's task).
 - Locks: never hold two processes' `state` locks at once, and do not take `TABLE` while holding one. The lock checker treats all processes as one lock class.
 - `fork` copies every page at once. Copy-on-write needs a write-protect fault hook on shared frames in `VmSpace` and comes later.
+- POSIX `read`, `write`, `pread64`, `pwrite64` and `close` are `kq` operations carried out with `Mode::Wait`: a new operation goes into `kq::Op` and `io::execute`, and both paths have it. A file that can make a reader or writer wait implements `try_read`/`try_write` (returning `EAGAIN`) as well as `readiness`.
+
+#### `kq` queues
+
+Kestrel's own I/O interface, the spec's "kernel rings" path: a program queues operations in memory it shares with the kernel, and one call submits a whole batch. Two system calls, with the same numbers on every architecture:
+
+- `kq_setup(entries, params)` (1000): a queue with `entries` submission slots (a power of two up to 4096) and twice as many completion slots. Returns a descriptor (closed on `execve`) and writes `params`: `u32 entries`, `u32 cq_entries`, `u64 address` of the region mapped into the program, `u64 size`.
+- `kq_enter(fd, to_submit, min_complete, flags)` (1001): take up to `to_submit` queued submissions and carry them out; with flag 1 (`GETEVENTS`), then wait until `min_complete` completions are there (or nothing is in flight). Returns how many submissions were taken. `EBUSY` when the completion ring has no room, `EINVAL` when the ring's indices make no sense, `EBADF` for another process's queue.
+
+| Offset | Field | Written by |
+| --- | --- | --- |
+| 0 | `u32 sq_head` | kernel |
+| 4 | `u32 sq_tail` | program |
+| 8 | `u32 cq_head` | program |
+| 12 | `u32 cq_tail` | kernel |
+| 16, 20 | `u32 sq_entries`, `u32 cq_entries` | kernel |
+| 64 | submissions, 64 bytes each: `u8 opcode`, `u8 flags` (0), 2 bytes unused, `i32 fd`, `u64 offset`, `u64 address`, `u32 len`, `u32 op_flags` (0), `u64 user_data` | program |
+| 64 + 64 × `sq_entries` | completions, 16 bytes each: `u64 user_data`, `i32 result` (a count or a negative error number), `u32 flags` | kernel |
+
+Indices count up and wrap at 2^32; slot `i` is `i % entries`. Operations: 0 nop, 1 read and 2 write (`len` bytes at `address`; at `offset`, or at the file position when `offset` is `u64::MAX`), 3 close, 4 timeout (completes with `-ETIME` after the `struct timespec` at `address`). Completions come in the order operations finish: a read from an empty pipe is kept and tried again, and holds up nothing else. `usr/linux-test` (`rings`) uses all of it.
+
+The kernel reads the region only through its own handles to the frames, keeps its own copies of `sq_head` and `cq_tail`, and checks `sq_tail`, `cq_head` and every submission before use, so a program that writes nonsense into its queue confuses only itself. Operations run in the calling process, inside `kq_enter`. A kernel task polling the ring (no call at all while it is busy) needs atomic access to shared frames from safe code, which the core does not offer yet; zero-copy buffers through the exchange heap come with the storage and network stacks.
 - The wall clock starts at a fixed date at boot until there is a real clock to read.
 - The console is a terminal: `kestrel_linux::console::start_input()` (called by `init`) feeds what is typed on the serial port through the line discipline; `/dev/console` reads lines from it and `TCGETS`/`TCSETS` change its settings. The signal characters (^C and ^\\) send their signals to the terminal's foreground group, set with `TIOCSPGRP`; ^Z is recognised, but stopping waits for job control.
 
