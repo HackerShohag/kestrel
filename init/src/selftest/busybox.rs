@@ -89,10 +89,7 @@ pub fn the_shell_reads_the_terminal() -> Result<(), String> {
     if !present() {
         return Ok(());
     }
-    if !kestrel_core::boot::cmdline()
-        .split_whitespace()
-        .any(|word| word == "typist")
-    {
+    if !super::tty::typist() {
         kestrel_core::kprintln!("        (nobody types on this console; not exercised)");
         return Ok(());
     }

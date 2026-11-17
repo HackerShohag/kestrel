@@ -16,7 +16,12 @@ use kestrel_linux::process::{Exit, Process, Program};
 
 use crate::rootfs;
 
-fn typist() -> bool {
+/// Whether somebody types on the console, after making sure that what is
+/// typed reaches its terminal. Input starts here, after the scheduling
+/// policy, rather than at boot: a task queued before the policy exists
+/// makes the core move the self-test to another CPU.
+pub(super) fn typist() -> bool {
+    console::start_input();
     kestrel_core::boot::cmdline()
         .split_whitespace()
         .any(|word| word == "typist")

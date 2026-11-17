@@ -65,8 +65,6 @@ fn main() {
     #[cfg(CONFIG_USB_CONSOLE)]
     start_usb_console();
     rootfs::mount();
-    // What is typed on the serial console reaches /dev/console.
-    kestrel_linux::console::start_input();
 
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message
@@ -157,6 +155,10 @@ fn run_init(path: &'static str) -> ExitCode {
     // it, nothing would ever fire a timer.
     kestrel_sched::init();
     kestrel_mem::init();
+    // What is typed on the serial console reaches /dev/console. Not
+    // before there is a scheduling policy: a task waiting in the core's
+    // stand-in queue makes it move the running task around.
+    kestrel_linux::console::start_input();
     let vfs = rootfs::root();
     let mut files = Files::default();
     for _ in 0..3 {
