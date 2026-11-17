@@ -91,6 +91,7 @@ name = "kestrel-linux"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "kestrel-net",
  "kestrel-sched",
  "kestrel-sync",
  "kestrel-vfs",
@@ -101,6 +102,14 @@ name = "kestrel-mem"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+]
+
+[[package]]
+name = "kestrel-net"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-vfs",
 ]
 
 [[package]]

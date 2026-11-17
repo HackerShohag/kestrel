@@ -20,6 +20,7 @@ members = [
     "kernel/sync",
     "lib/bootinfo",
     "mm",
+    "net",
     "tools/xtask",
     "usr/linux-test",
     "usr/selftest",
@@ -42,6 +43,7 @@ kestrel-core = { path = "kernel/core" }
 kestrel-domain = { path = "kernel/domain" }
 kestrel-lfs = { path = "fs/lfs" }
 kestrel-linux = { path = "kernel/linux" }
+kestrel-net = { path = "net" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
