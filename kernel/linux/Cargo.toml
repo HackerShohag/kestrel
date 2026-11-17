@@ -21,5 +21,6 @@ kestrel-vfs.workspace = true
 # Running programs needs the machine; the formats are plain logic, which
 # is what the host tests build.
 [target.'cfg(target_os = "none")'.dependencies]
+kestrel-net.workspace = true
 kestrel-sched.workspace = true
 kestrel-sync.workspace = true

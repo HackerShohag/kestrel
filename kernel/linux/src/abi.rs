@@ -114,6 +114,25 @@ pub enum Call {
     /// every architecture, above Linux's.
     KqSetup,
     KqEnter,
+    Alarm,
+    Getitimer,
+    Setitimer,
+    Socket,
+    Socketpair,
+    Bind,
+    Listen,
+    Accept,
+    Accept4,
+    Connect,
+    Getsockname,
+    Getpeername,
+    Sendto,
+    Recvfrom,
+    Sendmsg,
+    Recvmsg,
+    Shutdown,
+    Setsockopt,
+    Getsockopt,
 }
 
 /// The numbers of Kestrel's own calls.
@@ -133,6 +152,25 @@ pub fn call(number: u64) -> Option<Call> {
         5 => Fstat,
         6 => Lstat,
         7 => Poll,
+        36 => Getitimer,
+        37 => Alarm,
+        38 => Setitimer,
+        41 => Socket,
+        42 => Connect,
+        43 => Accept,
+        44 => Sendto,
+        45 => Recvfrom,
+        46 => Sendmsg,
+        47 => Recvmsg,
+        48 => Shutdown,
+        49 => Bind,
+        50 => Listen,
+        51 => Getsockname,
+        52 => Getpeername,
+        53 => Socketpair,
+        54 => Setsockopt,
+        55 => Getsockopt,
+        288 => Accept4,
         74 | 75 => Fsync,
         162 | 306 => Sync,
         18 => Pwrite64,
@@ -223,7 +261,7 @@ pub fn call(number: u64) -> Option<Call> {
         // chmod, fchmod, chown, fchown, lchown, fchmodat, fchownat, fsync,
         // fdatasync, alarm, setuid, setgid, setreuid, setregid, setresuid,
         // setresgid, getgroups, setgroups, utimensat.
-        90 | 91 | 92 | 93 | 94 | 268 | 260 | 37 | 105 | 106 | 113 | 114 | 117 | 119 | 115 | 116
+        90 | 91 | 92 | 93 | 94 | 268 | 260 | 105 | 106 | 113 | 114 | 117 | 119 | 115 | 116
         | 280 => Ignored,
         _ => return None,
     })
@@ -309,6 +347,24 @@ pub fn call(number: u64) -> Option<Call> {
         // setgroups, utimensat.
         52 | 53 | 54 | 55 | 144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 | 88 => Ignored,
         71 => Sendfile,
+        102 => Getitimer,
+        103 => Setitimer,
+        198 => Socket,
+        199 => Socketpair,
+        200 => Bind,
+        201 => Listen,
+        202 => Accept,
+        203 => Connect,
+        204 => Getsockname,
+        205 => Getpeername,
+        206 => Sendto,
+        207 => Recvfrom,
+        208 => Setsockopt,
+        209 => Getsockopt,
+        210 => Shutdown,
+        211 => Sendmsg,
+        212 => Recvmsg,
+        242 => Accept4,
         82 | 83 => Fsync,
         81 | 267 => Sync,
         68 => Pwrite64,
@@ -327,6 +383,7 @@ pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_CLOEXEC: u64 = 0o2000000;
+pub const O_NONBLOCK: u64 = 0o4000;
 #[cfg(not(target_arch = "aarch64"))]
 pub const O_DIRECTORY: u64 = 0o200000;
 #[cfg(not(target_arch = "aarch64"))]

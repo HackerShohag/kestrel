@@ -19,6 +19,7 @@
 //!   completion rings; `ring`: the queues; `io`: carrying out an
 //!   operation, for a queue or for a POSIX call (both machine only but
 //!   `kq`).
+//! - `socket`: sockets of `kestrel-net` as files (machine only).
 //! - `tty`: the line discipline and terminal settings; `console`: the
 //!   console as a terminal (machine only).
 //!
@@ -38,6 +39,8 @@ pub mod stack;
 pub mod tty;
 
 #[cfg(target_os = "none")]
+pub mod alarm;
+#[cfg(target_os = "none")]
 pub mod console;
 #[cfg(target_os = "none")]
 pub mod family;
@@ -55,6 +58,8 @@ pub mod poll;
 pub mod process;
 #[cfg(target_os = "none")]
 pub mod ring;
+#[cfg(target_os = "none")]
+pub mod socket;
 
 #[cfg(test)]
 mod tests {

@@ -7,6 +7,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{DirEntry, Errno, FileType, Metadata, OpenFile, Result, Whence};
@@ -59,6 +60,11 @@ pub trait File: Send + Sync {
     /// a file system refuse, as on Linux.
     fn sync(&self) -> Result<()> {
         Err(Errno::EINVAL)
+    }
+
+    /// The socket this is, for the socket calls.
+    fn socket(&self) -> Option<&crate::socket::SocketFile> {
+        None
     }
 
     /// The `kq` queue this is, for `kq_enter`.
@@ -290,6 +296,9 @@ pub const MAX_FILES: usize = 1024;
 struct Entry {
     file: Arc<dyn File>,
     close_on_exec: bool,
+    /// `O_NONBLOCK`. Shared by the copies `dup` and `fork` make, as the
+    /// flag of an open file description is on Linux.
+    nonblocking: Arc<AtomicBool>,
 }
 
 /// A process's file descriptors.
@@ -326,7 +335,44 @@ impl Files {
         self.0[fd] = Some(Entry {
             file,
             close_on_exec,
+            nonblocking: Arc::new(AtomicBool::new(false)),
         });
+        Ok(())
+    }
+
+    fn entry(&self, fd: u64) -> Result<&Entry> {
+        usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.0.get(fd)?.as_ref())
+            .ok_or(Errno::EBADF)
+    }
+
+    /// `dup2`: `fd` again at `to` (closing what was there), sharing its
+    /// file and its status flags.
+    pub fn copy(&mut self, fd: u64, to: usize, close_on_exec: bool) -> Result<()> {
+        let entry = self.entry(fd)?.clone();
+        self.set(to, entry.file.clone(), close_on_exec)?;
+        self.0[to].as_mut().expect("just set").nonblocking = entry.nonblocking;
+        Ok(())
+    }
+
+    /// `dup` and `F_DUPFD`: `fd` again at the lowest free descriptor from
+    /// `from` on.
+    pub fn copy_from(&mut self, fd: u64, from: usize, close_on_exec: bool) -> Result<usize> {
+        let file = self.entry(fd)?.file.clone();
+        let to = self.add_from(from, file, close_on_exec)?;
+        self.copy(fd, to, close_on_exec)?;
+        Ok(to)
+    }
+
+    /// Whether `fd` is in non-blocking mode (`O_NONBLOCK`).
+    pub fn nonblocking(&self, fd: u64) -> bool {
+        self.entry(fd)
+            .is_ok_and(|entry| entry.nonblocking.load(Ordering::Relaxed))
+    }
+
+    pub fn set_nonblocking(&self, fd: u64, on: bool) -> Result<()> {
+        self.entry(fd)?.nonblocking.store(on, Ordering::Relaxed);
         Ok(())
     }
 

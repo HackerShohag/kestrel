@@ -12,7 +12,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::arch::user::{ReturnReason, UserContext};
@@ -21,6 +21,11 @@ use kestrel_core::time;
 use kestrel_vfs::{Errno, FileType, Location, Result, Vfs, Whence};
 
 use crate::abi::{self, Call};
+use crate::alarm;
+
+/// Log every system call and its result, as `strace` does: the kernel
+/// command line option `linux.trace` (set by `init`).
+pub static TRACE: AtomicBool = AtomicBool::new(false);
 use crate::elf;
 use crate::family::{self, Shared};
 use crate::file::{File, Files, VfsFile, open_device};
@@ -30,7 +35,9 @@ use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_u
 use crate::poll::{self, PollFd};
 use crate::ring::Kq;
 use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
+use crate::socket::SocketFile;
 use crate::stack::{self, Start};
+use kestrel_net::{Endpoint, Kind};
 
 pub use crate::family::Exit;
 pub use crate::signal::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
@@ -556,7 +563,22 @@ impl Process {
             }
             _ => {}
         }
+        if TRACE.load(Ordering::Relaxed) {
+            // Before the call too: one that waits shows where it waits.
+            kestrel_core::kprintln!(
+                "[{}] {:?}({:#x}, {:#x}, {:#x}, {:#x}) ...",
+                self.shared.pid,
+                call,
+                arguments[0],
+                arguments[1],
+                arguments[2],
+                arguments[3]
+            );
+        }
         let result = self.dispatch(call, arguments);
+        if TRACE.load(Ordering::Relaxed) {
+            kestrel_core::kprintln!("[{}] {:?} = {:?}", self.shared.pid, call, result);
+        }
         self.context.set_syscall_result(errno_result(result));
         None
     }
@@ -612,8 +634,14 @@ impl Process {
                     },
                     _ => Op::Close { fd: a[0] },
                 };
-                io::execute(&mut self.memory, &mut self.files, &op, Mode::Wait)
-                    .expect("waiting gives a result")
+                // A non-blocking descriptor tries once, as a queue does.
+                let mode = if self.files.nonblocking(a[0]) {
+                    Mode::Try
+                } else {
+                    Mode::Wait
+                };
+                io::execute(&mut self.memory, &mut self.files, &op, mode)
+                    .unwrap_or(Err(Errno::EAGAIN))
             }
             Call::Fsync => io::execute(
                 &mut self.memory,
@@ -623,6 +651,105 @@ impl Process {
             )
             .expect("waiting gives a result"),
             Call::Sync => self.vfs.sync_all().map(|()| 0),
+            Call::Alarm => {
+                let after = (a[0] != 0).then(|| (Duration::from_secs(a[0]), Duration::ZERO));
+                let old = alarm::set(self.shared.pid, after);
+                // Whole seconds left, rounded up, as Linux does.
+                Ok(old.map_or(0, |(left, _)| {
+                    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+                }))
+            }
+            Call::Getitimer => {
+                if a[0] != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let now = alarm::get(self.shared.pid);
+                self.write_itimer(a[1], now)
+            }
+            Call::Setitimer => {
+                // Only ITIMER_REAL; the CPU-time timers need CPU-time
+                // accounting.
+                if a[0] != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut value = [0u8; 32];
+                self.memory.read(a[1], &mut value)?;
+                let field = |at: usize| -> Result<Duration> {
+                    let seconds =
+                        i64::from_le_bytes(value[at..at + 8].try_into().expect("8 bytes"));
+                    let micros =
+                        i64::from_le_bytes(value[at + 8..at + 16].try_into().expect("8 bytes"));
+                    if seconds < 0 || !(0..1_000_000).contains(&micros) {
+                        return Err(Errno::EINVAL);
+                    }
+                    Ok(Duration::new(seconds as u64, micros as u32 * 1000))
+                };
+                let (interval, after) = (field(0)?, field(16)?);
+                let timer = (!after.is_zero()).then_some((after, interval));
+                let old = alarm::set(self.shared.pid, timer);
+                if a[2] != 0 {
+                    self.write_itimer(a[2], old)?;
+                }
+                Ok(0)
+            }
+            Call::Socket => self.socket(a[0], a[1], a[2]),
+            Call::Socketpair => Err(Errno::EAFNOSUPPORT),
+            Call::Bind => {
+                let endpoint = self.read_sockaddr(a[1], a[2])?;
+                self.with_socket(a[0], |socket| socket.socket().bind(endpoint))
+                    .map(|()| 0)
+            }
+            Call::Listen => self
+                .with_socket(a[0], |socket| socket.socket().listen(a[1] as usize))
+                .map(|()| 0),
+            Call::Accept => self.accept(a[0], a[1], a[2], 0),
+            Call::Accept4 => self.accept(a[0], a[1], a[2], a[3]),
+            Call::Connect => {
+                let peer = self.read_sockaddr(a[1], a[2])?;
+                let nonblocking = self.files.nonblocking(a[0]);
+                self.with_socket(a[0], |socket| socket.connect(peer, nonblocking))
+                    .map(|()| 0)
+            }
+            Call::Getsockname => {
+                let local = self.with_socket(a[0], |socket| Ok(socket.socket().local()))?;
+                self.write_sockaddr(a[1], a[2], local).map(|()| 0)
+            }
+            Call::Getpeername => {
+                let peer = self.with_socket(a[0], |socket| socket.socket().peer())?;
+                self.write_sockaddr(a[1], a[2], peer).map(|()| 0)
+            }
+            Call::Sendto => {
+                let peer = if a[4] != 0 {
+                    Some(self.read_sockaddr(a[4], a[5])?)
+                } else {
+                    None
+                };
+                let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
+                self.memory.read(a[1], &mut data)?;
+                self.send_on(a[0], &data, peer, a[3])
+            }
+            Call::Recvfrom => {
+                let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
+                let (len, from) = self.recv_on(a[0], &mut data, a[3])?;
+                self.memory.write(a[1], &data[..len])?;
+                if let (Some(from), true) = (from, a[4] != 0) {
+                    self.write_sockaddr(a[4], a[5], from)?;
+                }
+                Ok(len as u64)
+            }
+            Call::Sendmsg => self.sendmsg(a[0], a[1], a[2]),
+            Call::Recvmsg => self.recvmsg(a[0], a[1], a[2]),
+            Call::Shutdown => {
+                // SHUT_RD 0, SHUT_WR 1, SHUT_RDWR 2.
+                if a[1] > 2 {
+                    return Err(Errno::EINVAL);
+                }
+                self.with_socket(a[0], |socket| socket.socket().shutdown(a[1] != 0))
+                    .map(|()| 0)
+            }
+            // Options are accepted and have no effect yet.
+            Call::Setsockopt => self.with_socket(a[0], |_| Ok(0)),
+            Call::Getsockopt => self.getsockopt(a[0], a[1], a[2], a[3], a[4]),
             Call::KqSetup => self.kq_setup(a[0], a[1]),
             Call::KqEnter => {
                 let file = self.files.get(a[0])?;
@@ -722,12 +849,9 @@ impl Process {
             Call::Readlinkat => self.readlink(a[0], a[1], a[2], a[3]),
             Call::Access => self.access(AT_FDCWD, a[0]),
             Call::Faccessat => self.access(a[0], a[1]),
-            Call::Dup => {
-                let file = self.files.get(a[0])?;
-                Ok(self.files.add(file, false)? as u64)
-            }
+            Call::Dup => Ok(self.files.copy_from(a[0], 0, false)? as u64),
             Call::Dup2 | Call::Dup3 => {
-                let file = self.files.get(a[0])?;
+                self.files.get(a[0])?;
                 if a[0] == a[1] {
                     return if call == Call::Dup2 {
                         Ok(a[1])
@@ -736,7 +860,7 @@ impl Process {
                     };
                 }
                 let close_on_exec = call == Call::Dup3 && a[2] & abi::O_CLOEXEC != 0;
-                self.files.set(a[1] as usize, file, close_on_exec)?;
+                self.files.copy(a[0], a[1] as usize, close_on_exec)?;
                 Ok(a[1])
             }
             Call::Fcntl => self.fcntl(a[0], a[1], a[2]),
@@ -876,6 +1000,9 @@ impl Process {
                         return Err(error);
                     }
                 };
+                let nonblocking = flags & abi::O_NONBLOCK != 0;
+                self.files.set_nonblocking(read_fd as u64, nonblocking)?;
+                self.files.set_nonblocking(write_fd as u64, nonblocking)?;
                 let mut bytes = [0u8; 8];
                 bytes[..4].copy_from_slice(&(read_fd as i32).to_le_bytes());
                 bytes[4..].copy_from_slice(&(write_fd as i32).to_le_bytes());
@@ -1059,6 +1186,228 @@ impl Process {
         }
     }
 
+    /// A `struct itimerval`: the interval, then what is left.
+    fn write_itimer(&mut self, address: u64, timer: Option<(Duration, Duration)>) -> Result<u64> {
+        let (left, interval) = timer.unwrap_or_default();
+        let mut out = [0u8; 32];
+        for (at, time) in [(0, interval), (16, left)] {
+            out[at..at + 8].copy_from_slice(&time.as_secs().to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&u64::from(time.subsec_micros()).to_le_bytes());
+        }
+        self.memory.write(address, &out)?;
+        Ok(0)
+    }
+
+    /// Run `action` on the socket at `fd`; `ENOTSOCK` if it is not one.
+    fn with_socket<R>(&self, fd: u64, action: impl FnOnce(&SocketFile) -> Result<R>) -> Result<R> {
+        let file = self.files.get(fd)?;
+        action(file.socket().ok_or(Errno::ENOTSOCK)?)
+    }
+
+    /// `socket`: IPv4 streams (TCP) and datagrams (UDP).
+    fn socket(&mut self, domain: u64, kind: u64, protocol: u64) -> Result<u64> {
+        const AF_INET: u64 = 2;
+        const SOCK_STREAM: u64 = 1;
+        const SOCK_DGRAM: u64 = 2;
+        if domain != AF_INET {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        // SOCK_NONBLOCK and SOCK_CLOEXEC are the O_ flags of the same names.
+        let (nonblocking, close_on_exec) =
+            (kind & abi::O_NONBLOCK != 0, kind & abi::O_CLOEXEC != 0);
+        let kind = match (kind & 0xf, protocol) {
+            (SOCK_STREAM, 0 | 6) => Kind::Stream,
+            (SOCK_DGRAM, 0 | 17) => Kind::Datagram,
+            (SOCK_STREAM | SOCK_DGRAM, _) => return Err(Errno::EPROTONOSUPPORT),
+            _ => return Err(Errno::EINVAL),
+        };
+        let fd = self
+            .files
+            .add(Arc::new(SocketFile::new(kind)), close_on_exec)?;
+        self.files.set_nonblocking(fd as u64, nonblocking)?;
+        Ok(fd as u64)
+    }
+
+    /// A `struct sockaddr_in` from the program.
+    fn read_sockaddr(&mut self, address: u64, len: u64) -> Result<Endpoint> {
+        const AF_INET: u16 = 2;
+        if len < 16 {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = [0u8; 16];
+        self.memory.read(address, &mut bytes)?;
+        if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        Ok(Endpoint {
+            port: u16::from_be_bytes([bytes[2], bytes[3]]),
+            address: [bytes[4], bytes[5], bytes[6], bytes[7]],
+        })
+    }
+
+    /// Write `endpoint` as a `struct sockaddr_in`, cut to the length at
+    /// `len_at`, which then says 16.
+    fn write_sockaddr(&mut self, address: u64, len_at: u64, endpoint: Endpoint) -> Result<()> {
+        if address == 0 || len_at == 0 {
+            return Ok(());
+        }
+        let mut len = [0u8; 4];
+        self.memory.read(len_at, &mut len)?;
+        let room = (u32::from_le_bytes(len) as usize).min(16);
+        let mut bytes = [0u8; 16];
+        bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&endpoint.port.to_be_bytes());
+        bytes[4..8].copy_from_slice(&endpoint.address);
+        self.memory.write(address, &bytes[..room])?;
+        self.memory.write(len_at, &16u32.to_le_bytes())
+    }
+
+    fn accept(&mut self, fd: u64, address: u64, len_at: u64, flags: u64) -> Result<u64> {
+        let nonblocking = self.files.nonblocking(fd);
+        let (socket, peer) = self.with_socket(fd, |listener| listener.accept(nonblocking))?;
+        let new = self
+            .files
+            .add(Arc::new(socket), flags & abi::O_CLOEXEC != 0)?;
+        self.files
+            .set_nonblocking(new as u64, flags & abi::O_NONBLOCK != 0)?;
+        self.write_sockaddr(address, len_at, peer)?;
+        Ok(new as u64)
+    }
+
+    fn send_on(&mut self, fd: u64, data: &[u8], peer: Option<Endpoint>, flags: u64) -> Result<u64> {
+        const MSG_DONTWAIT: u64 = 0x40;
+        const MSG_NOSIGNAL: u64 = 0x4000;
+        let nonblocking = self.files.nonblocking(fd) || flags & MSG_DONTWAIT != 0;
+        self.with_socket(fd, |socket| {
+            socket.send(data, peer, nonblocking, flags & MSG_NOSIGNAL != 0)
+        })
+        .map(|len| len as u64)
+    }
+
+    fn recv_on(
+        &mut self,
+        fd: u64,
+        buffer: &mut [u8],
+        flags: u64,
+    ) -> Result<(usize, Option<Endpoint>)> {
+        const MSG_DONTWAIT: u64 = 0x40;
+        let nonblocking = self.files.nonblocking(fd) || flags & MSG_DONTWAIT != 0;
+        self.with_socket(fd, |socket| socket.recv(buffer, nonblocking))
+    }
+
+    /// The `iovec`s of a `struct msghdr`: (address, length) pairs.
+    fn iovecs(&mut self, message: u64) -> Result<Vec<(u64, usize)>> {
+        let mut header = [0u8; 56];
+        self.memory.read(message, &mut header)?;
+        let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().expect("8 bytes"));
+        let (iov, count) = (word(16), word(24));
+        if count > 1024 {
+            return Err(Errno::EMSGSIZE);
+        }
+        let mut list = Vec::new();
+        for index in 0..count {
+            let mut entry = [0u8; 16];
+            self.memory.read(iov + 16 * index, &mut entry)?;
+            let base = u64::from_le_bytes(entry[..8].try_into().expect("8 bytes"));
+            let len = u64::from_le_bytes(entry[8..].try_into().expect("8 bytes")) as usize;
+            list.push((base, len.min(io::MAX_TRANSFER)));
+        }
+        Ok(list)
+    }
+
+    fn sendmsg(&mut self, fd: u64, message: u64, flags: u64) -> Result<u64> {
+        let mut header = [0u8; 16];
+        self.memory.read(message, &mut header)?;
+        let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+        let name_len = u64::from(u32::from_le_bytes(
+            header[8..12].try_into().expect("4 bytes"),
+        ));
+        let peer = if name != 0 {
+            Some(self.read_sockaddr(name, name_len)?)
+        } else {
+            None
+        };
+        let mut data = Vec::new();
+        for (base, len) in self.iovecs(message)? {
+            let start = data.len();
+            data.resize((start + len).min(io::MAX_TRANSFER), 0);
+            let end = data.len();
+            self.memory.read(base, &mut data[start..end])?;
+        }
+        self.send_on(fd, &data, peer, flags)
+    }
+
+    fn recvmsg(&mut self, fd: u64, message: u64, flags: u64) -> Result<u64> {
+        let iovecs = self.iovecs(message)?;
+        let total = iovecs
+            .iter()
+            .map(|&(_, len)| len)
+            .sum::<usize>()
+            .min(io::MAX_TRANSFER);
+        let mut data = alloc::vec![0; total];
+        let (len, from) = self.recv_on(fd, &mut data, flags)?;
+        let mut done = 0;
+        for (base, room) in iovecs {
+            if done == len {
+                break;
+            }
+            let chunk = room.min(len - done);
+            self.memory.write(base, &data[done..done + chunk])?;
+            done += chunk;
+        }
+        let mut header = [0u8; 56];
+        self.memory.read(message, &mut header)?;
+        let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+        if let (Some(from), true) = (from, name != 0) {
+            self.write_sockaddr(name, message + 8, from)?;
+        } else {
+            self.memory.write(message + 8, &0u32.to_le_bytes())?;
+        }
+        // No control messages, no flags.
+        self.memory.write(message + 40, &0u64.to_le_bytes())?;
+        self.memory.write(message + 48, &0u32.to_le_bytes())?;
+        Ok(len as u64)
+    }
+
+    fn getsockopt(
+        &mut self,
+        fd: u64,
+        level: u64,
+        name: u64,
+        value: u64,
+        len_at: u64,
+    ) -> Result<u64> {
+        const SOL_SOCKET: u64 = 1;
+        const SO_TYPE: u64 = 3;
+        const SO_ERROR: u64 = 4;
+        const SO_RCVBUF: u64 = 8;
+        const SO_SNDBUF: u64 = 7;
+        let (status, kind) = self.with_socket(fd, |socket| {
+            Ok((socket.socket().connect_status(), socket.socket().kind()))
+        })?;
+        let answer: i32 = match (level, name) {
+            (SOL_SOCKET, SO_ERROR) => match status {
+                Some(Err(Errno::ENOTCONN)) | Some(Ok(())) | None => 0,
+                Some(Err(error)) => i32::from(error.0),
+            },
+            (SOL_SOCKET, SO_TYPE) => match kind {
+                Kind::Stream => 1,
+                Kind::Datagram => 2,
+            },
+            (SOL_SOCKET, SO_RCVBUF | SO_SNDBUF) => kestrel_net::tcp::BUFFER as i32,
+            // Options a program may set read back as off.
+            _ => 0,
+        };
+        let mut len = [0u8; 4];
+        self.memory.read(len_at, &mut len)?;
+        if u32::from_le_bytes(len) < 4 {
+            return Err(Errno::EINVAL);
+        }
+        self.memory.write(value, &answer.to_le_bytes())?;
+        self.memory.write(len_at, &4u32.to_le_bytes())?;
+        Ok(0)
+    }
+
     /// `kq_setup`: a queue with `entries` submission slots, mapped into the
     /// program; its sizes and address go to `params`. The descriptor is
     /// closed on `execve`, since the next program does not have the region.
@@ -1177,7 +1526,10 @@ impl Process {
             FileType::CharDevice => open_device(metadata.rdev)?,
             _ => Arc::new(VfsFile(file)),
         };
-        Ok(self.files.add(file, flags & abi::O_CLOEXEC != 0)? as u64)
+        let fd = self.files.add(file, flags & abi::O_CLOEXEC != 0)?;
+        self.files
+            .set_nonblocking(fd as u64, flags & abi::O_NONBLOCK != 0)?;
+        Ok(fd as u64)
     }
 
     fn stat(&mut self, directory: u64, path: u64, out: u64, flags: u64) -> Result<u64> {
@@ -1270,10 +1622,9 @@ impl Process {
         const F_DUPFD_CLOEXEC: u64 = 1030;
         match command {
             F_DUPFD | F_DUPFD_CLOEXEC => {
-                let file = self.files.get(fd)?;
                 Ok(self
                     .files
-                    .add_from(argument as usize, file, command == F_DUPFD_CLOEXEC)?
+                    .copy_from(fd, argument as usize, command == F_DUPFD_CLOEXEC)?
                     as u64)
             }
             F_GETFD => Ok(u64::from(self.files.close_on_exec(fd)?)),
@@ -1281,8 +1632,18 @@ impl Process {
                 .files
                 .set_close_on_exec(fd, argument & 1 != 0)
                 .map(|()| 0),
-            F_GETFL => Ok(self.files.get(fd)?.access_mode()),
-            F_SETFL => self.files.get(fd).map(|_| 0),
+            F_GETFL => {
+                let nonblocking = if self.files.nonblocking(fd) {
+                    abi::O_NONBLOCK
+                } else {
+                    0
+                };
+                Ok(self.files.get(fd)?.access_mode() | nonblocking)
+            }
+            F_SETFL => self
+                .files
+                .set_nonblocking(fd, argument & abi::O_NONBLOCK != 0)
+                .map(|()| 0),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -1300,7 +1661,13 @@ impl Process {
         const TCSETS2: u64 = 0x402C_542B;
         const TCSETSF2: u64 = 0x402C_542D;
         const SPEED: u32 = 115_200;
+        const FIONBIO: u64 = 0x5421;
         let file = self.files.get(fd)?;
+        if request == FIONBIO {
+            let mut on = [0u8; 4];
+            self.memory.read(argument, &mut on)?;
+            return self.files.set_nonblocking(fd, on != [0; 4]).map(|()| 0);
+        }
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {
             TCGETS => {
