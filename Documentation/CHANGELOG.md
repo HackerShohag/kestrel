@@ -88,6 +88,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 #### 2026-11-17: the Stage 4 build on the phone
 
 - With milestone 4.6 too: the self-test passes on the phone (95 tests), `kq` queues among them.
+- With milestone 4.7 too: the self-test passes on the phone (98 tests). `/data` is mounted there, and each of the 8 CPUs used its own block queue.
 
 - The self-test passes on the phone (95 tests), BusyBox's shell script among them. The phone has no keyboard, so the tests that need typing say "not exercised". Read over the USB serial console.
 - The first attempt ran the initramfs's placeholder `/init` instead of the self-test, because the boot loader appends `init=/init`. That is why the first program is named with `rdinit=`.
