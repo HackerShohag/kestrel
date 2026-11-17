@@ -82,7 +82,9 @@ It is a debugging aid, in the trusted core (`kernel/core/src/usbcon.rs`) by exce
 
 What the boot loader leaves behind, as read on one phone: the USB power domain and the controller's clocks on (the USB 3 PHY's `com_aux` clock off), the DWC3 core (version 3.00a) configured for device mode but stopped, with its event buffer still pointing into ordinary RAM. The console resets it and runs at high speed only.
 
-State: the first build was not seen by the computer at all (no device attached). The current build powers the USB 2 PHY up if it was left powered down and prints the PHY's state and the controller's link state on the screen for the first 30 seconds; it has yet to run on the phone.
+What it takes, as found on one phone: the USB 2 PHY is left powered down (the console powers it up, trusting the boot loader's tuning and supplies), and the SMMU faults every stream it has no entry for, which the firmware treats as fatal: the first try took the phone into Qualcomm's crash-dump mode (`05c6:900e`; hold power and volume down to leave it). The console gives the USB stream (`0x740`) an entry; the hypervisor turns a written bypass into fault, so, as Linux does, it goes through a spare context bank with translation off. Because a mistake here takes the phone down, the controller only starts with `usbcon` on the command line: `cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300 usbcon"`.
+
+State: the phone enumerates as "Kestrel console" (`1209:0001`) and its boot log and self-test arrive on `/dev/ttyACM0`. The build that also packs the initramfs into the boot image ended in a kernel panic early on, being looked into.
 
 ## Where the numbers come from
 
