@@ -942,7 +942,7 @@ Credit goes to whoever did the work:
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
 - Processes: copy-on-write `fork` (needs a write-protect fault hook in the core; every page is copied now), threads (`CLONE_THREAD`, with `futex`), job control (stop and continue signals are ignored), `sigaltstack`, full `siginfo` and `ucontext` in signal frames, CPU-time accounting (`getrusage` and `times` report zeros), users and groups (everything runs as root).
-- Files: `rename`, `chmod`/`chown`, timestamps (inodes store none; `stat` reports 1970, and a wall clock needs an RTC driver), `statfs`, `mount` from user space, `O_DIRECT`, `mmap` of files and dynamic (interpreted) ELF programs, `/proc`, `/sys`.
+- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), `mount` from user space and `/proc/mounts` (so `df` cannot find mount points), `O_DIRECT`, `mmap` of files and dynamic (interpreted) ELF programs, `/proc`, `/sys`, `renameat2`'s exchange.
 - Network: Unix domain sockets and `socketpair`, IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect. Only the wall-clock interval timer (`ITIMER_REAL`) exists.
 - Waiting: `epoll` and per-file wake-ups for `poll` (one queue wakes every poller now), `eventfd`, `timerfd`.
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.

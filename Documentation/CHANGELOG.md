@@ -96,6 +96,16 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: file gaps closed: rename, attributes, times, statfs
+
+Added
+
+- **`rename`**, `renameat`, `renameat2` (`RENAME_NOREPLACE`): in the VFS, the RAM file system and the log-structured one. BusyBox `mv` works, also for directories.
+- **`chmod`, `chown`** and their `f`, `l` and `at` forms, and **`utimensat`**: they did nothing before. Permissions, owners and times change through one `Inode::set_attributes`.
+- **Timestamps**: every inode has access, modification and change times; the log-structured file system keeps them on disk. Times come from the wall clock (the fixed boot date plus the time since boot), not 1970.
+- **`statfs`, `fstatfs`**.
+- Host tests for all of it in the VFS and lfs; the Linux test program renames, changes mode and times, and reads `statfs` on `/data`.
+
 #### 2026-11-17: milestone 4.8, TCP/IP and sockets
 
 Added
