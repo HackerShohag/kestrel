@@ -43,7 +43,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | --- | --- | --- |
 | 4.1 | VFS (`fs/`): inodes, paths, mounts, open files, Linux errno values; a RAM file system; the initramfs | done |
 | 4.2 | Linux ABI core: static ELF programs in their own address space, the syscall tables of both architectures, memory and file calls | done |
-| 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | todo |
+| 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | done |
 | 4.4 | Processes: `fork` with copy-on-write, `execve`, `wait4`, pipes, `dup`, signals | todo |
 | 4.5 | Exit gate: BusyBox `ash` from the initramfs | todo |
 | 4.6 | `kq`: native submission and completion rings | todo |
@@ -383,6 +383,8 @@ Runs unmodified static Linux programs, in safe Rust. One thread per process so f
 | `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect` |
 | `file` | `File`, what a descriptor refers to: VFS files, `/dev/console`, `/dev/null`, `/dev/zero`, a capture buffer; the descriptor table |
 | `process` | `Process::start` (load) and `run`; the system calls |
+| `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
+| `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
 
 ```rust
 let output = Arc::new(Capture::default());
@@ -399,6 +401,7 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 - User memory is reached only through `Memory::read`, `write` and `read_string`, which map pages on demand and turn a bad address into `EFAULT`.
 - A CPU exception the memory cannot resolve ends the process with the signal Linux would send (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGTRAP`). Signal delivery to handlers comes with milestone 4.4.
 - The wall clock starts at a fixed date at boot until there is a real clock to read.
+- The console is a terminal: `kestrel_linux::console::start_input()` (called by `init`) feeds what is typed on the serial port through the line discipline; `/dev/console` reads lines from it and `TCGETS`/`TCSETS` change its settings. The signal characters (^C, ^\\, ^Z) are recognised and the pending input dropped, but the signals reach processes only with milestone 4.4.
 
 ### init
 
@@ -791,6 +794,8 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 | Undefined-behaviour check | the host unit tests, interpreted by Miri | `cargo xtask miri` |
 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest.rs` (the `check!` macro returns an error with a formatted message) and add it to the `TESTS` table. A test must pass on both architectures; if it needs machine code or a particular device, put that part into the per-architecture files next to `user.rs` and `device.rs`.
+
+`cargo xtask test` also types: it puts `typist` on the kernel command line and answers every `KESTREL-TYPE` line the self-test prints by typing the next of a fixed list of inputs (`TYPED` in `tools/xtask/src/main.rs`) into the serial console. A test that needs input prints the marker and reads; without `typist` it says it was not exercised.
 
 The machines `xtask` boots are QEMU's `q35` with `intel-iommu` and `virt` with `iommu=smmuv3`, each with an `edu` device: a PCI test device with a DMA engine, which the PCI, DMA and Tier 1 tests drive. Tests that need something a machine lacks (the device, an IOMMU, protection keys, the Tier 2 program) say "not exercised" and pass. The Stage 3 exit gate is three tests: "supervision: every injected fault is recovered" (language domains), "tier 1: every injected fault is recovered" (a driver with a device and DMA) and the Tier 2 tests.
 

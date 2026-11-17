@@ -85,6 +85,15 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.3, the console as a terminal
+
+Added
+
+- **Serial input**: the 16550 and the PL011 raise their receive interrupts; `kestrel_core::console::input()` hands out what is typed.
+- **`kestrel_linux::tty`**: the line discipline, with Linux's default termios: canonical editing (erase, word erase, kill, end-of-file), echo, CR to NL, signal characters, raw mode. Host tests.
+- **`/dev/console` reads** from the console's terminal; `TCGETS` and `TCSETS` use its real settings.
+- **Typing in tests**: `cargo xtask test` answers `KESTREL-TYPE` by typing into QEMU's serial console. Three self-tests: a typed line, an edited line, and the Linux test program reading its terminal.
+
 #### 2026-11-17: milestone 4.2, the core of the Linux ABI
 
 Added
