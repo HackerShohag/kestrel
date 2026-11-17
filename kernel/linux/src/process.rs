@@ -28,6 +28,7 @@ use crate::alarm;
 /// command line option `linux.trace` (set by `init`).
 pub static TRACE: AtomicBool = AtomicBool::new(false);
 use crate::elf;
+use crate::events::{Epoll, EventFd, TimerFd};
 use crate::family::{self, Shared, Thread};
 use crate::file::{File, Files, VfsFile, open_device};
 use crate::futex;
@@ -36,6 +37,11 @@ use crate::kq::{self, Op};
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
 use crate::poll::{self, PollFd};
 use crate::ring::Kq;
+
+#[cfg(not(target_arch = "aarch64"))]
+const EPOLL_EVENT: usize = 12;
+#[cfg(target_arch = "aarch64")]
+const EPOLL_EVENT: usize = 16;
 use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::socket::SocketFile;
 use crate::stack::{self, Start};
@@ -1174,6 +1180,83 @@ impl Process {
                 Ok(u64::from(self.thread.tid))
             }
             Call::Futex => self.futex(a),
+            Call::Eventfd | Call::Eventfd2 => {
+                const EFD_SEMAPHORE: u64 = 1;
+                let flags = if call == Call::Eventfd2 { a[1] } else { 0 };
+                let file = Arc::new(EventFd::new(a[0] & 0xffff_ffff, flags & EFD_SEMAPHORE != 0));
+                self.add_file(file, flags)
+            }
+            Call::TimerfdCreate => {
+                // CLOCK_REALTIME and CLOCK_REALTIME_ALARM count from the
+                // epoch; the others from boot.
+                let realtime = if matches!(a[0], 0 | 8) {
+                    Duration::from_secs(BOOT_EPOCH)
+                } else {
+                    Duration::ZERO
+                };
+                if !matches!(a[0], 0 | 1 | 7 | 8 | 9) {
+                    return Err(Errno::EINVAL);
+                }
+                self.add_file(Arc::new(TimerFd::new(realtime)), a[1])
+            }
+            Call::TimerfdSettime => {
+                const TFD_TIMER_ABSTIME: u64 = 1;
+                let (interval, value) = (self.timespec(a[2])?, self.timespec(a[2] + 16)?);
+                let file = self.files().get(a[0])?;
+                let timer = file.as_timer().ok_or(Errno::EINVAL)?;
+                let old = timer.set(value, interval, a[1] & TFD_TIMER_ABSTIME != 0);
+                if a[3] != 0 {
+                    self.write_itimerspec(a[3], old)?;
+                }
+                Ok(0)
+            }
+            Call::TimerfdGettime => {
+                let file = self.files().get(a[0])?;
+                let now = file.as_timer().ok_or(Errno::EINVAL)?.get();
+                self.write_itimerspec(a[1], now).map(|()| 0)
+            }
+            Call::EpollCreate | Call::EpollCreate1 => {
+                if call == Call::EpollCreate && a[0] as i32 <= 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let flags = if call == Call::EpollCreate1 { a[0] } else { 0 };
+                self.add_file(Arc::new(Epoll::new()), flags)
+            }
+            Call::EpollCtl => {
+                let set = self.files().get(a[0])?;
+                let target = self.files().get(a[2])?;
+                let (events, data) = if a[1] == 2 {
+                    (0, 0)
+                } else {
+                    self.read_epoll_event(a[3])?
+                };
+                set.epoll()
+                    .ok_or(Errno::EINVAL)?
+                    .control(a[1], a[2] as usize, target, events, data)
+                    .map(|()| 0)
+            }
+            Call::EpollWait | Call::EpollPwait => {
+                let timeout = (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64));
+                if call == Call::EpollPwait && a[4] != 0 {
+                    let mut mask = [0u8; 8];
+                    self.memory().read(a[4], &mut mask)?;
+                    self.restore_mask = Some(self.thread.blocked());
+                    self.thread.set_blocked(u64::from_le_bytes(mask));
+                }
+                let max = a[2] as i32;
+                if max <= 0 || max > 65536 {
+                    return Err(Errno::EINVAL);
+                }
+                let set = self.files().get(a[0])?;
+                let found = set
+                    .epoll()
+                    .ok_or(Errno::EINVAL)?
+                    .wait(max as usize, timeout)?;
+                for (index, (events, data)) in found.iter().enumerate() {
+                    self.write_epoll_event(a[1], index, *events, *data)?;
+                }
+                Ok(found.len() as u64)
+            }
             // Every CPU, and nothing to set yet: placement is the
             // scheduler's.
             Call::SchedGetaffinity => {
@@ -1660,6 +1743,59 @@ impl Process {
             }
             _ => Err(Errno::ENOSYS),
         }
+    }
+
+    /// Put `file` in the descriptor table with `O_CLOEXEC` and `O_NONBLOCK`
+    /// from `flags` (the `*_CLOEXEC`/`*_NONBLOCK` flags of the calls that
+    /// make files are those bits).
+    fn add_file(&mut self, file: Arc<dyn File>, flags: u64) -> Result<u64> {
+        let fd = self.files().add(file, flags & abi::O_CLOEXEC != 0)?;
+        self.files()
+            .set_nonblocking(fd as u64, flags & abi::O_NONBLOCK != 0)?;
+        Ok(fd as u64)
+    }
+
+    /// A `struct itimerspec`: the interval, then the value.
+    fn write_itimerspec(
+        &mut self,
+        address: u64,
+        (value, interval): (Duration, Duration),
+    ) -> Result<()> {
+        let mut out = [0u8; 32];
+        for (at, time) in [(0, interval), (16, value)] {
+            out[at..at + 8].copy_from_slice(&time.as_secs().to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&u64::from(time.subsec_nanos()).to_le_bytes());
+        }
+        self.memory().write(address, &out)
+    }
+
+    /// A `struct epoll_event`: packed on x86-64 (12 bytes), padded on
+    /// AArch64 (16).
+    fn read_epoll_event(&mut self, address: u64) -> Result<(u32, u64)> {
+        let mut event = [0u8; 16];
+        self.memory().read(address, &mut event[..EPOLL_EVENT])?;
+        let data_at = EPOLL_EVENT - 8;
+        Ok((
+            u32::from_le_bytes(event[..4].try_into().expect("4 bytes")),
+            u64::from_le_bytes(event[data_at..data_at + 8].try_into().expect("8 bytes")),
+        ))
+    }
+
+    fn write_epoll_event(
+        &mut self,
+        address: u64,
+        index: usize,
+        events: u32,
+        data: u64,
+    ) -> Result<()> {
+        let mut event = [0u8; 16];
+        event[..4].copy_from_slice(&events.to_le_bytes());
+        let data_at = EPOLL_EVENT - 8;
+        event[data_at..data_at + 8].copy_from_slice(&data.to_le_bytes());
+        self.memory().write(
+            address + (index * EPOLL_EVENT) as u64,
+            &event[..EPOLL_EVENT],
+        )
     }
 
     /// A `struct itimerval`: the interval, then what is left.

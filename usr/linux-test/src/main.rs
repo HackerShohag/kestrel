@@ -59,6 +59,14 @@ mod nr {
     pub const PPOLL: u64 = 271;
     pub const GETITIMER: u64 = 36;
     pub const FUTEX: u64 = 202;
+    pub const EVENTFD2: u64 = 290;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
+    pub const EPOLL_CREATE1: u64 = 291;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const EPOLL_EVENT: usize = 12;
     pub const GETTID: u64 = 186;
     pub const RENAMEAT: u64 = 264;
     pub const FCHMODAT: u64 = 268;
@@ -125,6 +133,14 @@ mod nr {
     pub const PPOLL: u64 = 73;
     pub const GETITIMER: u64 = 102;
     pub const FUTEX: u64 = 98;
+    pub const EVENTFD2: u64 = 19;
+    pub const TIMERFD_CREATE: u64 = 85;
+    pub const TIMERFD_SETTIME: u64 = 86;
+    pub const TIMERFD_GETTIME: u64 = 87;
+    pub const EPOLL_CREATE1: u64 = 20;
+    pub const EPOLL_CTL: u64 = 21;
+    pub const EPOLL_PWAIT: u64 = 22;
+    pub const EPOLL_EVENT: usize = 16;
     pub const GETTID: u64 = 178;
     pub const RENAMEAT: u64 = 38;
     pub const FCHMODAT: u64 = 53;
@@ -1269,6 +1285,120 @@ fn system_files(checks: &mut Checks) {
     );
 }
 
+fn read_u64(fd: u64) -> i64 {
+    let mut value = [0u8; 8];
+    match call(nr::READ, fd, value.as_mut_ptr() as u64, 8) {
+        8 => u64::from_le_bytes(value) as i64,
+        error => error,
+    }
+}
+
+fn write_u64(fd: u64, value: u64) -> i64 {
+    write(fd, &value.to_le_bytes())
+}
+
+/// `epoll_wait` with no signal mask: how many events, and the first's
+/// events and data.
+fn epoll_wait(set: u64, timeout_ms: i64) -> (i64, u32, u64) {
+    let mut events = [0u8; 64];
+    let count = syscall(
+        nr::EPOLL_PWAIT,
+        [set, events.as_mut_ptr() as u64, 4, timeout_ms as u64, 0, 8],
+    );
+    let data_at = nr::EPOLL_EVENT - 8;
+    (
+        count,
+        u32::from_le_bytes(events[..4].try_into().unwrap()),
+        u64::from_le_bytes(events[data_at..data_at + 8].try_into().unwrap()),
+    )
+}
+
+fn epoll_add(set: u64, fd: u64, events: u32, data: u64) -> bool {
+    let mut event = [0u8; 16];
+    event[..4].copy_from_slice(&events.to_le_bytes());
+    let data_at = nr::EPOLL_EVENT - 8;
+    event[data_at..data_at + 8].copy_from_slice(&data.to_le_bytes());
+    syscall(nr::EPOLL_CTL, [set, 1, fd, event.as_ptr() as u64, 0, 0]) == 0
+}
+
+/// `eventfd`, `timerfd`, `epoll`.
+fn event_files(checks: &mut Checks) {
+    const NONBLOCK: u64 = 0o4000;
+    let counter = call(nr::EVENTFD2, 3, NONBLOCK, 0) as u64;
+    let counted = read_u64(counter) == 3
+        && read_u64(counter) == EAGAIN
+        && write_u64(counter, 5) == 8
+        && read_u64(counter) == 5;
+    let semaphore = call(nr::EVENTFD2, 2, NONBLOCK | 1, 0) as u64;
+    let rationed =
+        read_u64(semaphore) == 1 && read_u64(semaphore) == 1 && read_u64(semaphore) == EAGAIN;
+    checks.check(
+        "eventfd",
+        counted && rationed,
+        "an eventfd did not count, or a semaphore did not ration",
+    );
+
+    // First after 30 ms, then every 10 ms.
+    let timer = call(nr::TIMERFD_CREATE, 1, 0, 0) as u64;
+    let setting = [0u64, 10_000_000, 0, 30_000_000];
+    let before = monotonic();
+    let armed = syscall(
+        nr::TIMERFD_SETTIME,
+        [timer, 0, setting.as_ptr() as u64, 0, 0, 0],
+    ) == 0;
+    let first = read_u64(timer);
+    let waited = monotonic() - before;
+    let pause = [0u64, 45_000_000];
+    call(nr::NANOSLEEP, pause.as_ptr() as u64, 0, 0);
+    let later = read_u64(timer);
+    let mut now = [0u64; 4];
+    let reported =
+        call(nr::TIMERFD_GETTIME, timer, now.as_mut_ptr() as u64, 0) == 0 && now[1] == 10_000_000;
+    checks.check(
+        "timerfd",
+        armed && first >= 1 && waited >= 30_000_000 && later >= 3 && reported,
+        "a timerfd did not wait for its first expiry and count the ones after",
+    );
+
+    let set = call(nr::EPOLL_CREATE1, 0, 0, 0) as u64;
+    let mut ends = [0i32; 2];
+    call(nr::PIPE2, ends.as_mut_ptr() as u64, 0, 0);
+    let added = epoll_add(set, ends[0] as u64, 1, 7);
+    let quiet = epoll_wait(set, 0).0 == 0;
+    write(ends[1] as u64, b"!");
+    let (count, events, data) = epoll_wait(set, 1000);
+    let seen = count == 1 && events & 1 != 0 && data == 7;
+    // A timer wakes a wait by itself.
+    let mut byte = [0u8; 1];
+    call(nr::READ, ends[0] as u64, byte.as_mut_ptr() as u64, 1);
+    let alarm = call(nr::TIMERFD_CREATE, 1, 0, 0) as u64;
+    let soon = [0u64, 0, 0, 20_000_000];
+    syscall(
+        nr::TIMERFD_SETTIME,
+        [alarm, 0, soon.as_ptr() as u64, 0, 0, 0],
+    );
+    let timed = epoll_add(set, alarm, 1, 9);
+    let start = monotonic();
+    let (count, _, data) = epoll_wait(set, 2000);
+    let woke = timed && count == 1 && data == 9 && monotonic() - start < 1_000_000_000;
+    for fd in [
+        counter,
+        semaphore,
+        timer,
+        set,
+        alarm,
+        ends[0] as u64,
+        ends[1] as u64,
+    ] {
+        call(nr::CLOSE, fd, 0, 0);
+    }
+    checks.check(
+        "epoll",
+        added && quiet && seen && woke,
+        "epoll did not report a readable pipe, or a timer did not wake it",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -1534,6 +1664,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);
+    event_files(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {

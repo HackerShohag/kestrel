@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Event files: `eventfd` (a counter), `timerfd` (a timer that counts its
+//! expirations) and `epoll` (waiting on many files at once).
+//!
+//! All three are built on what `poll` already uses: each file's
+//! `readiness`, `poll::notify` when it changes, and, for a timer, the
+//! `deadline` at which it becomes ready by itself.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use kestrel_core::sync::SpinLock;
+use kestrel_core::time;
+use kestrel_vfs::{Errno, FileType, Metadata, Result, Times};
+
+use crate::family;
+use crate::file::{File, Readiness};
+use crate::poll;
+
+fn anonymous(file: *const u8) -> Metadata {
+    Metadata {
+        device: 0,
+        inode: file as usize as u64,
+        kind: FileType::Regular,
+        permissions: 0o600,
+        links: 1,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        rdev: (0, 0),
+        times: Times::default(),
+    }
+}
+
+/// Wait, while `try_once` says `EAGAIN`, for a change (or `deadline`).
+fn wait_for<T>(
+    deadline: impl Fn() -> Option<Duration>,
+    ready: impl Fn() -> bool,
+    mut try_once: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    loop {
+        match try_once() {
+            Err(Errno::EAGAIN) => {}
+            result => return result,
+        }
+        if family::interrupted() {
+            return Err(Errno::EINTR);
+        }
+        let timeout = deadline().map(|deadline| deadline.saturating_sub(time::now()));
+        poll::wait_for_change(timeout, || ready() || family::interrupted());
+    }
+}
+
+/// `eventfd`: a 64-bit counter. Reading takes it (or, as a semaphore, one
+/// of it); writing adds.
+pub struct EventFd {
+    counter: SpinLock<u64>,
+    semaphore: bool,
+}
+
+const COUNTER_MAX: u64 = u64::MAX - 1;
+
+impl EventFd {
+    pub fn new(initial: u64, semaphore: bool) -> EventFd {
+        EventFd {
+            counter: SpinLock::new(initial),
+            semaphore,
+        }
+    }
+
+    fn take(&self, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.len() < 8 {
+            return Err(Errno::EINVAL);
+        }
+        let mut counter = self.counter.lock();
+        if *counter == 0 {
+            return Err(Errno::EAGAIN);
+        }
+        let value = if self.semaphore { 1 } else { *counter };
+        *counter -= value;
+        drop(counter);
+        buffer[..8].copy_from_slice(&value.to_le_bytes());
+        poll::notify();
+        Ok(8)
+    }
+
+    fn add(&self, data: &[u8]) -> Result<usize> {
+        let value = u64::from_le_bytes(
+            data.get(..8)
+                .ok_or(Errno::EINVAL)?
+                .try_into()
+                .expect("8 bytes"),
+        );
+        if value == u64::MAX {
+            return Err(Errno::EINVAL);
+        }
+        let mut counter = self.counter.lock();
+        if *counter > COUNTER_MAX - value {
+            return Err(Errno::EAGAIN);
+        }
+        *counter += value;
+        drop(counter);
+        poll::notify();
+        Ok(8)
+    }
+}
+
+impl File for EventFd {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        wait_for(|| None, || *self.counter.lock() > 0, || self.take(buffer))
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.take(buffer)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        wait_for(
+            || None,
+            || *self.counter.lock() < COUNTER_MAX,
+            || self.add(data),
+        )
+    }
+
+    fn try_write(&self, data: &[u8]) -> Result<usize> {
+        self.add(data)
+    }
+
+    fn readiness(&self) -> Readiness {
+        let counter = *self.counter.lock();
+        Readiness {
+            readable: counter > 0,
+            writable: counter < COUNTER_MAX,
+            hangup: false,
+        }
+    }
+
+    fn metadata(&self) -> Metadata {
+        anonymous(self as *const EventFd as *const u8)
+    }
+
+    fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> alloc::string::String {
+        alloc::string::String::from("anon_inode:[eventfd]")
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Timer {
+    /// When it next expires (`time::now`), if armed.
+    deadline: Option<Duration>,
+    interval: Duration,
+    /// Expirations not yet read.
+    expired: u64,
+}
+
+impl Timer {
+    /// Count the expirations up to `now`.
+    fn catch_up(&mut self, now: Duration) {
+        let Some(deadline) = self.deadline else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        if self.interval.is_zero() {
+            self.expired += 1;
+            self.deadline = None;
+        } else {
+            let periods = ((now - deadline).as_nanos() / self.interval.as_nanos()) as u64 + 1;
+            self.expired += periods;
+            self.deadline = Some(deadline + self.interval * periods as u32);
+        }
+    }
+}
+
+/// `timerfd`: reading returns how often the timer expired since the last
+/// read, waiting for the first.
+pub struct TimerFd {
+    timer: SpinLock<Timer>,
+    /// The realtime clock's settings are points in its time; the kernel
+    /// keeps them on the monotonic one, `realtime` apart.
+    realtime: Duration,
+}
+
+impl TimerFd {
+    pub fn new(realtime: Duration) -> TimerFd {
+        TimerFd {
+            timer: SpinLock::new(Timer::default()),
+            realtime,
+        }
+    }
+
+    /// `timerfd_settime`: first expiry `value` from now (or at `value`
+    /// with `absolute`), then every `interval`; a zero `value` disarms.
+    /// Returns the old setting, as `timerfd_gettime` would have.
+    pub fn set(&self, value: Duration, interval: Duration, absolute: bool) -> (Duration, Duration) {
+        let old = self.get();
+        let now = time::now();
+        let deadline = if value.is_zero() {
+            None
+        } else if absolute {
+            Some(value.saturating_sub(self.realtime))
+        } else {
+            Some(now + value)
+        };
+        *self.timer.lock() = Timer {
+            deadline,
+            interval,
+            expired: 0,
+        };
+        poll::notify();
+        old
+    }
+
+    /// `timerfd_gettime`: time left, and the interval.
+    pub fn get(&self) -> (Duration, Duration) {
+        let mut timer = self.timer.lock();
+        let now = time::now();
+        timer.catch_up(now);
+        (
+            timer
+                .deadline
+                .map_or(Duration::ZERO, |deadline| deadline.saturating_sub(now)),
+            timer.interval,
+        )
+    }
+
+    fn take(&self, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.len() < 8 {
+            return Err(Errno::EINVAL);
+        }
+        let mut timer = self.timer.lock();
+        timer.catch_up(time::now());
+        if timer.expired == 0 {
+            return Err(Errno::EAGAIN);
+        }
+        buffer[..8].copy_from_slice(&timer.expired.to_le_bytes());
+        timer.expired = 0;
+        Ok(8)
+    }
+}
+
+impl File for TimerFd {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        wait_for(
+            || self.deadline(),
+            || self.readiness().readable,
+            || self.take(buffer),
+        )
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.take(buffer)
+    }
+
+    fn readiness(&self) -> Readiness {
+        let mut timer = self.timer.lock();
+        timer.catch_up(time::now());
+        Readiness {
+            readable: timer.expired > 0,
+            writable: false,
+            hangup: false,
+        }
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.timer.lock().deadline
+    }
+
+    fn as_timer(&self) -> Option<&TimerFd> {
+        Some(self)
+    }
+
+    fn metadata(&self) -> Metadata {
+        anonymous(self as *const TimerFd as *const u8)
+    }
+
+    fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> alloc::string::String {
+        alloc::string::String::from("anon_inode:[timerfd]")
+    }
+}
+
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+
+struct Interest {
+    file: Arc<dyn File>,
+    events: u32,
+    data: u64,
+    /// `EPOLLONESHOT` reported it: quiet until `EPOLL_CTL_MOD`.
+    spent: bool,
+}
+
+/// `epoll`: a set of files, and what is wanted of each. Level-triggered:
+/// a ready file is reported on every wait (`EPOLLET` is taken as level).
+pub struct Epoll {
+    interests: SpinLock<BTreeMap<usize, Interest>>,
+}
+
+impl Epoll {
+    pub fn new() -> Epoll {
+        Epoll {
+            interests: SpinLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// `EPOLL_CTL_ADD` (1), `DEL` (2), `MOD` (3).
+    pub fn control(
+        &self,
+        operation: u64,
+        fd: usize,
+        file: Arc<dyn File>,
+        events: u32,
+        data: u64,
+    ) -> Result<()> {
+        if file.epoll().is_some_and(|other| core::ptr::eq(other, self)) {
+            return Err(Errno::EINVAL);
+        }
+        let mut interests = self.interests.lock();
+        match operation {
+            1 if interests.contains_key(&fd) => Err(Errno::EEXIST),
+            1 | 3 => {
+                if operation == 3 && !interests.contains_key(&fd) {
+                    return Err(Errno::ENOENT);
+                }
+                interests.insert(
+                    fd,
+                    Interest {
+                        file,
+                        events,
+                        data,
+                        spent: false,
+                    },
+                );
+                drop(interests);
+                poll::notify();
+                Ok(())
+            }
+            2 => interests.remove(&fd).map(|_| ()).ok_or(Errno::ENOENT),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// The files that are ready now: (events, data), at most `max`.
+    fn ready(&self, max: usize) -> Vec<(u32, u64)> {
+        let mut interests = self.interests.lock();
+        let mut found = Vec::new();
+        for interest in interests.values_mut() {
+            if found.len() == max {
+                break;
+            }
+            if interest.spent {
+                continue;
+            }
+            let ready = interest.file.readiness();
+            let mut events = 0;
+            if ready.readable {
+                events |= interest.events & EPOLLIN;
+            }
+            if ready.writable {
+                events |= interest.events & EPOLLOUT;
+            }
+            if ready.hangup {
+                events |= EPOLLHUP;
+            }
+            if events != 0 {
+                if interest.events & EPOLLONESHOT != 0 {
+                    interest.spent = true;
+                }
+                found.push((events, interest.data));
+            }
+        }
+        found
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        let files: Vec<Arc<dyn File>> = self
+            .interests
+            .lock()
+            .values()
+            .map(|interest| interest.file.clone())
+            .collect();
+        files.iter().filter_map(|file| file.deadline()).min()
+    }
+
+    /// `epoll_wait`: up to `max` ready files, waiting up to `timeout` (for
+    /// ever with `None`) for the first.
+    pub fn wait(&self, max: usize, timeout: Option<Duration>) -> Result<Vec<(u32, u64)>> {
+        let end = timeout.map(|timeout| time::now() + timeout);
+        loop {
+            let found = self.ready(max);
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            if family::interrupted() {
+                return Err(Errno::EINTR);
+            }
+            let now = time::now();
+            if end.is_some_and(|end| now >= end) {
+                return Ok(Vec::new());
+            }
+            let wake = [end, self.deadline()].into_iter().flatten().min();
+            let ready = || {
+                family::interrupted() || {
+                    let interests = self.interests.lock();
+                    interests.values().any(|interest| {
+                        let ready = interest.file.readiness();
+                        !interest.spent
+                            && ((ready.readable && interest.events & EPOLLIN != 0)
+                                || (ready.writable && interest.events & EPOLLOUT != 0)
+                                || ready.hangup)
+                    })
+                }
+            };
+            poll::wait_for_change(wake.map(|wake| wake.saturating_sub(now)), ready);
+        }
+    }
+}
+
+impl Default for Epoll {
+    fn default() -> Epoll {
+        Epoll::new()
+    }
+}
+
+impl File for Epoll {
+    fn readiness(&self) -> Readiness {
+        let interests = self.interests.lock();
+        let readable = interests.values().any(|interest| {
+            let ready = interest.file.readiness();
+            !interest.spent
+                && ((ready.readable && interest.events & EPOLLIN != 0)
+                    || (ready.writable && interest.events & EPOLLOUT != 0))
+        });
+        Readiness {
+            readable,
+            writable: false,
+            hangup: false,
+        }
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        Epoll::deadline(self)
+    }
+
+    fn metadata(&self) -> Metadata {
+        anonymous(self as *const Epoll as *const u8)
+    }
+
+    fn epoll(&self) -> Option<&Epoll> {
+        Some(self)
+    }
+
+    fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> alloc::string::String {
+        alloc::string::String::from("anon_inode:[eventpoll]")
+    }
+}

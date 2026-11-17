@@ -73,6 +73,22 @@ pub trait File: Send + Sync {
         }
     }
 
+    /// When the file becomes ready by itself (a timer), so that a wait on
+    /// it ends then: a point in `time::now`'s time.
+    fn deadline(&self) -> Option<core::time::Duration> {
+        None
+    }
+
+    /// The timer this is, for `timerfd_settime` and `timerfd_gettime`.
+    fn as_timer(&self) -> Option<&crate::events::TimerFd> {
+        None
+    }
+
+    /// The `epoll` set this is, for `epoll_ctl` and `epoll_wait`.
+    fn epoll(&self) -> Option<&crate::events::Epoll> {
+        None
+    }
+
     /// The socket this is, for the socket calls.
     fn socket(&self) -> Option<&crate::socket::SocketFile> {
         None

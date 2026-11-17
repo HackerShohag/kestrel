@@ -43,6 +43,8 @@ pub mod alarm;
 #[cfg(target_os = "none")]
 pub mod console;
 #[cfg(target_os = "none")]
+pub mod events;
+#[cfg(target_os = "none")]
 pub mod family;
 #[cfg(target_os = "none")]
 pub mod file;

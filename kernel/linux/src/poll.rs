@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use kestrel_core::sync::SpinLock;
+use kestrel_core::time;
 use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, Result};
 
@@ -132,10 +133,32 @@ pub fn poll(
         }
         None
     };
-    match timeout {
-        None => CHANGED.wait_until(scan),
-        Some(timeout) => CHANGED
-            .wait_until_timeout(timeout, &mut scan)
-            .unwrap_or(Ok(0)),
+    // A file that becomes ready by itself (a timer) says when; the wait
+    // ends then too, and looks again.
+    let deadline = opened
+        .iter()
+        .flatten()
+        .filter_map(|file| file.deadline())
+        .min();
+    let end = timeout.map(|timeout| time::now() + timeout);
+    loop {
+        if let Some(result) = scan() {
+            return result;
+        }
+        let now = time::now();
+        if end.is_some_and(|end| now >= end) {
+            return Ok(0);
+        }
+        let wake = [end, deadline.filter(|&deadline| deadline > now)]
+            .into_iter()
+            .flatten()
+            .min();
+        let found = match wake {
+            None => Some(CHANGED.wait_until(&mut scan)),
+            Some(wake) => CHANGED.wait_until_timeout(wake - now, &mut scan),
+        };
+        if let Some(result) = found {
+            return result;
+        }
     }
 }
