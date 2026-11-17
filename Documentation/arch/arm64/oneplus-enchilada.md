@@ -72,7 +72,7 @@ fastboot set_active a
 
 ## No serial console
 
-The phone has a debug UART, but it is not in the device tree on purpose: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console.
+The phone has a debug UART, but it is not in the device tree on purpose: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console. It scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen.
 
 ## Console over USB serial (temporary, in progress)
 
@@ -84,7 +84,7 @@ What the boot loader leaves behind, as read on one phone: the USB power domain a
 
 What it takes, as found on one phone: the USB 2 PHY is left powered down (the console powers it up, trusting the boot loader's tuning and supplies), and the SMMU faults every stream it has no entry for, which the firmware treats as fatal: the first try took the phone into Qualcomm's crash-dump mode (`05c6:900e`; hold power and volume down to leave it). The console gives the USB stream (`0x740`) an entry; the hypervisor turns a written bypass into fault, so, as Linux does, it goes through a spare context bank with translation off. Because a mistake here takes the phone down, the controller only starts with `usbcon` on the command line: `cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300 usbcon"`.
 
-State: the phone enumerates as "Kestrel console" (`1209:0001`) and its boot log and self-test arrive on `/dev/ttyACM0`. The build that also packs the initramfs into the boot image ended in a kernel panic early on, being looked into.
+State: works. The phone enumerates as "Kestrel console" (`1209:0001`), and the whole run, from the first line to `KESTREL-SELFTEST: PASS`, arrives on `/dev/ttyACM0`; everything printed before the computer opens the device is kept for it (64 KiB). Open the device that appears, which may be `ttyACM1` if another program still holds `ttyACM0`. The console waits on the controller's interrupt and needs no timer, so it leaves idle CPUs idle.
 
 ## Where the numbers come from
 

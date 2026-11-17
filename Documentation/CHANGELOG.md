@@ -94,9 +94,12 @@ Added
 
 ### OnePlus 6
 
-#### 2026-11-17: a console over USB serial, in progress
+#### 2026-11-17: a console over USB serial, and a scrolling screen
 
-- `CONFIG_USB_CONSOLE`: the phone as a USB serial device carrying the kernel console, in the trusted core by exception and temporary (see `Documentation/arch/arm64/oneplus-enchilada.md`). It does not enumerate yet; the current build reports the PHY's and the controller's state on the screen. The read-only probe it grew out of is gone.
+- `CONFIG_USB_CONSOLE` (with `usbcon` on the command line): the phone is a USB serial device carrying the kernel console to `/dev/ttyACM0` on the computer. In the trusted core by exception and temporary (see `Documentation/arch/arm64/oneplus-enchilada.md`). It opens the controller's stream in the SMMU, powers up the PHY the boot loader left down, and waits on the controller's interrupt with no timer. The bring-up probe and diagnostics are gone.
+- The framebuffer console scrolls like a terminal instead of starting again at the top, through a write-combining mapping (`IoMem::claim_write_combining`, `PteFlags::WRITE_COMBINE`) and a copy of the screen in memory.
+- `bootimg` packs the initramfs as the boot image's ramdisk, so the phone runs the Linux tests too.
+- The whole self-test passes on the phone, its result read over USB.
 
 #### 2026-11-17: milestone 4.1, the VFS and the initramfs
 
