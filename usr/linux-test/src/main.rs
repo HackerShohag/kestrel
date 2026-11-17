@@ -443,6 +443,172 @@ fn processes(checks: &mut Checks) {
     );
 }
 
+/// Kestrel's own calls, the same on every architecture.
+const KQ_SETUP: u64 = 1000;
+const KQ_ENTER: u64 = 1001;
+const ENTER_GETEVENTS: u64 = 1;
+
+/// A `kq` queue as the program sees it: the mapped region and its own
+/// indices (the format is described in `kernel/linux/src/kq.rs`).
+struct Ring {
+    base: *mut u8,
+    entries: u32,
+    cq_entries: u32,
+    tail: u32,
+    cq_head: u32,
+}
+
+impl Ring {
+    fn word(&self, offset: usize) -> u32 {
+        // SAFETY: the header is in the region the kernel mapped.
+        unsafe { (self.base.add(offset) as *const u32).read_volatile() }
+    }
+
+    fn set_word(&self, offset: usize, value: u32) {
+        // SAFETY: as above.
+        unsafe { (self.base.add(offset) as *mut u32).write_volatile(value) }
+    }
+
+    /// Queue one submission: write the slot, then move the tail.
+    fn push(&mut self, opcode: u8, fd: i32, offset: u64, address: u64, len: u32, user_data: u64) {
+        let mut sqe = [0u8; 64];
+        sqe[0] = opcode;
+        sqe[4..8].copy_from_slice(&fd.to_le_bytes());
+        sqe[8..16].copy_from_slice(&offset.to_le_bytes());
+        sqe[16..24].copy_from_slice(&address.to_le_bytes());
+        sqe[24..28].copy_from_slice(&len.to_le_bytes());
+        sqe[32..40].copy_from_slice(&user_data.to_le_bytes());
+        let slot = 64 + 64 * (self.tail % self.entries) as usize;
+        for (index, byte) in sqe.iter().enumerate() {
+            // SAFETY: the slot is inside the region.
+            unsafe { self.base.add(slot + index).write_volatile(*byte) };
+        }
+        self.tail = self.tail.wrapping_add(1);
+        self.set_word(4, self.tail);
+    }
+
+    /// Take one completion: its user data and result.
+    fn pop(&mut self) -> Option<(u64, i32)> {
+        if self.word(12) == self.cq_head {
+            return None;
+        }
+        let slot = 64 + 64 * self.entries as usize + 16 * (self.cq_head % self.cq_entries) as usize;
+        let mut cqe = [0u8; 16];
+        for (index, byte) in cqe.iter_mut().enumerate() {
+            // SAFETY: the slot is inside the region.
+            *byte = unsafe { self.base.add(slot + index).read_volatile() };
+        }
+        self.cq_head = self.cq_head.wrapping_add(1);
+        self.set_word(8, self.cq_head);
+        Some((
+            u64::from_le_bytes(cqe[..8].try_into().unwrap()),
+            i32::from_le_bytes(cqe[8..12].try_into().unwrap()),
+        ))
+    }
+
+    /// Every completion there is, by user data (1 to 15); `None` where
+    /// none came.
+    fn drain(&mut self, results: &mut [Option<i32>; 16]) {
+        while let Some((user_data, result)) = self.pop() {
+            if let Some(slot) = results.get_mut(user_data as usize) {
+                *slot = Some(result);
+            }
+        }
+    }
+}
+
+/// `kq` queues: a batch of operations in one call, completions in the
+/// order they finish, a read that waits without holding up the rest.
+fn rings(checks: &mut Checks) {
+    let mut params = [0u64; 3];
+    let queue = call(KQ_SETUP, 8, params.as_mut_ptr() as u64, 0);
+    let entries = params[0] as u32;
+    let cq_entries = (params[0] >> 32) as u32;
+    let made =
+        queue >= 0 && entries == 8 && cq_entries == 16 && params[1] != 0 && params[2] == 4096;
+    checks.check("kq setup", made, "kq_setup did not make an 8-entry queue");
+    if !made {
+        return;
+    }
+    let queue = queue as u64;
+    let mut ring = Ring {
+        base: params[1] as *mut u8,
+        entries,
+        cq_entries,
+        tail: 0,
+        cq_head: 0,
+    };
+    let mut ends = [0i32; 2];
+    call(nr::PIPE2, ends.as_mut_ptr() as u64, 0, 0);
+    let [reader, writer] = ends;
+    let first = [0u8; 8];
+    let second = [0u8; 8];
+    let timeout = [0u64, 10_000_000];
+    let here = u64::MAX;
+    ring.push(0, 0, 0, 0, 0, 1);
+    ring.push(2, writer, here, b"ring".as_ptr() as u64, 4, 2);
+    ring.push(1, reader, here, first.as_ptr() as u64, 4, 3);
+    // The pipe is empty by now: this read waits.
+    ring.push(1, reader, here, second.as_ptr() as u64, 8, 4);
+    ring.push(4, 0, 0, timeout.as_ptr() as u64, 0, 5);
+    ring.push(99, 0, 0, 0, 0, 6);
+    ring.push(1, 999, here, first.as_ptr() as u64, 4, 7);
+    let taken = syscall(KQ_ENTER, [queue, 7, 6, ENTER_GETEVENTS, 0, 0]);
+    let mut results = [None; 16];
+    ring.drain(&mut results);
+    checks.check(
+        "kq batch",
+        taken == 7
+            && results[1] == Some(0)
+            && results[2] == Some(4)
+            && results[3] == Some(4)
+            && first[..4] == *b"ring"
+            && results[5] == Some(-62)
+            && results[6] == Some(-22)
+            && results[7] == Some(-9)
+            && results[4].is_none(),
+        "seven submissions did not complete as expected",
+    );
+    write(writer as u64, b"late");
+    let waited = syscall(KQ_ENTER, [queue, 0, 1, ENTER_GETEVENTS, 0, 0]) == 0;
+    ring.drain(&mut results);
+    checks.check(
+        "kq waiting read",
+        waited && results[4] == Some(4) && second[..4] == *b"late",
+        "the waiting read did not finish after a later write",
+    );
+
+    // A tail too far ahead of the head is refused, and changes nothing.
+    ring.set_word(4, ring.tail.wrapping_add(100));
+    let refused = syscall(KQ_ENTER, [queue, 1, 0, 0, 0, 0]) == -22;
+    ring.set_word(4, ring.tail);
+    ring.push(3, reader, 0, 0, 0, 8);
+    let closed = syscall(KQ_ENTER, [queue, 1, 1, ENTER_GETEVENTS, 0, 0]) == 1;
+    ring.drain(&mut results);
+    checks.check(
+        "kq checks the ring",
+        refused && closed && results[8] == Some(0) && call(nr::FCNTL, reader as u64, 1, 0) == -9,
+        "a bad tail was taken, or a close did not close",
+    );
+
+    let child = fork();
+    if child == 0 {
+        // Only the process that made a queue may enter it.
+        exit(if syscall(KQ_ENTER, [queue, 0, 0, 0, 0, 0]) == -9 {
+            0
+        } else {
+            1
+        });
+    }
+    checks.check(
+        "kq belongs to its process",
+        wait(child) == Some(0) && syscall(KQ_ENTER, [writer as u64, 0, 0, 0, 0, 0]) == -9,
+        "another process, or a pipe, was let into kq_enter",
+    );
+    call(nr::CLOSE, writer as u64, 0, 0);
+    call(nr::CLOSE, queue, 0, 0);
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -702,6 +868,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     );
 
     processes(&mut checks);
+    rings(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {
