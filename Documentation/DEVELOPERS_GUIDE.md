@@ -140,13 +140,13 @@ Options for the targets that build, as `XTASKFLAGS="..."` with `make` or directl
 
 `run`, `test` and `crash` need a board QEMU emulates. For a real machine `make` produces its boot image.
 
-The kernel understands these command-line options: `crash=panic` or `crash=stack-overflow` brings it down on purpose (that is what `make crash` uses), `reboot=SECONDS` makes it restart the machine that long after the self-test instead of stopping, and `init=PATH` runs that program from the initramfs on the console instead of the self-test, as Linux's `init=` does.
+The kernel understands these command-line options: `crash=panic` or `crash=stack-overflow` brings it down on purpose (that is what `make crash` uses), `reboot=SECONDS` makes it restart the machine that long after the self-test instead of stopping, and `rdinit=PATH` runs that program from the initramfs on the console instead of the self-test, as Linux's `rdinit=` does for a kernel booted from an initramfs. `init=` is ignored, as Linux ignores it with an initramfs; boot loaders add it for their own system (the OnePlus 6's adds `init=/init`).
 
 A shell, BusyBox's `ash`, unmodified and static:
 
 ```
 cargo xtask busybox --arch x86                       # once per architecture: download, check, build under target/busybox/
-cargo xtask run --arch x86 --cmdline init=/bin/sh    # a shell on the serial console; leave with `exit`
+cargo xtask run --arch x86 --cmdline rdinit=/bin/sh    # a shell on the serial console; leave with `exit`
 ```
 
 `cargo xtask busybox` fetches BusyBox 1.37.0 from busybox.net, checks it against its published SHA-256 and builds it statically under `target/busybox/<arch>/` (musl on x86-64, glibc on AArch64). BusyBox is C and GPL-2.0; none of it is in the tree. Once it is built, every initramfs `xtask` makes for that architecture carries `/bin/busybox` with a link for each applet, and the self-test runs its shell.
@@ -423,9 +423,9 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 
 ### init
 
-The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, mounts the root file system, runs `selftest.rs` (or the `init=` program), and reports the result. No `unsafe`.
+The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, mounts the root file system, runs `selftest.rs` (or the `rdinit=` program), and reports the result. No `unsafe`.
 
-The `init=` program runs on the main task with `/dev/console` as its three descriptors and as its controlling terminal (the console's foreground group is the program's). Before it starts, `main` registers the scheduling and memory policies, which the self-test otherwise registers as two of its tests, and starts terminal input. Terminal input starts only once there is a scheduling policy: before that the core runs tasks from a stand-in queue and moves the running task to whichever CPU asks, which the self-test notices.
+The `rdinit=` program runs on the main task with `/dev/console` as its three descriptors and as its controlling terminal (the console's foreground group is the program's). Before it starts, `main` registers the scheduling and memory policies, which the self-test otherwise registers as two of its tests, and starts terminal input. Terminal input starts only once there is a scheduling policy: before that the core runs tasks from a stand-in queue and moves the running task to whichever CPU asks, which the self-test notices.
 
 The self-test is the same on every architecture. What differs lives in `arch/<arch>/selftest/user.rs` (the machine code of the user test program and the names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand: the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 

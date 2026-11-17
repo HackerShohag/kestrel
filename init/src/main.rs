@@ -73,9 +73,12 @@ fn main() {
         crash(kind);
     }
 
-    // As in Linux, `init=PATH` names the first program. It runs on the
+    // `rdinit=PATH` names the first program, as it does for Linux booting
+    // from an initramfs. Not `init=`: Linux ignores that with an
+    // initramfs, and boot loaders add it for their own system (the
+    // OnePlus 6's adds `init=/init`). It runs on the
     // console instead of the self-test.
-    let code = match option("init=") {
+    let code = match option("rdinit=") {
         Some(path) => run_init(path),
         None => run_selftest(),
     };
