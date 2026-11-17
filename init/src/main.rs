@@ -164,7 +164,7 @@ fn start_usb_console() {
                         && let Some(state) = usbcon::state()
                     {
                         info!(
-                            "usb: DSTS {:#x} (link {}), {} events, configured {}, sent {}/{} ({} failed, {} restarted, {} bytes), TX FIFOs {:x?}",
+                            "usb: DSTS {:#x} (link {}), {} events, configured {}, sent {}/{} ({} failed, {} bytes), TX FIFOs {:x?}",
                             state.status,
                             state.status >> 18 & 0xF,
                             state.events,
@@ -172,7 +172,6 @@ fn start_usb_console() {
                             state.completed,
                             state.started,
                             state.failed,
-                            state.restarted,
                             state.bytes,
                             state.fifos
                         );
