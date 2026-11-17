@@ -6,6 +6,7 @@
 resolver = "3"
 members = [
     "arch/x86/boot/uefi",
+    "block",
     "drivers/fbcon",
     "fs",
     "init",
@@ -33,6 +34,7 @@ publish = false
 
 [workspace.dependencies]
 kestrel-async = { path = "kernel/async" }
+kestrel-blk = { path = "block" }
 kestrel-bootinfo = { path = "lib/bootinfo" }
 kestrel-cap = { path = "kernel/cap" }
 kestrel-core = { path = "kernel/core" }
