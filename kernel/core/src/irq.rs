@@ -223,6 +223,25 @@ impl IrqLine {
 }
 
 impl IrqLine {
+    /// Get ready to wait: return the interrupts that arrived since the last
+    /// call, or with none, register the calling task to be woken by the
+    /// next one and return 0. The caller then parks, in whatever way it
+    /// likes (with a timeout, say), and calls this again when it wakes.
+    pub fn arm(&self) -> u64 {
+        self.check();
+        let count = self.take();
+        if count > 0 {
+            return count;
+        }
+        if self.line.level_triggered {
+            intc::set_line_masked(self.line.source, false);
+        }
+        *self.line.waiter.lock() = Some(Waiter::Task(Task::current()));
+        // An interrupt between the check above and the registration found
+        // no waiter; look again.
+        self.take()
+    }
+
     /// The asynchronous form of [`wait`](IrqLine::wait): ready with the
     /// number of interrupts since the last call, or pending with the
     /// context's waker registered to be called on the next interrupt.

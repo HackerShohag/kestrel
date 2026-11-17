@@ -130,12 +130,32 @@ fn start_usb_console() {
                 found.phy_powerdown, found.phy_status, found.phy_status_after
             );
             let poller = kestrel_sched::spawn("usb console", || {
+                // The controller interrupts when it has events; new console
+                // text waits for the next look, at most 100 ms away. An
+                // idle console takes no timer interrupts but those.
+                let line = usbcon::interrupt().and_then(|(number, level)| {
+                    kestrel_core::irq::IrqLine::spi(number, level).ok()
+                });
+                if line.is_some() {
+                    usbcon::unmask_interrupt();
+                } else {
+                    kestrel_core::warn!("usb: no interrupt line; polling");
+                }
                 let mut ticks = 0u32;
                 loop {
-                    // Often while there is work, seldom while there is
-                    // none: an idle console must leave the CPUs idle.
                     let busy = usbcon::poll();
-                    kestrel_sched::sleep(Duration::from_millis(if busy { 2 } else { 100 }));
+                    match &line {
+                        Some(line) => {
+                            if line.arm() == 0 {
+                                kestrel_sched::park_timeout(Duration::from_millis(100));
+                            }
+                        }
+                        // Without the line: often while there is work,
+                        // seldom while there is none.
+                        None => {
+                            kestrel_sched::sleep(Duration::from_millis(if busy { 2 } else { 100 }))
+                        }
+                    }
                     // While the console is brought up: its state now and
                     // then, on the screen.
                     ticks += 1;

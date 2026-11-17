@@ -620,6 +620,26 @@ pub fn poll() -> bool {
     device.seen != seen || device.sending || (waiting && device.configured)
 }
 
+/// The controller's interrupt line, as the device tree gives it: shared
+/// peripheral interrupt number and whether it is level-triggered.
+pub fn interrupt() -> Option<(u32, bool)> {
+    let tree = crate::boot::device_tree()?;
+    let node = tree.compatible("snps,dwc3")?;
+    let mut cells = node.cells("interrupts");
+    let (kind, number, flags) = (cells.next()?, cells.next()?, cells.next()?);
+    // Only shared peripheral interrupts (type 0).
+    (kind == 0).then_some((number, flags & 0xC != 0))
+}
+
+/// Let the controller raise its interrupt when it writes events, for a
+/// caller that waits on the line instead of polling.
+pub fn unmask_interrupt() {
+    if let Some(device) = DEVICE.lock().as_ref() {
+        let size = device.core.read(GEVNTSIZ);
+        device.core.write(GEVNTSIZ, size & !GEVNTSIZ_INTMASK);
+    }
+}
+
 /// Whether a host has configured the device: someone is listening.
 pub fn connected() -> bool {
     DEVICE
