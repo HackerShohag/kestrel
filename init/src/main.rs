@@ -132,19 +132,28 @@ fn start_usb_console() {
             let poller = kestrel_sched::spawn("usb console", || {
                 let mut ticks = 0u32;
                 loop {
-                    usbcon::poll();
-                    kestrel_sched::sleep(Duration::from_millis(2));
+                    // Often while there is work, seldom while there is
+                    // none: an idle console must leave the CPUs idle.
+                    let busy = usbcon::poll();
+                    kestrel_sched::sleep(Duration::from_millis(if busy { 2 } else { 100 }));
                     // While the console is brought up: its state now and
                     // then, on the screen.
                     ticks += 1;
-                    if ticks % 1500 == 0
-                        && ticks <= 15_000
-                        && let Some((status, control, events)) = usbcon::state()
+                    if ticks % 300 == 0
+                        && ticks <= 3_000
+                        && let Some(state) = usbcon::state()
                     {
                         info!(
-                            "usb: DSTS {status:#x} (link state {}), DCTL {control:#x}, {events} events, connected {}",
-                            status >> 18 & 0xF,
-                            usbcon::connected()
+                            "usb: DSTS {:#x} (link {}), {} events, configured {}, sent {}/{} ({} failed, {} bytes), TX FIFOs {:x?}",
+                            state.status,
+                            state.status >> 18 & 0xF,
+                            state.events,
+                            usbcon::connected(),
+                            state.completed,
+                            state.started,
+                            state.failed,
+                            state.bytes,
+                            state.fifos
                         );
                     }
                 }

@@ -119,12 +119,37 @@ pub fn findings() -> Findings {
     *FINDINGS.lock()
 }
 
-/// The controller's state, for the log: device status (connection speed,
-/// link state, halted), device control, and events seen so far.
-pub fn state() -> Option<(u32, u32, u64)> {
+/// The controller's state, for the log while the console is brought up.
+#[derive(Clone, Copy, Debug)]
+pub struct State {
+    /// Device status (speed, link state, halted) and control.
+    pub status: u32,
+    pub control: u32,
+    pub events: u64,
+    /// Bulk transfers to the host: started, completed, refused by the
+    /// controller; bytes delivered.
+    pub started: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub bytes: u64,
+    /// The sizes of the first four transmit FIFOs (GTXFIFOSIZ).
+    pub fifos: [u32; 4],
+}
+
+pub fn state() -> Option<State> {
     let device = DEVICE.lock();
     let device = device.as_ref()?;
-    Some((device.core.read(DSTS), device.core.read(DCTL), device.seen))
+    let core = device.core;
+    Some(State {
+        status: core.read(DSTS),
+        control: core.read(DCTL),
+        events: device.seen,
+        started: device.started,
+        completed: device.completed,
+        failed: device.failed,
+        bytes: device.bytes,
+        fifos: core::array::from_fn(|index| core.read(0xC300 + 4 * index)),
+    })
 }
 
 /// How the SMMU in front of the controller treats its stream, as the boot
@@ -255,9 +280,9 @@ pub fn open_stream() -> Result<StreamSetup, &'static str> {
 /// Physical endpoints: number times two, plus one for IN.
 const EP0_OUT: usize = 0;
 const EP0_IN: usize = 1;
-const NOTIFY_IN: usize = 3;
-const DATA_OUT: usize = 4;
-const DATA_IN: usize = 5;
+const NOTIFY_IN: usize = 5;
+const DATA_OUT: usize = 2;
+const DATA_IN: usize = 3;
 const BULK_PACKET: u32 = 512;
 
 /// The layout of the DMA page: event buffer elsewhere, this page holds the
@@ -407,6 +432,10 @@ struct Device {
     resources: [Option<u32>; 6],
     /// Events handled so far.
     seen: u64,
+    started: u64,
+    completed: u64,
+    failed: u64,
+    bytes: u64,
 }
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
@@ -533,6 +562,10 @@ pub fn init() -> Result<(), &'static str> {
         in_flight: 0,
         resources: [None; 6],
         seen: 0,
+        started: 0,
+        completed: 0,
+        failed: 0,
+        bytes: 0,
     };
     device.command(EP0_OUT, DEPCMD_DEPSTARTCFG, [0, 0, 0], 0)?;
     device.enable(EP0_OUT, 0, 64, 0)?;
@@ -550,12 +583,22 @@ pub fn init() -> Result<(), &'static str> {
 }
 
 /// Handle what happened since the last call, and send what the ring holds.
-pub fn poll() {
+/// Returns whether anything is going on (events came, text is waiting or
+/// on its way), so that the caller can poll often then and seldom
+/// otherwise.
+pub fn poll() -> bool {
     let mut device = DEVICE.lock();
-    if let Some(device) = device.as_mut() {
-        device.events();
-        device.send();
-    }
+    let Some(device) = device.as_mut() else {
+        return false;
+    };
+    let seen = device.seen;
+    device.events();
+    device.send();
+    let waiting = {
+        let ring = RING.lock();
+        ring.written != ring.taken
+    };
+    device.seen != seen || device.sending || (waiting && device.configured)
 }
 
 /// Whether a host has configured the device: someone is listening.
@@ -733,6 +776,8 @@ impl Device {
                 let _ = self.start_setup();
             }
             (DATA_IN, ENDPOINT_TRANSFER_COMPLETE, _) => {
+                self.completed += 1;
+                self.bytes += self.in_flight as u64;
                 let mut ring = RING.lock();
                 ring.taken = (ring.taken + self.in_flight).min(ring.written);
                 self.in_flight = 0;
@@ -862,8 +907,11 @@ impl Device {
             .transfer(DATA_IN, TRB_DATA_IN, buffer, len, TRB_NORMAL)
             .is_ok()
         {
+            self.started += 1;
             self.sending = true;
             self.in_flight = len;
+        } else {
+            self.failed += 1;
         }
     }
 }
@@ -893,14 +941,25 @@ const DEVICE_DESCRIPTOR: [u8; 18] = [
 ];
 
 /// One configuration: an association of the CDC-ACM control interface
-/// (with its functional descriptors and notification endpoint 0x81) and
-/// the data interface (bulk 0x02 out, 0x82 in).
+/// (with its functional descriptors and notification endpoint 0x82) and
+/// the data interface (bulk 0x01 out, 0x81 in). The data goes on endpoint
+/// 1, whose transmit FIFO the boot loader's own gadget used.
+#[rustfmt::skip]
 const CONFIGURATION: [u8; 75] = [
-    9, 2, 75, 0, 2, 1, 0, 0xC0, 50, // Interface association: interfaces 0 and 1, CDC ACM.
-    8, 11, 0, 2, 2, 2, 1, 0, // Interface 0: communications, ACM, AT commands, one endpoint.
-    9, 4, 0, 0, 1, 2, 2, 1, 0, // Header (CDC 1.10), call management, ACM, union.
-    5, 0x24, 0x00, 0x10, 0x01, 5, 0x24, 0x01, 0x00, 1, 4, 0x24, 0x02, 0x02, 5, 0x24, 0x06, 0, 1,
-    // Notification endpoint 0x81: interrupt, 16 bytes, every 2^8 frames.
-    7, 5, 0x81, 3, 16, 0, 9, // Interface 1: CDC data, two endpoints.
-    9, 4, 1, 0, 2, 0x0A, 0, 0, 0, 7, 5, 0x02, 2, 0x00, 0x02, 0, 7, 5, 0x82, 2, 0x00, 0x02, 0,
+    9, 2, 75, 0, 2, 1, 0, 0xC0, 50,
+    // Interface association: interfaces 0 and 1, CDC ACM.
+    8, 11, 0, 2, 2, 2, 1, 0,
+    // Interface 0: communications, ACM, AT commands, one endpoint.
+    9, 4, 0, 0, 1, 2, 2, 1, 0,
+    // Header (CDC 1.10), call management, ACM, union.
+    5, 0x24, 0x00, 0x10, 0x01,
+    5, 0x24, 0x01, 0x00, 1,
+    4, 0x24, 0x02, 0x02,
+    5, 0x24, 0x06, 0, 1,
+    // Notification endpoint 0x82: interrupt, 16 bytes, every 2^8 frames.
+    7, 5, 0x82, 3, 16, 0, 9,
+    // Interface 1: CDC data, two endpoints.
+    9, 4, 1, 0, 2, 0x0A, 0, 0, 0,
+    7, 5, 0x01, 2, 0x00, 0x02, 0,
+    7, 5, 0x81, 2, 0x00, 0x02, 0,
 ];
