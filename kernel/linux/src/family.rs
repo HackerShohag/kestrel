@@ -13,7 +13,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_core::task::Task;
@@ -53,22 +53,140 @@ struct State {
 pub struct Shared {
     pub pid: u32,
     state: SpinLock<State>,
-    /// Signals sent and not yet delivered, and those blocked.
+    /// Signals sent to the process and not yet delivered: any of its
+    /// threads that does not block them takes them.
     pending: AtomicU64,
-    blocked: AtomicU64,
     /// Signals the process ignores, by its actions: dropped when sent, as
     /// Linux does, so that they never interrupt a wait.
     ignored: AtomicU64,
-    /// The task that runs the process, to wake for a signal.
-    task: SpinLock<Option<Arc<Task>>>,
+    /// Its threads that have not ended.
+    threads: SpinLock<Vec<Arc<Thread>>>,
+    /// Set by `exit_group` or a fatal signal: every thread ends, and the
+    /// process ends so.
+    group_exit: SpinLock<Option<Exit>>,
     /// Woken when a child exits: what `wait4` waits on.
     children_changed: WaitQueue,
 }
 
+/// One thread of a process.
+pub struct Thread {
+    pub tid: u32,
+    process: Weak<Shared>,
+    /// Signals sent to this thread alone (`tgkill`), and those it blocks.
+    pending: AtomicU64,
+    blocked: AtomicU64,
+    /// Another thread called `execve`: this one has to end.
+    doomed: AtomicBool,
+    /// The task that runs it, to wake for a signal.
+    task: SpinLock<Option<Arc<Task>>>,
+}
+
+/// Process and thread identifiers come from one counter, as on Linux: a
+/// process's first thread has the process's identifier.
 static PIDS: AtomicU32 = AtomicU32::new(1);
 static TABLE: SpinLock<BTreeMap<u32, Weak<Shared>>> = SpinLock::new(BTreeMap::new());
-/// The process each running task runs, by task identifier.
-static RUNNING: SpinLock<BTreeMap<u64, Weak<Shared>>> = SpinLock::new(BTreeMap::new());
+static THREADS: SpinLock<BTreeMap<u32, Weak<Thread>>> = SpinLock::new(BTreeMap::new());
+/// The thread each running task runs, by task identifier.
+static RUNNING: SpinLock<BTreeMap<u64, Weak<Thread>>> = SpinLock::new(BTreeMap::new());
+
+/// A new thread identifier.
+pub fn new_tid() -> u32 {
+    PIDS.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Thread {
+    /// The calling task runs this thread from now on.
+    pub fn attach(self: &Arc<Self>) {
+        let task = Task::current();
+        RUNNING.lock().insert(task.id(), Arc::downgrade(self));
+        *self.task.lock() = Some(task);
+    }
+
+    fn detach(&self) {
+        if let Some(task) = self.task.lock().take() {
+            RUNNING.lock().remove(&task.id());
+        }
+    }
+
+    pub fn process(&self) -> Option<Arc<Shared>> {
+        self.process.upgrade()
+    }
+
+    fn wake(&self) {
+        if let Some(task) = self.task.lock().as_ref() {
+            task.unpark();
+        }
+    }
+
+    /// Send `number` to this thread alone.
+    pub fn send(&self, number: u8) {
+        if number == 0 || number > signal::NSIG {
+            return;
+        }
+        let bit = signal::bit(number);
+        let ignored = self
+            .process()
+            .is_some_and(|process| process.ignored.load(Ordering::Acquire) & bit != 0);
+        if !ignored {
+            self.pending.fetch_or(bit, Ordering::AcqRel);
+            self.wake();
+        }
+    }
+
+    /// The signals this thread blocks.
+    pub fn blocked(&self) -> u64 {
+        self.blocked.load(Ordering::Acquire)
+    }
+
+    pub fn set_blocked(&self, mask: u64) {
+        self.blocked.store(mask & !UNBLOCKABLE, Ordering::Release);
+    }
+
+    /// Take the lowest pending signal this thread does not block: its own
+    /// first, then the process's.
+    pub fn take_signal(&self) -> Option<u8> {
+        let process = self.process();
+        let pools = [
+            Some(&self.pending),
+            process.as_ref().map(|process| &process.pending),
+        ];
+        for pending in pools.into_iter().flatten() {
+            loop {
+                let now = pending.load(Ordering::Acquire);
+                let ready = now & !self.blocked();
+                if ready == 0 {
+                    break;
+                }
+                let number = ready.trailing_zeros() as u8 + 1;
+                let bit = signal::bit(number);
+                if pending
+                    .compare_exchange(now, now & !bit, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(number);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a wait of this thread should end: a signal it can take, the
+    /// process ending, or the thread doomed.
+    pub fn interrupted(&self) -> bool {
+        let process = self.process();
+        let shared = process
+            .as_ref()
+            .map_or(0, |process| process.pending.load(Ordering::Acquire));
+        (self.pending.load(Ordering::Acquire) | shared) & !self.blocked() != 0
+            || self.doomed.load(Ordering::Acquire)
+            || process.is_some_and(|process| process.group_exit.lock().is_some())
+    }
+
+    /// Whether another thread's `execve` ends this one.
+    pub fn doomed(&self) -> bool {
+        self.doomed.load(Ordering::Acquire)
+    }
+}
 
 impl Shared {
     fn make(parent: Option<&Arc<Shared>>) -> Arc<Shared> {
@@ -90,9 +208,9 @@ impl Shared {
                 exit: None,
             }),
             pending: AtomicU64::new(0),
-            blocked: AtomicU64::new(0),
             ignored: AtomicU64::new(signal::DEFAULT_IGNORED),
-            task: SpinLock::new(None),
+            threads: SpinLock::new(Vec::new()),
+            group_exit: SpinLock::new(None),
             children_changed: WaitQueue::new(),
         });
         if let Some(parent) = parent {
@@ -112,16 +230,68 @@ impl Shared {
         Self::make(Some(parent))
     }
 
-    /// The calling task runs this process from now on.
-    pub fn attach(self: &Arc<Self>) {
-        let task = Task::current();
-        RUNNING.lock().insert(task.id(), Arc::downgrade(self));
-        *self.task.lock() = Some(task);
+    /// A new thread of this process; the first has the process's
+    /// identifier.
+    pub fn new_thread(self: &Arc<Self>, blocked: u64) -> Arc<Thread> {
+        let mut threads = self.threads.lock();
+        let tid = if threads.is_empty() {
+            self.pid
+        } else {
+            new_tid()
+        };
+        let thread = Arc::new(Thread {
+            tid,
+            process: Arc::downgrade(self),
+            pending: AtomicU64::new(0),
+            blocked: AtomicU64::new(blocked & !UNBLOCKABLE),
+            doomed: AtomicBool::new(false),
+            task: SpinLock::new(None),
+        });
+        threads.push(thread.clone());
+        THREADS.lock().insert(tid, Arc::downgrade(&thread));
+        thread
     }
 
-    fn detach(&self) {
-        if let Some(task) = self.task.lock().take() {
-            RUNNING.lock().remove(&task.id());
+    /// `thread` ended. Returns how many threads are left.
+    pub fn thread_exited(&self, thread: &Arc<Thread>) -> usize {
+        thread.detach();
+        THREADS.lock().remove(&thread.tid);
+        let mut threads = self.threads.lock();
+        threads.retain(|other| !Arc::ptr_eq(other, thread));
+        threads.len()
+    }
+
+    /// How many threads it has.
+    pub fn thread_count(&self) -> usize {
+        self.threads.lock().len()
+    }
+
+    /// `exit_group`, or a fatal signal: every thread ends. The first one
+    /// to ask decides how the process ends.
+    pub fn exit_group(&self, exit: Exit) {
+        {
+            let mut group_exit = self.group_exit.lock();
+            if group_exit.is_none() {
+                *group_exit = Some(exit);
+            }
+        }
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            thread.wake();
+        }
+    }
+
+    /// How the process ends, once `exit_group` was called.
+    pub fn group_exit(&self) -> Option<Exit> {
+        *self.group_exit.lock()
+    }
+
+    /// `execve`: every thread but `keep` ends.
+    pub fn doom_others(&self, keep: &Arc<Thread>) {
+        let threads = self.threads.lock().clone();
+        for thread in threads.iter().filter(|thread| !Arc::ptr_eq(thread, keep)) {
+            thread.doomed.store(true, Ordering::Release);
+            thread.wake();
         }
     }
 
@@ -153,18 +323,11 @@ impl Shared {
             return;
         }
         self.pending.fetch_or(bit, Ordering::AcqRel);
-        if let Some(task) = self.task.lock().as_ref() {
-            task.unpark();
+        // Any thread may take it: wake them all, and they look.
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            thread.wake();
         }
-    }
-
-    /// The blocked signals.
-    pub fn blocked(&self) -> u64 {
-        self.blocked.load(Ordering::Acquire)
-    }
-
-    pub fn set_blocked(&self, mask: u64) {
-        self.blocked.store(mask & !UNBLOCKABLE, Ordering::Release);
     }
 
     /// The signals the process's actions ignore. Pending ones go.
@@ -172,31 +335,6 @@ impl Shared {
         let mask = mask & !UNBLOCKABLE;
         self.ignored.store(mask, Ordering::Release);
         self.pending.fetch_and(!mask, Ordering::AcqRel);
-    }
-
-    /// Take the lowest pending signal that is not blocked.
-    pub fn take_signal(&self) -> Option<u8> {
-        loop {
-            let pending = self.pending.load(Ordering::Acquire);
-            let ready = pending & !self.blocked();
-            if ready == 0 {
-                return None;
-            }
-            let number = ready.trailing_zeros() as u8 + 1;
-            let bit = signal::bit(number);
-            if self
-                .pending
-                .compare_exchange(pending, pending & !bit, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(number);
-            }
-        }
-    }
-
-    /// Whether a signal waits that is not blocked: a wait should end.
-    pub fn interrupted(&self) -> bool {
-        self.pending.load(Ordering::Acquire) & !self.blocked() != 0
     }
 
     /// The process ended: it becomes a zombie for its parent to collect
@@ -220,7 +358,6 @@ impl Shared {
                 TABLE.lock().remove(&child.pid);
             }
         }
-        self.detach();
         match parent {
             Some(parent) => {
                 parent.send(signal::SIGCHLD);
@@ -270,7 +407,7 @@ impl Shared {
             if no_hang {
                 return Some(Ok(None));
             }
-            if self.interrupted() {
+            if interrupted() {
                 return Some(Err(Errno::EINTR));
             }
             None
@@ -319,16 +456,26 @@ pub fn find(pid: u32) -> Option<Arc<Shared>> {
     TABLE.lock().get(&pid).and_then(Weak::upgrade)
 }
 
-/// The process the calling task runs, if it runs one.
-pub fn current() -> Option<Arc<Shared>> {
+/// The thread the calling task runs, if it runs one.
+pub fn current_thread() -> Option<Arc<Thread>> {
     let task = Task::current();
     RUNNING.lock().get(&task.id()).and_then(Weak::upgrade)
 }
 
-/// Whether the calling task's process has a signal to take: waits it makes
-/// for a program end with `EINTR`.
+/// The process the calling task runs, if it runs one.
+pub fn current() -> Option<Arc<Shared>> {
+    current_thread().and_then(|thread| thread.process())
+}
+
+/// The thread with identifier `tid`, if it exists.
+pub fn find_thread(tid: u32) -> Option<Arc<Thread>> {
+    THREADS.lock().get(&tid).and_then(Weak::upgrade)
+}
+
+/// Whether the calling thread has a signal to take, or has to end: waits
+/// it makes for a program end with `EINTR`.
 pub fn interrupted() -> bool {
-    current().is_some_and(|process| process.interrupted())
+    current_thread().is_some_and(|thread| thread.interrupted())
 }
 
 /// Send `number` to every process of group `group`. Returns whether there

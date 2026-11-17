@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use kestrel_core::sync::SpinLock;
 use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, Result};
 
@@ -95,7 +96,12 @@ fn check(file: &dyn File, events: u16) -> u16 {
 
 /// Fill in `fds`' results, waiting up to `timeout` (for ever if `None`)
 /// until one has something. How many have; `EINTR` if a signal came first.
-pub fn poll(files: &Files, fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
+pub fn poll(
+    files: &SpinLock<Files>,
+    fds: &mut [PollFd],
+    timeout: Option<Duration>,
+) -> Result<usize> {
+    let files = files.lock().clone();
     // The files are looked up once, as Linux does: closing one meanwhile
     // does not change what this poll waits for.
     let opened: Vec<Option<Arc<dyn File>>> = fds

@@ -12,6 +12,8 @@
 
 use kestrel_vfs::{Errno, Result};
 
+use kestrel_core::sync::SpinLock;
+
 use crate::file::Files;
 use crate::kq::Op;
 use crate::memory::Memory;
@@ -31,7 +33,14 @@ pub enum Mode {
 /// Carry out `op` for the program whose memory and descriptors these are.
 /// `None` only in [`Mode::Try`], when the operation would have to wait.
 /// Timeouts are the queue's business and are refused here.
-pub fn execute(memory: &mut Memory, files: &mut Files, op: &Op, mode: Mode) -> Option<Result<u64>> {
+/// The memory and descriptors are the process's, each locked only for a
+/// step: never while the operation waits.
+pub fn execute(
+    memory: &SpinLock<Memory>,
+    files: &SpinLock<Files>,
+    op: &Op,
+    mode: Mode,
+) -> Option<Result<u64>> {
     let result = match *op {
         Op::Nop => Ok(0),
         Op::Read {
@@ -46,8 +55,11 @@ pub fn execute(memory: &mut Memory, files: &mut Files, op: &Op, mode: Mode) -> O
             len,
             offset,
         } => write(memory, files, fd, address, len, offset, mode),
-        Op::Close { fd } => files.close(fd).map(|()| 0),
-        Op::Fsync { fd } => files.get(fd).and_then(|file| file.sync()).map(|()| 0),
+        Op::Close { fd } => files.lock().close(fd).map(|()| 0),
+        Op::Fsync { fd } => {
+            let file = files.lock().get(fd);
+            file.and_then(|file| file.sync()).map(|()| 0)
+        }
         Op::Timeout { .. } => Err(Errno::EINVAL),
     };
     match result {
@@ -57,37 +69,37 @@ pub fn execute(memory: &mut Memory, files: &mut Files, op: &Op, mode: Mode) -> O
 }
 
 fn read(
-    memory: &mut Memory,
-    files: &Files,
+    memory: &SpinLock<Memory>,
+    files: &SpinLock<Files>,
     fd: u64,
     address: u64,
     len: u32,
     offset: Option<u64>,
     mode: Mode,
 ) -> Result<u64> {
-    let file = files.get(fd)?;
+    let file = files.lock().get(fd)?;
     let mut buffer = alloc::vec![0; (len as usize).min(MAX_TRANSFER)];
     let read = match (offset, mode) {
         (Some(at), _) => file.read_at(at, &mut buffer)?,
         (None, Mode::Wait) => file.read(&mut buffer)?,
         (None, Mode::Try) => file.try_read(&mut buffer)?,
     };
-    memory.write(address, &buffer[..read])?;
+    memory.lock().write(address, &buffer[..read])?;
     Ok(read as u64)
 }
 
 fn write(
-    memory: &mut Memory,
-    files: &Files,
+    memory: &SpinLock<Memory>,
+    files: &SpinLock<Files>,
     fd: u64,
     address: u64,
     len: u32,
     offset: Option<u64>,
     mode: Mode,
 ) -> Result<u64> {
-    let file = files.get(fd)?;
+    let file = files.lock().get(fd)?;
     let mut buffer = alloc::vec![0; (len as usize).min(MAX_TRANSFER)];
-    memory.read(address, &mut buffer)?;
+    memory.lock().read(address, &mut buffer)?;
     let wrote = match (offset, mode) {
         (Some(at), _) => file.write_at(at, &buffer)?,
         (None, Mode::Wait) => file.write(&buffer)?,

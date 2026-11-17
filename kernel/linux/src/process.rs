@@ -12,11 +12,12 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::arch::user::{ReturnReason, UserContext};
-use kestrel_core::mm::vm::{self, VmPerms};
+use kestrel_core::mm::vm::{self, VmPerms, VmSpace};
+use kestrel_core::sync::{SpinLock, SpinLockGuard};
 use kestrel_core::time;
 use kestrel_vfs::{Change, Errno, FileType, Location, Result, Vfs, Whence};
 
@@ -27,8 +28,9 @@ use crate::alarm;
 /// command line option `linux.trace` (set by `init`).
 pub static TRACE: AtomicBool = AtomicBool::new(false);
 use crate::elf;
-use crate::family::{self, Shared};
+use crate::family::{self, Shared, Thread};
 use crate::file::{File, Files, VfsFile, open_device};
+use crate::futex;
 use crate::io::{self, Mode};
 use crate::kq::{self, Op};
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
@@ -108,18 +110,51 @@ pub struct Program<'a> {
     pub files: Files,
 }
 
-/// A process.
+/// What the threads of a process share. Every part has its own lock,
+/// taken for one step and never across a wait: a thread blocked in `read`
+/// holds nothing the others need.
+pub struct Group {
+    memory: SpinLock<Memory>,
+    files: SpinLock<Files>,
+    cwd: SpinLock<Arc<Location>>,
+    /// What each signal does.
+    actions: SpinLock<[Action; signal::NSIG as usize]>,
+    umask: AtomicU32,
+}
+
+impl Group {
+    fn new(
+        memory: Memory,
+        files: Files,
+        cwd: Arc<Location>,
+        actions: [Action; signal::NSIG as usize],
+        umask: u32,
+    ) -> Arc<Group> {
+        Arc::new(Group {
+            memory: SpinLock::new(memory),
+            files: SpinLock::new(files),
+            cwd: SpinLock::new(cwd),
+            actions: SpinLock::new(actions),
+            umask: AtomicU32::new(umask),
+        })
+    }
+
+    /// The memory, for `futex`, whose keys are addresses in it.
+    pub fn memory(&self) -> &SpinLock<Memory> {
+        &self.memory
+    }
+}
+
+/// A thread of a process; a process starts as one.
 pub struct Process {
     vfs: &'static Vfs,
-    memory: Memory,
+    group: Arc<Group>,
+    /// The address space, to run in without the memory's lock.
+    vm: VmSpace,
     context: UserContext,
-    files: Files,
-    cwd: Arc<Location>,
     shared: Arc<Shared>,
+    thread: Arc<Thread>,
     clear_tid: u64,
-    umask: u16,
-    /// What each signal does.
-    actions: [Action; signal::NSIG as usize],
     /// The contexts signal handlers interrupted, and the masks then, for
     /// `rt_sigreturn`.
     saved: Vec<(UserContext, u64)>,
@@ -295,19 +330,48 @@ impl Process {
             program.environment,
             0,
         )?;
+        let shared = Shared::new_root();
+        let thread = shared.new_thread(0);
+        let vm = loaded.memory.vm.clone();
         Ok(Process {
             vfs,
-            memory: loaded.memory,
+            group: Group::new(
+                loaded.memory,
+                program.files,
+                cwd,
+                [Action::default(); signal::NSIG as usize],
+                0o022,
+            ),
+            vm,
             context: loaded.context,
-            files: program.files,
-            cwd,
-            shared: Shared::new_root(),
+            shared,
+            thread,
             clear_tid: 0,
-            umask: 0o022,
-            actions: [Action::default(); signal::NSIG as usize],
             saved: Vec::new(),
             restore_mask: None,
         })
+    }
+
+    fn memory(&self) -> SpinLockGuard<'_, Memory> {
+        self.group.memory.lock()
+    }
+
+    fn files(&self) -> SpinLockGuard<'_, Files> {
+        self.group.files.lock()
+    }
+
+    fn cwd(&self) -> Arc<Location> {
+        self.group.cwd.lock().clone()
+    }
+
+    fn umask(&self) -> u32 {
+        self.group.umask.load(Ordering::Relaxed)
+    }
+
+    /// Update the signals the process ignores, after its actions changed.
+    fn actions_changed(&self) {
+        let ignored = signal::ignored(&*self.group.actions.lock());
+        self.shared.set_ignored(ignored);
     }
 
     /// The process identifier.
@@ -317,12 +381,12 @@ impl Process {
 
     /// Run the program until it exits or is killed.
     pub fn run(&mut self) -> Exit {
-        self.shared.attach();
+        self.thread.attach();
         let exit = loop {
             if let Some(exit) = self.deliver_signals() {
                 break exit;
             }
-            match self.context.execute(&self.memory.vm) {
+            match self.context.execute(&self.vm) {
                 ReturnReason::Syscall => {
                     if let Some(exit) = self.system_call() {
                         break exit;
@@ -331,18 +395,39 @@ impl Process {
                 ReturnReason::Interrupted => {}
                 reason => {
                     if let Some(address) = reason.memory_fault()
-                        && self.memory.fault(address as u64)
+                        && self.memory().fault(address as u64, reason.fault_access())
                     {
                         continue;
                     }
-                    break Exit::Signal(signal_for(reason));
+                    // A fault the program cannot go on from ends the
+                    // whole process. Say where, as Linux logs segfaults.
+                    let exit = Exit::Signal(signal_for(reason));
+                    kestrel_core::warn!(
+                        "linux: thread {} of process {} killed by signal {} at {:#x}: {:?}",
+                        self.thread.tid,
+                        self.shared.pid,
+                        signal_for(reason),
+                        self.context.pc(),
+                        reason
+                    );
+                    self.shared.exit_group(exit);
+                    break exit;
                 }
             }
         };
+        // `CLONE_CHILD_CLEARTID`: the thread's identifier word becomes 0,
+        // and whoever waits on it (`pthread_join`) is woken.
+        if self.clear_tid != 0 && self.shared.group_exit().is_none() {
+            let _ = self.memory().write(self.clear_tid, &0u32.to_le_bytes());
+            futex::wake(&self.group, self.clear_tid, 1, u32::MAX);
+        }
         // The CPU lets go of the address space, so that it goes with the
         // process.
         vm::leave_user_space();
-        self.shared.exit(exit);
+        let exit = self.shared.group_exit().unwrap_or(exit);
+        if self.shared.thread_exited(&self.thread) == 0 {
+            self.shared.exit(exit);
+        }
         exit
     }
 
@@ -350,12 +435,22 @@ impl Process {
     /// default action, or set the program up to run its handler. Returns
     /// how the process ends if one ends it.
     fn deliver_signals(&mut self) -> Option<Exit> {
-        while let Some(number) = self.shared.take_signal() {
-            let action = self.actions[usize::from(number - 1)];
+        if let Some(exit) = self.shared.group_exit() {
+            return Some(exit);
+        }
+        if self.thread.doomed() {
+            return Some(Exit::Code(0));
+        }
+        while let Some(number) = self.thread.take_signal() {
+            let action = self.group.actions.lock()[usize::from(number - 1)];
             match action.handler {
                 SIG_IGN => continue,
                 SIG_DFL => match signal::default_action(number) {
-                    signal::Default::Terminate => return Some(Exit::Signal(number)),
+                    signal::Default::Terminate => {
+                        let exit = Exit::Signal(number);
+                        self.shared.exit_group(exit);
+                        return Some(exit);
+                    }
                     _ => continue,
                 },
                 _ => {
@@ -367,7 +462,7 @@ impl Process {
             }
         }
         if let Some(mask) = self.restore_mask.take() {
-            self.shared.set_blocked(mask);
+            self.thread.set_blocked(mask);
         }
         None
     }
@@ -379,13 +474,13 @@ impl Process {
         let mask = self
             .restore_mask
             .take()
-            .unwrap_or_else(|| self.shared.blocked());
+            .unwrap_or_else(|| self.thread.blocked());
         // Below the red zone: siginfo (128 bytes), then a zeroed ucontext.
         let sp = self.context.stack_pointer();
         let base = sp.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
         let mut frame = alloc::vec![0u8; 1152];
         frame[..4].copy_from_slice(&i32::from(number).to_le_bytes());
-        self.memory.write(base, &frame)?;
+        self.memory().write(base, &frame)?;
         let restorer = if action.flags & SA_RESTORER != 0 {
             action.restorer
         } else {
@@ -397,7 +492,7 @@ impl Process {
             // As after a call: the return address on top, the stack 16-byte
             // aligned above it.
             let top = base - 8;
-            self.memory.write(top, &restorer.to_le_bytes())?;
+            self.memory().write(top, &restorer.to_le_bytes())?;
             self.context.set_stack_pointer(top);
         }
         #[cfg(target_arch = "aarch64")]
@@ -416,17 +511,17 @@ impl Process {
         if action.flags & SA_NODEFER == 0 {
             blocked |= signal::bit(number);
         }
-        self.shared.set_blocked(blocked);
+        self.thread.set_blocked(blocked);
         if action.flags & SA_RESETHAND != 0 {
-            self.actions[usize::from(number - 1)] = Action::default();
-            self.shared.set_ignored(signal::ignored(&self.actions));
+            self.group.actions.lock()[usize::from(number - 1)] = Action::default();
+            self.actions_changed();
         }
         Ok(())
     }
 
     /// Wait until a signal is pending: for `pause` and `rt_sigsuspend`.
     fn wait_for_signal(&self) {
-        while !self.shared.interrupted() {
+        while !self.thread.interrupted() {
             kestrel_core::task::park();
         }
     }
@@ -441,19 +536,18 @@ impl Process {
         child_tid: u64,
         tls: u64,
     ) -> Result<u64> {
+        const CLONE_VM: u64 = 0x0000_0100;
+        const CLONE_SIGHAND: u64 = 0x0000_0800;
         const CLONE_THREAD: u64 = 0x0001_0000;
         const CLONE_SETTLS: u64 = 0x0008_0000;
         const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
         const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-        if flags & CLONE_THREAD != 0 {
-            // Threads come later.
+        let thread = flags & CLONE_THREAD != 0;
+        // A thread shares memory and signal actions, as Linux requires.
+        if thread && flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND {
             return Err(Errno::EINVAL);
         }
-        let memory = self.memory.duplicate()?;
-        let shared = Shared::new_child(&self.shared);
-        shared.set_blocked(self.shared.blocked());
-        shared.set_ignored(signal::ignored(&self.actions));
         let mut context = self.context.clone();
         context.set_syscall_result(0);
         if stack != 0 {
@@ -469,39 +563,63 @@ impl Process {
                 context.tpidr = tls;
             }
         }
-        let pid = u64::from(shared.pid);
+        // Without CLONE_THREAD (fork, vfork, posix_spawn's CLONE_VM |
+        // CLONE_VFORK): a new process with a copy of everything.
+        let (group, shared, vm) = if thread {
+            (self.group.clone(), self.shared.clone(), self.vm.clone())
+        } else {
+            let memory = self.memory().duplicate()?;
+            let vm = memory.vm.clone();
+            let files = self.files().clone();
+            let actions = *self.group.actions.lock();
+            let group = Group::new(memory, files, self.cwd(), actions, self.umask());
+            let shared = Shared::new_child(&self.shared);
+            shared.set_ignored(signal::ignored(&actions));
+            (group, shared, vm)
+        };
+        let child_thread = shared.new_thread(self.thread.blocked());
+        let id = u64::from(child_thread.tid);
         let mut child = Process {
             vfs: self.vfs,
-            memory,
+            group,
+            vm,
             context,
-            files: self.files.clone(),
-            cwd: self.cwd.clone(),
-            shared,
+            shared: shared.clone(),
+            thread: child_thread.clone(),
             clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
                 child_tid
             } else {
                 0
             },
-            umask: self.umask,
-            actions: self.actions,
             saved: Vec::new(),
             restore_mask: None,
         };
         if flags & CLONE_CHILD_SETTID != 0 {
-            child.memory.write(child_tid, &(pid as u32).to_le_bytes())?;
+            child
+                .memory()
+                .write(child_tid, &(id as u32).to_le_bytes())?;
         }
         if flags & CLONE_PARENT_SETTID != 0 {
-            self.memory.write(parent_tid, &(pid as u32).to_le_bytes())?;
+            self.memory()
+                .write(parent_tid, &(id as u32).to_le_bytes())?;
         }
-        let shared = child.shared.clone();
-        let spawned = kestrel_sched::spawn("linux process", move || {
-            child.run();
-        });
+        let spawned = kestrel_sched::spawn(
+            if thread {
+                "linux thread"
+            } else {
+                "linux process"
+            },
+            move || {
+                child.run();
+            },
+        );
         if spawned.is_none() {
-            shared.exit(Exit::Signal(signal::SIGKILL));
+            if shared.thread_exited(&child_thread) == 0 {
+                shared.exit(Exit::Signal(signal::SIGKILL));
+            }
             return Err(Errno::EAGAIN);
         }
-        Ok(pid)
+        Ok(id)
     }
 
     /// `execve`: replace the program, keeping the process.
@@ -511,17 +629,24 @@ impl Process {
         let environment = self.string_list(environment)?;
         let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
         let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
-        let loaded = load(self.vfs, &self.cwd, &path, &arguments, &environment, 0)?;
-        self.memory = loaded.memory;
+        let loaded = load(self.vfs, &self.cwd(), &path, &arguments, &environment, 0)?;
+        // The other threads end first, as on Linux; this one becomes the
+        // process's only thread.
+        self.shared.doom_others(&self.thread);
+        while self.shared.thread_count() > 1 {
+            kestrel_sched::sleep(Duration::from_millis(1));
+        }
+        self.vm = loaded.memory.vm.clone();
+        *self.group.memory.lock() = loaded.memory;
         self.context = loaded.context;
-        self.files.close_on_exec_all();
+        self.files().close_on_exec_all();
         // Handlers are code of the old program; ignoring stays.
-        for action in &mut self.actions {
+        for action in self.group.actions.lock().iter_mut() {
             if action.handler != SIG_IGN {
                 *action = Action::default();
             }
         }
-        self.shared.set_ignored(signal::ignored(&self.actions));
+        self.actions_changed();
         self.saved.clear();
         self.clear_tid = 0;
         Ok(0)
@@ -536,13 +661,13 @@ impl Process {
         let mut total = 0;
         loop {
             let mut pointer = [0u8; 8];
-            self.memory
+            self.memory()
                 .read(address + 8 * list.len() as u64, &mut pointer)?;
             let pointer = u64::from_le_bytes(pointer);
             if pointer == 0 {
                 return Ok(list);
             }
-            let string = self.memory.read_string(pointer, stack::MAX_STACK_IMAGE)?;
+            let string = self.memory().read_string(pointer, stack::MAX_STACK_IMAGE)?;
             total += string.len() + 1;
             if total > stack::MAX_STACK_IMAGE || list.len() > 4096 {
                 return Err(Errno::E2BIG);
@@ -565,13 +690,19 @@ impl Process {
             return None;
         };
         match call {
-            Call::Exit | Call::ExitGroup => return Some(Exit::Code(arguments[0] as u8)),
+            // `exit` ends the thread; the process ends with its last one.
+            Call::Exit => return Some(Exit::Code(arguments[0] as u8)),
+            Call::ExitGroup => {
+                let exit = Exit::Code(arguments[0] as u8);
+                self.shared.exit_group(exit);
+                return Some(exit);
+            }
             // The context comes back whole, result register included.
             Call::RtSigreturn => {
                 match self.saved.pop() {
                     Some((context, mask)) => {
                         self.context = context;
-                        self.shared.set_blocked(mask);
+                        self.thread.set_blocked(mask);
                     }
                     None => return Some(Exit::Signal(SIGSEGV)),
                 }
@@ -600,16 +731,16 @@ impl Process {
     }
 
     fn path(&mut self, address: u64) -> Result<String> {
-        let bytes = self.memory.read_string(address, PATH_MAX)?;
+        let bytes = self.memory().read_string(address, PATH_MAX)?;
         String::from_utf8(bytes).map_err(|_| Errno::ENOENT)
     }
 
     /// Where a `*at` call's relative paths start.
     fn base(&self, directory: u64) -> Result<Arc<Location>> {
         if directory == AT_FDCWD || directory as i32 == -100 {
-            return Ok(self.cwd.clone());
+            return Ok(self.cwd());
         }
-        let file = self.files.get(directory)?;
+        let file = self.files().get(directory)?;
         let location = file.vfs().ok_or(Errno::ENOTDIR)?.location().clone();
         if location.inode().kind() != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -651,17 +782,17 @@ impl Process {
                     _ => Op::Close { fd: a[0] },
                 };
                 // A non-blocking descriptor tries once, as a queue does.
-                let mode = if self.files.nonblocking(a[0]) {
+                let mode = if self.files().nonblocking(a[0]) {
                     Mode::Try
                 } else {
                     Mode::Wait
                 };
-                io::execute(&mut self.memory, &mut self.files, &op, mode)
+                io::execute(&self.group.memory, &self.group.files, &op, mode)
                     .unwrap_or(Err(Errno::EAGAIN))
             }
             Call::Fsync => io::execute(
-                &mut self.memory,
-                &mut self.files,
+                &self.group.memory,
+                &self.group.files,
                 &Op::Fsync { fd: a[0] },
                 Mode::Wait,
             )
@@ -670,7 +801,7 @@ impl Process {
             Call::Rename => {
                 let (old, new) = (self.path(a[0])?, self.path(a[1])?);
                 self.vfs
-                    .rename(&self.cwd, &old, &self.cwd, &new)
+                    .rename(&self.cwd(), &old, &self.cwd(), &new)
                     .map(|()| 0)
             }
             Call::Renameat => self.rename(a[0], a[1], a[2], a[3], 0),
@@ -718,12 +849,12 @@ impl Process {
             }
             Call::Statfs => {
                 let path = self.path(a[0])?;
-                let location = self.vfs.resolve(&self.cwd, &path, true)?;
+                let location = self.vfs.resolve(&self.cwd(), &path, true)?;
                 let stats = location.inode().statfs()?;
                 self.write_statfs(a[1], &stats)
             }
             Call::Fstatfs => {
-                let file = self.files.get(a[0])?;
+                let file = self.files().get(a[0])?;
                 let stats = file.vfs().ok_or(Errno::ENOSYS)?.inode().statfs()?;
                 self.write_statfs(a[1], &stats)
             }
@@ -749,7 +880,7 @@ impl Process {
                     return Err(Errno::EINVAL);
                 }
                 let mut value = [0u8; 32];
-                self.memory.read(a[1], &mut value)?;
+                self.memory().read(a[1], &mut value)?;
                 let field = |at: usize| -> Result<Duration> {
                     let seconds =
                         i64::from_le_bytes(value[at..at + 8].try_into().expect("8 bytes"));
@@ -782,7 +913,7 @@ impl Process {
             Call::Accept4 => self.accept(a[0], a[1], a[2], a[3]),
             Call::Connect => {
                 let peer = self.read_sockaddr(a[1], a[2])?;
-                let nonblocking = self.files.nonblocking(a[0]);
+                let nonblocking = self.files().nonblocking(a[0]);
                 self.with_socket(a[0], |socket| socket.connect(peer, nonblocking))
                     .map(|()| 0)
             }
@@ -801,13 +932,13 @@ impl Process {
                     None
                 };
                 let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
-                self.memory.read(a[1], &mut data)?;
+                self.memory().read(a[1], &mut data)?;
                 self.send_on(a[0], &data, peer, a[3])
             }
             Call::Recvfrom => {
                 let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
                 let (len, from) = self.recv_on(a[0], &mut data, a[3])?;
-                self.memory.write(a[1], &data[..len])?;
+                self.memory().write(a[1], &data[..len])?;
                 if let (Some(from), true) = (from, a[4] != 0) {
                     self.write_sockaddr(a[4], a[5], from)?;
                 }
@@ -828,7 +959,7 @@ impl Process {
             Call::Getsockopt => self.getsockopt(a[0], a[1], a[2], a[3], a[4]),
             Call::KqSetup => self.kq_setup(a[0], a[1]),
             Call::KqEnter => {
-                let file = self.files.get(a[0])?;
+                let file = self.files().get(a[0])?;
                 let queue = file.kq().ok_or(Errno::EBADF)?;
                 let (submit, complete) = (
                     u32::try_from(a[1]).map_err(|_| Errno::EINVAL)?,
@@ -836,31 +967,31 @@ impl Process {
                 );
                 queue.enter(
                     self.shared.pid,
-                    &mut self.memory,
-                    &mut self.files,
+                    &self.group.memory,
+                    &self.group.files,
                     submit,
                     complete,
                     a[3],
                 )
             }
             Call::Readv | Call::Writev => {
-                let file = self.files.get(a[0])?;
+                let file = self.files().get(a[0])?;
                 if a[2] > 1024 {
                     return Err(Errno::EINVAL);
                 }
                 let mut total = 0u64;
                 for index in 0..a[2] {
                     let mut vector = [0; 16];
-                    self.memory.read(a[1] + 16 * index, &mut vector)?;
+                    self.memory().read(a[1] + 16 * index, &mut vector)?;
                     let base = u64::from_le_bytes(vector[..8].try_into().expect("8 bytes"));
                     let len = u64::from_le_bytes(vector[8..].try_into().expect("8 bytes")) as usize;
                     let mut buffer = alloc::vec![0; len.min(1 << 20)];
                     let done = if call == Call::Writev {
-                        self.memory.read(base, &mut buffer)?;
+                        self.memory().read(base, &mut buffer)?;
                         file.write(&buffer)?
                     } else {
                         let read = file.read(&mut buffer)?;
-                        self.memory.write(base, &buffer[..read])?;
+                        self.memory().write(base, &buffer[..read])?;
                         read
                     };
                     total += done as u64;
@@ -879,11 +1010,11 @@ impl Process {
                     2 => Whence::End,
                     _ => return Err(Errno::EINVAL),
                 };
-                self.files.get(a[0])?.seek(a[1] as i64, whence)
+                self.files().get(a[0])?.seek(a[1] as i64, whence)
             }
             Call::Fstat => {
-                let metadata = self.files.get(a[0])?.metadata();
-                self.memory.write(a[1], &abi::stat(&metadata))?;
+                let metadata = self.files().get(a[0])?.metadata();
+                self.memory().write(a[1], &abi::stat(&metadata))?;
                 Ok(0)
             }
             Call::Stat | Call::Lstat => self.stat(
@@ -899,21 +1030,21 @@ impl Process {
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
             Call::Getdents64 => self.getdents(a[0], a[1], a[2]),
             Call::Getcwd => {
-                let mut path = self.vfs.path_of(&self.cwd)?.into_bytes();
+                let mut path = self.vfs.path_of(&self.cwd())?.into_bytes();
                 path.push(0);
                 if path.len() as u64 > a[1] {
                     return Err(Errno::ERANGE);
                 }
-                self.memory.write(a[0], &path)?;
+                self.memory().write(a[0], &path)?;
                 Ok(path.len() as u64)
             }
             Call::Chdir => {
                 let path = self.path(a[0])?;
-                let location = self.vfs.resolve(&self.cwd, &path, true)?;
+                let location = self.vfs.resolve(&self.cwd(), &path, true)?;
                 if location.inode().kind() != FileType::Directory {
                     return Err(Errno::ENOTDIR);
                 }
-                self.cwd = location;
+                *self.group.cwd.lock() = location;
                 Ok(0)
             }
             Call::Mkdir => self.mkdir(AT_FDCWD, a[0], a[1]),
@@ -925,9 +1056,9 @@ impl Process {
             Call::Readlinkat => self.readlink(a[0], a[1], a[2], a[3]),
             Call::Access => self.access(AT_FDCWD, a[0]),
             Call::Faccessat => self.access(a[0], a[1]),
-            Call::Dup => Ok(self.files.copy_from(a[0], 0, false)? as u64),
+            Call::Dup => Ok(self.files().copy_from(a[0], 0, false)? as u64),
             Call::Dup2 | Call::Dup3 => {
-                self.files.get(a[0])?;
+                self.files().get(a[0])?;
                 if a[0] == a[1] {
                     return if call == Call::Dup2 {
                         Ok(a[1])
@@ -936,16 +1067,16 @@ impl Process {
                     };
                 }
                 let close_on_exec = call == Call::Dup3 && a[2] & abi::O_CLOEXEC != 0;
-                self.files.copy(a[0], a[1] as usize, close_on_exec)?;
+                self.files().copy(a[0], a[1] as usize, close_on_exec)?;
                 Ok(a[1])
             }
             Call::Fcntl => self.fcntl(a[0], a[1], a[2]),
             Call::Ioctl => self.ioctl(a[0], a[1], a[2]),
-            Call::Brk => Ok(self.memory.brk(a[0])),
+            Call::Brk => Ok(self.memory().brk(a[0])),
             Call::Mmap => self.mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
-            Call::Munmap => self.memory.unmap(a[0], a[1]).map(|()| 0),
+            Call::Munmap => self.memory().unmap(a[0], a[1]).map(|()| 0),
             Call::Mprotect => self
-                .memory
+                .memory()
                 .protect(a[0], a[1], Protection::from_bits(a[2]))
                 .map(|()| 0),
             Call::Madvise => Ok(0),
@@ -962,16 +1093,18 @@ impl Process {
                 for (index, field) in fields.iter().enumerate() {
                     name[65 * index..65 * index + field.len()].copy_from_slice(field.as_bytes());
                 }
-                self.memory.write(a[0], &name)?;
+                self.memory().write(a[0], &name)?;
                 Ok(0)
             }
-            Call::Getpid | Call::Gettid => Ok(u64::from(self.shared.pid)),
+            Call::Getpid => Ok(u64::from(self.shared.pid)),
+            Call::Gettid => Ok(u64::from(self.thread.tid)),
             Call::Getppid => Ok(u64::from(self.shared.parent_pid())),
             Call::Getuid | Call::Geteuid | Call::Getgid | Call::Getegid => Ok(0),
             Call::SetTidAddress => {
                 self.clear_tid = a[0];
-                Ok(u64::from(self.shared.pid))
+                Ok(u64::from(self.thread.tid))
             }
+            Call::Futex => self.futex(a),
             Call::SetRobustList => Ok(0),
             Call::RtSigaction => {
                 let number = u8::try_from(a[0])
@@ -980,27 +1113,28 @@ impl Process {
                     .ok_or(Errno::EINVAL)?;
                 let slot = usize::from(number - 1);
                 if a[2] != 0 {
-                    self.memory.write(a[2], &self.actions[slot].to_bytes())?;
+                    let action = self.group.actions.lock()[slot];
+                    self.memory().write(a[2], &action.to_bytes())?;
                 }
                 if a[1] != 0 {
                     if signal::bit(number) & signal::UNBLOCKABLE != 0 {
                         return Err(Errno::EINVAL);
                     }
                     let mut bytes = [0u8; Action::SIZE];
-                    self.memory.read(a[1], &mut bytes)?;
-                    self.actions[slot] = Action::from_bytes(&bytes);
-                    self.shared.set_ignored(signal::ignored(&self.actions));
+                    self.memory().read(a[1], &mut bytes)?;
+                    self.group.actions.lock()[slot] = Action::from_bytes(&bytes);
+                    self.actions_changed();
                 }
                 Ok(0)
             }
             Call::RtSigprocmask => {
-                let old = self.shared.blocked();
+                let old = self.thread.blocked();
                 if a[2] != 0 {
-                    self.memory.write(a[2], &old.to_le_bytes())?;
+                    self.memory().write(a[2], &old.to_le_bytes())?;
                 }
                 if a[1] != 0 {
                     let mut bytes = [0u8; 8];
-                    self.memory.read(a[1], &mut bytes)?;
+                    self.memory().read(a[1], &mut bytes)?;
                     let set = u64::from_le_bytes(bytes);
                     let new = match a[0] {
                         0 => old | set,
@@ -1008,15 +1142,15 @@ impl Process {
                         2 => set,
                         _ => return Err(Errno::EINVAL),
                     };
-                    self.shared.set_blocked(new);
+                    self.thread.set_blocked(new);
                 }
                 Ok(0)
             }
             Call::RtSigsuspend => {
                 let mut bytes = [0u8; 8];
-                self.memory.read(a[0], &mut bytes)?;
-                self.restore_mask = Some(self.shared.blocked());
-                self.shared.set_blocked(u64::from_le_bytes(bytes));
+                self.memory().read(a[0], &mut bytes)?;
+                self.restore_mask = Some(self.thread.blocked());
+                self.thread.set_blocked(u64::from_le_bytes(bytes));
                 self.wait_for_signal();
                 Err(Errno::EINTR)
             }
@@ -1029,7 +1163,7 @@ impl Process {
                 if a[1] != 0 {
                     let mut stack = [0u8; 24];
                     stack[8..12].copy_from_slice(&2i32.to_le_bytes());
-                    self.memory.write(a[1], &stack)?;
+                    self.memory().write(a[1], &stack)?;
                 }
                 Ok(0)
             }
@@ -1046,10 +1180,10 @@ impl Process {
                     None => Ok(0),
                     Some((pid, exit)) => {
                         if a[1] != 0 {
-                            self.memory.write(a[1], &exit.status().to_le_bytes())?;
+                            self.memory().write(a[1], &exit.status().to_le_bytes())?;
                         }
                         if a[3] != 0 {
-                            self.memory.write(a[3], &[0; 144])?;
+                            self.memory().write(a[3], &[0; 144])?;
                         }
                         Ok(u64::from(pid))
                     }
@@ -1058,31 +1192,46 @@ impl Process {
             Call::Kill => {
                 family::kill(&self.shared, i64::from(a[0] as i32), a[1] as u8).map(|()| 0)
             }
-            Call::Tkill => {
-                family::kill(&self.shared, i64::from(a[0] as i32).max(1), a[1] as u8).map(|()| 0)
-            }
-            Call::Tgkill => {
-                family::kill(&self.shared, i64::from(a[1] as i32).max(1), a[2] as u8).map(|()| 0)
+            // To one thread.
+            Call::Tkill | Call::Tgkill => {
+                let (group, tid, number) = if call == Call::Tkill {
+                    (None, a[0], a[1])
+                } else {
+                    (Some(a[0]), a[1], a[2])
+                };
+                let thread = family::find_thread(tid as u32).ok_or(Errno::ESRCH)?;
+                let process = thread.process().ok_or(Errno::ESRCH)?;
+                if group.is_some_and(|group| group as u32 != process.pid) {
+                    return Err(Errno::ESRCH);
+                }
+                if number > u64::from(signal::NSIG) {
+                    return Err(Errno::EINVAL);
+                }
+                thread.send(number as u8);
+                Ok(0)
             }
             Call::Pipe | Call::Pipe2 => {
                 let flags = if call == Call::Pipe2 { a[1] } else { 0 };
                 let close_on_exec = flags & abi::O_CLOEXEC != 0;
                 let (reader, writer) = crate::pipe::pipe();
-                let read_fd = self.files.add(reader, close_on_exec)?;
-                let write_fd = match self.files.add(writer, close_on_exec) {
+                let read_fd = self.files().add(reader, close_on_exec)?;
+                // Bound first: a guard in a `match` scrutinee would live
+                // through the arms, which lock the table again.
+                let added = self.files().add(writer, close_on_exec);
+                let write_fd = match added {
                     Ok(fd) => fd,
                     Err(error) => {
-                        let _ = self.files.close(read_fd as u64);
+                        let _ = self.files().close(read_fd as u64);
                         return Err(error);
                     }
                 };
                 let nonblocking = flags & abi::O_NONBLOCK != 0;
-                self.files.set_nonblocking(read_fd as u64, nonblocking)?;
-                self.files.set_nonblocking(write_fd as u64, nonblocking)?;
+                self.files().set_nonblocking(read_fd as u64, nonblocking)?;
+                self.files().set_nonblocking(write_fd as u64, nonblocking)?;
                 let mut bytes = [0u8; 8];
                 bytes[..4].copy_from_slice(&(read_fd as i32).to_le_bytes());
                 bytes[4..].copy_from_slice(&(write_fd as i32).to_le_bytes());
-                self.memory.write(a[0], &bytes)?;
+                self.memory().write(a[0], &bytes)?;
                 Ok(0)
             }
             Call::Setpgid => {
@@ -1111,17 +1260,19 @@ impl Process {
                     .ok_or(Errno::ESRCH),
             },
             Call::Umask => {
-                let old = self.umask;
-                self.umask = (a[0] & 0o777) as u16;
+                let old = self
+                    .group
+                    .umask
+                    .swap((a[0] & 0o777) as u32, Ordering::Relaxed);
                 Ok(u64::from(old))
             }
             Call::Getrusage => {
-                self.memory.write(a[1], &[0; 144])?;
+                self.memory().write(a[1], &[0; 144])?;
                 Ok(0)
             }
             Call::Times => {
                 if a[0] != 0 {
-                    self.memory.write(a[0], &[0; 32])?;
+                    self.memory().write(a[0], &[0; 32])?;
                 }
                 Ok(time::now().as_millis() as u64 / 10)
             }
@@ -1131,7 +1282,7 @@ impl Process {
                     let mut out = [0u8; 16];
                     out[..8].copy_from_slice(&(now.as_secs() + BOOT_EPOCH).to_le_bytes());
                     out[8..].copy_from_slice(&u64::from(now.subsec_micros()).to_le_bytes());
-                    self.memory.write(a[0], &out)?;
+                    self.memory().write(a[0], &out)?;
                 }
                 Ok(0)
             }
@@ -1139,16 +1290,16 @@ impl Process {
                 let mut info = [0u8; 112];
                 info[..8].copy_from_slice(&time::now().as_secs().to_le_bytes());
                 info[104..108].copy_from_slice(&1u32.to_le_bytes());
-                self.memory.write(a[0], &info)?;
+                self.memory().write(a[0], &info)?;
                 Ok(0)
             }
             Call::Truncate => {
                 let path = self.path(a[0])?;
-                let location = self.vfs.resolve(&self.cwd, &path, true)?;
+                let location = self.vfs.resolve(&self.cwd(), &path, true)?;
                 location.inode().truncate(a[1]).map(|()| 0)
             }
             Call::Ftruncate => {
-                let file = self.files.get(a[0])?;
+                let file = self.files().get(a[0])?;
                 file.vfs()
                     .ok_or(Errno::EINVAL)?
                     .inode()
@@ -1157,7 +1308,7 @@ impl Process {
             }
             Call::Symlink => {
                 let (target, path) = (self.path(a[0])?, self.path(a[1])?);
-                self.vfs.symlink(&self.cwd, &target, &path).map(|()| 0)
+                self.vfs.symlink(&self.cwd(), &target, &path).map(|()| 0)
             }
             Call::Symlinkat => {
                 let (target, path) = (self.path(a[0])?, self.path(a[2])?);
@@ -1166,7 +1317,7 @@ impl Process {
             }
             Call::Link => {
                 let (existing, path) = (self.path(a[0])?, self.path(a[1])?);
-                self.vfs.link(&self.cwd, &existing, &path).map(|()| 0)
+                self.vfs.link(&self.cwd(), &existing, &path).map(|()| 0)
             }
             Call::Linkat => {
                 let existing = self.path(a[1])?;
@@ -1192,9 +1343,9 @@ impl Process {
                     // The mask holds while waiting; signals it lets through
                     // are taken under it, then the old one comes back.
                     let mut mask = [0u8; 8];
-                    self.memory.read(a[3], &mut mask)?;
-                    self.restore_mask = Some(self.shared.blocked());
-                    self.shared.set_blocked(u64::from_le_bytes(mask));
+                    self.memory().read(a[3], &mut mask)?;
+                    self.restore_mask = Some(self.thread.blocked());
+                    self.thread.set_blocked(u64::from_le_bytes(mask));
                 }
                 self.poll(a[0], a[1], timeout)
             }
@@ -1211,7 +1362,7 @@ impl Process {
                 let mut out = [0u8; 16];
                 out[..8].copy_from_slice(&seconds.to_le_bytes());
                 out[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_le_bytes());
-                self.memory.write(a[1], &out)?;
+                self.memory().write(a[1], &out)?;
                 Ok(0)
             }
             Call::Nanosleep => {
@@ -1238,7 +1389,7 @@ impl Process {
             Call::Getrandom => {
                 let mut bytes = alloc::vec![0; (a[1] as usize).min(1 << 16)];
                 random_bytes(&mut bytes);
-                self.memory.write(a[0], &bytes)?;
+                self.memory().write(a[0], &bytes)?;
                 Ok(bytes.len() as u64)
             }
             Call::Prlimit64 => {
@@ -1254,7 +1405,7 @@ impl Process {
                     let mut out = [0u8; 16];
                     out[..8].copy_from_slice(&limit.to_le_bytes());
                     out[8..].copy_from_slice(&limit.to_le_bytes());
-                    self.memory.write(a[3], &out)?;
+                    self.memory().write(a[3], &out)?;
                 }
                 Ok(0)
             }
@@ -1294,9 +1445,9 @@ impl Process {
         };
         let inode = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if directory == AT_FDCWD {
-                self.cwd.inode().clone()
+                self.cwd().inode().clone()
             } else {
-                self.files
+                self.files()
                     .get(directory)?
                     .vfs()
                     .ok_or(Errno::EPERM)?
@@ -1325,7 +1476,7 @@ impl Process {
             });
         }
         let mut bytes = [0u8; 32];
-        self.memory.read(address, &mut bytes)?;
+        self.memory().read(address, &mut bytes)?;
         let time = |at: usize| -> Result<Option<Duration>> {
             let seconds = i64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
             let nanoseconds =
@@ -1364,8 +1515,62 @@ impl Process {
         for (index, value) in fields.iter().enumerate() {
             out[8 * index..8 * index + 8].copy_from_slice(&value.to_le_bytes());
         }
-        self.memory.write(address, &out)?;
+        self.memory().write(address, &out)?;
         Ok(0)
+    }
+
+    /// `futex`: the operations C libraries use for threads.
+    fn futex(&mut self, a: [u64; 6]) -> Result<u64> {
+        const WAIT: u64 = 0;
+        const WAKE: u64 = 1;
+        const REQUEUE: u64 = 3;
+        const CMP_REQUEUE: u64 = 4;
+        const WAIT_BITSET: u64 = 9;
+        const WAKE_BITSET: u64 = 10;
+        const PRIVATE: u64 = 128;
+        const CLOCK_REALTIME: u64 = 256;
+        let (address, operation, value) = (a[0], a[1] & !(PRIVATE | CLOCK_REALTIME), a[2] as u32);
+        match operation {
+            WAIT | WAIT_BITSET => {
+                // WAIT's timeout is relative; WAIT_BITSET's is a point in
+                // time, on the realtime clock if asked.
+                let deadline = if a[3] == 0 {
+                    None
+                } else {
+                    let timeout = self.timespec(a[3])?;
+                    Some(if operation == WAIT {
+                        time::now() + timeout
+                    } else if a[1] & CLOCK_REALTIME != 0 {
+                        timeout.saturating_sub(Duration::from_secs(BOOT_EPOCH))
+                    } else {
+                        timeout
+                    })
+                };
+                let bitset = if operation == WAIT {
+                    u32::MAX
+                } else {
+                    a[5] as u32
+                };
+                futex::wait(&self.group, address, value, deadline, bitset).map(|()| 0)
+            }
+            WAKE | WAKE_BITSET => {
+                let bitset = if operation == WAKE {
+                    u32::MAX
+                } else {
+                    a[5] as u32
+                };
+                if bitset == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(u64::from(futex::wake(&self.group, address, value, bitset)))
+            }
+            REQUEUE | CMP_REQUEUE => {
+                let expected = (operation == CMP_REQUEUE).then_some(a[5] as u32);
+                futex::requeue(&self.group, address, a[4], value, a[3] as u32, expected)
+                    .map(u64::from)
+            }
+            _ => Err(Errno::ENOSYS),
+        }
     }
 
     /// A `struct itimerval`: the interval, then what is left.
@@ -1376,13 +1581,13 @@ impl Process {
             out[at..at + 8].copy_from_slice(&time.as_secs().to_le_bytes());
             out[at + 8..at + 16].copy_from_slice(&u64::from(time.subsec_micros()).to_le_bytes());
         }
-        self.memory.write(address, &out)?;
+        self.memory().write(address, &out)?;
         Ok(0)
     }
 
     /// Run `action` on the socket at `fd`; `ENOTSOCK` if it is not one.
     fn with_socket<R>(&self, fd: u64, action: impl FnOnce(&SocketFile) -> Result<R>) -> Result<R> {
-        let file = self.files.get(fd)?;
+        let file = self.files().get(fd)?;
         action(file.socket().ok_or(Errno::ENOTSOCK)?)
     }
 
@@ -1404,9 +1609,9 @@ impl Process {
             _ => return Err(Errno::EINVAL),
         };
         let fd = self
-            .files
+            .files()
             .add(Arc::new(SocketFile::new(kind)), close_on_exec)?;
-        self.files.set_nonblocking(fd as u64, nonblocking)?;
+        self.files().set_nonblocking(fd as u64, nonblocking)?;
         Ok(fd as u64)
     }
 
@@ -1417,7 +1622,7 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let mut bytes = [0u8; 16];
-        self.memory.read(address, &mut bytes)?;
+        self.memory().read(address, &mut bytes)?;
         if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET {
             return Err(Errno::EAFNOSUPPORT);
         }
@@ -1434,23 +1639,23 @@ impl Process {
             return Ok(());
         }
         let mut len = [0u8; 4];
-        self.memory.read(len_at, &mut len)?;
+        self.memory().read(len_at, &mut len)?;
         let room = (u32::from_le_bytes(len) as usize).min(16);
         let mut bytes = [0u8; 16];
         bytes[..2].copy_from_slice(&2u16.to_le_bytes());
         bytes[2..4].copy_from_slice(&endpoint.port.to_be_bytes());
         bytes[4..8].copy_from_slice(&endpoint.address);
-        self.memory.write(address, &bytes[..room])?;
-        self.memory.write(len_at, &16u32.to_le_bytes())
+        self.memory().write(address, &bytes[..room])?;
+        self.memory().write(len_at, &16u32.to_le_bytes())
     }
 
     fn accept(&mut self, fd: u64, address: u64, len_at: u64, flags: u64) -> Result<u64> {
-        let nonblocking = self.files.nonblocking(fd);
+        let nonblocking = self.files().nonblocking(fd);
         let (socket, peer) = self.with_socket(fd, |listener| listener.accept(nonblocking))?;
         let new = self
-            .files
+            .files()
             .add(Arc::new(socket), flags & abi::O_CLOEXEC != 0)?;
-        self.files
+        self.files()
             .set_nonblocking(new as u64, flags & abi::O_NONBLOCK != 0)?;
         self.write_sockaddr(address, len_at, peer)?;
         Ok(new as u64)
@@ -1459,7 +1664,7 @@ impl Process {
     fn send_on(&mut self, fd: u64, data: &[u8], peer: Option<Endpoint>, flags: u64) -> Result<u64> {
         const MSG_DONTWAIT: u64 = 0x40;
         const MSG_NOSIGNAL: u64 = 0x4000;
-        let nonblocking = self.files.nonblocking(fd) || flags & MSG_DONTWAIT != 0;
+        let nonblocking = self.files().nonblocking(fd) || flags & MSG_DONTWAIT != 0;
         self.with_socket(fd, |socket| {
             socket.send(data, peer, nonblocking, flags & MSG_NOSIGNAL != 0)
         })
@@ -1473,14 +1678,14 @@ impl Process {
         flags: u64,
     ) -> Result<(usize, Option<Endpoint>)> {
         const MSG_DONTWAIT: u64 = 0x40;
-        let nonblocking = self.files.nonblocking(fd) || flags & MSG_DONTWAIT != 0;
+        let nonblocking = self.files().nonblocking(fd) || flags & MSG_DONTWAIT != 0;
         self.with_socket(fd, |socket| socket.recv(buffer, nonblocking))
     }
 
     /// The `iovec`s of a `struct msghdr`: (address, length) pairs.
     fn iovecs(&mut self, message: u64) -> Result<Vec<(u64, usize)>> {
         let mut header = [0u8; 56];
-        self.memory.read(message, &mut header)?;
+        self.memory().read(message, &mut header)?;
         let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().expect("8 bytes"));
         let (iov, count) = (word(16), word(24));
         if count > 1024 {
@@ -1489,7 +1694,7 @@ impl Process {
         let mut list = Vec::new();
         for index in 0..count {
             let mut entry = [0u8; 16];
-            self.memory.read(iov + 16 * index, &mut entry)?;
+            self.memory().read(iov + 16 * index, &mut entry)?;
             let base = u64::from_le_bytes(entry[..8].try_into().expect("8 bytes"));
             let len = u64::from_le_bytes(entry[8..].try_into().expect("8 bytes")) as usize;
             list.push((base, len.min(io::MAX_TRANSFER)));
@@ -1499,7 +1704,7 @@ impl Process {
 
     fn sendmsg(&mut self, fd: u64, message: u64, flags: u64) -> Result<u64> {
         let mut header = [0u8; 16];
-        self.memory.read(message, &mut header)?;
+        self.memory().read(message, &mut header)?;
         let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
         let name_len = u64::from(u32::from_le_bytes(
             header[8..12].try_into().expect("4 bytes"),
@@ -1514,7 +1719,7 @@ impl Process {
             let start = data.len();
             data.resize((start + len).min(io::MAX_TRANSFER), 0);
             let end = data.len();
-            self.memory.read(base, &mut data[start..end])?;
+            self.memory().read(base, &mut data[start..end])?;
         }
         self.send_on(fd, &data, peer, flags)
     }
@@ -1534,20 +1739,20 @@ impl Process {
                 break;
             }
             let chunk = room.min(len - done);
-            self.memory.write(base, &data[done..done + chunk])?;
+            self.memory().write(base, &data[done..done + chunk])?;
             done += chunk;
         }
         let mut header = [0u8; 56];
-        self.memory.read(message, &mut header)?;
+        self.memory().read(message, &mut header)?;
         let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
         if let (Some(from), true) = (from, name != 0) {
             self.write_sockaddr(name, message + 8, from)?;
         } else {
-            self.memory.write(message + 8, &0u32.to_le_bytes())?;
+            self.memory().write(message + 8, &0u32.to_le_bytes())?;
         }
         // No control messages, no flags.
-        self.memory.write(message + 40, &0u64.to_le_bytes())?;
-        self.memory.write(message + 48, &0u32.to_le_bytes())?;
+        self.memory().write(message + 40, &0u64.to_le_bytes())?;
+        self.memory().write(message + 48, &0u32.to_le_bytes())?;
         Ok(len as u64)
     }
 
@@ -1581,12 +1786,12 @@ impl Process {
             _ => 0,
         };
         let mut len = [0u8; 4];
-        self.memory.read(len_at, &mut len)?;
+        self.memory().read(len_at, &mut len)?;
         if u32::from_le_bytes(len) < 4 {
             return Err(Errno::EINVAL);
         }
-        self.memory.write(value, &answer.to_le_bytes())?;
-        self.memory.write(len_at, &4u32.to_le_bytes())?;
+        self.memory().write(value, &answer.to_le_bytes())?;
+        self.memory().write(len_at, &4u32.to_le_bytes())?;
         Ok(0)
     }
 
@@ -1596,7 +1801,7 @@ impl Process {
     fn kq_setup(&mut self, entries: u64, params: u64) -> Result<u64> {
         let entries = u32::try_from(entries).map_err(|_| Errno::EINVAL)?;
         let queue = Arc::new(Kq::new(self.shared.pid, entries)?);
-        let address = self.memory.map_frames(queue.frames())?;
+        let address = self.memory().map_frames(queue.frames())?;
         let layout = queue.layout();
         let out = kq::Params {
             entries: layout.entries,
@@ -1604,8 +1809,8 @@ impl Process {
             address,
             size: layout.size() as u64,
         };
-        self.memory.write(params, &out.to_bytes())?;
-        let fd = self.files.add(queue, true)?;
+        self.memory().write(params, &out.to_bytes())?;
+        let fd = self.files().add(queue, true)?;
         Ok(fd as u64)
     }
 
@@ -1616,23 +1821,25 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let mut bytes = alloc::vec![0u8; count as usize * PollFd::SIZE];
-        self.memory.read(address, &mut bytes)?;
+        self.memory().read(address, &mut bytes)?;
         let mut fds: Vec<PollFd> = bytes.chunks(PollFd::SIZE).map(PollFd::from_bytes).collect();
-        let ready = poll::poll(&self.files, &mut fds, timeout)?;
+        let ready = poll::poll(&self.group.files, &mut fds, timeout)?;
         for (chunk, entry) in bytes.chunks_mut(PollFd::SIZE).zip(&fds) {
             chunk.copy_from_slice(&entry.to_bytes());
         }
-        self.memory.write(address, &bytes)?;
+        self.memory().write(address, &bytes)?;
         Ok(ready as u64)
     }
 
     /// `sendfile`: copy from one descriptor to another in the kernel. From
     /// the file's position, or from `*offset` (which moves instead).
     fn sendfile(&mut self, out_fd: u64, in_fd: u64, offset: u64, count: u64) -> Result<u64> {
-        let (from, to) = (self.files.get(in_fd)?, self.files.get(out_fd)?);
+        // One statement each: two guards of one lock in a statement deadlock.
+        let from = self.files().get(in_fd)?;
+        let to = self.files().get(out_fd)?;
         let mut position = if offset != 0 {
             let mut bytes = [0u8; 8];
-            self.memory.read(offset, &mut bytes)?;
+            self.memory().read(offset, &mut bytes)?;
             Some(u64::from_le_bytes(bytes))
         } else {
             None
@@ -1665,7 +1872,7 @@ impl Process {
             }
         }
         if let (Some(at), true) = (position, offset != 0) {
-            self.memory.write(offset, &at.to_le_bytes())?;
+            self.memory().write(offset, &at.to_le_bytes())?;
         }
         Ok(done)
     }
@@ -1673,7 +1880,7 @@ impl Process {
     /// Sleep until `deadline`, or until a signal comes (`EINTR`).
     fn sleep_until(&self, deadline: Duration) -> Result<u64> {
         loop {
-            if self.shared.interrupted() {
+            if self.thread.interrupted() {
                 return Err(Errno::EINTR);
             }
             let left = deadline.saturating_sub(time::now());
@@ -1686,7 +1893,7 @@ impl Process {
 
     fn timespec(&mut self, address: u64) -> Result<Duration> {
         let mut raw = [0u8; 16];
-        self.memory.read(address, &mut raw)?;
+        self.memory().read(address, &mut raw)?;
         let seconds = i64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
         let nanos = i64::from_le_bytes(raw[8..].try_into().expect("8 bytes"));
         if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
@@ -1701,15 +1908,15 @@ impl Process {
         let file = self.vfs.open(
             &base,
             &path,
-            abi::open_options(flags, mode & !u64::from(self.umask)),
+            abi::open_options(flags, mode & !u64::from(self.umask())),
         )?;
         let metadata = file.inode().metadata();
         let file: Arc<dyn File> = match metadata.kind {
             FileType::CharDevice => open_device(metadata.rdev)?,
             _ => Arc::new(VfsFile(file)),
         };
-        let fd = self.files.add(file, flags & abi::O_CLOEXEC != 0)?;
-        self.files
+        let fd = self.files().add(file, flags & abi::O_CLOEXEC != 0)?;
+        self.files()
             .set_nonblocking(fd as u64, flags & abi::O_NONBLOCK != 0)?;
         Ok(fd as u64)
     }
@@ -1717,18 +1924,18 @@ impl Process {
     fn stat(&mut self, directory: u64, path: u64, out: u64, flags: u64) -> Result<u64> {
         let path = self.path(path)?;
         let metadata = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            self.files.get(directory)?.metadata()
+            self.files().get(directory)?.metadata()
         } else {
             let base = self.base(directory)?;
             self.vfs
                 .stat(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
         };
-        self.memory.write(out, &abi::stat(&metadata))?;
+        self.memory().write(out, &abi::stat(&metadata))?;
         Ok(0)
     }
 
     fn getdents(&mut self, fd: u64, out: u64, size: u64) -> Result<u64> {
-        let file = self.files.get(fd)?;
+        let file = self.files().get(fd)?;
         let size = size as usize;
         // The smallest record (a one-letter name) has to fit.
         if size < 24 {
@@ -1754,7 +1961,7 @@ impl Process {
             bytes.extend_from_slice(entry.name.as_bytes());
             bytes.resize(start + record, 0);
         }
-        self.memory.write(out, &bytes)?;
+        self.memory().write(out, &bytes)?;
         Ok(bytes.len() as u64)
     }
 
@@ -1766,7 +1973,7 @@ impl Process {
                 &base,
                 &path,
                 FileType::Directory,
-                (mode & 0o7777 & !u64::from(self.umask)) as u16,
+                (mode & 0o7777 & !u64::from(self.umask())) as u16,
                 (0, 0),
             )
             .map(|_| 0)
@@ -1785,7 +1992,7 @@ impl Process {
         let base = self.base(directory)?;
         let target = self.vfs.resolve(&base, &path, false)?.inode().read_link()?;
         let len = target.len().min(size as usize);
-        self.memory.write(out, &target.as_bytes()[..len])?;
+        self.memory().write(out, &target.as_bytes()[..len])?;
         Ok(len as u64)
     }
 
@@ -1805,25 +2012,25 @@ impl Process {
         match command {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 Ok(self
-                    .files
+                    .files()
                     .copy_from(fd, argument as usize, command == F_DUPFD_CLOEXEC)?
                     as u64)
             }
-            F_GETFD => Ok(u64::from(self.files.close_on_exec(fd)?)),
+            F_GETFD => Ok(u64::from(self.files().close_on_exec(fd)?)),
             F_SETFD => self
-                .files
+                .files()
                 .set_close_on_exec(fd, argument & 1 != 0)
                 .map(|()| 0),
             F_GETFL => {
-                let nonblocking = if self.files.nonblocking(fd) {
+                let nonblocking = if self.files().nonblocking(fd) {
                     abi::O_NONBLOCK
                 } else {
                     0
                 };
-                Ok(self.files.get(fd)?.access_mode() | nonblocking)
+                Ok(self.files().get(fd)?.access_mode() | nonblocking)
             }
             F_SETFL => self
-                .files
+                .files()
                 .set_nonblocking(fd, argument & abi::O_NONBLOCK != 0)
                 .map(|()| 0),
             _ => Err(Errno::EINVAL),
@@ -1844,22 +2051,22 @@ impl Process {
         const TCSETSF2: u64 = 0x402C_542D;
         const SPEED: u32 = 115_200;
         const FIONBIO: u64 = 0x5421;
-        let file = self.files.get(fd)?;
+        let file = self.files().get(fd)?;
         if request == FIONBIO {
             let mut on = [0u8; 4];
-            self.memory.read(argument, &mut on)?;
-            return self.files.set_nonblocking(fd, on != [0; 4]).map(|()| 0);
+            self.memory().read(argument, &mut on)?;
+            return self.files().set_nonblocking(fd, on != [0; 4]).map(|()| 0);
         }
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {
             TCGETS => {
-                self.memory
+                self.memory()
                     .write(argument, &terminal.termios().to_bytes())?;
                 Ok(0)
             }
             TCSETS..=TCSETSF | TCSETS2..=TCSETSF2 => {
                 let mut bytes = [0u8; crate::tty::Termios::SIZE];
-                self.memory.read(argument, &mut bytes)?;
+                self.memory().read(argument, &mut bytes)?;
                 terminal.set_termios(crate::tty::Termios::from_bytes(&bytes));
                 Ok(0)
             }
@@ -1868,18 +2075,18 @@ impl Process {
                 bytes[..crate::tty::Termios::SIZE].copy_from_slice(&terminal.termios().to_bytes());
                 bytes[crate::tty::Termios::SIZE..][..4].copy_from_slice(&SPEED.to_le_bytes());
                 bytes[crate::tty::Termios::SIZE + 4..].copy_from_slice(&SPEED.to_le_bytes());
-                self.memory.write(argument, &bytes)?;
+                self.memory().write(argument, &bytes)?;
                 Ok(0)
             }
             TIOCSPGRP => {
                 let mut group = [0u8; 4];
-                self.memory.read(argument, &mut group)?;
+                self.memory().read(argument, &mut group)?;
                 terminal.set_foreground(u32::from_le_bytes(group));
                 Ok(0)
             }
             TIOCGPGRP => {
                 let group = terminal.foreground().unwrap_or_else(|| self.shared.group());
-                self.memory.write(argument, &group.to_le_bytes())?;
+                self.memory().write(argument, &group.to_le_bytes())?;
                 Ok(0)
             }
             TIOCGWINSZ => {
@@ -1888,7 +2095,7 @@ impl Process {
                 for (index, value) in size.iter().enumerate() {
                     bytes[2 * index..2 * index + 2].copy_from_slice(&value.to_le_bytes());
                 }
-                self.memory.write(argument, &bytes)?;
+                self.memory().write(argument, &bytes)?;
                 Ok(0)
             }
             _ => {
@@ -1920,7 +2127,7 @@ impl Process {
         }
         let protection_bits = Protection::from_bits(protection);
         let file = if flags & MAP_ANONYMOUS == 0 {
-            let file = self.files.get(fd)?;
+            let file = self.files().get(fd)?;
             if flags & MAP_SHARED != 0 && protection & 2 != 0 {
                 // Writing back to the file is not done yet.
                 return Err(Errno::ENODEV);
@@ -1935,9 +2142,9 @@ impl Process {
             }
             address
         } else {
-            self.memory.find_space(len).ok_or(Errno::ENOMEM)?
+            self.memory().find_space(len).ok_or(Errno::ENOMEM)?
         };
-        self.memory.add(start, start + len, protection_bits)?;
+        self.memory().add(start, start + len, protection_bits)?;
         if let Some(file) = file {
             // A private copy of the file's contents.
             let mut buffer = alloc::vec![0; len as usize];
@@ -1949,7 +2156,7 @@ impl Process {
                 }
                 done += read;
             }
-            self.memory.fill(start, &buffer[..done])?;
+            self.memory().fill(start, &buffer[..done])?;
         }
         Ok(start)
     }
@@ -1966,7 +2173,7 @@ impl Process {
                 }
                 ARCH_GET_FS => {
                     let base = self.context.fs_base;
-                    self.memory.write(address, &base.to_le_bytes())?;
+                    self.memory().write(address, &base.to_le_bytes())?;
                     Ok(0)
                 }
                 _ => Err(Errno::EINVAL),

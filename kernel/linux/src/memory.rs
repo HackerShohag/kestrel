@@ -15,7 +15,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use kestrel_core::mm::PAGE_SIZE;
-use kestrel_core::mm::vm::{UFrame, USER_END, VmError, VmPerms, VmSpace};
+use kestrel_core::mm::vm::{Access, UFrame, USER_END, VmError, VmPerms, VmSpace};
 use kestrel_vfs::{Errno, Result};
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -172,9 +172,10 @@ impl Memory {
     }
 
     /// Put a zeroed page behind `address` if a region allows it there and
-    /// none is mapped yet. Returns whether there is now a page the region
-    /// allows.
-    pub fn fault(&mut self, address: u64) -> bool {
+    /// none is mapped yet. Returns whether the program can retry `access`:
+    /// a page is there now that allows it. A page already there means
+    /// another thread mapped it first, or the access is not allowed.
+    pub fn fault(&mut self, address: u64, access: Access) -> bool {
         let Some((_, region)) = self.region(address) else {
             return false;
         };
@@ -182,8 +183,12 @@ impl Memory {
             return false;
         };
         let page = page_down(address);
-        if self.vm.query(page as usize).is_some() {
-            return false;
+        if let Some((_, mapped)) = self.vm.query(page as usize) {
+            return match access {
+                Access::Read => true,
+                Access::Write => mapped.write,
+                Access::Execute => mapped.execute,
+            };
         }
         let Some(frame) = UFrame::alloc_zeroed() else {
             return false;
@@ -199,7 +204,7 @@ impl Memory {
         if let Some((frame, _)) = self.vm.query(page) {
             return Ok(frame);
         }
-        if !self.fault(address) {
+        if !self.fault(address, Access::Read) {
             return Err(Errno::EFAULT);
         }
         self.vm
@@ -217,7 +222,7 @@ impl Memory {
             let chunk = &mut buffer[done..done + len];
             match self.vm.read_bytes(at as usize, chunk) {
                 Ok(()) => done += len,
-                Err(VmError::NotMapped) if self.fault(at) => {}
+                Err(VmError::NotMapped) if self.fault(at, Access::Read) => {}
                 Err(_) => return Err(Errno::EFAULT),
             }
         }
@@ -232,7 +237,7 @@ impl Memory {
             let len = (PAGE - at % PAGE).min((data.len() - done) as u64) as usize;
             match self.vm.write_bytes(at as usize, &data[done..done + len]) {
                 Ok(()) => done += len,
-                Err(VmError::NotMapped) if self.fault(at) => {}
+                Err(VmError::NotMapped) if self.fault(at, Access::Read) => {}
                 Err(_) => return Err(Errno::EFAULT),
             }
         }

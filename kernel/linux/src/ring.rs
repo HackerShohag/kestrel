@@ -151,8 +151,8 @@ impl Kq {
     pub fn enter(
         &self,
         caller: u32,
-        memory: &mut Memory,
-        files: &mut Files,
+        memory: &SpinLock<Memory>,
+        files: &SpinLock<Files>,
         to_submit: u32,
         min_complete: u32,
         flags: u64,
@@ -172,8 +172,8 @@ impl Kq {
     fn run(
         &self,
         state: &mut State,
-        memory: &mut Memory,
-        files: &mut Files,
+        memory: &SpinLock<Memory>,
+        files: &SpinLock<Files>,
         to_submit: u32,
         min_complete: u32,
         flags: u64,
@@ -205,8 +205,8 @@ impl Kq {
     fn submit(
         &self,
         state: &mut State,
-        memory: &mut Memory,
-        files: &mut Files,
+        memory: &SpinLock<Memory>,
+        files: &SpinLock<Files>,
         count: u32,
     ) -> Result<u64> {
         let tail = self.load(kq::SQ_TAIL);
@@ -236,6 +236,7 @@ impl Kq {
             if let Op::Timeout { timespec } = op {
                 let mut bytes = [0u8; 16];
                 match memory
+                    .lock()
                     .read(timespec, &mut bytes)
                     .and_then(|()| kq::timespec(&bytes))
                 {
@@ -265,7 +266,7 @@ impl Kq {
     }
 
     /// Post what overflowed, end expired timeouts, retry what waits.
-    fn progress(&self, state: &mut State, memory: &mut Memory, files: &mut Files) {
+    fn progress(&self, state: &mut State, memory: &SpinLock<Memory>, files: &SpinLock<Files>) {
         while self.outstanding(state) < self.layout.cq_entries {
             let Some(cqe) = state.overflow.pop_front() else {
                 break;
@@ -291,7 +292,7 @@ impl Kq {
 
     /// Wait until a waiting operation may go on: its file became ready, a
     /// timeout passed, or a signal came.
-    fn wait(&self, state: &State, files: &Files) {
+    fn wait(&self, state: &State, files: &SpinLock<Files>) {
         let now = time::now();
         let next = state
             .waiting
@@ -302,8 +303,8 @@ impl Kq {
             .waiting
             .iter()
             .filter_map(|entry| match entry.op {
-                Op::Read { fd, .. } => Some((files.get(fd).ok()?, true)),
-                Op::Write { fd, .. } => Some((files.get(fd).ok()?, false)),
+                Op::Read { fd, .. } => Some((files.lock().get(fd).ok()?, true)),
+                Op::Write { fd, .. } => Some((files.lock().get(fd).ok()?, false)),
                 _ => None,
             })
             .collect();

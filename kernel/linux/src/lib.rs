@@ -47,6 +47,8 @@ pub mod family;
 #[cfg(target_os = "none")]
 pub mod file;
 #[cfg(target_os = "none")]
+pub mod futex;
+#[cfg(target_os = "none")]
 pub mod io;
 #[cfg(target_os = "none")]
 pub mod memory;
