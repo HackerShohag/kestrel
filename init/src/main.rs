@@ -65,6 +65,7 @@ fn main() {
     #[cfg(CONFIG_USB_CONSOLE)]
     start_usb_console();
     rootfs::mount();
+    rootfs::mount_data();
 
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message

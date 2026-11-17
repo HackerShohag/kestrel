@@ -233,6 +233,15 @@ const TESTS: &[(&str, Test)] = &[
         "tty: a program reads the terminal",
         tty::a_program_reads_the_terminal,
     ),
+    (
+        "block: every CPU uses its own queue",
+        block::every_cpu_uses_its_own_queue,
+    ),
+    (
+        "lfs: files outlive their mount",
+        block::files_outlive_their_mount,
+    ),
+    ("lfs: /data is mounted", block::data_is_mounted),
     ("busybox: a shell script runs", busybox::a_shell_script_runs),
     (
         "busybox: the shell reads the terminal",
@@ -309,6 +318,7 @@ macro_rules! check {
     };
 }
 
+mod block;
 mod busybox;
 mod caps;
 mod classes;
