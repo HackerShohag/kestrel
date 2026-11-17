@@ -650,22 +650,20 @@ impl Process {
         const TIOCSPGRP: u64 = 0x5410;
         const TIOCGWINSZ: u64 = 0x5413;
         let file = self.files.get(fd)?;
-        if !file.is_terminal() {
-            return Err(Errno::ENOTTY);
-        }
+        let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {
             TCGETS => {
-                // Input: CR to NL; output: post-process, NL to CR NL; 38400
-                // baud, 8 bits, reading on; canonical with echo and signals.
-                let mut termios = [0u8; 36];
-                termios[0..4].copy_from_slice(&0o400u32.to_le_bytes());
-                termios[4..8].copy_from_slice(&0o5u32.to_le_bytes());
-                termios[8..12].copy_from_slice(&0o277u32.to_le_bytes());
-                termios[12..16].copy_from_slice(&0o105073u32.to_le_bytes());
-                self.memory.write(argument, &termios)?;
+                self.memory
+                    .write(argument, &terminal.termios().to_bytes())?;
                 Ok(0)
             }
-            TCSETS..=TCSETSF | TIOCSPGRP => Ok(0),
+            TCSETS..=TCSETSF => {
+                let mut bytes = [0u8; crate::tty::Termios::SIZE];
+                self.memory.read(argument, &mut bytes)?;
+                terminal.set_termios(crate::tty::Termios::from_bytes(&bytes));
+                Ok(0)
+            }
+            TIOCSPGRP => Ok(0),
             TIOCGPGRP => {
                 self.memory.write(argument, &self.pid.to_le_bytes())?;
                 Ok(0)

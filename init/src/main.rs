@@ -65,6 +65,8 @@ fn main() {
     #[cfg(CONFIG_USB_CONSOLE)]
     start_usb_console();
     rootfs::mount();
+    // What is typed on the serial console reaches /dev/console.
+    kestrel_linux::console::start_input();
 
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message

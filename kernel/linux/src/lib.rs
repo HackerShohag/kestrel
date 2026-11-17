@@ -11,6 +11,8 @@
 //! - `memory`: a process's regions and pages (machine only).
 //! - `file`: what a file descriptor refers to (machine only).
 //! - `process`: loading, running, the system calls (machine only).
+//! - `tty`: the line discipline and terminal settings; `console`: the
+//!   console as a terminal (machine only).
 //!
 //! All of it is safe code. The formats are tested on the host; the rest by
 //! the boot self-test, with programs in the initramfs.
@@ -23,7 +25,10 @@ extern crate alloc;
 pub mod abi;
 pub mod elf;
 pub mod stack;
+pub mod tty;
 
+#[cfg(target_os = "none")]
+pub mod console;
 #[cfg(target_os = "none")]
 pub mod file;
 #[cfg(target_os = "none")]

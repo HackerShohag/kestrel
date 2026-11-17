@@ -22,3 +22,4 @@ kestrel-vfs.workspace = true
 # is what the host tests build.
 [target.'cfg(target_os = "none")'.dependencies]
 kestrel-sched.workspace = true
+kestrel-sync.workspace = true

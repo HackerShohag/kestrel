@@ -35,9 +35,9 @@ pub trait File: Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
-    /// Whether this is a terminal, for the terminal `ioctl`s.
-    fn is_terminal(&self) -> bool {
-        false
+    /// The terminal this is, for the terminal `ioctl`s.
+    fn terminal(&self) -> Option<&'static crate::console::Terminal> {
+        None
     }
 
     /// The VFS file behind it, if there is one.
@@ -106,13 +106,13 @@ fn device(major: u32, minor: u32) -> Metadata {
     }
 }
 
-/// The kernel console, as `/dev/console`: output goes to it; there is no
-/// input yet.
+/// The kernel console, as `/dev/console`: output goes to it, and input
+/// comes from what is typed on the serial console, through its terminal.
 pub struct Console;
 
 impl File for Console {
-    fn read(&self, _buffer: &mut [u8]) -> Result<usize> {
-        Ok(0)
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        Ok(crate::console::console().read(buffer))
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {
@@ -124,8 +124,8 @@ impl File for Console {
         device(5, 1)
     }
 
-    fn is_terminal(&self) -> bool {
-        true
+    fn terminal(&self) -> Option<&'static crate::console::Terminal> {
+        Some(crate::console::console())
     }
 }
 
