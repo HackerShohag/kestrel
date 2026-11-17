@@ -131,8 +131,9 @@ fn start_usb_console() {
             );
             let poller = kestrel_sched::spawn("usb console", || {
                 // The controller interrupts when it has events; new console
-                // text waits for the next look, at most 100 ms away. An
-                // idle console takes no timer interrupts but those.
+                // text waits for the next look, at most a second away, and
+                // goes at once while the host is reading. An idle console
+                // wakes once a second, which the tickless self-test allows.
                 let line = usbcon::interrupt().and_then(|(number, level)| {
                     kestrel_core::irq::IrqLine::spi(number, level).ok()
                 });
@@ -147,7 +148,7 @@ fn start_usb_console() {
                     match &line {
                         Some(line) => {
                             if line.arm() == 0 {
-                                kestrel_sched::park_timeout(Duration::from_millis(100));
+                                kestrel_sched::park_timeout(Duration::from_secs(1));
                             }
                         }
                         // Without the line: often while there is work,
