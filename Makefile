@@ -48,6 +48,9 @@ check:
 	cargo test -p kestrel-core
 	cargo test -p kestrel-fbcon
 	cargo test -p kestrel-vfs
+	cargo test -p kestrel-blk
+	cargo test -p kestrel-lfs
+	cargo test -p kestrel-linux
 	cargo test -p xtask
 
 clean:

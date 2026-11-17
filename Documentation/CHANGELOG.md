@@ -94,6 +94,18 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.7, the block layer and a log-structured file system
+
+Added
+
+- **`kestrel-blk`** (`block/`): block devices with a queue per CPU and requests that own their buffers; a RAM disk built from frames of the frame pool; a write-back page cache in shards.
+- **`kestrel-lfs`** (`fs/lfs/`): Kestrel's native log-structured file system. Every change is appended to a log; a checkpoint, written in turn to one of two slots, makes it durable, and a crash leaves the file system as of the last one. A cleaner moves the live blocks out of the emptiest segments when space runs short. Files up to about 1 GiB, directories, hard and symbolic links, device nodes.
+- **`/data`**: a 32 MiB RAM disk with the new file system, mounted at boot. BusyBox works on it.
+- **`fsync`, `fdatasync`, `sync`, `syncfs`** reach the file systems (they did nothing before), and `kq` has an `fsync` operation.
+- Host tests: crashes before a sync, torn checkpoints, the cleaner carrying 9 MiB of writes through a 2 MiB log, a full disk that recovers. Self-tests: per-CPU block queues, a file that outlives its mount, `/data`; the Linux test program writes, syncs and reads a file there.
+- `make check` runs the host tests of the block layer, the file system and the Linux ABI too.
+- The developer's guide lists what is not implemented yet (section 12).
+
 #### 2026-11-17: milestone 4.6, `kq` queues
 
 Added

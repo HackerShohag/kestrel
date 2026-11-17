@@ -47,7 +47,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.4 | Processes: `fork`, `execve`, `wait4`, process groups, pipes, signals | done |
 | 4.5 | Exit gate: BusyBox `ash` from the initramfs | done |
 | 4.6 | `kq`: native submission and completion rings | done |
-| 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | todo |
+| 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | done |
 | 4.8 | TCP/IP on loopback, sockets | todo |
 | 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; an LTP subset | todo |
 
@@ -131,7 +131,7 @@ make crash                   # boot with deliberate crashes; each must end in a 
 make test ARCH=arm64         # the QEMU board of an architecture, for this command only
 make audit                   # the unsafe rules, the core's size budget, the file headers
 make miri                    # the core's host tests under Miri (needs nightly + the miri component)
-make check                   # host tests: the core, the console, the Kconfig reader
+make check                   # host tests: the core, the console, the VFS, block, lfs, the Linux ABI, the Kconfig reader
 ```
 
 Every `make` target runs `cargo xtask` with the same name (`cargo xtask menuconfig`, `cargo xtask test --arch arm64`), so either works. Building without a `.config` is an error, as it is for Linux.
@@ -193,6 +193,8 @@ mm/                     kestrel-mem: memory policy
 drivers/
   fbcon/                kestrel-fbcon: text console on a framebuffer
 fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
+  lfs/                  kestrel-lfs: Kestrel's native log-structured file system
+block/                  kestrel-blk: the block layer, the RAM disk, the page cache
 init/                   kestrel-kernel: the kernel image (main, the self-test)
 lib/
   bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
@@ -380,6 +382,30 @@ let usr = vfs.resolve(&root, "/usr/bin/..", true)?;      // a Location: where `.
 - No two inode locks are held at once (the RAM file system marks a directory it is removing first, under its own lock). Keep it that way in new file systems: the lock checker treats all inodes of a file system as one lock class.
 
 At boot, `init/src/rootfs.rs` makes a RAM file system the root and unpacks the initramfs into it (`boot::initrd()`: the file `\kestrel\initrd` next to the kernel on x86-64, the device tree's `linux,initrd-start` elsewhere). `cargo xtask` builds a small initramfs for every run (`target/initramfs.cpio`); `--initrd FILE` boots with another.
+
+### block (kestrel-blk)
+
+The block layer, in safe Rust; host tests with a device in memory (`cargo test -p kestrel-blk`).
+
+| Module | Role |
+| --- | --- |
+| `lib.rs` | `Device` (a driver: its size, its queues, `submit`), `Request` (owns its buffer), `Completion`, and `Disk`: what file systems use. `Disk` checks every request against the device and puts it on the queue of the CPU that makes it |
+| `ramdisk` | `RamDisk`: a frame from the frame pool per block, taken on first write; a queue per CPU |
+| `cache` | `Cache`: the page cache. Write-back, in shards with a lock each; drops the least recently used block (writing it out if dirty); `sync` writes dirty blocks in block order and flushes the device |
+
+A driver gets requests already checked: the block range lies inside the device and buffers are whole 4 KiB blocks. It completes each request's `Completion` with the buffer, from any context. A new driver implements `Device`; one with hardware queues reports them in `queues()`.
+
+### fs/lfs (kestrel-lfs)
+
+Kestrel's native file system, log-structured, in safe Rust; host tests (`cargo test -p kestrel-lfs`) mount it on a disk in memory, crash it, tear its checkpoints and fill it.
+
+- Format (`format.rs`): block 0 is the superblock; blocks 1 and 2 are checkpoints written in turn; the log starts at block 4, in segments of 64 blocks. An inode is one block (480 direct addresses, an indirect and a double-indirect block: files up to about 1 GiB). The inode map (512 inode addresses per block) is in the log; a checkpoint names its blocks. Superblock, checkpoints and inodes end in a checksum.
+- Writing: changes collect in memory. A commit appends file blocks, then indirect blocks and inodes, then the inode map, syncs the page cache, then writes the next checkpoint and syncs again. It happens on `fsync` and `sync`, when 1024 changed blocks are waiting (`DIRTY_LIMIT`), and when space runs short.
+- Crashes: mounting takes the newest valid checkpoint. A segment emptied since the last checkpoint is reused only after the next one, so the blocks a checkpoint reaches are never overwritten.
+- Space: each segment's live blocks are counted (by reading every inode at mount). When free segments are down to `RESERVE` (2), the cleaner takes the segments with the fewest live blocks and moves those blocks into the next commit, which empties them. A write that cannot fit forces the cleaner, then fails with `ENOSPC`.
+- All state is behind one lock in `Lfs`, so no operation holds two inodes' locks. `LfsInode` is the VFS's view of an inode: there is one per inode, and an inode without names goes once nobody holds it.
+
+At boot `init/src/rootfs.rs` formats a 32 MiB RAM disk and mounts it at `/data` (`rootfs::data()` gives the `Lfs`).
 
 ### kernel/linux (kestrel-linux)
 
@@ -833,7 +859,7 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 
 | Kind | Where | Runs with |
 | --- | --- | --- |
-| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/fbcon` and `fs` | `cargo test -p kestrel-core`, `-p kestrel-fbcon`, `-p kestrel-vfs` (all: `make check`) |
+| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/fbcon`, `fs`, `fs/lfs`, `block` and `kernel/linux` | `cargo test -p kestrel-core`, `-p kestrel-fbcon`, `-p kestrel-vfs`, `-p kestrel-lfs`, `-p kestrel-blk`, `-p kestrel-linux` (all: `make check`) |
 | In-kernel self-test | `init/src/selftest.rs` and `init/src/selftest/` | `make test ARCH=x86`, `make test ARCH=arm64` (or `cargo xtask test --arch ...`) |
 | Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash --arch x86`, `cargo xtask crash --arch arm64` |
 | Board device tree | `check()` in `tools/xtask/src/board.rs` | `cargo xtask bootimg` |
@@ -893,3 +919,14 @@ Credit goes to whoever did the work:
 - Generated files (`Cargo.lock`) and the license texts carry no header.
 
 `cargo xtask audit` checks every file git tracks: the first line, and a copyright line within the first 25 lines.
+
+## 12. Not implemented yet
+
+What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
+
+- Processes: copy-on-write `fork` (needs a write-protect fault hook in the core; every page is copied now), threads (`CLONE_THREAD`, with `futex`), job control (stop and continue signals are ignored), `sigaltstack`, full `siginfo` and `ucontext` in signal frames, CPU-time accounting (`getrusage` and `times` report zeros), users and groups (everything runs as root).
+- Files: `rename`, `chmod`/`chown`, timestamps (inodes store none; `stat` reports 1970, and a wall clock needs an RTC driver), `statfs`, `mount` from user space, `O_NONBLOCK` and `O_DIRECT`, `mmap` of files and dynamic (interpreted) ELF programs, `/proc`, `/sys`.
+- Waiting: `epoll` and per-file wake-ups for `poll` (one queue wakes every poller now), `eventfd`, `timerfd`.
+- `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
+- Storage: roll-forward after a crash (what was written since the last checkpoint is lost), an on-disk segment usage table (mounting reads every inode), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
+- Hardware: an RTC, real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
