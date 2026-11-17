@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! The exit gate of Stage 4: BusyBox's shell, unmodified and static, runs
+//! from the initramfs. `cargo xtask busybox` builds it; without it these
+//! tests say so and pass.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use kestrel_linux::file::{Capture, Console, File, Files, Null};
+use kestrel_linux::process::{Exit, Process, Program};
+
+use crate::rootfs;
+
+const SHELL: &str = "/bin/sh";
+const ENVIRONMENT: [&[u8]; 4] = [
+    b"HOME=/",
+    b"PATH=/bin:/sbin:/usr/bin:/usr/sbin",
+    b"TERM=linux",
+    b"PS1=# ",
+];
+
+/// Whether the initramfs has BusyBox; says so when not.
+fn present() -> bool {
+    let vfs = rootfs::root();
+    let there = vfs.stat(&vfs.root(), "/bin/busybox", true).is_ok();
+    if !there {
+        kestrel_core::kprintln!("        (no BusyBox in the initramfs; not exercised)");
+    }
+    there
+}
+
+/// Run the shell with `arguments`, standard input from `input`, output and
+/// errors captured; how it ended and what it wrote.
+fn shell(arguments: &[&[u8]], input: Arc<dyn File>) -> Result<(Exit, String), String> {
+    let vfs = rootfs::root();
+    let output = Arc::new(Capture::default());
+    let mut files = Files::default();
+    let error = |error: kestrel_vfs::Errno| alloc::format!("{error:?}");
+    files.add(input, false).map_err(error)?;
+    files.add(output.clone(), false).map_err(error)?;
+    files.add(output.clone(), false).map_err(error)?;
+    let program = Program {
+        path: SHELL,
+        arguments,
+        environment: &ENVIRONMENT,
+        files,
+    };
+    let mut process = Process::start(vfs, vfs.root(), program)
+        .map_err(|error| alloc::format!("starting {SHELL}: {error:?}"))?;
+    if arguments.contains(&b"-i".as_slice()) {
+        kestrel_core::kprintln!("KESTREL-TYPE");
+    }
+    let exit = process.run();
+    Ok((
+        exit,
+        String::from_utf8_lossy(&output.contents()).into_owned(),
+    ))
+}
+
+/// What the script does and what it must print: arithmetic, a command
+/// substitution through a pipe, an applet run by `execve`, `||`, a loop, a
+/// trap on a signal the shell sends itself, a job in the background, and
+/// an exit status.
+const SCRIPT: &str = "echo start; echo $((6*7)); x=$(echo piped | cat); echo $x; ls /etc; \
+                      false || echo or; for i in 1 2 3; do printf $i; done; echo; \
+                      trap 'echo trapped' USR1; kill -USR1 $$; \
+                      sleep 0 & wait $!; echo waited $?; exit 3";
+const EXPECTED: &str = "start\n42\npiped\nhostname\nor\n123\ntrapped\nwaited 0\n";
+
+pub fn a_shell_script_runs() -> Result<(), String> {
+    if !present() {
+        return Ok(());
+    }
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", SCRIPT.as_bytes()];
+    let (exit, text) = shell(&arguments, Arc::new(Null))?;
+    if exit != Exit::Code(3) || text != EXPECTED {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    Ok(())
+}
+
+pub fn the_shell_reads_the_terminal() -> Result<(), String> {
+    if !present() {
+        return Ok(());
+    }
+    if !kestrel_core::boot::cmdline()
+        .split_whitespace()
+        .any(|word| word == "typist")
+    {
+        kestrel_core::kprintln!("        (nobody types on this console; not exercised)");
+        return Ok(());
+    }
+    // An interactive shell edits the line itself, in raw mode.
+    let arguments: [&[u8]; 2] = [b"sh", b"-i"];
+    let (exit, text) = shell(&arguments, Arc::new(Console))?;
+    check!(
+        exit == Exit::Code(5) && text.contains("typed 42\n"),
+        "the shell ended with {:?} after {:?}",
+        exit,
+        text
+    );
+    Ok(())
+}

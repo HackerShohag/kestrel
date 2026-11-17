@@ -233,6 +233,11 @@ const TESTS: &[(&str, Test)] = &[
         "tty: a program reads the terminal",
         tty::a_program_reads_the_terminal,
     ),
+    ("busybox: a shell script runs", busybox::a_shell_script_runs),
+    (
+        "busybox: the shell reads the terminal",
+        busybox::the_shell_reads_the_terminal,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -304,6 +309,7 @@ macro_rules! check {
     };
 }
 
+mod busybox;
 mod caps;
 mod classes;
 mod cores;

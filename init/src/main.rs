@@ -75,7 +75,12 @@ fn main() {
         crash(kind);
     }
 
-    let code = run_selftest();
+    // As in Linux, `init=PATH` names the first program. It runs on the
+    // console instead of the self-test.
+    let code = match option("init=") {
+        Some(path) => run_init(path),
+        None => run_selftest(),
+    };
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.
@@ -137,6 +142,56 @@ fn run_selftest() -> ExitCode {
         ExitCode::Success
     } else {
         kprintln!("KESTREL-SELFTEST: FAIL ({} failed)", failures);
+        ExitCode::Failure
+    }
+}
+
+/// Run the program `path` from the root file system on the console, and
+/// wait for it to end.
+fn run_init(path: &'static str) -> ExitCode {
+    use alloc::sync::Arc;
+    use kestrel_linux::file::{Console, Files};
+    use kestrel_linux::process::{Exit, Process, Program};
+
+    // The self-test registers the policies as one of its tests; without
+    // it, nothing would ever fire a timer.
+    kestrel_sched::init();
+    kestrel_mem::init();
+    let vfs = rootfs::root();
+    let mut files = Files::default();
+    for _ in 0..3 {
+        if files.add(Arc::new(Console), false).is_err() {
+            return ExitCode::Failure;
+        }
+    }
+    let arguments: [&[u8]; 1] = [path.as_bytes()];
+    let environment: [&[u8]; 3] = [
+        b"HOME=/",
+        b"PATH=/bin:/sbin:/usr/bin:/usr/sbin",
+        b"TERM=linux",
+    ];
+    let program = Program {
+        path,
+        arguments: &arguments,
+        environment: &environment,
+        files,
+    };
+    info!("running {path}");
+    let mut process = match Process::start(vfs, vfs.root(), program) {
+        Ok(process) => process,
+        Err(error) => {
+            kestrel_core::warn!("cannot run {path}: {error:?}");
+            return ExitCode::Failure;
+        }
+    };
+    // The console is its controlling terminal: what is typed there
+    // signals its group until it hands the terminal to another.
+    kestrel_linux::console::console().set_foreground(process.pid());
+    let exit = process.run();
+    info!("{path} ended: {exit:?}");
+    if exit == Exit::Code(0) {
+        ExitCode::Success
+    } else {
         ExitCode::Failure
     }
 }
