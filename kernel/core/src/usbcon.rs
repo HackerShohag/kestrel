@@ -312,17 +312,29 @@ static RING: SpinLock<Ring> = SpinLock::new(Ring {
     taken: 0,
 });
 
-/// Keep `bytes` for the host. When the ring is full the oldest output is
-/// dropped. Called by the console with its lock held.
+/// Keep `bytes` for the host, and start sending them if the controller is
+/// free. When the ring is full the oldest output is dropped. Called by the
+/// console with its lock held.
 pub(crate) fn feed(bytes: &[u8]) {
-    let mut ring = RING.lock();
-    for &byte in bytes {
-        let at = ring.written % RING_LEN;
-        ring.bytes[at] = byte;
-        ring.written += 1;
+    {
+        let mut ring = RING.lock();
+        for &byte in bytes {
+            let at = ring.written % RING_LEN;
+            ring.bytes[at] = byte;
+            ring.written += 1;
+        }
+        if ring.written - ring.taken > RING_LEN {
+            ring.taken = ring.written - RING_LEN;
+        }
     }
-    if ring.written - ring.taken > RING_LEN {
-        ring.taken = ring.written - RING_LEN;
+    // The task that handles the controller only wakes for its interrupts,
+    // so the writer starts the transfer: never waiting for the device, which
+    // that task may hold. A transfer in flight sends the rest when it
+    // completes.
+    if let Some(mut device) = DEVICE.try_lock()
+        && let Some(device) = device.as_mut()
+    {
+        device.send();
     }
 }
 
@@ -584,8 +596,8 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Handle what happened since the last call, and send what the ring holds.
 /// Returns whether anything is going on (events came, text is waiting or
-/// on its way), so that the caller can poll often then and seldom
-/// otherwise.
+/// on its way), for a caller that polls: often then, seldom otherwise. A
+/// caller that waits on the controller's interrupt needs no timer at all.
 pub fn poll() -> bool {
     let mut device = DEVICE.lock();
     let Some(device) = device.as_mut() else {
