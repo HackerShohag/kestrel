@@ -132,6 +132,8 @@ pub struct State {
     pub completed: u64,
     pub failed: u64,
     pub bytes: u64,
+    /// Transfers ended and sent again because they did not complete.
+    pub restarted: u64,
     /// The sizes of the first four transmit FIFOs (GTXFIFOSIZ).
     pub fifos: [u32; 4],
 }
@@ -148,6 +150,7 @@ pub fn state() -> Option<State> {
         completed: device.completed,
         failed: device.failed,
         bytes: device.bytes,
+        restarted: device.restarted,
         fifos: core::array::from_fn(|index| core.read(0xC300 + 4 * index)),
     })
 }
@@ -436,6 +439,10 @@ struct Device {
     completed: u64,
     failed: u64,
     bytes: u64,
+    /// When the transfer in flight started, and how many were given up
+    /// on after a second without completing.
+    sent_at: core::time::Duration,
+    restarted: u64,
 }
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
@@ -566,6 +573,8 @@ pub fn init() -> Result<(), &'static str> {
         completed: 0,
         failed: 0,
         bytes: 0,
+        sent_at: core::time::Duration::ZERO,
+        restarted: 0,
     };
     device.command(EP0_OUT, DEPCMD_DEPSTARTCFG, [0, 0, 0], 0)?;
     device.enable(EP0_OUT, 0, 64, 0)?;
@@ -593,6 +602,16 @@ pub fn poll() -> bool {
     };
     let seen = device.seen;
     device.events();
+    // A transfer that has not completed in a second is ended and sent
+    // again: the text stays in the ring until one completes.
+    if device.sending
+        && crate::time::now().saturating_sub(device.sent_at) > core::time::Duration::from_secs(1)
+    {
+        device.end(DATA_IN);
+        device.sending = false;
+        device.in_flight = 0;
+        device.restarted += 1;
+    }
     device.send();
     let waiting = {
         let ring = RING.lock();
@@ -908,6 +927,7 @@ impl Device {
             .is_ok()
         {
             self.started += 1;
+            self.sent_at = crate::time::now();
             self.sending = true;
             self.in_flight = len;
         } else {
