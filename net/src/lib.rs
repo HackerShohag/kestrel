@@ -807,6 +807,7 @@ impl Drop for Socket {
                 let (out, finished) = {
                     let mut tcb = connection.tcb.lock();
                     let out = tcb.shutdown(now);
+                    tcb.release();
                     (out, tcb.finished())
                 };
                 self.stack

@@ -216,7 +216,16 @@ impl Tcb {
             .is_some_and(|fin| self.snd_una == fin.wrapping_add(1))
     }
 
+    /// The application has let go: what it has not read can go, and the
+    /// send buffer keeps only what still has to be sent (`FIN` follows
+    /// it), so a connection lingering in `TIME_WAIT` holds no buffers.
+    pub fn release(&mut self) {
+        self.recv = VecDeque::new();
+        self.send.shrink_to_fit();
+    }
+
     fn enter_time_wait(&mut self, now: Duration) {
+        self.send = VecDeque::new();
         self.state = State::TimeWait;
         self.rto_at = None;
         self.time_wait_until = Some(now + 2 * MSL);
