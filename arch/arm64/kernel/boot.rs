@@ -61,8 +61,8 @@ use crate::sync::IrqGuard;
 // Block entries: 0x701 is valid, accessed, inner shareable, kernel
 // read-write, memory attribute 0; 0x405 the same for device memory
 // (attribute 1, not shareable); 0x60 in the top 16 bits forbids execution.
-// MAIR 0x04ff: attribute 0 is write-back cached memory, attribute 1 device
-// memory. TCR 0xb5103510: 48-bit halves, 4 KiB pages, cached and inner
+// MAIR 0x4404ff: attribute 0 is write-back cached memory, attribute 1 device
+// memory, attribute 2 normal memory that is not cached (write-combining). TCR 0xb5103510: 48-bit halves, 4 KiB pages, cached and inner
 // shareable table walks; the physical address size is copied in from the
 // feature register, capped at 48 bits. SCTLR 0x100d: MMU, data and
 // instruction caches, stack alignment checking.
@@ -241,6 +241,7 @@ boot_enter_el1:
 
 boot_enable_mmu:
     mov x0, #0x04ff
+    movk x0, #0x44, lsl #16
     msr mair_el1, x0
     mrs x0, id_aa64mmfr0_el1
     and x0, x0, #0xf

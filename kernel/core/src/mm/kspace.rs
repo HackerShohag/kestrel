@@ -293,6 +293,23 @@ impl Drop for KStack {
     }
 }
 
+/// Map `len` bytes of memory at `paddr` write-combining: for a framebuffer
+/// in RAM. Like [`map_device`] otherwise.
+pub(crate) fn map_write_combining(paddr: usize, len: usize) -> Option<usize> {
+    let flags = PteFlags::WRITABLE
+        .union(PteFlags::GLOBAL)
+        .union(PteFlags::NO_EXECUTE)
+        .union(PteFlags::WRITE_COMBINE);
+    let vaddr = alloc_virt(len / PAGE_SIZE)?;
+    KERNEL
+        .lock()
+        .as_mut()?
+        .map_range(vaddr, paddr, len, PageSize::Size4K, flags)
+        .ok()?;
+    arch::publish_tables();
+    Some(vaddr)
+}
+
 /// Map `len` bytes of device memory at physical address `paddr` into the
 /// kernel virtual area, uncached, and return the virtual address. Both
 /// values must be page aligned. The mapping is never removed.

@@ -43,6 +43,10 @@ impl PteFlags {
     /// The mapping is device memory: accesses bypass the CPU cache and are
     /// neither reordered nor repeated.
     pub const NO_CACHE: Self = Self(1 << 4);
+    /// The mapping is memory that writes may be gathered into and that is
+    /// not cached (write-combining): for a framebuffer in RAM. Where the
+    /// architecture has no such type it is mapped uncached.
+    pub const WRITE_COMBINE: Self = Self(1 << 5);
 
     /// The protection key the mapping carries, 0 to 15. Key 0 is the
     /// default; on an architecture without keys every mapping has it.
@@ -162,7 +166,7 @@ impl EntryFormat for X86_64 {
         if flags.has(PteFlags::NO_EXECUTE) {
             entry |= Self::NO_EXECUTE;
         }
-        if flags.has(PteFlags::NO_CACHE) {
+        if flags.has(PteFlags::NO_CACHE) || flags.has(PteFlags::WRITE_COMBINE) {
             entry |= Self::CACHE_DISABLE;
         }
         entry | u64::from(flags.key_of()) << Self::KEY_SHIFT
@@ -197,6 +201,9 @@ impl AArch64 {
     const TABLE_OR_PAGE: u64 = 1 << 1;
     /// Memory attribute index 1: device memory.
     const ATTR_DEVICE: u64 = 1 << 2;
+    /// Memory attribute index 2: normal memory, not cached.
+    const ATTR_NON_CACHEABLE: u64 = 2 << 2;
+    const ATTR_MASK: u64 = 7 << 2;
     /// Reachable from EL0.
     const AP_USER: u64 = 1 << 6;
     /// Read-only.
@@ -240,6 +247,8 @@ impl EntryFormat for AArch64 {
         }
         if flags.has(PteFlags::NO_CACHE) {
             entry |= Self::ATTR_DEVICE;
+        } else if flags.has(PteFlags::WRITE_COMBINE) {
+            entry |= Self::ATTR_NON_CACHEABLE | Self::SHAREABLE;
         } else {
             entry |= Self::SHAREABLE;
         }
@@ -286,8 +295,10 @@ impl EntryFormat for AArch64 {
         if entry & no_execute != 0 {
             flags = flags | PteFlags::NO_EXECUTE;
         }
-        if entry & Self::ATTR_DEVICE != 0 {
-            flags = flags | PteFlags::NO_CACHE;
+        match entry & Self::ATTR_MASK {
+            Self::ATTR_DEVICE => flags = flags | PteFlags::NO_CACHE,
+            Self::ATTR_NON_CACHEABLE => flags = flags | PteFlags::WRITE_COMBINE,
+            _ => {}
         }
         flags
     }
@@ -907,6 +918,12 @@ mod tests {
                 assert!(AArch64::is_leaf(AArch64::leaf(paddr, flags, level), level));
             }
         }
+        // Write-combining memory: its own attribute on AArch64.
+        let combined = RW | PteFlags::WRITE_COMBINE;
+        assert_eq!(
+            AArch64::flags(AArch64::leaf(0x4000_0000, combined, 1)),
+            combined
+        );
         // Protection keys exist on x86-64, and stay out of the address.
         for key in 0..16 {
             let flags = RW | PteFlags::key(key);

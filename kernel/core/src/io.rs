@@ -303,7 +303,39 @@ impl IoMem {
         Self::claim_with(paddr, len, true)
     }
 
+    /// Claim `len` bytes of RAM at `paddr` that the memory map marks
+    /// reserved, such as the framebuffer a boot loader left, and map it
+    /// write-combining: writes are gathered, which makes drawing many
+    /// times faster than through a device mapping. Refused for anything
+    /// that is not reserved RAM, where gathered or speculative accesses
+    /// could reach device registers.
+    pub fn claim_write_combining(paddr: usize, len: usize) -> Result<IoMem, IoError> {
+        let end = paddr
+            .checked_add(len)
+            .filter(|&end| len > 0 && end <= 1 << 52)
+            .ok_or(IoError::BadRange)?;
+        let (first_page, end_page) = (align_down(paddr, PAGE_SIZE), align_up(end, PAGE_SIZE));
+        let reserved_ram = boot::memory_regions().iter().any(|region| {
+            region.kind == MemoryKind::RESERVED
+                && region.start as usize <= first_page
+                && end_page <= region.end() as usize
+        });
+        if !reserved_ram {
+            return Err(IoError::Reserved);
+        }
+        Self::claim_mapped(paddr, len, false, kspace::map_write_combining)
+    }
+
     fn claim_with(paddr: usize, len: usize, bar: bool) -> Result<IoMem, IoError> {
+        Self::claim_mapped(paddr, len, bar, kspace::map_device)
+    }
+
+    fn claim_mapped(
+        paddr: usize,
+        len: usize,
+        bar: bool,
+        map: fn(usize, usize) -> Option<usize>,
+    ) -> Result<IoMem, IoError> {
         let end = paddr
             .checked_add(len)
             .filter(|&end| len > 0 && end <= 1 << 52)
@@ -321,8 +353,7 @@ impl IoMem {
         {
             return Err(IoError::Busy);
         }
-        let base =
-            kspace::map_device(first_page, end_page - first_page).ok_or(IoError::OutOfMemory)?;
+        let base = map(first_page, end_page - first_page).ok_or(IoError::OutOfMemory)?;
         claims.push((first_page, end_page, claim.clone()));
         Ok(IoMem {
             paddr,
@@ -385,6 +416,24 @@ macro_rules! register_access {
             }
         }
     };
+}
+
+impl IoMem {
+    /// Write `values` to consecutive 32-bit registers from `offset`: a
+    /// line of pixels, checked once.
+    pub fn write32_slice(&self, offset: usize, values: &[u32]) {
+        let start = self.register(offset, 4);
+        let len = values.len() * 4;
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
+            "a write of {len} bytes at {offset:#x} runs past the claimed range"
+        );
+        for (index, &value) in values.iter().enumerate() {
+            // SAFETY: every address is inside this handle's mapping, checked
+            // above for the whole run, and aligned, as `offset` is.
+            unsafe { ((start + 4 * index) as *mut u32).write_volatile(value) };
+        }
+    }
 }
 
 register_access!(read8, write8, u8);
