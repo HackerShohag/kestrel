@@ -99,6 +99,12 @@ pub enum Call {
     /// Calls that succeed and do nothing here: ownership, modes, times,
     /// syncing, user and group changes (everything runs as root).
     Ignored,
+    Poll,
+    Ppoll,
+    Sendfile,
+    /// Calls C libraries probe for and do without: `ENOSYS`, as from a
+    /// kernel that predates them, and not logged (`rseq`).
+    Unsupported,
 }
 
 /// The call with number `number` on this architecture.
@@ -113,7 +119,11 @@ pub fn call(number: u64) -> Option<Call> {
         4 => Stat,
         5 => Fstat,
         6 => Lstat,
+        7 => Poll,
         8 => Lseek,
+        40 => Sendfile,
+        271 => Ppoll,
+        334 => Unsupported,
         9 => Mmap,
         10 => Mprotect,
         11 => Munmap,
@@ -280,6 +290,9 @@ pub fn call(number: u64) -> Option<Call> {
         // setuid, setreuid, setregid, setresuid, setresgid, getgroups,
         // setgroups, utimensat.
         52 | 53 | 54 | 55 | 82 | 83 | 144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 | 88 => Ignored,
+        71 => Sendfile,
+        73 => Ppoll,
+        293 => Unsupported,
         _ => return None,
     })
 }

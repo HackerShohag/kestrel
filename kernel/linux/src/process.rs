@@ -25,6 +25,7 @@ use crate::elf;
 use crate::family::{self, Shared};
 use crate::file::{File, Files, VfsFile, open_device};
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
+use crate::poll::{self, PollFd};
 use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::stack::{self, Start};
 
@@ -283,6 +284,7 @@ impl Process {
         })
     }
 
+    /// The process identifier.
     pub fn pid(&self) -> u32 {
         self.shared.pid
     }
@@ -931,6 +933,29 @@ impl Process {
                 directory.inode().link(name, target.inode()).map(|()| 0)
             }
             Call::Ignored => Ok(0),
+            Call::Poll => {
+                // A negative timeout waits for ever.
+                let timeout = (a[2] as i32 >= 0).then(|| Duration::from_millis(a[2] as i32 as u64));
+                self.poll(a[0], a[1], timeout)
+            }
+            Call::Ppoll => {
+                let timeout = if a[2] == 0 {
+                    None
+                } else {
+                    Some(self.timespec(a[2])?)
+                };
+                if a[3] != 0 {
+                    // The mask holds while waiting; signals it lets through
+                    // are taken under it, then the old one comes back.
+                    let mut mask = [0u8; 8];
+                    self.memory.read(a[3], &mut mask)?;
+                    self.restore_mask = Some(self.shared.blocked());
+                    self.shared.set_blocked(u64::from_le_bytes(mask));
+                }
+                self.poll(a[0], a[1], timeout)
+            }
+            Call::Sendfile => self.sendfile(a[0], a[1], a[2], a[3]),
+            Call::Unsupported => Err(Errno::ENOSYS),
             Call::ArchPrctl => self.arch_prctl(a[0], a[1]),
             Call::ClockGettime => {
                 let now = time::now();
@@ -991,6 +1016,67 @@ impl Process {
             }
             Call::Exit | Call::ExitGroup | Call::RtSigreturn => unreachable!("handled before"),
         }
+    }
+
+    /// `poll` on the `count` entries at `address`.
+    fn poll(&mut self, address: u64, count: u64, timeout: Option<Duration>) -> Result<u64> {
+        const MAX: u64 = 4096;
+        if count > MAX {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = alloc::vec![0u8; count as usize * PollFd::SIZE];
+        self.memory.read(address, &mut bytes)?;
+        let mut fds: Vec<PollFd> = bytes.chunks(PollFd::SIZE).map(PollFd::from_bytes).collect();
+        let ready = poll::poll(&self.files, &mut fds, timeout)?;
+        for (chunk, entry) in bytes.chunks_mut(PollFd::SIZE).zip(&fds) {
+            chunk.copy_from_slice(&entry.to_bytes());
+        }
+        self.memory.write(address, &bytes)?;
+        Ok(ready as u64)
+    }
+
+    /// `sendfile`: copy from one descriptor to another in the kernel. From
+    /// the file's position, or from `*offset` (which moves instead).
+    fn sendfile(&mut self, out_fd: u64, in_fd: u64, offset: u64, count: u64) -> Result<u64> {
+        let (from, to) = (self.files.get(in_fd)?, self.files.get(out_fd)?);
+        let mut position = if offset != 0 {
+            let mut bytes = [0u8; 8];
+            self.memory.read(offset, &mut bytes)?;
+            Some(u64::from_le_bytes(bytes))
+        } else {
+            None
+        };
+        let mut buffer = alloc::vec![0u8; (count as usize).min(64 * 1024)];
+        let mut done = 0u64;
+        while done < count {
+            let want = buffer.len().min((count - done) as usize);
+            let read = match position {
+                Some(at) => from.read_at(at, &mut buffer[..want]),
+                None => from.read(&mut buffer[..want]),
+            };
+            let read = match read {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            };
+            let wrote = match to.write(&buffer[..read]) {
+                Ok(wrote) => wrote,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            };
+            done += wrote as u64;
+            if let Some(at) = &mut position {
+                *at += wrote as u64;
+            }
+            if wrote < read {
+                break;
+            }
+        }
+        if let (Some(at), true) = (position, offset != 0) {
+            self.memory.write(offset, &at.to_le_bytes())?;
+        }
+        Ok(done)
     }
 
     /// Sleep until `deadline`, or until a signal comes (`EINTR`).
@@ -1148,6 +1234,12 @@ impl Process {
         const TIOCGPGRP: u64 = 0x540F;
         const TIOCSPGRP: u64 = 0x5410;
         const TIOCGWINSZ: u64 = 0x5413;
+        // `struct termios2`: `struct termios`, then the input and output
+        // speeds in baud. Recent C libraries use these for `tcgetattr`.
+        const TCGETS2: u64 = 0x802C_542A;
+        const TCSETS2: u64 = 0x402C_542B;
+        const TCSETSF2: u64 = 0x402C_542D;
+        const SPEED: u32 = 115_200;
         let file = self.files.get(fd)?;
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {
@@ -1156,10 +1248,18 @@ impl Process {
                     .write(argument, &terminal.termios().to_bytes())?;
                 Ok(0)
             }
-            TCSETS..=TCSETSF => {
+            TCSETS..=TCSETSF | TCSETS2..=TCSETSF2 => {
                 let mut bytes = [0u8; crate::tty::Termios::SIZE];
                 self.memory.read(argument, &mut bytes)?;
                 terminal.set_termios(crate::tty::Termios::from_bytes(&bytes));
+                Ok(0)
+            }
+            TCGETS2 => {
+                let mut bytes = [0u8; crate::tty::Termios::SIZE + 8];
+                bytes[..crate::tty::Termios::SIZE].copy_from_slice(&terminal.termios().to_bytes());
+                bytes[crate::tty::Termios::SIZE..][..4].copy_from_slice(&SPEED.to_le_bytes());
+                bytes[crate::tty::Termios::SIZE + 4..].copy_from_slice(&SPEED.to_le_bytes());
+                self.memory.write(argument, &bytes)?;
                 Ok(0)
             }
             TIOCSPGRP => {
@@ -1182,7 +1282,14 @@ impl Process {
                 self.memory.write(argument, &bytes)?;
                 Ok(0)
             }
-            _ => Err(Errno::ENOTTY),
+            _ => {
+                kestrel_core::warn!(
+                    "linux: process {} made unknown terminal ioctl {:#x}",
+                    self.shared.pid,
+                    request
+                );
+                Err(Errno::ENOTTY)
+            }
         }
     }
 

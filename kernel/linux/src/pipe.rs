@@ -15,7 +15,8 @@ use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, FileType, Metadata, Result};
 
 use crate::family;
-use crate::file::File;
+use crate::file::{File, Readiness};
+use crate::poll;
 use crate::signal::SIGPIPE;
 
 /// How much a pipe holds, as on Linux.
@@ -40,6 +41,14 @@ pub fn pipe() -> (Arc<dyn File>, Arc<dyn File>) {
         changed: WaitQueue::new(),
     });
     (Arc::new(ReadEnd(pipe.clone())), Arc::new(WriteEnd(pipe)))
+}
+
+impl Pipe {
+    /// Something changed: wake the other end, and whoever polls.
+    fn notify(&self) {
+        self.changed.wake_all();
+        poll::notify();
+    }
 }
 
 fn metadata(pipe: &Pipe) -> Metadata {
@@ -78,7 +87,7 @@ impl File for ReadEnd {
             drop(data);
             family::interrupted().then_some(Err(Errno::EINTR))
         });
-        pipe.changed.wake_all();
+        pipe.notify();
         read
     }
 
@@ -88,6 +97,15 @@ impl File for ReadEnd {
 
     fn access_mode(&self) -> u64 {
         0
+    }
+
+    fn readiness(&self) -> Readiness {
+        let writers = self.0.writers.load(Ordering::Acquire);
+        Readiness {
+            readable: !self.0.data.lock().is_empty() || writers == 0,
+            writable: false,
+            hangup: writers == 0,
+        }
     }
 }
 
@@ -110,7 +128,7 @@ impl File for WriteEnd {
                 drop(data);
                 family::interrupted().then_some(Err(Errno::EINTR))
             });
-            pipe.changed.wake_all();
+            pipe.notify();
             match wrote {
                 Ok(len) => done += len,
                 Err(Errno::EPIPE) => {
@@ -136,18 +154,27 @@ impl File for WriteEnd {
     fn access_mode(&self) -> u64 {
         1
     }
+
+    fn readiness(&self) -> Readiness {
+        let readers = self.0.readers.load(Ordering::Acquire);
+        Readiness {
+            readable: false,
+            writable: self.0.data.lock().len() < CAPACITY || readers == 0,
+            hangup: false,
+        }
+    }
 }
 
 impl Drop for ReadEnd {
     fn drop(&mut self) {
         self.0.readers.fetch_sub(1, Ordering::AcqRel);
-        self.0.changed.wake_all();
+        self.0.notify();
     }
 }
 
 impl Drop for WriteEnd {
     fn drop(&mut self) {
         self.0.writers.fetch_sub(1, Ordering::AcqRel);
-        self.0.changed.wake_all();
+        self.0.notify();
     }
 }

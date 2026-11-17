@@ -76,6 +76,7 @@ impl Terminal {
             kestrel_core::kprint!("{}", String::from_utf8_lossy(&echo));
         }
         self.readable.wake_all();
+        crate::poll::notify();
         if let Some(group) = self.foreground() {
             for signal in signals {
                 family::signal_group(group, signal);
@@ -112,6 +113,11 @@ impl Terminal {
         self.foreground.store(group, Ordering::Release);
     }
 
+    /// Whether a read would return at once.
+    pub fn readable(&self) -> bool {
+        self.discipline.lock().readable()
+    }
+
     pub fn termios(&self) -> Termios {
         self.discipline.lock().termios
     }
@@ -119,5 +125,6 @@ impl Terminal {
     pub fn set_termios(&self, termios: Termios) {
         self.discipline.lock().set(termios);
         self.readable.wake_all();
+        crate::poll::notify();
     }
 }

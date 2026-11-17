@@ -49,6 +49,30 @@ pub trait File: Send + Sync {
     fn access_mode(&self) -> u64 {
         2
     }
+
+    /// Whether a read or a write would not wait, for `poll`. A file that
+    /// can make a reader or a writer wait calls [`crate::poll::notify`]
+    /// whenever this changes.
+    fn readiness(&self) -> Readiness {
+        Readiness::ALWAYS
+    }
+}
+
+/// What `poll` reports of a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Readiness {
+    pub readable: bool,
+    pub writable: bool,
+    /// The other end is gone (a pipe without writers).
+    pub hangup: bool,
+}
+
+impl Readiness {
+    pub const ALWAYS: Readiness = Readiness {
+        readable: true,
+        writable: true,
+        hangup: false,
+    };
 }
 
 /// A file of the VFS.
@@ -126,6 +150,13 @@ impl File for Console {
 
     fn terminal(&self) -> Option<&'static crate::console::Terminal> {
         Some(crate::console::console())
+    }
+
+    fn readiness(&self) -> Readiness {
+        Readiness {
+            readable: crate::console::console().readable(),
+            ..Readiness::ALWAYS
+        }
     }
 }
 

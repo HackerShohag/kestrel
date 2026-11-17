@@ -14,6 +14,7 @@
 //! - `signal`: signal numbers, default actions, `struct sigaction`;
 //!   `family`: the process table, groups, sessions, `wait` and `kill`;
 //!   `pipe`: pipes (both machine only but `signal`).
+//! - `poll`: `poll` and `ppoll` (machine only).
 //! - `tty`: the line discipline and terminal settings; `console`: the
 //!   console as a terminal (machine only).
 //!
@@ -41,6 +42,8 @@ pub mod file;
 pub mod memory;
 #[cfg(target_os = "none")]
 pub mod pipe;
+#[cfg(target_os = "none")]
+pub mod poll;
 #[cfg(target_os = "none")]
 pub mod process;
 
