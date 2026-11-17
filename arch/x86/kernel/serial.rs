@@ -19,6 +19,23 @@ pub(crate) fn device() -> Option<usize> {
 /// Nothing to do: see [`device`].
 pub(crate) fn relocate(_vaddr: usize) {}
 
+/// The byte the port received, if one is waiting.
+pub(crate) fn receive() -> Option<u8> {
+    // SAFETY: COM1's line status and receive registers; reading them only
+    // takes a received byte out of the FIFO.
+    unsafe { (inb(COM1 + 5) & 1 != 0).then(|| inb(COM1)) }
+}
+
+/// Nothing to acknowledge: reading the received bytes is enough.
+pub(crate) fn acknowledge_receive() {}
+
+/// Raise the port's interrupt (ISA line 4) when a byte arrives.
+pub(crate) fn enable_receive_interrupt() {
+    // SAFETY: COM1's interrupt enable register; the interrupt is routed
+    // through the claimed line.
+    unsafe { outb(COM1 + 1, 0x01) }
+}
+
 /// The COM1 serial port. The type holds no state, so a second instance (as
 /// the panic path creates) only risks interleaved output.
 pub(crate) struct Serial;

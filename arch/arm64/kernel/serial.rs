@@ -20,11 +20,22 @@ const DATA: usize = 0x00;
 const FLAGS: usize = 0x18;
 /// The transmit FIFO is full.
 const FLAGS_TX_FULL: u32 = 1 << 5;
+/// The receive FIFO is empty.
+const FLAGS_RX_EMPTY: u32 = 1 << 4;
+/// Interrupt mask set/clear and clear registers, and the receive and
+/// receive-timeout interrupts.
+const INTERRUPT_MASK: usize = 0x38;
+const INTERRUPT_CLEAR: usize = 0x44;
+const RECEIVE_INTERRUPTS: u32 = 1 << 4 | 1 << 6;
 
 /// Virtual address of the UART's registers, or 0 when there is none.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Physical address of the page that holds them.
 static PAGE: AtomicUsize = AtomicUsize::new(0);
+/// Its interrupt: shared peripheral interrupt number plus one, 0 for none,
+/// and whether it is level-triggered.
+static INTERRUPT: AtomicUsize = AtomicUsize::new(0);
+static LEVEL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Find the console in the device tree: the node `/chosen/stdout-path`
 /// names if it is a PL011, otherwise the first enabled PL011.
@@ -59,6 +70,13 @@ pub(crate) unsafe fn discover(fdt: &Fdt<'_>) {
     let Some((address, _)) = node.and_then(|node| node.reg().next()) else {
         return;
     };
+    if let Some(node) = node {
+        let mut cells = node.cells("interrupts");
+        if let (Some(0), Some(number), Some(flags)) = (cells.next(), cells.next(), cells.next()) {
+            INTERRUPT.store(number as usize + 1, Ordering::Relaxed);
+            LEVEL.store(flags & 0xC != 0, Ordering::Relaxed);
+        }
+    }
     let address = address as usize;
     PAGE.store(align_down(address, PAGE_SIZE), Ordering::Relaxed);
     BASE.store(phys_to_virt(address), Ordering::Release);
@@ -74,6 +92,54 @@ pub(crate) fn device() -> Option<usize> {
 pub(crate) fn relocate(vaddr: usize) {
     let offset = BASE.load(Ordering::Acquire) % PAGE_SIZE;
     BASE.store(vaddr + offset, Ordering::Release);
+}
+
+/// The console's interrupt: shared peripheral interrupt number and whether
+/// it is level-triggered.
+pub(crate) fn interrupt() -> Option<(u32, bool)> {
+    let number = INTERRUPT.load(Ordering::Relaxed);
+    (number != 0 && BASE.load(Ordering::Acquire) != 0)
+        .then(|| (number as u32 - 1, LEVEL.load(Ordering::Relaxed)))
+}
+
+/// The byte the UART received, if one is waiting.
+pub(crate) fn receive() -> Option<u8> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the flag and data registers of the mapped PL011 (as in
+    // `Serial::put`); reading the data register only takes a received byte
+    // out of the FIFO.
+    unsafe {
+        if ((base + FLAGS) as *const u32).read_volatile() & FLAGS_RX_EMPTY != 0 {
+            return None;
+        }
+        Some(((base + DATA) as *const u32).read_volatile() as u8)
+    }
+}
+
+/// Acknowledge the receive interrupts, before draining the FIFO: a byte
+/// that arrives after the draining raises them again.
+pub(crate) fn acknowledge_receive() {
+    let base = BASE.load(Ordering::Acquire);
+    if base != 0 {
+        // SAFETY: the interrupt-clear register of the mapped PL011.
+        unsafe { ((base + INTERRUPT_CLEAR) as *mut u32).write_volatile(RECEIVE_INTERRUPTS) };
+    }
+}
+
+/// Raise the UART's interrupt when bytes arrive.
+pub(crate) fn enable_receive_interrupt() {
+    let base = BASE.load(Ordering::Acquire);
+    if base != 0 {
+        // SAFETY: the interrupt mask register of the mapped PL011; the
+        // interrupt is routed through the claimed line.
+        unsafe {
+            let mask = (base + INTERRUPT_MASK) as *mut u32;
+            mask.write_volatile(mask.read_volatile() | RECEIVE_INTERRUPTS);
+        }
+    }
 }
 
 /// Whether physical range `start..end` contains the console's registers.

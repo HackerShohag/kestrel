@@ -90,6 +90,53 @@ pub fn _print(args: fmt::Arguments) {
     let _ = CONSOLE.lock().write_fmt(args);
 }
 
+/// What is typed on the serial console: the bytes, and the interrupt that
+/// says more have come. Handed out once ([`input`]).
+pub struct Input {
+    line: crate::irq::IrqLine,
+}
+
+static INPUT_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Take the serial console's input. `None` if the machine has no serial
+/// console with an interrupt, or the input was taken already.
+pub fn input() -> Option<Input> {
+    if INPUT_TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let line = crate::irq::IrqLine::isa(4).ok();
+    #[cfg(target_arch = "aarch64")]
+    let line = crate::arch::serial::interrupt()
+        .and_then(|(number, level)| crate::irq::IrqLine::spi(number, level).ok());
+    let line = line?;
+    crate::arch::serial::enable_receive_interrupt();
+    Some(Input { line })
+}
+
+impl Input {
+    /// Copy what has arrived into `buffer`, without waiting; how many bytes.
+    pub fn read(&self, buffer: &mut [u8]) -> usize {
+        crate::arch::serial::acknowledge_receive();
+        let mut count = 0;
+        while count < buffer.len() {
+            match crate::arch::serial::receive() {
+                Some(byte) => {
+                    buffer[count] = byte;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        count
+    }
+
+    /// Wait until more may have arrived.
+    pub fn wait(&self) {
+        self.line.wait();
+    }
+}
+
 /// Output for the panic path: no lock, because the code that panicked may
 /// hold it.
 struct Emergency;
