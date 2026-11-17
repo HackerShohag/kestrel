@@ -58,6 +58,10 @@ mod nr {
     pub const ACCEPT4: u64 = 288;
     pub const PPOLL: u64 = 271;
     pub const GETITIMER: u64 = 36;
+    pub const RENAMEAT: u64 = 264;
+    pub const FCHMODAT: u64 = 268;
+    pub const UTIMENSAT: u64 = 280;
+    pub const STATFS: u64 = 137;
     pub const SETITIMER: u64 = 38;
     pub const ALARM: u64 = 37;
     pub const PREAD64: u64 = 17;
@@ -118,6 +122,10 @@ mod nr {
     pub const ACCEPT4: u64 = 242;
     pub const PPOLL: u64 = 73;
     pub const GETITIMER: u64 = 102;
+    pub const RENAMEAT: u64 = 38;
+    pub const FCHMODAT: u64 = 53;
+    pub const UTIMENSAT: u64 = 88;
+    pub const STATFS: u64 = 43;
     pub const SETITIMER: u64 = 103;
     pub const ALARM: u64 = u64::MAX;
     pub const PREAD64: u64 = 67;
@@ -672,6 +680,65 @@ fn disk_files(checks: &mut Checks) {
     let pipe_refused = call(nr::FSYNC, ends[0] as u64, 0, 0) == -22;
     call(nr::CLOSE, ends[0] as u64, 0, 0);
     call(nr::CLOSE, ends[1] as u64, 0, 0);
+    // Times from the wall clock, then rename, chmod, utimensat, statfs.
+    let mut buffer2 = [0; 128];
+    let fresh = open("/data/a", 0o102, 0o644);
+    call(nr::CLOSE, fresh as u64, 0, 0);
+    let mut status = [0u8; 160];
+    let dated = stat("/data/a", &mut status) == 0
+        && u64::from_le_bytes(status[88..96].try_into().unwrap()) > 1_700_000_000;
+    let renamed = syscall(
+        nr::RENAMEAT,
+        [
+            AT_FDCWD,
+            path("/data/a", &mut buffer),
+            AT_FDCWD,
+            path("/data/b", &mut buffer2),
+            0,
+            0,
+        ],
+    ) == 0
+        && stat("/data/a", &mut status) == -2
+        && stat("/data/b", &mut status) == 0;
+    let chmodded = syscall(
+        nr::FCHMODAT,
+        [AT_FDCWD, path("/data/b", &mut buffer), 0o600, 0, 0, 0],
+    ) == 0
+        && stat("/data/b", &mut status) == 0
+        && u32::from_le_bytes(
+            status[nr::MODE_OFFSET..nr::MODE_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        ) == 0o100600;
+    let times = [5u64, 0, 12345, 0];
+    let touched = syscall(
+        nr::UTIMENSAT,
+        [
+            AT_FDCWD,
+            path("/data/b", &mut buffer),
+            times.as_ptr() as u64,
+            0,
+            0,
+            0,
+        ],
+    ) == 0
+        && stat("/data/b", &mut status) == 0
+        && u64::from_le_bytes(status[88..96].try_into().unwrap()) == 12345;
+    let mut fs = [0u64; 15];
+    let counted = call(
+        nr::STATFS,
+        path("/data", &mut buffer),
+        fs.as_mut_ptr() as u64,
+        0,
+    ) == 0
+        && fs[0] == 0x4b4c_4653
+        && fs[3] > 0;
+    call(nr::UNLINKAT, AT_FDCWD, path("/data/b", &mut buffer), 0);
+    checks.check(
+        "rename, chmod, times, statfs",
+        dated && renamed && chmodded && touched && counted,
+        "a file on /data did not move, change mode, take times, or the file system did not report",
+    );
     checks.check(
         "files on /data",
         wrote && synced && read == 10_000 && back == data && removed && pipe_refused,
