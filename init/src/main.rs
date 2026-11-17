@@ -74,9 +74,6 @@ fn main() {
     }
 
     let code = run_selftest();
-    // Again at the end, where it is still on the screen.
-    #[cfg(CONFIG_USB_CONSOLE)]
-    report_smmu();
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.
@@ -88,99 +85,44 @@ fn main() {
     power::exit(code)
 }
 
-/// How the SMMU treats the USB controller's DMA, on the screen (temporary,
-/// see `CONFIG_USB_CONSOLE`).
-#[cfg(CONFIG_USB_CONSOLE)]
-fn report_smmu() {
-    match kestrel_core::usbcon::smmu_state() {
-        Ok(smmu) => info!(
-            "usb: SMMU sCR0 {:#x}, {} of {} stream entries valid, USB stream entry {:x?}, context {:x?}",
-            smmu.configuration, smmu.valid, smmu.entries, smmu.matched, smmu.context
-        ),
-        Err(why) => kestrel_core::warn!("usb: SMMU not read: {why}"),
-    }
-}
-
 /// Make the phone a USB serial device and keep it answering (temporary,
 /// see `CONFIG_USB_CONSOLE`).
 #[cfg(CONFIG_USB_CONSOLE)]
 fn start_usb_console() {
     use kestrel_core::usbcon;
-    report_smmu();
-    // Running the controller made the phone crash once (its DMA through
-    // the SMMU, most likely): only when asked on the command line.
+    // A mistake here takes the phone down (its first DMA without an SMMU
+    // entry did): only when asked on the command line.
     if option("usbcon").is_none() {
-        info!("usb: console not started (add `usbcon` to the command line)");
         return;
     }
-    match usbcon::open_stream() {
-        Ok(setup) => info!("usb: SMMU stream open: {setup:x?}"),
-        Err(why) => {
-            kestrel_core::warn!("usb: SMMU stream not opened ({why}); console not started");
-            return;
-        }
+    if let Err(why) = usbcon::open_stream().and_then(|_| usbcon::init()) {
+        kestrel_core::warn!("no console over USB serial: {why}");
+        return;
     }
-    report_smmu();
-    match usbcon::init() {
-        Ok(()) => {
-            info!("console over USB serial: plug the phone in, read /dev/ttyACM0");
-            let found = usbcon::findings();
-            info!(
-                "usb: PHY power-down {:#x}, status {:#x}, after power-up {:?}",
-                found.phy_powerdown, found.phy_status, found.phy_status_after
-            );
-            let poller = kestrel_sched::spawn("usb console", || {
-                // The controller interrupts when it has events, and whoever
-                // prints starts sending (`usbcon::feed`): no timer, so an idle
-                // console leaves the CPUs idle.
-                let line = usbcon::interrupt().and_then(|(number, level)| {
-                    kestrel_core::irq::IrqLine::spi(number, level).ok()
-                });
-                if line.is_some() {
-                    usbcon::unmask_interrupt();
-                } else {
-                    kestrel_core::warn!("usb: no interrupt line; polling");
+    info!("console over USB serial: plug the phone in, read /dev/ttyACM0");
+    let poller = kestrel_sched::spawn("usb console", || {
+        // The controller interrupts when it has events, and whoever prints
+        // starts sending (`usbcon::feed`): no timer, so an idle console
+        // leaves the CPUs idle.
+        let line = usbcon::interrupt()
+            .and_then(|(number, level)| kestrel_core::irq::IrqLine::spi(number, level).ok());
+        if line.is_some() {
+            usbcon::unmask_interrupt();
+        }
+        loop {
+            let busy = usbcon::poll();
+            match &line {
+                Some(line) => {
+                    line.wait();
                 }
-                let mut ticks = 0u32;
-                loop {
-                    let busy = usbcon::poll();
-                    match &line {
-                        Some(line) => {
-                            line.wait();
-                        }
-                        // Without the line: often while there is work,
-                        // seldom while there is none.
-                        None => {
-                            kestrel_sched::sleep(Duration::from_millis(if busy { 2 } else { 100 }))
-                        }
-                    }
-                    // While the console is brought up: its state now and
-                    // then, on the screen.
-                    ticks += 1;
-                    if ticks % 300 == 0
-                        && ticks <= 3_000
-                        && let Some(state) = usbcon::state()
-                    {
-                        info!(
-                            "usb: DSTS {:#x} (link {}), {} events, configured {}, sent {}/{} ({} failed, {} bytes), TX FIFOs {:x?}",
-                            state.status,
-                            state.status >> 18 & 0xF,
-                            state.events,
-                            usbcon::connected(),
-                            state.completed,
-                            state.started,
-                            state.failed,
-                            state.bytes,
-                            state.fifos
-                        );
-                    }
-                }
-            });
-            if poller.is_none() {
-                kestrel_core::warn!("console over USB serial: no task to run it");
+                // Without the line: often while there is work, seldom
+                // while there is none.
+                None => kestrel_sched::sleep(Duration::from_millis(if busy { 2 } else { 100 })),
             }
         }
-        Err(why) => kestrel_core::warn!("no console over USB serial: {why}"),
+    });
+    if poller.is_none() {
+        kestrel_core::warn!("console over USB serial: no task to run it");
     }
 }
 

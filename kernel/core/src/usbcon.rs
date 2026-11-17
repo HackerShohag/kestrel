@@ -97,115 +97,8 @@ const PHY_DISABLE_BITS: u32 = 1 << 5 | 1 << 1 | 1 << 0;
 const PHY_PLL_STATUS: usize = 0x1A0;
 const PHY_CORE_READY: u32 = 1 << 0;
 
-/// What `init` found and did, for the log while the console is brought up.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Findings {
-    /// The PHY's power-down register and PLL status as the boot loader
-    /// left them.
-    pub phy_powerdown: u32,
-    pub phy_status: u32,
-    /// The PLL status after powering the PHY up, if it had to be.
-    pub phy_status_after: Option<u32>,
-}
-
-static FINDINGS: SpinLock<Findings> = SpinLock::new(Findings {
-    phy_powerdown: 0,
-    phy_status: 0,
-    phy_status_after: None,
-});
-
-/// What `init` found.
-pub fn findings() -> Findings {
-    *FINDINGS.lock()
-}
-
-/// The controller's state, for the log while the console is brought up.
-#[derive(Clone, Copy, Debug)]
-pub struct State {
-    /// Device status (speed, link state, halted) and control.
-    pub status: u32,
-    pub control: u32,
-    pub events: u64,
-    /// Bulk transfers to the host: started, completed, refused by the
-    /// controller; bytes delivered.
-    pub started: u64,
-    pub completed: u64,
-    pub failed: u64,
-    pub bytes: u64,
-    /// The sizes of the first four transmit FIFOs (GTXFIFOSIZ).
-    pub fifos: [u32; 4],
-}
-
-pub fn state() -> Option<State> {
-    let device = DEVICE.lock();
-    let device = device.as_ref()?;
-    let core = device.core;
-    Some(State {
-        status: core.read(DSTS),
-        control: core.read(DCTL),
-        events: device.seen,
-        started: device.started,
-        completed: device.completed,
-        failed: device.failed,
-        bytes: device.bytes,
-        fifos: core::array::from_fn(|index| core.read(0xC300 + 4 * index)),
-    })
-}
-
-/// How the SMMU in front of the controller treats its stream, as the boot
-/// loader left it: read only, for the log.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SmmuState {
-    /// Global configuration: bit 0 lets every stream through untranslated,
-    /// bit 10 faults streams no mapping matches.
-    pub configuration: u32,
-    /// How many stream-matching entries there are and how many are valid.
-    pub entries: u32,
-    pub valid: u32,
-    /// The entry that matches the stream, its stream-to-context register,
-    /// and for a translating one the context bank's attributes, control
-    /// register and fault status.
-    pub matched: Option<(u32, u32)>,
-    pub context: Option<(u32, u32, u32)>,
-}
-
 /// The stream identifier of the USB controller.
 const USB_STREAM: u32 = 0x740;
-
-/// Read how the SMMU treats the USB controller's stream.
-pub fn smmu_state() -> Result<SmmuState, &'static str> {
-    let (base, len) = device_tree_reg("arm,mmu-500").ok_or("no SMMU in the device tree")?;
-    let smmu = map(base, len).ok_or("no address space")?;
-    let mut state = SmmuState {
-        configuration: smmu.read(0x0),
-        ..SmmuState::default()
-    };
-    let (id0, id1) = (smmu.read(0x20), smmu.read(0x24));
-    state.entries = id0 & 0xFF;
-    let page_shift = if id1 & 1 << 31 != 0 { 16 } else { 12 };
-    let pages = 1usize << ((id1 >> 28 & 7) + 1);
-    for index in 0..state.entries {
-        let smr = smmu.read(0x800 + 4 * index as usize);
-        if smr & 1 << 31 == 0 {
-            continue;
-        }
-        state.valid += 1;
-        let (id, mask) = (smr & 0xFFFF, smr >> 16 & 0x7FFF);
-        if state.matched.is_none() && (USB_STREAM ^ id) & !mask & 0xFFFF == 0 {
-            let s2cr = smmu.read(0xC00 + 4 * index as usize);
-            state.matched = Some((index, s2cr));
-            if s2cr >> 16 & 3 == 0 {
-                let bank = (s2cr & 0xFF) as usize;
-                let cbar = smmu.read((1 << page_shift) + 4 * bank);
-                let context = (pages + bank) << page_shift;
-                if context + 0x60 <= len {
-                    state.context = Some((cbar, smmu.read(context), smmu.read(context + 0x58)));
-                }
-            }
-        }
-    }
-    Ok(state)
-}
 
 /// What [`open_stream`] did.
 #[derive(Clone, Copy, Debug)]
@@ -444,10 +337,6 @@ struct Device {
     resources: [Option<u32>; 6],
     /// Events handled so far.
     seen: u64,
-    started: u64,
-    completed: u64,
-    failed: u64,
-    bytes: u64,
 }
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
@@ -507,19 +396,13 @@ pub fn init() -> Result<(), &'static str> {
     let core = map(core, core_len).ok_or("no address space")?;
     let glue = map(glue, glue_len).ok_or("no address space")?;
     let phy = map(phy, phy_len).ok_or("no address space")?;
-    {
-        let mut findings = FINDINGS.lock();
-        findings.phy_powerdown = phy.read(PHY_PORT_POWERDOWN);
-        findings.phy_status = phy.read(PHY_PLL_STATUS);
-        // Powered down at hand-over: power it up as Linux does, trusting
-        // the boot loader's tuning and supplies to be still in place.
-        if findings.phy_powerdown & PHY_DISABLE_BITS != 0 {
-            phy.write(
-                PHY_PORT_POWERDOWN,
-                findings.phy_powerdown & !PHY_DISABLE_BITS,
-            );
-            wait(|| phy.read(PHY_PLL_STATUS) & PHY_CORE_READY != 0);
-            findings.phy_status_after = Some(phy.read(PHY_PLL_STATUS));
+    // The boot loader leaves the PHY powered down: power it up as Linux
+    // does, trusting its tuning and supplies to be still in place.
+    let powerdown = phy.read(PHY_PORT_POWERDOWN);
+    if powerdown & PHY_DISABLE_BITS != 0 {
+        phy.write(PHY_PORT_POWERDOWN, powerdown & !PHY_DISABLE_BITS);
+        if !wait(|| phy.read(PHY_PLL_STATUS) & PHY_CORE_READY != 0) {
+            return Err("the USB PHY does not come up");
         }
     }
     if core.read(GSNPSID) >> 16 != 0x5533 {
@@ -574,10 +457,6 @@ pub fn init() -> Result<(), &'static str> {
         in_flight: 0,
         resources: [None; 6],
         seen: 0,
-        started: 0,
-        completed: 0,
-        failed: 0,
-        bytes: 0,
     };
     device.command(EP0_OUT, DEPCMD_DEPSTARTCFG, [0, 0, 0], 0)?;
     device.enable(EP0_OUT, 0, 64, 0)?;
@@ -812,8 +691,6 @@ impl Device {
                 let _ = self.start_setup();
             }
             (DATA_IN, ENDPOINT_TRANSFER_COMPLETE, _) => {
-                self.completed += 1;
-                self.bytes += self.in_flight as u64;
                 let mut ring = RING.lock();
                 ring.taken = (ring.taken + self.in_flight).min(ring.written);
                 self.in_flight = 0;
@@ -943,11 +820,8 @@ impl Device {
             .transfer(DATA_IN, TRB_DATA_IN, buffer, len, TRB_NORMAL)
             .is_ok()
         {
-            self.started += 1;
             self.sending = true;
             self.in_flight = len;
-        } else {
-            self.failed += 1;
         }
     }
 }
