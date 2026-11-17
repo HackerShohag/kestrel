@@ -42,7 +42,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kestrel_blk::Disk;
 use kestrel_blk::cache::Cache;
 use kestrel_core::sync::SpinLock;
-use kestrel_vfs::{DirEntry, Errno, FileType, Inode, Metadata, Result};
+use kestrel_vfs::{Change, DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times};
 
 use format::{
     BLOCK, CHECKPOINTS, Checkpoint, DIRECT, DiskInode, LOG_START, MAX_FILE_BLOCKS, MAX_IMAP_BLOCKS,
@@ -69,6 +69,7 @@ struct Node {
     size: u64,
     rdev: (u32, u32),
     parent: u64,
+    times: Times,
     /// The address of every block of the file; 0 is a hole.
     pointers: Vec<u64>,
     /// The blocks that hold `pointers` beyond the direct ones.
@@ -99,6 +100,7 @@ impl Node {
             size: 0,
             rdev,
             parent,
+            times: Times::now(),
             pointers: Vec::new(),
             indirect: 0,
             double: 0,
@@ -194,6 +196,7 @@ pub fn format(disk: &Disk) -> Result<()> {
         direct: alloc::vec![0; DIRECT],
         indirect: 0,
         double: 0,
+        times: Times::now(),
     };
     let mut imap = alloc::vec![0u64; PER_BLOCK];
     imap[ROOT as usize] = LOG_START;
@@ -302,6 +305,7 @@ impl State {
             size: disk.size,
             rdev: disk.rdev,
             parent: disk.parent,
+            times: disk.times,
             pointers,
             indirect: disk.indirect,
             double: disk.double,
@@ -477,6 +481,7 @@ impl State {
         if end > node.size {
             node.size = end;
         }
+        node.times.touch();
         if node.pointers.len() < blocks {
             node.meta_dirty |= blocks > DIRECT;
             node.pointers.resize(blocks, 0);
@@ -516,6 +521,7 @@ impl State {
         node.pointers.resize(blocks, 0);
         node.size = len;
         node.dirty = true;
+        node.times.touch();
         node.meta_dirty |= crosses;
         self.dirty_blocks = self.dirty_blocks.saturating_sub(dropped.len());
         for address in gone {
@@ -588,6 +594,7 @@ impl State {
         let parent = self.node_mut(directory)?;
         parent.dir_dirty = true;
         parent.dirty = true;
+        parent.times.touch();
         if kind == FileType::Directory {
             parent.links += 1;
         }
@@ -608,9 +615,11 @@ impl State {
         let parent = self.node_mut(directory)?;
         parent.dir_dirty = true;
         parent.dirty = true;
+        self.node_mut(directory)?.times.touch();
         let node = self.node_mut(target)?;
         node.links += 1;
         node.dirty = true;
+        node.times.changed = kestrel_vfs::inode::clock();
         Ok(())
     }
 
@@ -640,11 +649,60 @@ impl State {
                 node.links = node.links.saturating_sub(1);
             }
         }
-        self.node_mut(child)?.dirty = true;
+        let node = self.node_mut(child)?;
+        node.dirty = true;
+        node.times.changed = kestrel_vfs::inode::clock();
         self.entries(cache, directory)?.remove(name);
         let parent = self.node_mut(directory)?;
         parent.dir_dirty = true;
         parent.dirty = true;
+        parent.times.touch();
+        Ok(())
+    }
+
+    /// Move `name` of `from` to `new_name` of `to`, as `rename`.
+    fn rename(
+        &mut self,
+        cache: &Cache,
+        from: u64,
+        name: &str,
+        to: u64,
+        new_name: &str,
+    ) -> Result<()> {
+        valid_name(new_name)?;
+        let (child, kind) = *self.entries(cache, from)?.get(name).ok_or(Errno::ENOENT)?;
+        if from == to && name == new_name {
+            return Ok(());
+        }
+        let moving_directory = kind == FileType::Directory;
+        if let Some(&(existing, existing_kind)) = self.entries(cache, to)?.get(new_name) {
+            if existing == child {
+                return Ok(());
+            }
+            match (moving_directory, existing_kind == FileType::Directory) {
+                (true, false) => return Err(Errno::ENOTDIR),
+                (false, true) => return Err(Errno::EISDIR),
+                _ => {}
+            }
+            self.unlink(cache, to, new_name, moving_directory)?;
+        }
+        self.entries(cache, from)?.remove(name);
+        self.entries(cache, to)?
+            .insert(String::from(new_name), (child, kind));
+        for directory in [from, to] {
+            let node = self.node_mut(directory)?;
+            node.dir_dirty = true;
+            node.dirty = true;
+            node.times.touch();
+        }
+        if moving_directory {
+            self.node_mut(from)?.links -= 1;
+            self.node_mut(to)?.links += 1;
+            self.node_mut(child)?.parent = to;
+        }
+        let node = self.node_mut(child)?;
+        node.dirty = true;
+        node.times.changed = kestrel_vfs::inode::clock();
         Ok(())
     }
 
@@ -891,6 +949,7 @@ impl State {
             direct,
             indirect: node.indirect,
             double: node.double,
+            times: node.times,
         };
         let address = self.append(cache, &disk.encode())?;
         let old = core::mem::replace(&mut self.imap[ino as usize], address);
@@ -1042,7 +1101,49 @@ impl Inode for LfsInode {
             gid: node.gid,
             size: node.size,
             rdev: node.rdev,
+            times: node.times,
         }
+    }
+
+    fn set_attributes(&self, change: &Change) -> Result<()> {
+        self.with(|state, _| {
+            let node = state.node_mut(self.ino)?;
+            change.apply(
+                &mut node.permissions,
+                &mut node.uid,
+                &mut node.gid,
+                &mut node.times,
+            );
+            node.dirty = true;
+            Ok(())
+        })
+    }
+
+    fn statfs(&self) -> Result<FsStats> {
+        self.with(|state, _| {
+            let inodes = (MAX_IMAP_BLOCKS * PER_BLOCK) as u64;
+            Ok(FsStats {
+                // "KLFS".
+                kind: 0x4b4c_4653,
+                block_size: BLOCK as u64,
+                blocks: u64::from(state.superblock.segments) * SEGMENT_BLOCKS,
+                free_blocks: state
+                    .available()
+                    .saturating_sub(RESERVE as u64 * SEGMENT_BLOCKS),
+                files: inodes,
+                free_files: inodes.saturating_sub(state.next_inode),
+                name_max: MAX_NAME as u64,
+            })
+        })
+    }
+
+    fn rename(&self, name: &str, directory: &Arc<dyn Inode>, new_name: &str) -> Result<()> {
+        let to = directory
+            .as_any()
+            .downcast_ref::<LfsInode>()
+            .filter(|to| Arc::ptr_eq(&to.shared, &self.shared))
+            .ok_or(Errno::EXDEV)?;
+        self.with(|state, cache| state.rename(cache, self.ino, name, to.ino, new_name))
     }
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {

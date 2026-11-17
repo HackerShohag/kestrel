@@ -321,3 +321,51 @@ fn a_full_disk_says_so_and_recovers() {
     fs.sync().unwrap();
     assert!(contents(&g) == chunk);
 }
+
+#[test]
+fn rename_and_attributes_survive_a_remount() {
+    let (device, disk) = disk(16 * MIB);
+    {
+        let fs = Lfs::mount(disk, 64, 2).unwrap();
+        let root = fs.root();
+        let a = root
+            .create("a", FileType::Directory, 0o755, (0, 0))
+            .unwrap();
+        let b = root
+            .create("b", FileType::Directory, 0o755, (0, 0))
+            .unwrap();
+        a.create("f", FileType::Regular, 0o644, (0, 0))
+            .unwrap()
+            .write_at(0, b"moved")
+            .unwrap();
+        b.create("old", FileType::Regular, 0o644, (0, 0))
+            .unwrap()
+            .write_at(0, b"replaced")
+            .unwrap();
+        a.rename("f", &b, "old").unwrap();
+        let sub = a.create("sub", FileType::Directory, 0o700, (0, 0)).unwrap();
+        a.rename("sub", &b, "sub").unwrap();
+        assert_eq!(sub.read_dir(1).unwrap().unwrap().inode, b.metadata().inode);
+        assert_eq!((a.metadata().links, b.metadata().links), (2, 3));
+        assert_eq!(b.rename("old", &b, "sub").err(), Some(Errno::EISDIR));
+        let file = b.lookup("old").unwrap();
+        file.set_attributes(&Change {
+            permissions: Some(0o600),
+            uid: Some(1000),
+            modified: Some(core::time::Duration::new(42, 7)),
+            ..Change::default()
+        })
+        .unwrap();
+        assert!(fs.root().statfs().unwrap().free_blocks > 0);
+        fs.sync().unwrap();
+    }
+    let fs = Lfs::mount(crashed(&device), 64, 2).unwrap();
+    let b = fs.root().lookup("b").unwrap();
+    let file = b.lookup("old").unwrap();
+    assert_eq!(contents(&file), b"moved");
+    let metadata = file.metadata();
+    assert_eq!((metadata.permissions, metadata.uid), (0o600, 1000));
+    assert_eq!(metadata.times.modified, core::time::Duration::new(42, 7));
+    assert_eq!(names(&fs.root().lookup("a").unwrap()), [".", ".."]);
+    assert_eq!(names(&b), [".", "..", "old", "sub"]);
+}

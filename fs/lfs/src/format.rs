@@ -22,7 +22,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kestrel_vfs::{Errno, FileType, Result};
+use core::time::Duration;
+
+use kestrel_vfs::{Errno, FileType, Result, Times};
 
 pub const BLOCK: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"KESTRLFS";
@@ -231,6 +233,19 @@ pub struct DiskInode {
     pub direct: Vec<u64>,
     pub indirect: u64,
     pub double: u64,
+    pub times: Times,
+}
+
+/// Where an inode block keeps its times: after the addresses.
+const TIMES: usize = 80 + 8 * DIRECT;
+
+fn put_time(block: &mut [u8], at: usize, time: Duration) {
+    put(block, at, &time.as_secs().to_le_bytes());
+    put(block, at + 8, &time.subsec_nanos().to_le_bytes());
+}
+
+fn time_at(block: &[u8], at: usize) -> Duration {
+    Duration::new(u64_at(block, at), u32_at(block, at + 8).min(999_999_999))
 }
 
 impl DiskInode {
@@ -252,6 +267,9 @@ impl DiskInode {
         }
         put(&mut block, 64 + 8 * DIRECT, &self.indirect.to_le_bytes());
         put(&mut block, 72 + 8 * DIRECT, &self.double.to_le_bytes());
+        put_time(&mut block, TIMES, self.times.accessed);
+        put_time(&mut block, TIMES + 12, self.times.modified);
+        put_time(&mut block, TIMES + 24, self.times.changed);
         seal(&mut block);
         block
     }
@@ -277,6 +295,11 @@ impl DiskInode {
                 .collect(),
             indirect: u64_at(block, 64 + 8 * DIRECT),
             double: u64_at(block, 72 + 8 * DIRECT),
+            times: Times {
+                accessed: time_at(block, TIMES),
+                modified: time_at(block, TIMES + 12),
+                changed: time_at(block, TIMES + 24),
+            },
         })
     }
 }
@@ -396,6 +419,11 @@ mod tests {
             direct,
             indirect: 79,
             double: 80,
+            times: Times {
+                accessed: Duration::new(1, 2),
+                modified: Duration::new(3, 4),
+                changed: Duration::new(5, 6),
+            },
         };
         let block = inode.encode();
         assert_eq!(DiskInode::decode(&block, 5), Ok(inode));
