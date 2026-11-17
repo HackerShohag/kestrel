@@ -410,6 +410,14 @@ impl OpenFile {
         self.location.inode.read_at(position, buffer)
     }
 
+    /// Write at `position` without moving the offset.
+    pub fn write_at(&self, position: u64, data: &[u8]) -> Result<usize> {
+        if !self.options.write {
+            return Err(Errno::EBADF);
+        }
+        self.location.inode.write_at(position, data)
+    }
+
     /// Move the offset; returns the new one.
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let kind = self.location.inode.kind();

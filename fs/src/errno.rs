@@ -63,6 +63,7 @@ errnos! {
     ENOSYS = 38: "Function not implemented",
     ENOTEMPTY = 39: "Directory not empty",
     ELOOP = 40: "Too many levels of symbolic links",
+    ETIME = 62: "Timer expired",
 }
 
 impl fmt::Debug for Errno {
