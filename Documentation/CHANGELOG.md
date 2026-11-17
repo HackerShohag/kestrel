@@ -85,6 +85,20 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.5, BusyBox's shell (the Stage 4 exit gate)
+
+Added
+
+- **`cargo xtask busybox`**: downloads BusyBox 1.37.0, checks it against its published SHA-256 and builds it statically under `target/busybox/<arch>/` (musl on x86-64, glibc on AArch64). With it built, the initramfs carries `/bin/busybox` and a link for every applet, plus `/tmp`, `/dev/tty`, `/dev/null` and `/dev/zero`.
+- **Two exit-gate self-tests**: `ash` runs a script (arithmetic, a pipe in a command substitution, applets through `execve`, a loop, a trap on a signal it sends itself, a background job, an exit status), and an interactive `ash` reads a typed line. Both pass on x86-64 and AArch64.
+- **`init=PATH`** on the command line runs that program on the console instead of the self-test, with the console as its controlling terminal: `cargo xtask run --cmdline init=/bin/sh` is a shell with line editing, job control and ^C.
+- **`poll`, `ppoll`, `sendfile`**, and the `termios2` ioctls (`TCGETS2`, `TCSETS2`) that recent glibc uses for `tcgetattr`. `rseq` fails quietly with `ENOSYS`. Unknown terminal ioctls are logged.
+
+Fixed
+
+- The self-test sometimes ran on another CPU than CPU 0 ("every CPU is online" failed): the console input task was spawned before the scheduling policy existed, and the core's stand-in queue moved the self-test task. Input now starts after the policy.
+- `/bin/sh` is now the shell; the symbolic link the tests read is `/usr/test/link`.
+
 #### 2026-11-17: milestone 4.4, processes, pipes and signals
 
 Added

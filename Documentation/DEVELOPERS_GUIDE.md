@@ -37,7 +37,7 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 
 Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
-**Stages 1, 2 and 3 are complete; Stage 4 is in progress.** Its milestones put the path to the exit gate first:
+**Stages 1, 2 and 3 are complete; Stage 4 is in progress.** Its milestones put the path to the exit gate first; the gate itself (4.5, BusyBox's shell) passes on both architectures in QEMU:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.2 | Linux ABI core: static ELF programs in their own address space, the syscall tables of both architectures, memory and file calls | done |
 | 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | done |
 | 4.4 | Processes: `fork`, `execve`, `wait4`, process groups, pipes, signals | done |
-| 4.5 | Exit gate: BusyBox `ash` from the initramfs | todo |
+| 4.5 | Exit gate: BusyBox `ash` from the initramfs | done |
 | 4.6 | `kq`: native submission and completion rings | todo |
 | 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | todo |
 | 4.8 | TCP/IP on loopback, sockets | todo |
@@ -112,6 +112,7 @@ Stage 1 milestones:
 - OVMF firmware. Searched in the usual distribution paths (Arch: `edk2-ovmf`). Override with `KESTREL_OVMF_CODE` and `KESTREL_OVMF_VARS`.
 - Optional: access to `/dev/kvm` for `--kvm`.
 - Optional, for `cargo xtask bootimg` only: `dtc`, `gzip` and the Android `mkbootimg`.
+- Optional, for `cargo xtask busybox` only: `curl`, `tar`, `make`, `sha256sum`, `musl-gcc` (x86-64) and `aarch64-linux-gnu-gcc` (AArch64).
 
 No other dependency. The kernel and the loader use no external crates.
 
@@ -139,7 +140,16 @@ Options for the targets that build, as `XTASKFLAGS="..."` with `make` or directl
 
 `run`, `test` and `crash` need a board QEMU emulates. For a real machine `make` produces its boot image.
 
-The kernel understands two command-line options: `crash=panic` or `crash=stack-overflow` brings it down on purpose (that is what `make crash` uses), and `reboot=SECONDS` makes it restart the machine that long after the self-test instead of stopping.
+The kernel understands these command-line options: `crash=panic` or `crash=stack-overflow` brings it down on purpose (that is what `make crash` uses), `reboot=SECONDS` makes it restart the machine that long after the self-test instead of stopping, and `init=PATH` runs that program from the initramfs on the console instead of the self-test, as Linux's `init=` does.
+
+A shell, BusyBox's `ash`, unmodified and static:
+
+```
+cargo xtask busybox --arch x86                       # once per architecture: download, check, build under target/busybox/
+cargo xtask run --arch x86 --cmdline init=/bin/sh    # a shell on the serial console; leave with `exit`
+```
+
+`cargo xtask busybox` fetches BusyBox 1.37.0 from busybox.net, checks it against its published SHA-256 and builds it statically under `target/busybox/<arch>/` (musl on x86-64, glibc on AArch64). BusyBox is C and GPL-2.0; none of it is in the tree. Once it is built, every initramfs `xtask` makes for that architecture carries `/bin/busybox` with a link for each applet, and the self-test runs its shell.
 
 How the pieces fit:
 
@@ -386,6 +396,7 @@ Runs unmodified static Linux programs, in safe Rust. One thread per process so f
 | `family` | The process table: `Shared` (what other processes see of one: parent, children, group, session, pending and blocked signals), `wait`, `kill`, `signal_group` |
 | `signal` | Signal numbers, default actions, `struct sigaction` (host tests) |
 | `pipe` | Pipes: a 64 KiB buffer between a reading and a writing end |
+| `poll` | `poll` and `ppoll`. Files report their `readiness`; pipes and the terminal call `poll::notify` when it changes |
 | `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
 | `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
 
@@ -412,7 +423,9 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 
 ### init
 
-The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, runs `selftest.rs`, and reports the result. No `unsafe`.
+The composition root. `main.rs` declares the entry with `kestrel_core::kernel_main!(main)`, deals with what the boot loader left running (`board.rs`), starts the framebuffer console if there is a framebuffer, prints a banner and the memory report, mounts the root file system, runs `selftest.rs` (or the `init=` program), and reports the result. No `unsafe`.
+
+The `init=` program runs on the main task with `/dev/console` as its three descriptors and as its controlling terminal (the console's foreground group is the program's). Before it starts, `main` registers the scheduling and memory policies, which the self-test otherwise registers as two of its tests, and starts terminal input. Terminal input starts only once there is a scheduling policy: before that the core runs tasks from a stand-in queue and moves the running task to whichever CPU asks, which the self-test notices.
 
 The self-test is the same on every architecture. What differs lives in `arch/<arch>/selftest/user.rs` (the machine code of the user test program and the names of its registers) and `arch/<arch>/selftest/device.rs` (the devices at hand: the interval timer and the HPET on a PC, the PL031 clock on QEMU's `virt`).
 
@@ -436,6 +449,8 @@ A no_std Rust program that uses Linux system calls only, so it runs on Linux as 
 | `fat.rs` | FAT32 image writer for the EFI system partition |
 | `image.rs` | ELF to flat arm64 `Image` |
 | `board.rs` | Boot images for real machines: completing a board's device tree so that the boot loader's overlay merges into it, checking the tree with the kernel's own parser, packaging |
+| `busybox.rs` | Downloading, checking and building BusyBox for the initramfs |
+| `cpio.rs` | Writing the initramfs (cpio "newc") |
 
 ## 6. Boot flow
 
@@ -803,6 +818,8 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest.rs` (the `check!` macro returns an error with a formatted message) and add it to the `TESTS` table. A test must pass on both architectures; if it needs machine code or a particular device, put that part into the per-architecture files next to `user.rs` and `device.rs`.
 
 `cargo xtask test` also types: it puts `typist` on the kernel command line and answers every `KESTREL-TYPE` line the self-test prints by typing the next of a fixed list of inputs (`TYPED` in `tools/xtask/src/main.rs`) into the serial console. A test that needs input prints the marker and reads; without `typist` it says it was not exercised.
+
+The Stage 4 exit gate is "busybox: a shell script runs" (fork, exec, pipes, signals and jobs through BusyBox's `ash`) and "busybox: the shell reads the terminal" (an interactive shell reading a typed line). Both need `cargo xtask busybox` first; without BusyBox they say "not exercised".
 
 The machines `xtask` boots are QEMU's `q35` with `intel-iommu` and `virt` with `iommu=smmuv3`, each with an `edu` device: a PCI test device with a DMA engine, which the PCI, DMA and Tier 1 tests drive. Tests that need something a machine lacks (the device, an IOMMU, protection keys, the Tier 2 program) say "not exercised" and pass. The Stage 3 exit gate is three tests: "supervision: every injected fault is recovered" (language domains), "tier 1: every injected fault is recovered" (a driver with a device and DMA) and the Tier 2 tests.
 
