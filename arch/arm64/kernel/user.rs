@@ -91,6 +91,25 @@ impl ReturnReason {
             _ => None,
         }
     }
+
+    /// For a memory fault, what the access was: an instruction abort is a
+    /// fetch; a data abort says in its syndrome (WnR, bit 6) whether it
+    /// wrote.
+    pub fn fault_access(&self) -> crate::mm::vm::Access {
+        use crate::mm::vm::Access;
+        match *self {
+            ReturnReason::Exception {
+                class: CLASS_INSTRUCTION_ABORT,
+                ..
+            } => Access::Execute,
+            ReturnReason::Exception {
+                class: CLASS_DATA_ABORT,
+                syndrome,
+                ..
+            } if syndrome & (1 << 6) != 0 => Access::Write,
+            _ => Access::Read,
+        }
+    }
 }
 
 // See the module documentation. The frame `user_enter` leaves on the

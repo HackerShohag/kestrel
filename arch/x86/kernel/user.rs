@@ -110,6 +110,17 @@ impl ReturnReason {
             _ => None,
         }
     }
+
+    /// For a memory fault, what the access was: the page-fault error
+    /// code's write and instruction-fetch bits.
+    pub fn fault_access(&self) -> crate::mm::vm::Access {
+        use crate::mm::vm::Access;
+        match *self {
+            ReturnReason::Exception { error_code, .. } if error_code & 0x10 != 0 => Access::Execute,
+            ReturnReason::Exception { error_code, .. } if error_code & 0x2 != 0 => Access::Write,
+            _ => Access::Read,
+        }
+    }
 }
 
 // See the module documentation. `trap_from_user` is jumped to from

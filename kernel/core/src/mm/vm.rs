@@ -107,6 +107,14 @@ impl Drop for FrameOwner {
     }
 }
 
+/// What a faulting user access tried to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
 /// A reference-counted physical frame of untyped memory, for user pages.
 #[derive(Clone)]
 pub struct UFrame(Arc<FrameOwner>);
