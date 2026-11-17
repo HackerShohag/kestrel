@@ -46,6 +46,20 @@ mod nr {
     pub const GETRANDOM: u64 = 318;
     pub const CLONE: u64 = 56;
     pub const FSYNC: u64 = 74;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const ACCEPT4: u64 = 288;
+    pub const PPOLL: u64 = 271;
+    pub const GETITIMER: u64 = 36;
+    pub const SETITIMER: u64 = 38;
+    pub const ALARM: u64 = 37;
     pub const PREAD64: u64 = 17;
     pub const SYNC: u64 = 162;
     pub const CLOCK_NANOSLEEP: u64 = 230;
@@ -92,6 +106,20 @@ mod nr {
     pub const GETRANDOM: u64 = 278;
     pub const CLONE: u64 = 220;
     pub const FSYNC: u64 = 82;
+    pub const SOCKET: u64 = 198;
+    pub const BIND: u64 = 200;
+    pub const LISTEN: u64 = 201;
+    pub const CONNECT: u64 = 203;
+    pub const GETSOCKNAME: u64 = 204;
+    pub const GETPEERNAME: u64 = 205;
+    pub const SENDTO: u64 = 206;
+    pub const RECVFROM: u64 = 207;
+    pub const SHUTDOWN: u64 = 210;
+    pub const ACCEPT4: u64 = 242;
+    pub const PPOLL: u64 = 73;
+    pub const GETITIMER: u64 = 102;
+    pub const SETITIMER: u64 = 103;
+    pub const ALARM: u64 = u64::MAX;
     pub const PREAD64: u64 = 67;
     pub const SYNC: u64 = 81;
     pub const CLOCK_NANOSLEEP: u64 = 115;
@@ -651,6 +679,270 @@ fn disk_files(checks: &mut Checks) {
     );
 }
 
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
+const SOCK_NONBLOCK: u64 = 0o4000;
+const EAGAIN: i64 = -11;
+
+/// A `struct sockaddr_in` for 127.0.0.1 and `port`.
+fn loopback(port: u16) -> [u8; 16] {
+    let mut address = [0u8; 16];
+    address[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    address
+}
+
+fn port_of(address: &[u8; 16]) -> u16 {
+    u16::from_be_bytes([address[2], address[3]])
+}
+
+/// Read until the end (or `len` bytes) from `fd`.
+fn read_to_end(fd: u64, len: usize, into: &mut [u8]) -> usize {
+    let mut done = 0;
+    while done < len {
+        let read = call(
+            nr::READ,
+            fd,
+            into[done..].as_mut_ptr() as u64,
+            (len - done) as u64,
+        );
+        if read <= 0 {
+            break;
+        }
+        done += read as usize;
+    }
+    done
+}
+
+/// TCP and UDP over loopback, between this process and a child.
+fn network(checks: &mut Checks) {
+    let server = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0);
+    let address = loopback(7777);
+    let bound = server >= 0
+        && call(nr::BIND, server as u64, address.as_ptr() as u64, 16) == 0
+        && call(nr::LISTEN, server as u64, 8, 0) == 0;
+    checks.check(
+        "socket, bind, listen",
+        bound,
+        "a TCP listener on 127.0.0.1:7777 failed",
+    );
+    if !bound {
+        return;
+    }
+    let server = server as u64;
+    static mut DATA: [u8; 100_000] = [0; 100_000];
+    // SAFETY: one thread, before the fork.
+    let data = unsafe { &mut *(&raw mut DATA) };
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = (index % 249) as u8;
+    }
+    let child = fork();
+    if child == 0 {
+        let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+        let connected = call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0;
+        let sent = write(client, data) == data.len() as i64;
+        let half_closed = call(nr::SHUTDOWN, client, 1, 0) == 0;
+        let mut reply = [0u8; 8];
+        let got = read_to_end(client, 8, &mut reply);
+        let ok = connected && sent && half_closed && got == 3 && &reply[..3] == b"bye";
+        exit(if ok { 0 } else { 1 });
+    }
+    let mut peer = [0u8; 16];
+    let mut len = 16u32;
+    let accepted = syscall(
+        nr::ACCEPT4,
+        [
+            server,
+            peer.as_mut_ptr() as u64,
+            &raw mut len as u64,
+            0,
+            0,
+            0,
+        ],
+    );
+    let mut received = [0u8; 100_000];
+    let got = if accepted >= 0 {
+        read_to_end(accepted as u64, data.len(), &mut received)
+    } else {
+        0
+    };
+    // The client shut down its side: the end of the stream, then a reply.
+    let mut extra = [0u8; 1];
+    let ended = accepted >= 0 && call(nr::READ, accepted as u64, extra.as_mut_ptr() as u64, 1) == 0;
+    let replied = accepted >= 0 && write(accepted as u64, b"bye") == 3;
+    let mut local = [0u8; 16];
+    let mut local_len = 16u32;
+    let named = call(
+        nr::GETSOCKNAME,
+        accepted as u64,
+        local.as_mut_ptr() as u64,
+        &raw mut local_len as u64,
+    ) == 0
+        && port_of(&local) == 7777;
+    let mut other = [0u8; 16];
+    let mut other_len = 16u32;
+    let peered = call(
+        nr::GETPEERNAME,
+        accepted as u64,
+        other.as_mut_ptr() as u64,
+        &raw mut other_len as u64,
+    ) == 0
+        && port_of(&other) == port_of(&peer)
+        && port_of(&peer) != 0;
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    checks.check(
+        "tcp over loopback",
+        accepted >= 0
+            && got == data.len()
+            && received[..] == data[..]
+            && ended
+            && replied
+            && wait(child) == Some(0),
+        "100 kB did not go from a child to its parent and a reply back",
+    );
+    checks.check(
+        "socket names",
+        named && peered && len == 16,
+        "getsockname or getpeername is wrong",
+    );
+
+    // Non-blocking: nothing waits, EAGAIN says so.
+    let flags = call(nr::FCNTL, server, 3, 0);
+    call(nr::FCNTL, server, 4, 0o4000);
+    let would_block = call(nr::ACCEPT4, server, 0, 0) == EAGAIN;
+    let flagged = call(nr::FCNTL, server, 3, 0) & 0o4000 != 0 && flags & 0o4000 == 0;
+    call(nr::FCNTL, server, 4, 0);
+    let mut ends = [0i32; 2];
+    call(nr::PIPE2, ends.as_mut_ptr() as u64, 0o4000, 0);
+    let mut byte = [0u8; 1];
+    let pipe_empty = call(nr::READ, ends[0] as u64, byte.as_mut_ptr() as u64, 1) == EAGAIN;
+    call(nr::CLOSE, ends[0] as u64, 0, 0);
+    call(nr::CLOSE, ends[1] as u64, 0, 0);
+    checks.check(
+        "O_NONBLOCK",
+        would_block && flagged && pipe_empty,
+        "F_SETFL O_NONBLOCK, or a non-blocking pipe, waited",
+    );
+
+    // poll sees a connection waiting on the listener.
+    let client = call(nr::SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as u64;
+    let started = call(nr::CONNECT, client, address.as_ptr() as u64, 16);
+    let mut entry = [0u8; 8];
+    entry[..4].copy_from_slice(&(server as i32).to_le_bytes());
+    entry[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let timeout = [1u64, 0];
+    let ready = syscall(
+        nr::PPOLL,
+        [
+            entry.as_mut_ptr() as u64,
+            1,
+            timeout.as_ptr() as u64,
+            0,
+            8,
+            0,
+        ],
+    ) == 1
+        && u16::from_le_bytes([entry[6], entry[7]]) & 1 != 0;
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let mut nothing = [0u8; 4];
+    let empty = accepted >= 0
+        && syscall(
+            nr::RECVFROM,
+            [client, nothing.as_mut_ptr() as u64, 4, 0, 0, 0],
+        ) == EAGAIN;
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    call(nr::CLOSE, client, 0, 0);
+    checks.check(
+        "poll on sockets",
+        (started == 0 || started == -115) && ready && empty,
+        "a waiting connection did not show, or an empty socket waited",
+    );
+    call(nr::CLOSE, server, 0, 0);
+
+    let refused = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let nobody = loopback(1);
+    checks.check(
+        "connection refused",
+        call(nr::CONNECT, refused, nobody.as_ptr() as u64, 16) == -111,
+        "a connection to a closed port was not refused",
+    );
+    call(nr::CLOSE, refused, 0, 0);
+
+    let a = call(nr::SOCKET, AF_INET, SOCK_DGRAM, 0) as u64;
+    let b = call(nr::SOCKET, AF_INET, SOCK_DGRAM, 0) as u64;
+    let (at_a, at_b) = (loopback(6001), loopback(6002));
+    let bound = call(nr::BIND, a, at_a.as_ptr() as u64, 16) == 0
+        && call(nr::BIND, b, at_b.as_ptr() as u64, 16) == 0;
+    let sent = syscall(
+        nr::SENDTO,
+        [
+            a,
+            b"datagram".as_ptr() as u64,
+            8,
+            0,
+            at_b.as_ptr() as u64,
+            16,
+        ],
+    ) == 8;
+    let mut buffer = [0u8; 16];
+    let mut from = [0u8; 16];
+    let mut from_len = 16u32;
+    let got = syscall(
+        nr::RECVFROM,
+        [
+            b,
+            buffer.as_mut_ptr() as u64,
+            16,
+            0,
+            from.as_mut_ptr() as u64,
+            &raw mut from_len as u64,
+        ],
+    );
+    call(nr::CLOSE, a, 0, 0);
+    call(nr::CLOSE, b, 0, 0);
+    checks.check(
+        "udp over loopback",
+        bound && sent && got == 8 && &buffer[..8] == b"datagram" && port_of(&from) == 6001,
+        "a datagram did not arrive with its sender's address",
+    );
+}
+
+/// `setitimer` and `alarm`: `SIGALRM` comes, after the time asked.
+fn timers(checks: &mut Checks) {
+    const SIGALRM: u64 = 14;
+    // SAFETY: as in `handler`.
+    unsafe { (&raw mut CAUGHT).write_volatile(0) };
+    let handled = catch(SIGALRM, true);
+    // No interval; 50 ms from now.
+    let value = [0u64, 0, 0, 50_000];
+    let before = monotonic();
+    let set = syscall(nr::SETITIMER, [0, value.as_ptr() as u64, 0, 0, 0, 0]) == 0;
+    let mut now = [0u64; 4];
+    let running =
+        call(nr::GETITIMER, 0, now.as_mut_ptr() as u64, 0) == 0 && now[3] > 0 && now[3] <= 50_000;
+    let none = 0u64;
+    while caught() == 0 && monotonic() < before + 2_000_000_000 {
+        call(nr::RT_SIGSUSPEND, &raw const none as u64, 8, 0);
+    }
+    let waited = monotonic() - before;
+    checks.check(
+        "setitimer",
+        handled && set && running && caught() == SIGALRM && waited >= 50_000_000,
+        "SIGALRM did not come 50 ms after setitimer",
+    );
+    if nr::ALARM != u64::MAX {
+        let first = call(nr::ALARM, 30, 0, 0);
+        let left = call(nr::ALARM, 0, 0, 0);
+        checks.check(
+            "alarm",
+            first == 0 && left == 30,
+            "alarm did not report and cancel the one before",
+        );
+    }
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -912,6 +1204,8 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     processes(&mut checks);
     rings(&mut checks);
     disk_files(&mut checks);
+    network(&mut checks);
+    timers(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {

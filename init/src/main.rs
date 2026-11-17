@@ -66,6 +66,12 @@ fn main() {
     start_usb_console();
     rootfs::mount();
     rootfs::mount_data();
+    if boot::cmdline()
+        .split_whitespace()
+        .any(|word| word == "linux.trace")
+    {
+        kestrel_linux::process::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
 
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message
