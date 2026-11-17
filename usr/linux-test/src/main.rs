@@ -45,6 +45,7 @@ mod nr {
     pub const READLINKAT: u64 = 267;
     pub const GETRANDOM: u64 = 318;
     pub const CLONE: u64 = 56;
+    pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
     pub const KILL: u64 = 62;
@@ -87,6 +88,7 @@ mod nr {
     pub const READLINKAT: u64 = 78;
     pub const GETRANDOM: u64 = 278;
     pub const CLONE: u64 = 220;
+    pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const EXECVE: u64 = 221;
     pub const WAIT4: u64 = 260;
     pub const KILL: u64 = 129;
@@ -361,6 +363,23 @@ fn processes(checks: &mut Checks) {
         "the new program did not exit 7",
     );
 
+    let child = fork();
+    if child == 0 {
+        let pause = [0u64, 10_000_000];
+        let before = monotonic();
+        let slept = syscall(nr::CLOCK_NANOSLEEP, [0, 0, pause.as_ptr() as u64, 0, 0, 0]) == 0;
+        exit(if slept && monotonic() >= before + 10_000_000 {
+            0
+        } else {
+            1
+        });
+    }
+    checks.check(
+        "a child sleeps",
+        wait(child) == Some(0),
+        "clock_nanosleep in a child failed",
+    );
+
     let handled = catch(SIGUSR1, true) && call(nr::KILL, me as u64, SIGUSR1, 0) == 0;
     checks.check(
         "signal handler",
@@ -623,7 +642,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
         nr::READLINKAT,
         [
             AT_FDCWD,
-            path("/bin/sh", &mut buffer),
+            path("/usr/test/link", &mut buffer),
             link.as_mut_ptr() as u64,
             64,
             0,
@@ -632,8 +651,8 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     );
     checks.check(
         "readlink",
-        len == 15 && &link[..15] == b"../etc/hostname",
-        "/bin/sh does not point at ../etc/hostname",
+        len == 18 && &link[..18] == b"../../etc/hostname",
+        "/usr/test/link does not point at ../../etc/hostname",
     );
 
     let mut name = [0u8; 6 * 65];

@@ -28,15 +28,15 @@ pub fn the_initramfs_is_unpacked() -> Result<(), String> {
         ..OpenOptions::default()
     };
     let file = vfs
-        .open(&root, "/bin/sh", read)
-        .map_err(|error| alloc::format!("opening /bin/sh: {error:?}"))?;
+        .open(&root, "/usr/test/link", read)
+        .map_err(|error| alloc::format!("opening /usr/test/link: {error:?}"))?;
     let mut text = [0; 16];
     let len = file
         .read(&mut text)
         .map_err(|error| alloc::format!("{error:?}"))?;
     check!(
         &text[..len] == b"kestrel\n",
-        "/bin/sh reads {:?}",
+        "/usr/test/link reads {:?}",
         &text[..len]
     );
     let console = vfs

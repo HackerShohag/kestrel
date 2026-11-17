@@ -21,6 +21,7 @@
 
 mod audit;
 mod board;
+mod busybox;
 mod config;
 mod cpio;
 mod fat;
@@ -145,10 +146,11 @@ fn main() -> ExitCode {
     let command = args.next().unwrap_or_else(|| "help".into());
     let root = workspace_root();
     let result = parse_options(args).and_then(|mut options| match command.as_str() {
-        "build" | "run" | "test" | "crash" | "bootimg" => {
+        "build" | "run" | "test" | "crash" | "bootimg" | "busybox" => {
             configure(&root, &mut options)?;
             match command.as_str() {
                 "build" => build(&options).map(|_| ()),
+                "busybox" => busybox::build(&root, options.arch),
                 "run" => run(&options),
                 "test" => test(options),
                 "crash" => crash(options),
@@ -222,6 +224,9 @@ Building and running (they read .config):
   test            - Boot in QEMU and check that the self-test passes
   crash           - Boot with deliberate crashes; each must end in a panic report
   bootimg         - Build, for a board that needs a boot image
+  busybox         - Download and build a static BusyBox (C, kept in target/);
+                    once built, the initramfs carries it and the self-test
+                    runs its shell
 
 Checks:
   audit           - The unsafe rules, the core's size budget, the file headers
@@ -479,18 +484,52 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
     }
     let program =
         fs::read(linux_test).map_err(|e| format!("reading {}: {e}", linux_test.display()))?;
+    let busybox = busybox::built(&workspace_root(), options.arch)?;
     let mut archive = cpio::Archive::default();
     archive
         .add("etc", cpio::Kind::Directory, 0o755)
         .add("etc/hostname", cpio::Kind::File(b"kestrel\n"), 0o644)
         .add("dev", cpio::Kind::Directory, 0o755)
         .add("dev/console", cpio::Kind::CharDevice(5, 1), 0o600)
-        .add("bin", cpio::Kind::Directory, 0o755)
-        .add("bin/sh", cpio::Kind::Symlink("../etc/hostname"), 0o777)
+        .add("dev/tty", cpio::Kind::CharDevice(5, 0), 0o666)
+        .add("dev/null", cpio::Kind::CharDevice(1, 3), 0o666)
+        .add("dev/zero", cpio::Kind::CharDevice(1, 5), 0o666)
         .add("init", cpio::Kind::File(b"#!/bin/sh\n"), 0o755)
+        .add("tmp", cpio::Kind::Directory, 0o1777)
+        .add("bin", cpio::Kind::Directory, 0o755)
+        .add("sbin", cpio::Kind::Directory, 0o755)
         .add("usr", cpio::Kind::Directory, 0o755)
+        .add("usr/bin", cpio::Kind::Directory, 0o755)
+        .add("usr/sbin", cpio::Kind::Directory, 0o755)
         .add("usr/test", cpio::Kind::Directory, 0o755)
-        .add("usr/test/linux", cpio::Kind::File(&program), 0o755);
+        .add("usr/test/linux", cpio::Kind::File(&program), 0o755)
+        .add(
+            "usr/test/link",
+            cpio::Kind::Symlink("../../etc/hostname"),
+            0o777,
+        );
+    // Each applet is a link to the binary, relative so that it holds
+    // wherever the archive is unpacked.
+    let targets: Vec<(String, String)> = busybox
+        .iter()
+        .flat_map(|(_, links)| links)
+        .filter_map(|link| {
+            let name = link.strip_prefix('/')?;
+            let up = "../".repeat(name.matches('/').count());
+            Some((name.to_string(), format!("{up}bin/busybox")))
+        })
+        .collect();
+    if let Some((binary, _)) = &busybox {
+        archive.add("bin/busybox", cpio::Kind::File(binary), 0o755);
+        for (name, target) in &targets {
+            archive.add(name, cpio::Kind::Symlink(target), 0o777);
+        }
+    } else if options.selftest {
+        println!(
+            "xtask: no BusyBox for {} (`cargo xtask busybox` builds one); its tests will not run",
+            options.arch.dir()
+        );
+    }
     let path = target.join("initramfs.cpio");
     fs::write(&path, archive.finish()).map_err(|e| format!("writing {}: {e}", path.display()))?;
     Ok(path)
@@ -674,6 +713,7 @@ const TYPED: &[&[u8]] = &[
     b"hello, kestrel\r",
     b"abc\x7f\x7fx\r",
     b"from the keyboard\r",
+    b"echo typed $((6*7)); exit 5\r",
 ];
 /// The line that asks for them.
 const TYPE_MARKER: &str = "KESTREL-TYPE\n";
