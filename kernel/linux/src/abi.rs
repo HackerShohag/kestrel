@@ -105,7 +105,16 @@ pub enum Call {
     /// Calls C libraries probe for and do without: `ENOSYS`, as from a
     /// kernel that predates them, and not logged (`rseq`).
     Unsupported,
+    Pwrite64,
+    /// Kestrel's own: `kq` queues (`crate::ring`). The same numbers on
+    /// every architecture, above Linux's.
+    KqSetup,
+    KqEnter,
 }
+
+/// The numbers of Kestrel's own calls.
+pub const KQ_SETUP: u64 = 1000;
+pub const KQ_ENTER: u64 = 1001;
 
 /// The call with number `number` on this architecture.
 #[cfg(not(target_arch = "aarch64"))]
@@ -120,6 +129,9 @@ pub fn call(number: u64) -> Option<Call> {
         5 => Fstat,
         6 => Lstat,
         7 => Poll,
+        18 => Pwrite64,
+        KQ_SETUP => KqSetup,
+        KQ_ENTER => KqEnter,
         8 => Lseek,
         40 => Sendfile,
         271 => Ppoll,
@@ -291,6 +303,9 @@ pub fn call(number: u64) -> Option<Call> {
         // setgroups, utimensat.
         52 | 53 | 54 | 55 | 82 | 83 | 144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 | 88 => Ignored,
         71 => Sendfile,
+        68 => Pwrite64,
+        KQ_SETUP => KqSetup,
+        KQ_ENTER => KqEnter,
         73 => Ppoll,
         293 => Unsupported,
         _ => return None,

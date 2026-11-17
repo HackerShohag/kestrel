@@ -25,6 +25,21 @@ pub trait File: Send + Sync {
         Err(Errno::ESPIPE)
     }
 
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        Err(Errno::ESPIPE)
+    }
+
+    /// Like [`read`](File::read), but `EAGAIN` instead of waiting. Files
+    /// that never make a reader wait keep this default.
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.read(buffer)
+    }
+
+    /// Like [`write`](File::write), but `EAGAIN` instead of waiting.
+    fn try_write(&self, data: &[u8]) -> Result<usize> {
+        self.write(data)
+    }
+
     fn seek(&self, _offset: i64, _whence: Whence) -> Result<u64> {
         Err(Errno::ESPIPE)
     }
@@ -37,6 +52,11 @@ pub trait File: Send + Sync {
 
     /// The terminal this is, for the terminal `ioctl`s.
     fn terminal(&self) -> Option<&'static crate::console::Terminal> {
+        None
+    }
+
+    /// The `kq` queue this is, for `kq_enter`.
+    fn kq(&self) -> Option<&crate::ring::Kq> {
         None
     }
 
@@ -91,6 +111,10 @@ impl File for VfsFile {
         self.0.read_at(offset, buffer)
     }
 
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.0.write_at(offset, data)
+    }
+
     fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         self.0.seek(offset, whence)
     }
@@ -137,6 +161,12 @@ pub struct Console;
 impl File for Console {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         crate::console::console().read(buffer)
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        crate::console::console()
+            .try_read(buffer)
+            .ok_or(Errno::EAGAIN)
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {

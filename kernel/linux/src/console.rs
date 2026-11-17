@@ -95,6 +95,11 @@ impl Terminal {
             })
     }
 
+    /// What a read would return now, `None` if it would wait.
+    pub fn try_read(&self, buffer: &mut [u8]) -> Option<usize> {
+        self.discipline.lock().read(buffer)
+    }
+
     /// Like [`read`](Terminal::read), giving up after `timeout`.
     pub fn read_timeout(&self, buffer: &mut [u8], timeout: Duration) -> Option<usize> {
         self.readable

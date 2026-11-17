@@ -49,6 +49,45 @@ impl Pipe {
         self.changed.wake_all();
         poll::notify();
     }
+
+    /// Read what is there: `None` if a reader would have to wait.
+    fn take(&self, buffer: &mut [u8]) -> Option<Result<usize>> {
+        let mut data = self.data.lock();
+        if !data.is_empty() {
+            let len = buffer.len().min(data.len());
+            for (slot, byte) in buffer.iter_mut().zip(data.drain(..len)) {
+                *slot = byte;
+            }
+            return Some(Ok(len));
+        }
+        if self.writers.load(Ordering::Acquire) == 0 {
+            return Some(Ok(0));
+        }
+        None
+    }
+
+    /// Write what fits: `None` if a writer would have to wait.
+    fn put(&self, bytes: &[u8]) -> Option<Result<usize>> {
+        if self.readers.load(Ordering::Acquire) == 0 {
+            return Some(Err(Errno::EPIPE));
+        }
+        let mut data = self.data.lock();
+        let room = CAPACITY - data.len();
+        if room == 0 {
+            return None;
+        }
+        let len = room.min(bytes.len());
+        data.extend(&bytes[..len]);
+        Some(Ok(len))
+    }
+}
+
+/// A write found no readers: the writer gets `SIGPIPE` too.
+fn broken() -> Errno {
+    if let Some(me) = family::current() {
+        me.send(SIGPIPE);
+    }
+    Errno::EPIPE
 }
 
 fn metadata(pipe: &Pipe) -> Metadata {
@@ -73,21 +112,19 @@ impl File for ReadEnd {
         }
         let pipe = &self.0;
         let read = pipe.changed.wait_until(|| {
-            let mut data = pipe.data.lock();
-            if !data.is_empty() {
-                let len = buffer.len().min(data.len());
-                for (slot, byte) in buffer.iter_mut().zip(data.drain(..len)) {
-                    *slot = byte;
-                }
-                return Some(Ok(len));
-            }
-            if pipe.writers.load(Ordering::Acquire) == 0 {
-                return Some(Ok(0));
-            }
-            drop(data);
-            family::interrupted().then_some(Err(Errno::EINTR))
+            pipe.take(buffer)
+                .or_else(|| family::interrupted().then_some(Err(Errno::EINTR)))
         });
         pipe.notify();
+        read
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let read = self.0.take(buffer).unwrap_or(Err(Errno::EAGAIN));
+        self.0.notify();
         read
     }
 
@@ -115,36 +152,30 @@ impl File for WriteEnd {
         let mut done = 0;
         while done < bytes.len() {
             let wrote = pipe.changed.wait_until(|| {
-                if pipe.readers.load(Ordering::Acquire) == 0 {
-                    return Some(Err(Errno::EPIPE));
-                }
-                let mut data = pipe.data.lock();
-                let room = CAPACITY - data.len();
-                if room > 0 {
-                    let len = room.min(bytes.len() - done);
-                    data.extend(&bytes[done..done + len]);
-                    return Some(Ok(len));
-                }
-                drop(data);
-                family::interrupted().then_some(Err(Errno::EINTR))
+                pipe.put(&bytes[done..])
+                    .or_else(|| family::interrupted().then_some(Err(Errno::EINTR)))
             });
             pipe.notify();
             match wrote {
                 Ok(len) => done += len,
                 Err(Errno::EPIPE) => {
-                    if let Some(me) = family::current() {
-                        me.send(SIGPIPE);
-                    }
-                    return if done > 0 {
-                        Ok(done)
-                    } else {
-                        Err(Errno::EPIPE)
-                    };
+                    let error = broken();
+                    return if done > 0 { Ok(done) } else { Err(error) };
                 }
                 Err(error) => return if done > 0 { Ok(done) } else { Err(error) },
             }
         }
         Ok(done)
+    }
+
+    fn try_write(&self, bytes: &[u8]) -> Result<usize> {
+        let wrote = match self.0.put(bytes) {
+            None => Err(Errno::EAGAIN),
+            Some(Err(Errno::EPIPE)) => Err(broken()),
+            Some(result) => result,
+        };
+        self.0.notify();
+        wrote
     }
 
     fn metadata(&self) -> Metadata {

@@ -24,8 +24,11 @@ use crate::abi::{self, Call};
 use crate::elf;
 use crate::family::{self, Shared};
 use crate::file::{File, Files, VfsFile, open_device};
+use crate::io::{self, Mode};
+use crate::kq::{self, Op};
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
 use crate::poll::{self, PollFd};
+use crate::ring::Kq;
 use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::stack::{self, Start};
 
@@ -578,25 +581,56 @@ impl Process {
 
     fn dispatch(&mut self, call: Call, a: [u64; 6]) -> Result<u64> {
         match call {
-            Call::Read => {
-                let file = self.files.get(a[0])?;
-                let mut buffer = alloc::vec![0; (a[2] as usize).min(1 << 20)];
-                let read = file.read(&mut buffer)?;
-                self.memory.write(a[1], &buffer[..read])?;
-                Ok(read as u64)
+            // The POSIX calls that are operations of a `kq` queue go the
+            // same way, waiting where a queue would not.
+            Call::Read | Call::Write | Call::Pread64 | Call::Pwrite64 | Call::Close => {
+                let len = u32::try_from(a[2]).unwrap_or(u32::MAX);
+                let op = match call {
+                    Call::Read => Op::Read {
+                        fd: a[0],
+                        address: a[1],
+                        len,
+                        offset: None,
+                    },
+                    Call::Write => Op::Write {
+                        fd: a[0],
+                        address: a[1],
+                        len,
+                        offset: None,
+                    },
+                    Call::Pread64 => Op::Read {
+                        fd: a[0],
+                        address: a[1],
+                        len,
+                        offset: Some(a[3]),
+                    },
+                    Call::Pwrite64 => Op::Write {
+                        fd: a[0],
+                        address: a[1],
+                        len,
+                        offset: Some(a[3]),
+                    },
+                    _ => Op::Close { fd: a[0] },
+                };
+                io::execute(&mut self.memory, &mut self.files, &op, Mode::Wait)
+                    .expect("waiting gives a result")
             }
-            Call::Write => {
+            Call::KqSetup => self.kq_setup(a[0], a[1]),
+            Call::KqEnter => {
                 let file = self.files.get(a[0])?;
-                let mut buffer = alloc::vec![0; (a[2] as usize).min(1 << 20)];
-                self.memory.read(a[1], &mut buffer)?;
-                Ok(file.write(&buffer)? as u64)
-            }
-            Call::Pread64 => {
-                let file = self.files.get(a[0])?;
-                let mut buffer = alloc::vec![0; (a[2] as usize).min(1 << 20)];
-                let read = file.read_at(a[3], &mut buffer)?;
-                self.memory.write(a[1], &buffer[..read])?;
-                Ok(read as u64)
+                let queue = file.kq().ok_or(Errno::EBADF)?;
+                let (submit, complete) = (
+                    u32::try_from(a[1]).map_err(|_| Errno::EINVAL)?,
+                    u32::try_from(a[2]).map_err(|_| Errno::EINVAL)?,
+                );
+                queue.enter(
+                    self.shared.pid,
+                    &mut self.memory,
+                    &mut self.files,
+                    submit,
+                    complete,
+                    a[3],
+                )
             }
             Call::Readv | Call::Writev => {
                 let file = self.files.get(a[0])?;
@@ -627,7 +661,6 @@ impl Process {
             }
             Call::Open => self.open(AT_FDCWD, a[0], a[1], a[2]),
             Call::Openat => self.open(a[0], a[1], a[2], a[3]),
-            Call::Close => self.files.close(a[0]).map(|()| 0),
             Call::Lseek => {
                 let whence = match a[2] {
                     0 => Whence::Start,
@@ -1016,6 +1049,25 @@ impl Process {
             }
             Call::Exit | Call::ExitGroup | Call::RtSigreturn => unreachable!("handled before"),
         }
+    }
+
+    /// `kq_setup`: a queue with `entries` submission slots, mapped into the
+    /// program; its sizes and address go to `params`. The descriptor is
+    /// closed on `execve`, since the next program does not have the region.
+    fn kq_setup(&mut self, entries: u64, params: u64) -> Result<u64> {
+        let entries = u32::try_from(entries).map_err(|_| Errno::EINVAL)?;
+        let queue = Arc::new(Kq::new(self.shared.pid, entries)?);
+        let address = self.memory.map_frames(queue.frames())?;
+        let layout = queue.layout();
+        let out = kq::Params {
+            entries: layout.entries,
+            cq_entries: layout.cq_entries,
+            address,
+            size: layout.size() as u64,
+        };
+        self.memory.write(params, &out.to_bytes())?;
+        let fd = self.files.add(queue, true)?;
+        Ok(fd as u64)
     }
 
     /// `poll` on the `count` entries at `address`.

@@ -15,6 +15,10 @@
 //!   `family`: the process table, groups, sessions, `wait` and `kill`;
 //!   `pipe`: pipes (both machine only but `signal`).
 //! - `poll`: `poll` and `ppoll` (machine only).
+//! - `kq`: the format of `kq` queues, Kestrel's own submission and
+//!   completion rings; `ring`: the queues; `io`: carrying out an
+//!   operation, for a queue or for a POSIX call (both machine only but
+//!   `kq`).
 //! - `tty`: the line discipline and terminal settings; `console`: the
 //!   console as a terminal (machine only).
 //!
@@ -28,6 +32,7 @@ extern crate alloc;
 
 pub mod abi;
 pub mod elf;
+pub mod kq;
 pub mod signal;
 pub mod stack;
 pub mod tty;
@@ -39,6 +44,8 @@ pub mod family;
 #[cfg(target_os = "none")]
 pub mod file;
 #[cfg(target_os = "none")]
+pub mod io;
+#[cfg(target_os = "none")]
 pub mod memory;
 #[cfg(target_os = "none")]
 pub mod pipe;
@@ -46,6 +53,8 @@ pub mod pipe;
 pub mod poll;
 #[cfg(target_os = "none")]
 pub mod process;
+#[cfg(target_os = "none")]
+pub mod ring;
 
 #[cfg(test)]
 mod tests {

@@ -100,6 +100,26 @@ impl Memory {
         Ok(copy)
     }
 
+    /// Map `frames` read-write at a free address, as one region, and say
+    /// where. For memory the kernel shares with the program (`kq` queues):
+    /// the kernel keeps its own handles to the frames, so whatever the
+    /// program does with the mapping afterwards cannot take them away.
+    pub fn map_frames(&mut self, frames: &[UFrame]) -> Result<u64> {
+        let len = frames.len() as u64 * PAGE;
+        let start = self.find_space(len).ok_or(Errno::ENOMEM)?;
+        self.add(start, start + len, Protection(Some(VmPerms::READ_WRITE)))?;
+        for (index, frame) in frames.iter().enumerate() {
+            self.vm
+                .map(
+                    (start + index as u64 * PAGE) as usize,
+                    frame.clone(),
+                    VmPerms::READ_WRITE,
+                )
+                .map_err(vm_error)?;
+        }
+        Ok(start)
+    }
+
     /// The region that holds `address`.
     fn region(&self, address: u64) -> Option<(u64, Region)> {
         let (&start, region) = self.regions.range(..=address).next_back()?;

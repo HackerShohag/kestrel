@@ -27,6 +27,18 @@ pub fn notify() {
     CHANGED.wake_all();
 }
 
+/// Wait until `condition` holds, re-checking it whenever a file's
+/// readiness changes; give up after `timeout` if there is one.
+pub fn wait_for_change(timeout: Option<Duration>, mut condition: impl FnMut() -> bool) {
+    let mut check = || condition().then_some(());
+    match timeout {
+        None => CHANGED.wait_until(check),
+        Some(timeout) => {
+            let _ = CHANGED.wait_until_timeout(timeout, &mut check);
+        }
+    }
+}
+
 pub const POLLIN: u16 = 0x1;
 pub const POLLPRI: u16 = 0x2;
 pub const POLLOUT: u16 = 0x4;
