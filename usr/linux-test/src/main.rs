@@ -8,7 +8,8 @@
 //! With no special first argument it runs every check, prints `ok NAME` or
 //! `FAIL NAME: what`, and exits with the number of failures after a last
 //! line `linux-test: N failures` (or `all passed`). `segv` writes to an
-//! unmapped address; `exit N` exits with N.
+//! unmapped address; `exit N` exits with N; `read` reads a line from the
+//! terminal on standard input and prints it after `got: `.
 
 #![no_std]
 #![no_main]
@@ -214,6 +215,21 @@ extern "C" fn program_main(stack: *const u64) -> ! {
         // SAFETY: deliberately not safe: the kernel has to kill us.
         unsafe { (0x10 as *mut u64).write_volatile(1) };
         exit(100);
+    }
+    if argc >= 2 && argument(1) == b"read" {
+        // Standard input is a terminal: its settings read back, canonical.
+        let mut termios = [0u8; 36];
+        let terminal = call(nr::IOCTL, 0, 0x5401, termios.as_mut_ptr() as u64) == 0;
+        let canonical = u32::from_le_bytes(termios[12..16].try_into().unwrap()) & 2 != 0;
+        let mut line = [0u8; 128];
+        let read = call(nr::READ, 0, line.as_mut_ptr() as u64, 128);
+        if !terminal || !canonical || read <= 0 {
+            print("read: standard input is not a canonical terminal\n");
+            exit(1);
+        }
+        print("got: ");
+        write(1, &line[..read as usize]);
+        exit(0);
     }
     if argc >= 3 && argument(1) == b"exit" {
         let code = argument(2)

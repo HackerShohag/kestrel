@@ -150,7 +150,7 @@ fn main() -> ExitCode {
             match command.as_str() {
                 "build" => build(&options).map(|_| ()),
                 "run" => run(&options),
-                "test" => test(&options),
+                "test" => test(options),
                 "crash" => crash(options),
                 _ => bootimg(&options),
             }
@@ -668,13 +668,26 @@ enum Boot {
     TimedOut,
 }
 
-/// Boot the image once and echo its console.
+/// What the self-test asks to have typed on its serial console, in turn:
+/// each line `KESTREL-TYPE` it prints is answered with the next of these.
+const TYPED: &[&[u8]] = &[
+    b"hello, kestrel\r",
+    b"abc\x7f\x7fx\r",
+    b"from the keyboard\r",
+];
+/// The line that asks for them.
+const TYPE_MARKER: &str = "KESTREL-TYPE\n";
+
+/// Boot the image once and echo its console, typing on it what the
+/// self-test asks for.
 fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
     let mut child = qemu(options, image)?
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", options.arch.qemu()))?;
+    let mut keyboard = child.stdin.take().expect("stdin is piped");
+    let mut typed = 0;
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -701,7 +714,14 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break Ok(status);
         }
-        loader_seen = loader_seen || text(&output).contains(options.arch.started_marker());
+        let console = text(&output);
+        loader_seen = loader_seen || console.contains(options.arch.started_marker());
+        let asked = console.replace('\r', "").matches(TYPE_MARKER).count();
+        while typed < asked && typed < TYPED.len() {
+            let _ = keyboard.write_all(TYPED[typed]);
+            let _ = keyboard.flush();
+            typed += 1;
+        }
         if !loader_seen && started.elapsed() > FIRMWARE_TIMEOUT {
             break Err(Boot::FirmwareStalled);
         }
@@ -724,11 +744,16 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
 /// Boot the kernel and require both the pass marker and the success exit
 /// status. A boot in which the firmware never reaches the loader says
 /// nothing about the kernel and is repeated.
-fn test(options: &Options) -> Result<()> {
+fn test(mut options: Options) -> Result<()> {
     options.require_emulated("test")?;
     if !options.selftest {
         return Err("the configuration has no self-test: say y to CONFIG_SELFTEST".into());
     }
+    // Tells the self-test that somebody types what it asks for
+    // (`KESTREL-TYPE`, answered by `boot_once`).
+    let cmdline = options.cmdline.take().unwrap_or_default();
+    options.cmdline = Some(format!("{cmdline} typist").trim().to_string());
+    let options = &options;
     let image = build(options)?;
     for attempt in 1..=FIRMWARE_ATTEMPTS {
         match boot_once(options, &image)? {

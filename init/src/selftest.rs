@@ -227,6 +227,12 @@ const TESTS: &[(&str, Test)] = &[
         "linux: exits and faults come back",
         linux::exits_and_faults_come_back,
     ),
+    ("tty: typed lines are read", tty::typed_lines_are_read),
+    ("tty: lines can be edited", tty::lines_can_be_edited),
+    (
+        "tty: a program reads the terminal",
+        tty::a_program_reads_the_terminal,
+    ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
     ("async sleep", futures::async_sleep),
@@ -319,6 +325,7 @@ mod sync;
 mod tier1;
 mod tier2;
 mod timing;
+mod tty;
 mod user;
 
 fn boot_info() -> Result<(), String> {
