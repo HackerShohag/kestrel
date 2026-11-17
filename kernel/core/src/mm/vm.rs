@@ -121,6 +121,23 @@ impl UFrame {
         })))
     }
 
+    /// A new frame with the same contents: copying a page for `fork`.
+    pub fn duplicate(&self) -> Option<UFrame> {
+        let copy = UFrame::alloc_zeroed()?;
+        // SAFETY: both ranges are whole live frames, mapped by the direct
+        // map, and distinct (the copy was just allocated). User code may
+        // write the source meanwhile; that only makes the copied bytes
+        // unpredictable, as in `read_bytes`.
+        unsafe {
+            arch::copy_bytes(
+                phys_to_virt(copy.paddr()) as *mut u8,
+                phys_to_virt(self.paddr()) as *const u8,
+                PAGE_SIZE,
+            )
+        };
+        Some(copy)
+    }
+
     /// Physical address of the frame.
     pub fn paddr(&self) -> usize {
         self.0.paddr
@@ -328,6 +345,17 @@ impl VmSpace {
             self.flush(&pages);
         }
         Ok(removed)
+    }
+
+    /// Every mapped page: its address, frame and permissions, in address
+    /// order. For copying an address space.
+    pub fn pages(&self) -> Vec<(usize, UFrame, VmPerms)> {
+        let tables = self.inner.tables.lock();
+        tables
+            .frames
+            .iter()
+            .map(|(&vaddr, (frame, perms))| (vaddr, frame.clone(), *perms))
+            .collect()
     }
 
     /// The frame and permissions of the page at `vaddr`, if mapped.
