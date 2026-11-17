@@ -95,6 +95,21 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.8, TCP/IP and sockets
+
+Added
+
+- **`kestrel-net`** (`net/`): IPv4, TCP and UDP in safe Rust, built per core (connection tables in shards with a lock each), packets carried to completion on the sending CPU. TCP has the handshake, sliding windows, retransmission with backoff, slow start, window probes, orderly close and resets. Loopback only, so far.
+- **Sockets in the Linux ABI**: `socket`, `bind`, `listen`, `accept`/`accept4`, `connect`, `send*`/`recv*` (also with `msghdr`), `shutdown`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, for IPv4 streams and datagrams. Sockets are files: `read`, `write` and `poll` work. BusyBox's `nc`, `httpd` and `wget` talk to each other over 127.0.0.1.
+- **`O_NONBLOCK`** (deferred since 4.6): set by `open`, `pipe2`, `socket`, `accept4`, `fcntl` and `FIONBIO`, shared by `dup` and `fork`; reads and writes try once.
+- **`alarm`, `setitimer`, `getitimer`** (`ITIMER_REAL`): `SIGALRM` from a kernel task that sleeps until the earliest timer. `alarm` was accepted and ignored before.
+- **`linux.trace`**: logs every system call with its arguments and result.
+- Host tests: TCP over a link that loses every seventh segment, closing, resets, timeouts, flow control; the stack over loopback. The Linux test program sends 100 kB over TCP between two processes, uses UDP, non-blocking descriptors, `poll` on sockets, and `setitimer`.
+
+Fixed
+
+- A TCP sender probing a closed window gave up after eight probes although the receiver answered each one; it now probes for as long as the receiver answers.
+
 #### 2026-11-17: milestone 4.7, the block layer and a log-structured file system
 
 Added

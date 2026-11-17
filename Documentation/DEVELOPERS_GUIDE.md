@@ -48,7 +48,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.5 | Exit gate: BusyBox `ash` from the initramfs | done |
 | 4.6 | `kq`: native submission and completion rings | done |
 | 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | done |
-| 4.8 | TCP/IP on loopback, sockets | todo |
+| 4.8 | TCP/IP on loopback, sockets | done |
 | 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; an LTP subset | todo |
 
 Stage 3's milestones:
@@ -195,6 +195,7 @@ drivers/
 fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
   lfs/                  kestrel-lfs: Kestrel's native log-structured file system
 block/                  kestrel-blk: the block layer, the RAM disk, the page cache
+net/                    kestrel-net: IPv4, TCP and UDP, per core
 init/                   kestrel-kernel: the kernel image (main, the self-test)
 lib/
   bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
@@ -394,6 +395,21 @@ The block layer, in safe Rust; host tests with a device in memory (`cargo test -
 | `cache` | `Cache`: the page cache. Write-back, in shards with a lock each; drops the least recently used block (writing it out if dirty); `sync` writes dirty blocks in block order and flushes the device |
 
 A driver gets requests already checked: the block range lies inside the device and buffers are whole 4 KiB blocks. It completes each request's `Completion` with the buffer, from any context. A new driver implements `Device`; one with hardware queues reports them in `queues()`.
+
+### net (kestrel-net)
+
+The network stack, in safe Rust; host tests (`cargo test -p kestrel-net`) run TCP over a link that loses segments and the stack over loopback.
+
+| Module | Role |
+| --- | --- |
+| `wire` | IPv4, TCP and UDP headers, the Internet checksum. Damaged, truncated and fragmented packets are dropped here |
+| `tcp` | `Tcb`: one TCP connection as a state machine. Segments and calls go in, segments come out; `now` is passed in. Handshake, windows, retransmission with backoff, slow start, window probes, `FIN` and `TIME_WAIT`, resets |
+| `lib.rs` | `Stack`: loopback, the connection tables (sharded by address and port, a lock each), listeners, ports, UDP, `run_timers`. `Socket`: what a program holds; every operation returns at once |
+
+- Built per core, as the spec asks: CPUs working on different connections share no table, and each connection has its own lock (never two held at once). A packet is carried to completion on the CPU that sends it: loopback hands it to the receiving side, whose replies go through the same loop.
+- The stack needs three things from the kernel (`Hooks`): the time, a call when sockets may have become ready, and a call when a timer may have been armed.
+- In `kestrel-linux`, `socket.rs` makes sockets files and does the waiting: a blocking call tries, and on `EAGAIN` waits for a change or a signal. A task runs `Stack::run_timers`, sleeping until the earliest deadline, or for good when there is none.
+- Only loopback (127.0.0.0/8) so far; network cards come with Stage 5's drivers.
 
 ### fs/lfs (kestrel-lfs)
 
@@ -885,6 +901,7 @@ Writing host tests for code that edits page tables: use page-aligned stand-ins f
 ## 10. Debugging
 
 - Everything the kernel prints goes to the serial port (COM1, or the PL011 on AArch64); `cargo xtask run` shows it. With a framebuffer console it goes to the screen as well.
+- `linux.trace` on the command line logs every system call of every Linux program, with its arguments before the call and its result after, as `strace` would: `cargo xtask run --cmdline "rdinit=/bin/sh linux.trace"`. A call that never returns shows where a program waits.
 - A kernel panic prints `*** KERNEL PANIC: ...`, including the register dump for CPU exceptions, and stops QEMU with the failure status.
 - To attach GDB, run QEMU by hand with `-s -S` added to the command line that `xtask` uses (see `qemu()` in `tools/xtask/src/main.rs`) and connect with `target remote :1234`; the kernel ELF with symbols is `target/x86_64-unknown-none/debug/kestrel`.
 - `-d int,cpu_reset -no-reboot` on the QEMU command line logs every interrupt and is the quickest way to find a triple fault.
@@ -925,7 +942,8 @@ Credit goes to whoever did the work:
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
 - Processes: copy-on-write `fork` (needs a write-protect fault hook in the core; every page is copied now), threads (`CLONE_THREAD`, with `futex`), job control (stop and continue signals are ignored), `sigaltstack`, full `siginfo` and `ucontext` in signal frames, CPU-time accounting (`getrusage` and `times` report zeros), users and groups (everything runs as root).
-- Files: `rename`, `chmod`/`chown`, timestamps (inodes store none; `stat` reports 1970, and a wall clock needs an RTC driver), `statfs`, `mount` from user space, `O_NONBLOCK` and `O_DIRECT`, `mmap` of files and dynamic (interpreted) ELF programs, `/proc`, `/sys`.
+- Files: `rename`, `chmod`/`chown`, timestamps (inodes store none; `stat` reports 1970, and a wall clock needs an RTC driver), `statfs`, `mount` from user space, `O_DIRECT`, `mmap` of files and dynamic (interpreted) ELF programs, `/proc`, `/sys`.
+- Network: Unix domain sockets and `socketpair`, IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect. Only the wall-clock interval timer (`ITIMER_REAL`) exists.
 - Waiting: `epoll` and per-file wake-ups for `poll` (one queue wakes every poller now), `eventfd`, `timerfd`.
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: roll-forward after a crash (what was written since the last checkpoint is lost), an on-disk segment usage table (mounting reads every inode), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
