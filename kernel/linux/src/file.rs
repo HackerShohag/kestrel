@@ -55,6 +55,12 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// `fsync`: make what was written durable. Files that are not files of
+    /// a file system refuse, as on Linux.
+    fn sync(&self) -> Result<()> {
+        Err(Errno::EINVAL)
+    }
+
     /// The `kq` queue this is, for `kq_enter`.
     fn kq(&self) -> Option<&crate::ring::Kq> {
         None
@@ -113,6 +119,10 @@ impl File for VfsFile {
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         self.0.write_at(offset, data)
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.0.inode().sync()
     }
 
     fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {

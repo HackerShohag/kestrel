@@ -47,6 +47,7 @@ pub fn execute(memory: &mut Memory, files: &mut Files, op: &Op, mode: Mode) -> O
             offset,
         } => write(memory, files, fd, address, len, offset, mode),
         Op::Close { fd } => files.close(fd).map(|()| 0),
+        Op::Fsync { fd } => files.get(fd).and_then(|file| file.sync()).map(|()| 0),
         Op::Timeout { .. } => Err(Errno::EINVAL),
     };
     match result {

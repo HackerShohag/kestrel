@@ -106,6 +106,10 @@ pub enum Call {
     /// kernel that predates them, and not logged (`rseq`).
     Unsupported,
     Pwrite64,
+    /// `fsync` and `fdatasync`.
+    Fsync,
+    /// `sync` and `syncfs`.
+    Sync,
     /// Kestrel's own: `kq` queues (`crate::ring`). The same numbers on
     /// every architecture, above Linux's.
     KqSetup,
@@ -129,6 +133,8 @@ pub fn call(number: u64) -> Option<Call> {
         5 => Fstat,
         6 => Lstat,
         7 => Poll,
+        74 | 75 => Fsync,
+        162 | 306 => Sync,
         18 => Pwrite64,
         KQ_SETUP => KqSetup,
         KQ_ENTER => KqEnter,
@@ -217,8 +223,8 @@ pub fn call(number: u64) -> Option<Call> {
         // chmod, fchmod, chown, fchown, lchown, fchmodat, fchownat, fsync,
         // fdatasync, alarm, setuid, setgid, setreuid, setregid, setresuid,
         // setresgid, getgroups, setgroups, utimensat.
-        90 | 91 | 92 | 93 | 94 | 268 | 260 | 74 | 75 | 37 | 105 | 106 | 113 | 114 | 117 | 119
-        | 115 | 116 | 280 => Ignored,
+        90 | 91 | 92 | 93 | 94 | 268 | 260 | 37 | 105 | 106 | 113 | 114 | 117 | 119 | 115 | 116
+        | 280 => Ignored,
         _ => return None,
     })
 }
@@ -301,8 +307,10 @@ pub fn call(number: u64) -> Option<Call> {
         // fchmod, fchmodat, fchownat, fchown, fsync, fdatasync, setgid,
         // setuid, setreuid, setregid, setresuid, setresgid, getgroups,
         // setgroups, utimensat.
-        52 | 53 | 54 | 55 | 82 | 83 | 144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 | 88 => Ignored,
+        52 | 53 | 54 | 55 | 144 | 146 | 145 | 143 | 147 | 149 | 158 | 159 | 88 => Ignored,
         71 => Sendfile,
+        82 | 83 => Fsync,
+        81 | 267 => Sync,
         68 => Pwrite64,
         KQ_SETUP => KqSetup,
         KQ_ENTER => KqEnter,

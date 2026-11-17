@@ -615,6 +615,14 @@ impl Process {
                 io::execute(&mut self.memory, &mut self.files, &op, Mode::Wait)
                     .expect("waiting gives a result")
             }
+            Call::Fsync => io::execute(
+                &mut self.memory,
+                &mut self.files,
+                &Op::Fsync { fd: a[0] },
+                Mode::Wait,
+            )
+            .expect("waiting gives a result"),
+            Call::Sync => self.vfs.sync_all().map(|()| 0),
             Call::KqSetup => self.kq_setup(a[0], a[1]),
             Call::KqEnter => {
                 let file = self.files.get(a[0])?;

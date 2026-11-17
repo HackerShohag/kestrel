@@ -52,6 +52,7 @@ pub const OP_READ: u8 = 1;
 pub const OP_WRITE: u8 = 2;
 pub const OP_CLOSE: u8 = 3;
 pub const OP_TIMEOUT: u8 = 4;
+pub const OP_FSYNC: u8 = 5;
 
 /// `offset` of a read or write that uses (and moves) the file position.
 pub const CURRENT_POSITION: u64 = u64::MAX;
@@ -167,6 +168,7 @@ impl Sqe {
             OP_TIMEOUT => Op::Timeout {
                 timespec: self.address,
             },
+            OP_FSYNC => Op::Fsync { fd: fd? },
             _ => return Err(Errno::EINVAL),
         })
     }
@@ -192,6 +194,10 @@ pub enum Op {
         offset: Option<u64>,
     },
     Close {
+        fd: u64,
+    },
+    /// Make the file's data durable.
+    Fsync {
         fd: u64,
     },
     /// Complete with `ETIME` once the `struct timespec` at `timespec` has
@@ -345,6 +351,11 @@ mod tests {
             Err(Errno::EINVAL)
         );
         assert_eq!(Sqe::default().op(), Ok(Op::Nop));
+        let fsync = Sqe {
+            opcode: OP_FSYNC,
+            ..read
+        };
+        assert_eq!(fsync.op(), Ok(Op::Fsync { fd: 3 }));
     }
 
     #[test]
