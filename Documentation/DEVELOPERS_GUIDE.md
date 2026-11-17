@@ -44,7 +44,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.1 | VFS (`fs/`): inodes, paths, mounts, open files, Linux errno values; a RAM file system; the initramfs | done |
 | 4.2 | Linux ABI core: static ELF programs in their own address space, the syscall tables of both architectures, memory and file calls | done |
 | 4.3 | The console as a tty: serial input, a line discipline, `/dev/console`, termios | done |
-| 4.4 | Processes: `fork` with copy-on-write, `execve`, `wait4`, pipes, `dup`, signals | todo |
+| 4.4 | Processes: `fork`, `execve`, `wait4`, process groups, pipes, signals | done |
 | 4.5 | Exit gate: BusyBox `ash` from the initramfs | todo |
 | 4.6 | `kq`: native submission and completion rings | todo |
 | 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | todo |
@@ -373,7 +373,7 @@ At boot, `init/src/rootfs.rs` makes a RAM file system the root and unpacks the i
 
 ### kernel/linux (kestrel-linux)
 
-Runs unmodified static Linux programs, in safe Rust. One thread per process so far; a process runs on the task that calls `Process::run`.
+Runs unmodified static Linux programs, in safe Rust. One thread per process so far. The first process runs on the task that calls `Process::run`; each `fork` spawns a task for the child.
 
 | Module | Role |
 | --- | --- |
@@ -382,7 +382,10 @@ Runs unmodified static Linux programs, in safe Rust. One thread per process so f
 | `abi` | What differs between x86-64 and AArch64: system call numbers, `struct stat`, `O_*` flags (host tests) |
 | `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect` |
 | `file` | `File`, what a descriptor refers to: VFS files, `/dev/console`, `/dev/null`, `/dev/zero`, a capture buffer; the descriptor table |
-| `process` | `Process::start` (load) and `run`; the system calls |
+| `process` | `Process::start` (load) and `run`; `fork`, `execve`, signal delivery; the system calls |
+| `family` | The process table: `Shared` (what other processes see of one: parent, children, group, session, pending and blocked signals), `wait`, `kill`, `signal_group` |
+| `signal` | Signal numbers, default actions, `struct sigaction` (host tests) |
+| `pipe` | Pipes: a 64 KiB buffer between a reading and a writing end |
 | `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
 | `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
 
@@ -399,9 +402,13 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 
 - A new system call: add it to `abi::Call`, give it its number in both tables in `abi.rs` (AArch64 uses the generic table, which has only the `*at` forms), and handle it in `Process::dispatch`. Unknown numbers return `ENOSYS` and are logged.
 - User memory is reached only through `Memory::read`, `write` and `read_string`, which map pages on demand and turn a bad address into `EFAULT`.
-- A CPU exception the memory cannot resolve ends the process with the signal Linux would send (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGTRAP`). Signal delivery to handlers comes with milestone 4.4.
+- A CPU exception the memory cannot resolve ends the process with the signal Linux would send (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGTRAP`).
+- Signals are taken at the top of `Process::run`'s loop, before each return to user mode. A handler gets a frame below the red zone: a `siginfo` with the signal number, then a zeroed `ucontext`. On x86-64 the return address is pushed; on AArch64 it goes in `x30`. The saved context stays in the kernel (`Process::saved`), so `rt_sigreturn` cannot be fed a forged one. Without `SA_RESTORER`, the handler returns to a page at `STACK_TOP` that holds `rt_sigreturn`.
+- A wait a program makes has to end with `EINTR` when a signal comes: check `family::interrupted()` in the wait's condition (`Shared::send` unparks the process's task).
+- Locks: never hold two processes' `state` locks at once, and do not take `TABLE` while holding one. The lock checker treats all processes as one lock class.
+- `fork` copies every page at once. Copy-on-write needs a write-protect fault hook on shared frames in `VmSpace` and comes later.
 - The wall clock starts at a fixed date at boot until there is a real clock to read.
-- The console is a terminal: `kestrel_linux::console::start_input()` (called by `init`) feeds what is typed on the serial port through the line discipline; `/dev/console` reads lines from it and `TCGETS`/`TCSETS` change its settings. The signal characters (^C, ^\\, ^Z) are recognised and the pending input dropped, but the signals reach processes only with milestone 4.4.
+- The console is a terminal: `kestrel_linux::console::start_input()` (called by `init`) feeds what is typed on the serial port through the line discipline; `/dev/console` reads lines from it and `TCGETS`/`TCSETS` change its settings. The signal characters (^C and ^\\) send their signals to the terminal's foreground group, set with `TIOCSPGRP`; ^Z is recognised, but stopping waits for job control.
 
 ### init
 

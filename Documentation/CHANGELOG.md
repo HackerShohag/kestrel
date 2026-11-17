@@ -85,6 +85,20 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-17: milestone 4.4, processes, pipes and signals
+
+Added
+
+- **`fork`, `clone` (without threads), `execve`, `wait4`**: a child gets a copy of every page, the descriptors, the working directory and the signal actions, and runs on a task of its own. `execve` loads the new program in place (`#!` scripts too) and closes close-on-exec descriptors. Copy-on-write comes later: the copy is made at once.
+- **The process table** (`kestrel_linux::family`): parents and children, zombies until `wait4`, orphans collected at once, process groups and sessions (`setpgid`, `getpgid`, `setsid`, `getsid`), `kill` to a process, a group or everyone.
+- **Signals**: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `pause`, `kill`, `tkill`, `tgkill`, `rt_sigreturn`. Handlers run on the program's stack with Linux's arguments. A program without `SA_RESTORER` returns through a trampoline page. Default actions terminate or ignore; stopping waits for job control. Ignored signals are dropped when sent, as on Linux.
+- **Pipes** (`pipe`, `pipe2`): 64 KiB. Reading returns 0 once the writers are gone; writing fails with `EPIPE` and raises `SIGPIPE` once the readers are.
+- **Interrupted waits**: reads from pipes and the terminal, `wait4`, `nanosleep` and `clock_nanosleep` end with `EINTR` when a signal arrives.
+- **The terminal's foreground group** (`TIOCSPGRP`, `TIOCGPGRP`): ^C and ^\ send `SIGINT` and `SIGQUIT` to it.
+- `umask`, `getrusage`, `times`, `gettimeofday`, `sysinfo`, `truncate`, `ftruncate`, `symlink`, `link` and their `*at` forms, plus calls that may succeed doing nothing until there are users and groups (`setuid` and the like, `sync`).
+- `VmSpace::pages` and `UFrame::duplicate` in the core, so that safe code can copy an address space.
+- The Linux test program checks fork and memory isolation, a pipe to EOF, `execve`, a handler, a blocked signal, `kill` of a waiting child and a new process group. On AArch64 it also checks the trampoline.
+
 #### 2026-11-17: milestone 4.3, the console as a terminal
 
 Added
