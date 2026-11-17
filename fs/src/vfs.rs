@@ -47,7 +47,7 @@ impl Location {
 
 /// A mount: the (device, inode) of the directory it covers, and the root
 /// of what is mounted there.
-type Mount = ((u64, u64), Arc<dyn Inode>);
+type Mount = ((u64, u64), Arc<dyn Inode>, String);
 
 /// The file system tree: a root and what is mounted where.
 pub struct Vfs {
@@ -97,15 +97,29 @@ impl Vfs {
         }
         // `point` is what is visible there, so a second mount stacks on
         // the first, as in Linux.
-        self.mounts.lock().push((point.identity(), root));
+        let at = self.path_of(&point)?;
+        self.mounts.lock().push((point.identity(), root, at));
         Ok(())
+    }
+
+    /// Every mount: where, and the root of what is mounted there. The root
+    /// file system first, as `/`.
+    pub fn mounts(&self) -> Vec<(String, Arc<dyn Inode>)> {
+        let mut list = alloc::vec![(String::from("/"), self.root.inode.clone())];
+        list.extend(
+            self.mounts
+                .lock()
+                .iter()
+                .map(|(_, root, at)| (at.clone(), root.clone())),
+        );
+        list
     }
 
     /// `sync`: make every mounted file system durable. All are tried; the
     /// first error is returned.
     pub fn sync_all(&self) -> Result<()> {
         let mut roots: Vec<Arc<dyn Inode>> = alloc::vec![self.root.inode.clone()];
-        roots.extend(self.mounts.lock().iter().map(|(_, root)| root.clone()));
+        roots.extend(self.mounts.lock().iter().map(|(_, root, _)| root.clone()));
         let mut result = Ok(());
         for root in &roots {
             // Every file system is synced, even after one has failed.
@@ -124,8 +138,8 @@ impl Vfs {
         while inode.kind() == FileType::Directory {
             let metadata = inode.metadata();
             let identity = (metadata.device, metadata.inode);
-            match mounts.iter().rev().find(|(at, _)| *at == identity) {
-                Some((_, root)) => inode = root.clone(),
+            match mounts.iter().rev().find(|(at, _, _)| *at == identity) {
+                Some((_, root, _)) => inode = root.clone(),
                 None => break,
             }
         }
@@ -328,7 +342,7 @@ impl Vfs {
             return Err(Errno::EXDEV);
         }
         let identity = (source.device, source.inode);
-        if self.mounts.lock().iter().any(|(at, _)| *at == identity) {
+        if self.mounts.lock().iter().any(|(at, _, _)| *at == identity) {
             return Err(Errno::EBUSY);
         }
         if source.kind == FileType::Directory {
@@ -351,7 +365,7 @@ impl Vfs {
             // The directory itself, not what may be mounted on it.
             let metadata = parent.inode.lookup(name)?.metadata();
             let identity = (metadata.device, metadata.inode);
-            if self.mounts.lock().iter().any(|(at, _)| *at == identity) {
+            if self.mounts.lock().iter().any(|(at, _, _)| *at == identity) {
                 return Err(Errno::EBUSY);
             }
         }
