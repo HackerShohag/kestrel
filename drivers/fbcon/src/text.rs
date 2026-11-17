@@ -52,47 +52,6 @@ const WANTED_COLUMNS: usize = 60;
 /// A tab moves to the next multiple of this many columns.
 const TAB_STOP: usize = 8;
 
-/// Lay `log` out as the console shows it: lines of at most `columns`
-/// characters, tabs expanded, carriage returns starting the line over.
-pub fn lines(log: &str, columns: usize) -> alloc::vec::Vec<alloc::string::String> {
-    use alloc::string::String;
-    let columns = columns.max(1);
-    let mut out = alloc::vec::Vec::new();
-    for raw in log.split('\n') {
-        let mut line = String::new();
-        let mut width = 0;
-        for character in raw.chars() {
-            match character {
-                '\r' => {
-                    line.clear();
-                    width = 0;
-                }
-                '\t' => {
-                    let stop = ((width / TAB_STOP + 1) * TAB_STOP).min(columns);
-                    while width < stop {
-                        line.push(' ');
-                        width += 1;
-                    }
-                }
-                character => {
-                    if width == columns {
-                        out.push(core::mem::take(&mut line));
-                        width = 0;
-                    }
-                    line.push(character);
-                    width += 1;
-                }
-            }
-        }
-        out.push(line);
-    }
-    // The text after the last newline is the line being written.
-    if out.last().is_some_and(String::is_empty) {
-        out.pop();
-    }
-    out
-}
-
 /// A text console on a surface.
 ///
 /// Writing needs only a shared reference, and the position is kept in
@@ -217,21 +176,6 @@ impl<S: Surface> TextConsole<S> {
             self.surface
                 .scroll(self.top, self.rows * height, height, self.background);
         }
-    }
-
-    /// Show `lines` from the top of a blank surface, cut to its size. The
-    /// next write goes on after them.
-    pub fn show(&self, lines: &[alloc::string::String]) {
-        self.clear();
-        let shown = lines.len().min(self.rows);
-        for (row, line) in lines.iter().take(shown).enumerate() {
-            for (column, character) in line.chars().take(self.columns).enumerate() {
-                if character != ' ' {
-                    self.draw(character, column, row);
-                }
-            }
-        }
-        self.row.store(shown.min(self.rows - 1), Ordering::Relaxed);
     }
 
     /// Write `text` at the current position.
@@ -471,36 +415,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_log_is_laid_out_in_lines() {
-        let log = "first\nan overly long line of text\n\tx\nbar\rfoo\n";
-        assert_eq!(
-            lines(log, 10),
-            [
-                "first",
-                "an overly ",
-                "long line ",
-                "of text",
-                "        x",
-                "foo"
-            ]
-        );
-        assert_eq!(lines("", 10), Vec::<String>::new());
-        assert_eq!(lines("partial", 10), ["partial"]);
-        assert_eq!(lines("a\n\nb\n", 10), ["a", "", "b"]);
-    }
-
-    #[test]
-    fn a_page_is_shown_from_the_top() {
-        let console = small();
-        console.write("old text that goes away");
-        let page = lines("ab\ncd\nef\ngh\nij\n", 20);
-        console.show(&page);
-        assert!(console.lit(0, 0) && console.lit(1, 3));
-        // Cut to the four rows there are; nothing of the old text is left.
-        assert!(!console.lit(5, 0));
-        assert_eq!(console.position(), (0, 3));
     }
 }

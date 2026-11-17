@@ -12,16 +12,13 @@
 //! hands it out as a device.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use kestrel_core::boot;
 use kestrel_core::console::{self, ConsoleSink};
 use kestrel_core::fdt::{Fdt, Node};
 use kestrel_core::io::{IoError, IoMem};
-use kestrel_core::sync::{Once, SpinLock};
+use kestrel_core::sync::SpinLock;
 
 use crate::text::{Color, Surface, TextConsole};
 
@@ -172,83 +169,11 @@ impl Surface for Framebuffer {
     }
 }
 
-/// How much of the console's output is kept for [`replay`]: the newest.
-const HISTORY: usize = 256 * 1024;
-
-struct Sink {
-    console: TextConsole<Framebuffer>,
-    /// Everything printed, as far as it fits. Allocated in full at the
-    /// start, so that writing never allocates.
-    history: SpinLock<VecDeque<u8>>,
-    /// Set while the screen shows a page of the history: new output is
-    /// kept but not drawn.
-    replaying: AtomicBool,
-}
+struct Sink(TextConsole<Framebuffer>);
 
 impl ConsoleSink for Sink {
     fn write(&self, text: &str) {
-        // The panic path does not wait: if the history is busy, this text
-        // is only drawn.
-        if let Some(mut history) = self.history.try_lock() {
-            for &byte in text.as_bytes() {
-                if history.len() == HISTORY {
-                    history.pop_front();
-                }
-                history.push_back(byte);
-            }
-        }
-        if !self.replaying.load(Ordering::Relaxed) {
-            self.console.write(text);
-        }
-    }
-}
-
-static SINK: Once<&'static Sink> = Once::new();
-
-/// The console's history laid out in pages, for showing it again.
-pub struct Replay {
-    sink: &'static Sink,
-    lines: Vec<String>,
-    per_page: usize,
-}
-
-/// Stop drawing new output and get the history ready to be shown page by
-/// page: there is no input to scroll with, so the screen pages through the
-/// log by itself. `None` without a framebuffer console. New output is
-/// still kept, and still goes to the other outputs (the serial port, USB).
-pub fn replay() -> Option<Replay> {
-    let sink = *SINK.get()?;
-    sink.replaying.store(true, Ordering::Relaxed);
-    let bytes: Vec<u8> = sink.history.lock().iter().copied().collect();
-    let text = String::from_utf8_lossy(&bytes);
-    // One line of every page says where it is.
-    let per_page = sink.console.rows().saturating_sub(1).max(1);
-    Some(Replay {
-        sink,
-        lines: crate::text::lines(&text, sink.console.columns()),
-        per_page,
-    })
-}
-
-impl Replay {
-    pub fn pages(&self) -> usize {
-        self.lines.len().div_ceil(self.per_page).max(1)
-    }
-
-    /// Show page `page` (from 0, the start of the log).
-    pub fn show(&self, page: usize) {
-        let pages = self.pages();
-        let page = page % pages;
-        let mut shown = Vec::with_capacity(self.per_page + 1);
-        shown.push(alloc::format!(
-            "--- the log so far, page {} of {} ---",
-            page + 1,
-            pages
-        ));
-        let start = page * self.per_page;
-        let end = (start + self.per_page).min(self.lines.len());
-        shown.extend_from_slice(&self.lines[start..end]);
-        self.sink.console.show(&shown);
+        self.0.write(text);
     }
 }
 
@@ -310,14 +235,9 @@ pub fn init() -> Result<(usize, usize), Error> {
     let console = TextConsole::new(framebuffer).ok_or(Error::TooSmall)?;
     let size = (console.columns(), console.rows());
     // The console lives as long as the kernel does.
-    let sink: &'static Sink = Box::leak(Box::new(Sink {
-        console,
-        history: SpinLock::new(VecDeque::with_capacity(HISTORY)),
-        replaying: AtomicBool::new(false),
-    }));
+    let sink: &'static Sink = Box::leak(Box::new(Sink(console)));
     if !console::set_sink(sink) {
         return Err(Error::ConsoleTaken);
     }
-    SINK.call_once(|| sink);
     Ok(size)
 }

@@ -82,7 +82,7 @@ fn main() {
     // after a known delay is a sign of life that needs no console at all.
     if let Some(seconds) = option("reboot=").and_then(|text| text.parse::<u64>().ok()) {
         kprintln!("restarting in {} s", seconds);
-        wait_showing_the_log(Duration::from_secs(seconds));
+        kestrel_sched::sleep(Duration::from_secs(seconds));
         power::reset()
     }
     power::exit(code)
@@ -185,28 +185,6 @@ fn start_usb_console() {
         }
         Err(why) => kestrel_core::warn!("no console over USB serial: {why}"),
     }
-}
-
-/// Wait `total`. With a console on a screen, show the log on it meanwhile,
-/// a page every few seconds from the start: what scrolled off is seen
-/// again, without an input to scroll with.
-fn wait_showing_the_log(total: Duration) {
-    #[cfg(CONFIG_FB_CONSOLE)]
-    if let Some(replay) = kestrel_fbcon::replay() {
-        const PAGE: Duration = Duration::from_secs(6);
-        let end = kestrel_core::time::now() + total;
-        let mut page = 0;
-        loop {
-            let left = end.saturating_sub(kestrel_core::time::now());
-            if left.is_zero() {
-                return;
-            }
-            replay.show(page);
-            page = (page + 1) % replay.pages();
-            kestrel_sched::sleep(left.min(PAGE));
-        }
-    }
-    kestrel_sched::sleep(total);
 }
 
 /// Run the self-test and say how it went.
