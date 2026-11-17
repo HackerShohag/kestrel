@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kestrel_core::sync::SpinLock;
 
 use crate::errno::{Errno, Result};
-use crate::inode::{DirEntry, FileType, Inode, Metadata};
+use crate::inode::{Change, DirEntry, FileType, FsStats, Inode, Metadata, Times, clock};
 
 /// The longest name a directory entry may have.
 pub const NAME_MAX: usize = 255;
@@ -42,6 +42,9 @@ enum Content {
 struct State {
     content: Content,
     permissions: u16,
+    uid: u32,
+    gid: u32,
+    times: Times,
     links: u32,
     /// Set when a directory is being removed: nothing can be added to it
     /// any more.
@@ -92,6 +95,9 @@ impl RamInode {
             state: SpinLock::new(State {
                 content,
                 permissions: permissions & 0o7777,
+                uid: 0,
+                gid: 0,
+                times: Times::now(),
                 links: if kind == FileType::Directory { 2 } else { 1 },
                 removed: false,
             }),
@@ -141,6 +147,7 @@ impl RamInode {
         if subdirectory {
             state.links += 1;
         }
+        state.times.touch();
         Ok(())
     }
 }
@@ -160,10 +167,11 @@ impl Inode for RamInode {
             kind: self.kind,
             permissions: state.permissions,
             links: state.links,
-            uid: 0,
-            gid: 0,
+            uid: state.uid,
+            gid: state.gid,
             size,
             rdev: self.rdev,
+            times: state.times,
         }
     }
 
@@ -200,6 +208,7 @@ impl Inode for RamInode {
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(bytes);
+        state.times.touch();
         Ok(bytes.len())
     }
 
@@ -217,6 +226,7 @@ impl Inode for RamInode {
                 .map_err(|_| Errno::ENOSPC)?;
         }
         data.resize(len, 0);
+        state.times.touch();
         Ok(())
     }
 
@@ -264,7 +274,9 @@ impl Inode for RamInode {
             return Err(Errno::EPERM);
         }
         self.insert(name, target.clone())?;
-        target.state.lock().links += 1;
+        let mut state = target.state.lock();
+        state.links += 1;
+        state.times.changed = clock();
         Ok(())
     }
 
@@ -299,6 +311,7 @@ impl Inode for RamInode {
                 if directory {
                     state.links -= 1;
                 }
+                state.times.touch();
             }
             same
         };
@@ -312,6 +325,84 @@ impl Inode for RamInode {
         } else {
             state.links.saturating_sub(1)
         };
+        state.times.changed = clock();
+        Ok(())
+    }
+
+    fn set_attributes(&self, change: &Change) -> Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            permissions,
+            uid,
+            gid,
+            times,
+            ..
+        } = &mut *state;
+        change.apply(permissions, uid, gid, times);
+        Ok(())
+    }
+
+    fn statfs(&self) -> Result<FsStats> {
+        // Memory, not blocks: like Linux's ramfs, it reports no size.
+        Ok(FsStats {
+            kind: 0x8584_58f6,
+            block_size: 4096,
+            name_max: NAME_MAX as u64,
+            ..FsStats::default()
+        })
+    }
+
+    fn rename(&self, name: &str, directory: &Arc<dyn Inode>, new_name: &str) -> Result<()> {
+        Self::check_name(new_name)?;
+        let target = RamInode::own(directory)
+            .filter(|target| Arc::ptr_eq(&target.shared, &self.shared))
+            .ok_or(Errno::EXDEV)?;
+        let child = self.lookup_own(name)?;
+        if target.inode == self.inode && name == new_name {
+            return Ok(());
+        }
+        let moving_directory = child.kind == FileType::Directory;
+        if let Ok(existing) = target.lookup_own(new_name) {
+            if Arc::ptr_eq(&existing, &child) {
+                // Two names of one file: rename does nothing.
+                return Ok(());
+            }
+            match (moving_directory, existing.kind == FileType::Directory) {
+                (true, false) => return Err(Errno::ENOTDIR),
+                (false, true) => return Err(Errno::EISDIR),
+                _ => {}
+            }
+            target.unlink(new_name, moving_directory)?;
+        }
+        // Never two inodes' locks at once: out of this directory under its
+        // lock, then into the other under its own.
+        {
+            let mut state = self.state.lock();
+            let Content::Directory { entries, .. } = &mut state.content else {
+                return Err(Errno::ENOTDIR);
+            };
+            if !entries
+                .get(name)
+                .is_some_and(|found| Arc::ptr_eq(found, &child))
+            {
+                return Err(Errno::ENOENT);
+            }
+            entries.remove(name);
+            if moving_directory {
+                state.links -= 1;
+            }
+            state.times.touch();
+        }
+        if let Err(error) = target.insert(new_name, child.clone()) {
+            // Put it back where it was.
+            let _ = self.insert(name, child);
+            return Err(error);
+        }
+        let mut state = child.state.lock();
+        if let Content::Directory { parent, .. } = &mut state.content {
+            *parent = target.this.clone();
+        }
+        state.times.changed = clock();
         Ok(())
     }
 

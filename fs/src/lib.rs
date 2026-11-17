@@ -24,7 +24,7 @@ pub mod ramfs;
 pub mod vfs;
 
 pub use errno::{Errno, Result};
-pub use inode::{DirEntry, FileType, Inode, Metadata};
+pub use inode::{Change, DirEntry, FileType, FsStats, Inode, Metadata, Times};
 pub use vfs::{Location, OpenFile, OpenOptions, Vfs, Whence};
 
 #[cfg(test)]
@@ -371,5 +371,82 @@ mod tests {
             cpio::unpack(&vfs, &root, b"070707 old binary format"),
             Err(Errno::EINVAL)
         );
+    }
+
+    #[test]
+    fn rename_moves_and_replaces() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/a");
+        mkdir(&vfs, &root, "/b");
+        write(&vfs, &root, "/a/f", b"one");
+        write(&vfs, &root, "/b/g", b"two");
+        // Within a directory, and across directories over an existing file.
+        vfs.rename(&root, "/a/f", &root, "/a/h").unwrap();
+        assert_eq!(vfs.stat(&root, "/a/f", true).err(), Some(Errno::ENOENT));
+        vfs.rename(&root, "/a/h", &root, "/b/g").unwrap();
+        assert_eq!(read(&vfs, &root, "/b/g"), b"one");
+        // A directory moves with its contents; `..` follows it.
+        mkdir(&vfs, &root, "/a/sub");
+        write(&vfs, &root, "/a/sub/x", b"x");
+        vfs.rename(&root, "/a/sub", &root, "/b/sub").unwrap();
+        assert_eq!(read(&vfs, &root, "/b/sub/x"), b"x");
+        let parent = vfs.stat(&root, "/b/sub/..", true).unwrap();
+        assert_eq!(parent.inode, vfs.stat(&root, "/b", true).unwrap().inode);
+        assert_eq!(vfs.stat(&root, "/a", true).unwrap().links, 2);
+        assert_eq!(vfs.stat(&root, "/b", true).unwrap().links, 3);
+        // Not into itself, not over a non-empty directory, not across file
+        // systems, not a file over a directory.
+        assert_eq!(
+            vfs.rename(&root, "/b", &root, "/b/sub/inner"),
+            Err(Errno::EINVAL)
+        );
+        mkdir(&vfs, &root, "/c");
+        write(&vfs, &root, "/c/y", b"y");
+        assert_eq!(
+            vfs.rename(&root, "/b/sub", &root, "/c"),
+            Err(Errno::ENOTEMPTY)
+        );
+        mkdir(&vfs, &root, "/empty");
+        vfs.rename(&root, "/c", &root, "/empty").unwrap();
+        assert_eq!(read(&vfs, &root, "/empty/y"), b"y");
+        assert_eq!(
+            vfs.rename(&root, "/b/g", &root, "/b/sub"),
+            Err(Errno::EISDIR)
+        );
+        mkdir(&vfs, &root, "/mnt");
+        vfs.mount(&root, "/mnt", ramfs::new()).unwrap();
+        assert_eq!(
+            vfs.rename(&root, "/b/g", &root, "/mnt/g"),
+            Err(Errno::EXDEV)
+        );
+    }
+
+    #[test]
+    fn attributes_and_times() {
+        fn clock() -> core::time::Duration {
+            core::time::Duration::from_secs(1_000)
+        }
+        inode::set_clock(clock);
+        let (vfs, root) = tree();
+        write(&vfs, &root, "/f", b"data");
+        let file = vfs.resolve(&root, "/f", true).unwrap();
+        let before = file.inode().metadata();
+        assert_eq!(before.times.modified.as_secs(), 1_000);
+        file.inode()
+            .set_attributes(&Change {
+                permissions: Some(0o600),
+                uid: Some(7),
+                gid: Some(8),
+                modified: Some(core::time::Duration::from_secs(5)),
+                ..Change::default()
+            })
+            .unwrap();
+        let after = file.inode().metadata();
+        assert_eq!((after.permissions, after.uid, after.gid), (0o600, 7, 8));
+        assert_eq!(after.times.modified.as_secs(), 5);
+        // Writing moves the modification time on again.
+        file.inode().write_at(0, b"x").unwrap();
+        assert_eq!(file.inode().metadata().times.modified.as_secs(), 1_000);
+        assert_eq!(root.inode().statfs().unwrap().name_max, 255);
     }
 }

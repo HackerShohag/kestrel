@@ -311,6 +311,39 @@ impl Vfs {
         directory.inode.link(name, &target.inode)
     }
 
+    /// `rename`: move `old` to `new` on the same file system, replacing
+    /// what `new` names (a file by a file, an empty directory by a
+    /// directory).
+    pub fn rename(
+        &self,
+        old_start: &Arc<Location>,
+        old: &str,
+        new_start: &Arc<Location>,
+        new: &str,
+    ) -> Result<()> {
+        let (from, name) = self.resolve_parent(old_start, old)?;
+        let (to, new_name) = self.resolve_parent(new_start, new)?;
+        let source = from.inode.lookup(name)?.metadata();
+        if from.inode.metadata().device != to.inode.metadata().device {
+            return Err(Errno::EXDEV);
+        }
+        let identity = (source.device, source.inode);
+        if self.mounts.lock().iter().any(|(at, _)| *at == identity) {
+            return Err(Errno::EBUSY);
+        }
+        if source.kind == FileType::Directory {
+            // Not into itself: nothing on the way to the new place is it.
+            let mut here = Some(to.clone());
+            while let Some(location) = here {
+                if location.identity() == identity {
+                    return Err(Errno::EINVAL);
+                }
+                here = location.parent.clone();
+            }
+        }
+        from.inode.rename(name, &to.inode, new_name)
+    }
+
     /// Remove the name `path`; with `directory`, an empty directory.
     pub fn unlink(&self, start: &Arc<Location>, path: &str, directory: bool) -> Result<()> {
         let (parent, name) = self.resolve_parent(start, path)?;

@@ -78,6 +78,95 @@ pub struct Metadata {
     pub size: u64,
     /// For a device file: the device it stands for, major and minor.
     pub rdev: (u32, u32),
+    pub times: Times,
+}
+
+/// When an inode was last read, written, and changed (its contents or
+/// its attributes), as time since the Unix epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Times {
+    pub accessed: core::time::Duration,
+    pub modified: core::time::Duration,
+    pub changed: core::time::Duration,
+}
+
+impl Times {
+    /// All three now: a new inode.
+    pub fn now() -> Times {
+        let now = clock();
+        Times {
+            accessed: now,
+            modified: now,
+            changed: now,
+        }
+    }
+
+    /// The contents changed now.
+    pub fn touch(&mut self) {
+        let now = clock();
+        self.modified = now;
+        self.changed = now;
+    }
+}
+
+/// What `chmod`, `chown` and `utimensat` change: the fields that are set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Change {
+    pub permissions: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub accessed: Option<core::time::Duration>,
+    pub modified: Option<core::time::Duration>,
+}
+
+impl Change {
+    /// Apply to an inode's attributes. Any change moves `changed` on.
+    pub fn apply(&self, permissions: &mut u16, uid: &mut u32, gid: &mut u32, times: &mut Times) {
+        if let Some(bits) = self.permissions {
+            *permissions = bits & 0o7777;
+        }
+        if let Some(owner) = self.uid {
+            *uid = owner;
+        }
+        if let Some(group) = self.gid {
+            *gid = group;
+        }
+        if let Some(time) = self.accessed {
+            times.accessed = time;
+        }
+        if let Some(time) = self.modified {
+            times.modified = time;
+        }
+        times.changed = clock();
+    }
+}
+
+/// What `statfs` reports of a file system.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FsStats {
+    /// The magic number of its type, as Linux's `statfs` gives it.
+    pub kind: u64,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    pub files: u64,
+    pub free_files: u64,
+    pub name_max: u64,
+}
+
+static CLOCK: kestrel_core::sync::SpinLock<fn() -> core::time::Duration> =
+    kestrel_core::sync::SpinLock::new(|| core::time::Duration::ZERO);
+
+/// Where file systems read the time from: the wall clock, which the
+/// kernel sets at boot. Until then every time is the epoch.
+pub fn set_clock(clock: fn() -> core::time::Duration) {
+    *CLOCK.lock() = clock;
+}
+
+/// The time, for timestamps.
+pub fn clock() -> core::time::Duration {
+    let read = *CLOCK.lock();
+    read()
 }
 
 /// One entry of a directory.
@@ -159,6 +248,24 @@ pub trait Inode: Send + Sync {
 
     /// Lets a caller find out whether two handles are the same inode, and
     /// a file system get its own type back.
+    /// `chmod`, `chown`, `utimensat`.
+    fn set_attributes(&self, _change: &Change) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+
+    /// `statfs`: how big the file system is and how full.
+    fn statfs(&self) -> Result<FsStats> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Move entry `name` of this directory to `new_name` in `directory`,
+    /// a directory of the same file system, replacing what is there the
+    /// way `rename` does. The VFS has checked that a directory is not
+    /// moved into itself.
+    fn rename(&self, _name: &str, _directory: &Arc<dyn Inode>, _new_name: &str) -> Result<()> {
+        Err(Errno::EXDEV)
+    }
+
     /// Make what was written to this file system durable: `fsync`, `sync`.
     /// File systems in memory have nothing to do.
     fn sync(&self) -> Result<()> {
