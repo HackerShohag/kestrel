@@ -11,6 +11,9 @@
 //! - `memory`: a process's regions and pages (machine only).
 //! - `file`: what a file descriptor refers to (machine only).
 //! - `process`: loading, running, the system calls (machine only).
+//! - `signal`: signal numbers, default actions, `struct sigaction`;
+//!   `family`: the process table, groups, sessions, `wait` and `kill`;
+//!   `pipe`: pipes (both machine only but `signal`).
 //! - `tty`: the line discipline and terminal settings; `console`: the
 //!   console as a terminal (machine only).
 //!
@@ -24,15 +27,20 @@ extern crate alloc;
 
 pub mod abi;
 pub mod elf;
+pub mod signal;
 pub mod stack;
 pub mod tty;
 
 #[cfg(target_os = "none")]
 pub mod console;
 #[cfg(target_os = "none")]
+pub mod family;
+#[cfg(target_os = "none")]
 pub mod file;
 #[cfg(target_os = "none")]
 pub mod memory;
+#[cfg(target_os = "none")]
+pub mod pipe;
 #[cfg(target_os = "none")]
 pub mod process;
 

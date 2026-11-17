@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! The process table: parents and children, exit statuses, process
+//! groups and sessions, and signals sent from one process to another.
+//!
+//! Each process has a [`Shared`] part that others may touch. A process
+//! that exits stays as a zombie until its parent collects it with `wait4`;
+//! one whose parent is gone is collected at once. Locks are taken parent
+//! first, then child.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use kestrel_core::sync::SpinLock;
+use kestrel_core::task::Task;
+use kestrel_sync::WaitQueue;
+use kestrel_vfs::{Errno, Result};
+
+use crate::signal::{self, UNBLOCKABLE};
+
+/// How a process ended, as `wait` reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exit {
+    /// `exit` with this code.
+    Code(u8),
+    /// Killed by this signal.
+    Signal(u8),
+}
+
+impl Exit {
+    /// The status `wait4` reports.
+    pub fn status(self) -> u32 {
+        match self {
+            Exit::Code(code) => signal::wait_status(Some(code), None),
+            Exit::Signal(number) => signal::wait_status(None, Some(number)),
+        }
+    }
+}
+
+struct State {
+    parent: Option<Weak<Shared>>,
+    children: Vec<Arc<Shared>>,
+    group: u32,
+    session: u32,
+    exit: Option<Exit>,
+}
+
+/// What other processes and the kernel see of a process.
+pub struct Shared {
+    pub pid: u32,
+    state: SpinLock<State>,
+    /// Signals sent and not yet delivered, and those blocked.
+    pending: AtomicU64,
+    blocked: AtomicU64,
+    /// Signals the process ignores, by its actions: dropped when sent, as
+    /// Linux does, so that they never interrupt a wait.
+    ignored: AtomicU64,
+    /// The task that runs the process, to wake for a signal.
+    task: SpinLock<Option<Arc<Task>>>,
+    /// Woken when a child exits: what `wait4` waits on.
+    children_changed: WaitQueue,
+}
+
+static PIDS: AtomicU32 = AtomicU32::new(1);
+static TABLE: SpinLock<BTreeMap<u32, Weak<Shared>>> = SpinLock::new(BTreeMap::new());
+/// The process each running task runs, by task identifier.
+static RUNNING: SpinLock<BTreeMap<u64, Weak<Shared>>> = SpinLock::new(BTreeMap::new());
+
+impl Shared {
+    fn make(parent: Option<&Arc<Shared>>) -> Arc<Shared> {
+        let pid = PIDS.fetch_add(1, Ordering::Relaxed);
+        let (group, session) = match parent {
+            Some(parent) => {
+                let state = parent.state.lock();
+                (state.group, state.session)
+            }
+            None => (pid, pid),
+        };
+        let shared = Arc::new(Shared {
+            pid,
+            state: SpinLock::new(State {
+                parent: parent.map(Arc::downgrade),
+                children: Vec::new(),
+                group,
+                session,
+                exit: None,
+            }),
+            pending: AtomicU64::new(0),
+            blocked: AtomicU64::new(0),
+            ignored: AtomicU64::new(signal::DEFAULT_IGNORED),
+            task: SpinLock::new(None),
+            children_changed: WaitQueue::new(),
+        });
+        if let Some(parent) = parent {
+            parent.state.lock().children.push(shared.clone());
+        }
+        TABLE.lock().insert(pid, Arc::downgrade(&shared));
+        shared
+    }
+
+    /// A process with no parent, a group and a session of its own.
+    pub fn new_root() -> Arc<Shared> {
+        Self::make(None)
+    }
+
+    /// A child of `parent`, in its group and session.
+    pub fn new_child(parent: &Arc<Shared>) -> Arc<Shared> {
+        Self::make(Some(parent))
+    }
+
+    /// The calling task runs this process from now on.
+    pub fn attach(self: &Arc<Self>) {
+        let task = Task::current();
+        RUNNING.lock().insert(task.id(), Arc::downgrade(self));
+        *self.task.lock() = Some(task);
+    }
+
+    fn detach(&self) {
+        if let Some(task) = self.task.lock().take() {
+            RUNNING.lock().remove(&task.id());
+        }
+    }
+
+    pub fn parent_pid(&self) -> u32 {
+        let state = self.state.lock();
+        state
+            .parent
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |parent| parent.pid)
+    }
+
+    pub fn group(&self) -> u32 {
+        self.state.lock().group
+    }
+
+    pub fn session(&self) -> u32 {
+        self.state.lock().session
+    }
+
+    /// Send `number`: it is delivered the next time the process returns to
+    /// user mode, and interrupts what it waits for.
+    pub fn send(&self, number: u8) {
+        if number == 0 || number > signal::NSIG {
+            return;
+        }
+        let bit = signal::bit(number);
+        if self.ignored.load(Ordering::Acquire) & bit != 0 {
+            return;
+        }
+        self.pending.fetch_or(bit, Ordering::AcqRel);
+        if let Some(task) = self.task.lock().as_ref() {
+            task.unpark();
+        }
+    }
+
+    /// The blocked signals.
+    pub fn blocked(&self) -> u64 {
+        self.blocked.load(Ordering::Acquire)
+    }
+
+    pub fn set_blocked(&self, mask: u64) {
+        self.blocked.store(mask & !UNBLOCKABLE, Ordering::Release);
+    }
+
+    /// The signals the process's actions ignore. Pending ones go.
+    pub fn set_ignored(&self, mask: u64) {
+        let mask = mask & !UNBLOCKABLE;
+        self.ignored.store(mask, Ordering::Release);
+        self.pending.fetch_and(!mask, Ordering::AcqRel);
+    }
+
+    /// Take the lowest pending signal that is not blocked.
+    pub fn take_signal(&self) -> Option<u8> {
+        loop {
+            let pending = self.pending.load(Ordering::Acquire);
+            let ready = pending & !self.blocked();
+            if ready == 0 {
+                return None;
+            }
+            let number = ready.trailing_zeros() as u8 + 1;
+            let bit = signal::bit(number);
+            if self
+                .pending
+                .compare_exchange(pending, pending & !bit, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(number);
+            }
+        }
+    }
+
+    /// Whether a signal waits that is not blocked: a wait should end.
+    pub fn interrupted(&self) -> bool {
+        self.pending.load(Ordering::Acquire) & !self.blocked() != 0
+    }
+
+    /// The process ended: it becomes a zombie for its parent to collect
+    /// (or goes at once without one); its children are orphaned.
+    pub fn exit(self: &Arc<Self>, exit: Exit) {
+        let (parent, children) = {
+            let mut state = self.state.lock();
+            state.exit = Some(exit);
+            (
+                state.parent.as_ref().and_then(Weak::upgrade),
+                core::mem::take(&mut state.children),
+            )
+        };
+        for child in children {
+            let zombie = {
+                let mut state = child.state.lock();
+                state.parent = None;
+                state.exit.is_some()
+            };
+            if zombie {
+                TABLE.lock().remove(&child.pid);
+            }
+        }
+        self.detach();
+        match parent {
+            Some(parent) => {
+                parent.send(signal::SIGCHLD);
+                parent.children_changed.wake_all();
+            }
+            None => {
+                TABLE.lock().remove(&self.pid);
+            }
+        }
+    }
+
+    /// `wait4`: collect a child that has exited. `which` is a pid, -1 for
+    /// any child, 0 for any in the caller's group, below -1 for any in
+    /// group `-which`. `Ok(None)` with `no_hang` when none has exited yet.
+    pub fn wait(self: &Arc<Self>, which: i64, no_hang: bool) -> Result<Option<(u32, Exit)>> {
+        let own_group = self.group();
+        // Never two process locks at once, and never the table after one:
+        // the children are looked at one by one, unlocked.
+        self.children_changed.wait_until(|| {
+            let children = self.state.lock().children.clone();
+            let matches = |child: &Arc<Shared>| match which {
+                -1 => true,
+                0 => child.group() == own_group,
+                which if which > 0 => i64::from(child.pid) == which,
+                which => i64::from(child.group()) == -which,
+            };
+            let candidates: Vec<&Arc<Shared>> =
+                children.iter().filter(|child| matches(child)).collect();
+            if candidates.is_empty() {
+                return Some(Err(Errno::ECHILD));
+            }
+            for child in candidates {
+                let Some(exit) = child.state.lock().exit else {
+                    continue;
+                };
+                let removed = {
+                    let mut state = self.state.lock();
+                    let before = state.children.len();
+                    state.children.retain(|other| !Arc::ptr_eq(other, child));
+                    state.children.len() != before
+                };
+                if removed {
+                    TABLE.lock().remove(&child.pid);
+                    return Some(Ok(Some((child.pid, exit))));
+                }
+            }
+            if no_hang {
+                return Some(Ok(None));
+            }
+            if self.interrupted() {
+                return Some(Err(Errno::EINTR));
+            }
+            None
+        })
+    }
+
+    /// `setpgid` on this process (itself, or a child of the caller).
+    pub fn set_group(&self, group: u32) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.session == self.pid {
+            // A session leader keeps its group.
+            return Err(Errno::EPERM);
+        }
+        state.group = if group == 0 { self.pid } else { group };
+        Ok(())
+    }
+
+    /// `setsid`: a new session and group, led by this process.
+    pub fn new_session(&self) -> Result<u32> {
+        let taken = TABLE
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|other| other.pid != self.pid && other.group() == self.pid);
+        let mut state = self.state.lock();
+        if state.group == self.pid || taken {
+            return Err(Errno::EPERM);
+        }
+        state.group = self.pid;
+        state.session = self.pid;
+        Ok(self.pid)
+    }
+
+    /// Whether `other` is a child of this process.
+    pub fn is_parent_of(&self, other: &Shared) -> bool {
+        self.state
+            .lock()
+            .children
+            .iter()
+            .any(|child| child.pid == other.pid)
+    }
+}
+
+/// The process with `pid`, if it exists.
+pub fn find(pid: u32) -> Option<Arc<Shared>> {
+    TABLE.lock().get(&pid).and_then(Weak::upgrade)
+}
+
+/// The process the calling task runs, if it runs one.
+pub fn current() -> Option<Arc<Shared>> {
+    let task = Task::current();
+    RUNNING.lock().get(&task.id()).and_then(Weak::upgrade)
+}
+
+/// Whether the calling task's process has a signal to take: waits it makes
+/// for a program end with `EINTR`.
+pub fn interrupted() -> bool {
+    current().is_some_and(|process| process.interrupted())
+}
+
+/// Send `number` to every process of group `group`. Returns whether there
+/// was one.
+pub fn signal_group(group: u32, number: u8) -> bool {
+    let members: Vec<Arc<Shared>> = TABLE
+        .lock()
+        .values()
+        .filter_map(Weak::upgrade)
+        .filter(|process| process.state.lock().exit.is_none() && process.group() == group)
+        .collect();
+    for member in &members {
+        member.send(number);
+    }
+    !members.is_empty()
+}
+
+/// `kill`: `pid` above 0 is one process, 0 the sender's group, -1 every
+/// process but the sender, below -1 group `-pid`. Signal 0 only checks.
+pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
+    if number > signal::NSIG {
+        return Err(Errno::EINVAL);
+    }
+    let sent = match pid {
+        pid if pid > 0 => {
+            let target = u32::try_from(pid).ok().and_then(find).ok_or(Errno::ESRCH)?;
+            target.send(number);
+            true
+        }
+        0 => signal_group(sender.group(), number),
+        -1 => {
+            let everyone: Vec<Arc<Shared>> =
+                TABLE.lock().values().filter_map(Weak::upgrade).collect();
+            for process in everyone.iter().filter(|process| process.pid != sender.pid) {
+                process.send(number);
+            }
+            everyone.len() > 1
+        }
+        pid => signal_group(u32::try_from(-pid).map_err(|_| Errno::EINVAL)?, number),
+    };
+    if sent { Ok(()) } else { Err(Errno::ESRCH) }
+}

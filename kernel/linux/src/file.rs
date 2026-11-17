@@ -112,7 +112,7 @@ pub struct Console;
 
 impl File for Console {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        Ok(crate::console::console().read(buffer))
+        crate::console::console().read(buffer)
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {
@@ -273,6 +273,15 @@ impl Files {
             .and_then(|fd| self.0.get_mut(fd))
             .ok_or(Errno::EBADF)?;
         slot.take().map(|_| ()).ok_or(Errno::EBADF)
+    }
+
+    /// `execve`: close every descriptor marked close-on-exec.
+    pub fn close_on_exec_all(&mut self) {
+        for slot in &mut self.0 {
+            if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
+                *slot = None;
+            }
+        }
     }
 
     pub fn close_on_exec(&self, fd: u64) -> Result<bool> {

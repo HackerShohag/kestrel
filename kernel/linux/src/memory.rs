@@ -84,6 +84,22 @@ impl Memory {
         })
     }
 
+    /// A copy of this address space, page by page: the child's for
+    /// `fork`. Writes by either side are not seen by the other.
+    pub fn duplicate(&self) -> Result<Memory> {
+        let copy = Memory {
+            vm: VmSpace::new().ok_or(Errno::ENOMEM)?,
+            regions: self.regions.clone(),
+            brk_start: self.brk_start,
+            brk: self.brk,
+        };
+        for (address, frame, perms) in self.vm.pages() {
+            let page = frame.duplicate().ok_or(Errno::ENOMEM)?;
+            copy.vm.map(address, page, perms).map_err(vm_error)?;
+        }
+        Ok(copy)
+    }
+
     /// The region that holds `address`.
     fn region(&self, address: u64) -> Option<(u64, Region)> {
         let (&start, region) = self.regions.range(..=address).next_back()?;

@@ -7,17 +7,24 @@
 //! echoed back.
 
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::{Once, SpinLock};
 use kestrel_sync::WaitQueue;
 
+use kestrel_vfs::{Errno, Result};
+
+use crate::family;
 use crate::tty::{LineDiscipline, Termios};
 
 /// A terminal: its line discipline and the readers waiting for input.
 pub struct Terminal {
     discipline: SpinLock<LineDiscipline>,
     readable: WaitQueue,
+    /// The foreground process group: where typed signals go. 0 is none.
+    foreground: AtomicU32,
 }
 
 static CONSOLE: Once<Terminal> = Once::new();
@@ -27,6 +34,7 @@ pub fn console() -> &'static Terminal {
     CONSOLE.call_once(|| Terminal {
         discipline: SpinLock::new(LineDiscipline::default()),
         readable: WaitQueue::new(),
+        foreground: AtomicU32::new(0),
     })
 }
 
@@ -54,31 +62,54 @@ impl Terminal {
     /// Bytes typed on the terminal: through the line discipline, echoed,
     /// and readers woken.
     pub fn type_bytes(&self, bytes: &[u8]) {
-        let mut echo = alloc::vec::Vec::new();
+        let mut echo = Vec::new();
+        let mut signals = Vec::new();
         {
             let mut discipline = self.discipline.lock();
             for &byte in bytes {
-                // Signals reach processes once they can take them (4.4).
-                echo.extend(discipline.input(byte).echo);
+                let effect = discipline.input(byte);
+                echo.extend(effect.echo);
+                signals.extend(effect.signal);
             }
         }
         if !echo.is_empty() {
             kestrel_core::kprint!("{}", String::from_utf8_lossy(&echo));
         }
         self.readable.wake_all();
+        if let Some(group) = self.foreground() {
+            for signal in signals {
+                family::signal_group(group, signal);
+            }
+        }
     }
 
     /// Read as a program does: wait for a line (canonical mode) or a byte;
-    /// how many bytes, 0 at end-of-file.
-    pub fn read(&self, buffer: &mut [u8]) -> usize {
+    /// how many bytes, 0 at end-of-file. A signal for the reader ends the
+    /// wait with `EINTR`.
+    pub fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.readable
-            .wait_until(|| self.discipline.lock().read(buffer))
+            .wait_until(|| match self.discipline.lock().read(buffer) {
+                Some(count) => Some(Ok(count)),
+                None => family::interrupted().then_some(Err(Errno::EINTR)),
+            })
     }
 
     /// Like [`read`](Terminal::read), giving up after `timeout`.
     pub fn read_timeout(&self, buffer: &mut [u8], timeout: Duration) -> Option<usize> {
         self.readable
             .wait_until_timeout(timeout, || self.discipline.lock().read(buffer))
+    }
+
+    /// The foreground process group, if one was set.
+    pub fn foreground(&self) -> Option<u32> {
+        match self.foreground.load(Ordering::Acquire) {
+            0 => None,
+            group => Some(group),
+        }
+    }
+
+    pub fn set_foreground(&self, group: u32) {
+        self.foreground.store(group, Ordering::Release);
     }
 
     pub fn termios(&self) -> Termios {

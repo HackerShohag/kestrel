@@ -5,12 +5,14 @@
 //! A Linux process: loading a program, running it, and its system calls.
 //!
 //! A process runs on the task that calls [`Process::run`], which returns
-//! when the program exits or is killed. One thread per process for now.
+//! when the program exits or is killed; a process made by `fork` runs on a
+//! task of its own. One thread per process for now. Signals are delivered
+//! on the way back to user mode, through a frame on the user stack.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::arch::user::{ReturnReason, UserContext};
@@ -20,25 +22,27 @@ use kestrel_vfs::{Errno, FileType, Location, Result, Vfs, Whence};
 
 use crate::abi::{self, Call};
 use crate::elf;
+use crate::family::{self, Shared};
 use crate::file::{File, Files, VfsFile, open_device};
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
+use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::stack::{self, Start};
 
-/// How a process ended, as `wait` reports it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Exit {
-    /// `exit` with this code.
-    Code(u8),
-    /// Killed by this signal.
-    Signal(u8),
-}
+pub use crate::family::Exit;
+pub use crate::signal::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
 
-pub const SIGILL: u8 = 4;
-pub const SIGTRAP: u8 = 5;
-pub const SIGBUS: u8 = 7;
-pub const SIGFPE: u8 = 8;
-pub const SIGSEGV: u8 = 11;
-
+/// A page above the stack with the code a signal handler returns to when
+/// the program gave no restorer: `rt_sigreturn`.
+const TRAMPOLINE: u64 = STACK_TOP;
+#[cfg(not(target_arch = "aarch64"))]
+const TRAMPOLINE_CODE: &[u8] = &[0xB8, 0x0F, 0, 0, 0, 0x0F, 0x05];
+#[cfg(target_arch = "aarch64")]
+const TRAMPOLINE_CODE: &[u8] = &[0x68, 0x11, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4];
+/// How deep signal handlers may nest before the oldest saved context is
+/// forgotten (a handler that leaves by `longjmp` never returns its own).
+const MAX_SAVED: usize = 64;
+/// How many levels of `#!` scripts an `execve` follows.
+const MAX_INTERPRETERS: usize = 2;
 /// The largest executable the loader reads.
 const MAX_EXECUTABLE: u64 = 256 << 20;
 /// The longest path a system call takes.
@@ -52,7 +56,6 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 /// clock to read.
 const BOOT_EPOCH: u64 = 1_794_873_600;
 
-static PIDS: AtomicU32 = AtomicU32::new(1);
 static RANDOM: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 /// Bytes that are hard to guess from outside, not cryptographic.
@@ -85,8 +88,165 @@ pub struct Process {
     context: UserContext,
     files: Files,
     cwd: Arc<Location>,
-    pid: u32,
+    shared: Arc<Shared>,
     clear_tid: u64,
+    umask: u16,
+    /// What each signal does.
+    actions: [Action; signal::NSIG as usize],
+    /// The contexts signal handlers interrupted, and the masks then, for
+    /// `rt_sigreturn`.
+    saved: Vec<(UserContext, u64)>,
+    /// The mask to put back once `rt_sigsuspend`'s signal is delivered.
+    restore_mask: Option<u64>,
+}
+
+/// A program loaded into a new address space, ready to start.
+struct Loaded {
+    memory: Memory,
+    context: UserContext,
+}
+
+/// Read the whole file at `location`.
+fn read_file(location: &Location) -> Result<Vec<u8>> {
+    let metadata = location.inode().metadata();
+    if metadata.kind != FileType::Regular || metadata.permissions & 0o111 == 0 {
+        return Err(Errno::EACCES);
+    }
+    if metadata.size > MAX_EXECUTABLE {
+        return Err(Errno::ENOMEM);
+    }
+    let mut image = alloc::vec![0; metadata.size as usize];
+    let mut read = 0;
+    while read < image.len() {
+        let got = location.inode().read_at(read as u64, &mut image[read..])?;
+        if got == 0 {
+            break;
+        }
+        read += got;
+    }
+    image.truncate(read);
+    Ok(image)
+}
+
+/// Load the program at `path` into a new address space: an ELF executable,
+/// or a script whose `#!` line names its interpreter.
+fn load(
+    vfs: &'static Vfs,
+    cwd: &Arc<Location>,
+    path: &str,
+    arguments: &[&[u8]],
+    environment: &[&[u8]],
+    depth: usize,
+) -> Result<Loaded> {
+    let location = vfs.resolve(cwd, path, true)?;
+    let image = read_file(&location)?;
+    if image.starts_with(b"#!") {
+        if depth >= MAX_INTERPRETERS {
+            return Err(Errno::ELOOP);
+        }
+        let end = image
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(image.len())
+            .min(256);
+        let line = core::str::from_utf8(&image[2..end])
+            .map_err(|_| Errno::ENOEXEC)?
+            .trim();
+        let (interpreter, argument) = match line.split_once([' ', '\t']) {
+            Some((interpreter, argument)) => (interpreter, Some(argument.trim())),
+            None => (line, None),
+        };
+        if interpreter.is_empty() {
+            return Err(Errno::ENOEXEC);
+        }
+        // The interpreter, its argument, the script, then the arguments
+        // after the script's own name.
+        let mut list: Vec<&[u8]> = alloc::vec![interpreter.as_bytes()];
+        list.extend(
+            argument
+                .filter(|argument| !argument.is_empty())
+                .map(str::as_bytes),
+        );
+        list.push(path.as_bytes());
+        list.extend(arguments.iter().skip(1));
+        return load(vfs, cwd, interpreter, &list, environment, depth + 1);
+    }
+    let parsed = elf::parse(&image, elf::MACHINE, STACK_TOP - STACK_SIZE)?;
+
+    let mut memory = Memory::new()?;
+    // Pages of the segments, with what they allow; a page two segments
+    // share allows what either does.
+    let mut pages: alloc::collections::BTreeMap<u64, VmPerms> = alloc::collections::BTreeMap::new();
+    for segment in &parsed.segments {
+        let perms = VmPerms {
+            write: segment.access.write,
+            execute: segment.access.execute,
+        };
+        let end = page_up(segment.address + segment.memory_size).ok_or(Errno::ENOEXEC)?;
+        let mut page = page_down(segment.address);
+        while page < end {
+            let entry = pages.entry(page).or_insert(perms);
+            entry.write |= perms.write;
+            entry.execute |= perms.execute;
+            page += 4096;
+        }
+    }
+    let mut top = 0;
+    for (&page, &perms) in &pages {
+        memory.add(page, page + 4096, Protection(Some(perms)))?;
+        top = top.max(page + 4096);
+    }
+    for segment in &parsed.segments {
+        let start = segment.file_offset as usize;
+        let bytes = &image[start..start + segment.file_size as usize];
+        memory.fill(segment.address, bytes)?;
+    }
+    memory.set_brk_start(top);
+    memory.add(
+        STACK_TOP - STACK_SIZE,
+        STACK_TOP,
+        Protection(Some(VmPerms::READ_WRITE)),
+    )?;
+    memory.add(
+        TRAMPOLINE,
+        TRAMPOLINE + 4096,
+        Protection(Some(VmPerms::READ_EXECUTE)),
+    )?;
+    memory.fill(TRAMPOLINE, TRAMPOLINE_CODE)?;
+
+    let auxiliary = [
+        (stack::AT_PHDR, parsed.headers),
+        (stack::AT_PHENT, u64::from(parsed.header_size)),
+        (stack::AT_PHNUM, u64::from(parsed.header_count)),
+        (stack::AT_PAGESZ, 4096),
+        (stack::AT_BASE, 0),
+        (stack::AT_FLAGS, 0),
+        (stack::AT_ENTRY, parsed.entry),
+        (stack::AT_UID, 0),
+        (stack::AT_EUID, 0),
+        (stack::AT_GID, 0),
+        (stack::AT_EGID, 0),
+        (stack::AT_HWCAP, 0),
+        (stack::AT_CLKTCK, 100),
+        (stack::AT_SECURE, 0),
+    ];
+    let mut random = [0; 16];
+    random_bytes(&mut random);
+    let start = Start {
+        arguments,
+        environment,
+        auxiliary: &auxiliary,
+        platform: abi::MACHINE_NAME.as_bytes(),
+        random,
+        path: path.as_bytes(),
+    };
+    let (stack_image, pointer) = stack::build(STACK_TOP, &start)?;
+    memory.write(pointer, &stack_image)?;
+
+    let mut context = UserContext::new();
+    context.set_pc(parsed.entry);
+    context.set_stack_pointer(pointer);
+    Ok(Loaded { memory, context })
 }
 
 fn errno_result(result: Result<u64>) -> u64 {
@@ -98,117 +258,42 @@ fn errno_result(result: Result<u64>) -> u64 {
 
 impl Process {
     /// Load the program `program.path` (resolved from `cwd`) into a new
-    /// process, ready to run.
+    /// process, ready to run. It has no parent: nobody waits for it.
     pub fn start(vfs: &'static Vfs, cwd: Arc<Location>, program: Program<'_>) -> Result<Process> {
-        let location = vfs.resolve(&cwd, program.path, true)?;
-        let metadata = location.inode().metadata();
-        if metadata.kind != FileType::Regular {
-            return Err(Errno::EACCES);
-        }
-        if metadata.permissions & 0o111 == 0 {
-            return Err(Errno::EACCES);
-        }
-        if metadata.size > MAX_EXECUTABLE {
-            return Err(Errno::ENOMEM);
-        }
-        let mut image = alloc::vec![0; metadata.size as usize];
-        let mut read = 0;
-        while read < image.len() {
-            let got = location.inode().read_at(read as u64, &mut image[read..])?;
-            if got == 0 {
-                break;
-            }
-            read += got;
-        }
-        image.truncate(read);
-        let parsed = elf::parse(&image, elf::MACHINE, STACK_TOP - STACK_SIZE)?;
-
-        let mut memory = Memory::new()?;
-        // Pages of the segments, with what they allow; a page two segments
-        // share allows what either does.
-        let mut pages: alloc::collections::BTreeMap<u64, VmPerms> =
-            alloc::collections::BTreeMap::new();
-        for segment in &parsed.segments {
-            let perms = VmPerms {
-                write: segment.access.write,
-                execute: segment.access.execute,
-            };
-            let end = page_up(segment.address + segment.memory_size).ok_or(Errno::ENOEXEC)?;
-            let mut page = page_down(segment.address);
-            while page < end {
-                let entry = pages.entry(page).or_insert(perms);
-                entry.write |= perms.write;
-                entry.execute |= perms.execute;
-                page += 4096;
-            }
-        }
-        let mut top = 0;
-        for (&page, &perms) in &pages {
-            memory.add(page, page + 4096, Protection(Some(perms)))?;
-            top = top.max(page + 4096);
-        }
-        for segment in &parsed.segments {
-            let start = segment.file_offset as usize;
-            let bytes = &image[start..start + segment.file_size as usize];
-            memory.fill(segment.address, bytes)?;
-        }
-        memory.set_brk_start(top);
-        memory.add(
-            STACK_TOP - STACK_SIZE,
-            STACK_TOP,
-            Protection(Some(VmPerms::READ_WRITE)),
+        let loaded = load(
+            vfs,
+            &cwd,
+            program.path,
+            program.arguments,
+            program.environment,
+            0,
         )?;
-
-        let auxiliary = [
-            (stack::AT_PHDR, parsed.headers),
-            (stack::AT_PHENT, u64::from(parsed.header_size)),
-            (stack::AT_PHNUM, u64::from(parsed.header_count)),
-            (stack::AT_PAGESZ, 4096),
-            (stack::AT_BASE, 0),
-            (stack::AT_FLAGS, 0),
-            (stack::AT_ENTRY, parsed.entry),
-            (stack::AT_UID, 0),
-            (stack::AT_EUID, 0),
-            (stack::AT_GID, 0),
-            (stack::AT_EGID, 0),
-            (stack::AT_HWCAP, 0),
-            (stack::AT_CLKTCK, 100),
-            (stack::AT_SECURE, 0),
-        ];
-        let mut random = [0; 16];
-        random_bytes(&mut random);
-        let start = Start {
-            arguments: program.arguments,
-            environment: program.environment,
-            auxiliary: &auxiliary,
-            platform: abi::MACHINE_NAME.as_bytes(),
-            random,
-            path: program.path.as_bytes(),
-        };
-        let (stack_image, pointer) = stack::build(STACK_TOP, &start)?;
-        memory.write(pointer, &stack_image)?;
-
-        let mut context = UserContext::new();
-        context.set_pc(parsed.entry);
-        context.set_stack_pointer(pointer);
         Ok(Process {
             vfs,
-            memory,
-            context,
+            memory: loaded.memory,
+            context: loaded.context,
             files: program.files,
             cwd,
-            pid: PIDS.fetch_add(1, Ordering::Relaxed),
+            shared: Shared::new_root(),
             clear_tid: 0,
+            umask: 0o022,
+            actions: [Action::default(); signal::NSIG as usize],
+            saved: Vec::new(),
+            restore_mask: None,
         })
     }
 
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.shared.pid
     }
 
     /// Run the program until it exits or is killed.
     pub fn run(&mut self) -> Exit {
+        self.shared.attach();
         let exit = loop {
+            if let Some(exit) = self.deliver_signals() {
+                break exit;
+            }
             match self.context.execute(&self.memory.vm) {
                 ReturnReason::Syscall => {
                     if let Some(exit) = self.system_call() {
@@ -229,7 +314,213 @@ impl Process {
         // The CPU lets go of the address space, so that it goes with the
         // process.
         vm::leave_user_space();
+        self.shared.exit(exit);
         exit
+    }
+
+    /// Deliver the signals that are pending and not blocked: run their
+    /// default action, or set the program up to run its handler. Returns
+    /// how the process ends if one ends it.
+    fn deliver_signals(&mut self) -> Option<Exit> {
+        while let Some(number) = self.shared.take_signal() {
+            let action = self.actions[usize::from(number - 1)];
+            match action.handler {
+                SIG_IGN => continue,
+                SIG_DFL => match signal::default_action(number) {
+                    signal::Default::Terminate => return Some(Exit::Signal(number)),
+                    _ => continue,
+                },
+                _ => {
+                    if self.push_frame(number, action).is_err() {
+                        return Some(Exit::Signal(SIGSEGV));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(mask) = self.restore_mask.take() {
+            self.shared.set_blocked(mask);
+        }
+        None
+    }
+
+    /// Make the program call `action`'s handler for signal `number`, on its
+    /// stack, returning to its restorer (or the trampoline), which calls
+    /// `rt_sigreturn`.
+    fn push_frame(&mut self, number: u8, action: Action) -> Result<()> {
+        let mask = self
+            .restore_mask
+            .take()
+            .unwrap_or_else(|| self.shared.blocked());
+        // Below the red zone: siginfo (128 bytes), then a zeroed ucontext.
+        let sp = self.context.stack_pointer();
+        let base = sp.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
+        let mut frame = alloc::vec![0u8; 1152];
+        frame[..4].copy_from_slice(&i32::from(number).to_le_bytes());
+        self.memory.write(base, &frame)?;
+        let restorer = if action.flags & SA_RESTORER != 0 {
+            action.restorer
+        } else {
+            TRAMPOLINE
+        };
+        let saved = self.context.clone();
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            // As after a call: the return address on top, the stack 16-byte
+            // aligned above it.
+            let top = base - 8;
+            self.memory.write(top, &restorer.to_le_bytes())?;
+            self.context.set_stack_pointer(top);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.context.x[30] = restorer;
+            self.context.set_stack_pointer(base);
+        }
+        self.context
+            .set_syscall_arguments([u64::from(number), base, base + 128, 0, 0, 0]);
+        self.context.set_pc(action.handler);
+        if self.saved.len() == MAX_SAVED {
+            self.saved.remove(0);
+        }
+        self.saved.push((saved, mask));
+        let mut blocked = mask | action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            blocked |= signal::bit(number);
+        }
+        self.shared.set_blocked(blocked);
+        if action.flags & SA_RESETHAND != 0 {
+            self.actions[usize::from(number - 1)] = Action::default();
+            self.shared.set_ignored(signal::ignored(&self.actions));
+        }
+        Ok(())
+    }
+
+    /// Wait until a signal is pending: for `pause` and `rt_sigsuspend`.
+    fn wait_for_signal(&self) {
+        while !self.shared.interrupted() {
+            kestrel_core::task::park();
+        }
+    }
+
+    /// A copy of this process, as `fork` makes it: the same memory, files,
+    /// working directory and signal actions; it returns 0 from the call.
+    fn fork(
+        &mut self,
+        flags: u64,
+        stack: u64,
+        parent_tid: u64,
+        child_tid: u64,
+        tls: u64,
+    ) -> Result<u64> {
+        const CLONE_THREAD: u64 = 0x0001_0000;
+        const CLONE_SETTLS: u64 = 0x0008_0000;
+        const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+        const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+        const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+        if flags & CLONE_THREAD != 0 {
+            // Threads come later.
+            return Err(Errno::EINVAL);
+        }
+        let memory = self.memory.duplicate()?;
+        let shared = Shared::new_child(&self.shared);
+        shared.set_blocked(self.shared.blocked());
+        shared.set_ignored(signal::ignored(&self.actions));
+        let mut context = self.context.clone();
+        context.set_syscall_result(0);
+        if stack != 0 {
+            context.set_stack_pointer(stack);
+        }
+        if flags & CLONE_SETTLS != 0 {
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                context.fs_base = tls;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                context.tpidr = tls;
+            }
+        }
+        let pid = u64::from(shared.pid);
+        let mut child = Process {
+            vfs: self.vfs,
+            memory,
+            context,
+            files: self.files.clone(),
+            cwd: self.cwd.clone(),
+            shared,
+            clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                child_tid
+            } else {
+                0
+            },
+            umask: self.umask,
+            actions: self.actions,
+            saved: Vec::new(),
+            restore_mask: None,
+        };
+        if flags & CLONE_CHILD_SETTID != 0 {
+            child.memory.write(child_tid, &(pid as u32).to_le_bytes())?;
+        }
+        if flags & CLONE_PARENT_SETTID != 0 {
+            self.memory.write(parent_tid, &(pid as u32).to_le_bytes())?;
+        }
+        let shared = child.shared.clone();
+        let spawned = kestrel_sched::spawn("linux process", move || {
+            child.run();
+        });
+        if spawned.is_none() {
+            shared.exit(Exit::Signal(signal::SIGKILL));
+            return Err(Errno::EAGAIN);
+        }
+        Ok(pid)
+    }
+
+    /// `execve`: replace the program, keeping the process.
+    fn exec(&mut self, path: u64, arguments: u64, environment: u64) -> Result<u64> {
+        let path = self.path(path)?;
+        let arguments = self.string_list(arguments)?;
+        let environment = self.string_list(environment)?;
+        let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
+        let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
+        let loaded = load(self.vfs, &self.cwd, &path, &arguments, &environment, 0)?;
+        self.memory = loaded.memory;
+        self.context = loaded.context;
+        self.files.close_on_exec_all();
+        // Handlers are code of the old program; ignoring stays.
+        for action in &mut self.actions {
+            if action.handler != SIG_IGN {
+                *action = Action::default();
+            }
+        }
+        self.shared.set_ignored(signal::ignored(&self.actions));
+        self.saved.clear();
+        self.clear_tid = 0;
+        Ok(0)
+    }
+
+    /// A list of strings in the program's memory: pointers up to a null.
+    fn string_list(&mut self, address: u64) -> Result<Vec<Vec<u8>>> {
+        let mut list = Vec::new();
+        if address == 0 {
+            return Ok(list);
+        }
+        let mut total = 0;
+        loop {
+            let mut pointer = [0u8; 8];
+            self.memory
+                .read(address + 8 * list.len() as u64, &mut pointer)?;
+            let pointer = u64::from_le_bytes(pointer);
+            if pointer == 0 {
+                return Ok(list);
+            }
+            let string = self.memory.read_string(pointer, stack::MAX_STACK_IMAGE)?;
+            total += string.len() + 1;
+            if total > stack::MAX_STACK_IMAGE || list.len() > 4096 {
+                return Err(Errno::E2BIG);
+            }
+            list.push(string);
+        }
     }
 
     fn system_call(&mut self) -> Option<Exit> {
@@ -238,7 +529,7 @@ impl Process {
         let Some(call) = abi::call(number) else {
             kestrel_core::warn!(
                 "linux: process {} made unknown system call {}",
-                self.pid,
+                self.shared.pid,
                 number
             );
             self.context
@@ -247,6 +538,17 @@ impl Process {
         };
         match call {
             Call::Exit | Call::ExitGroup => return Some(Exit::Code(arguments[0] as u8)),
+            // The context comes back whole, result register included.
+            Call::RtSigreturn => {
+                match self.saved.pop() {
+                    Some((context, mask)) => {
+                        self.context = context;
+                        self.shared.set_blocked(mask);
+                    }
+                    None => return Some(Exit::Signal(SIGSEGV)),
+                }
+                return None;
+            }
             _ => {}
         }
         let result = self.dispatch(call, arguments);
@@ -420,32 +722,215 @@ impl Process {
                 self.memory.write(a[0], &name)?;
                 Ok(0)
             }
-            Call::Getpid | Call::Gettid => Ok(u64::from(self.pid)),
-            Call::Getppid => Ok(0),
+            Call::Getpid | Call::Gettid => Ok(u64::from(self.shared.pid)),
+            Call::Getppid => Ok(u64::from(self.shared.parent_pid())),
             Call::Getuid | Call::Geteuid | Call::Getgid | Call::Getegid => Ok(0),
             Call::SetTidAddress => {
                 self.clear_tid = a[0];
-                Ok(u64::from(self.pid))
+                Ok(u64::from(self.shared.pid))
             }
             Call::SetRobustList => Ok(0),
             Call::RtSigaction => {
-                // No signal is ever delivered yet: every action is the
-                // default.
+                let number = u8::try_from(a[0])
+                    .ok()
+                    .filter(|&number| (1..=signal::NSIG).contains(&number))
+                    .ok_or(Errno::EINVAL)?;
+                let slot = usize::from(number - 1);
                 if a[2] != 0 {
-                    #[cfg(not(target_arch = "aarch64"))]
-                    let size = 32;
-                    #[cfg(target_arch = "aarch64")]
-                    let size = 24;
-                    self.memory.write(a[2], &[0; 32][..size])?;
+                    self.memory.write(a[2], &self.actions[slot].to_bytes())?;
+                }
+                if a[1] != 0 {
+                    if signal::bit(number) & signal::UNBLOCKABLE != 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let mut bytes = [0u8; Action::SIZE];
+                    self.memory.read(a[1], &mut bytes)?;
+                    self.actions[slot] = Action::from_bytes(&bytes);
+                    self.shared.set_ignored(signal::ignored(&self.actions));
                 }
                 Ok(0)
             }
             Call::RtSigprocmask => {
+                let old = self.shared.blocked();
                 if a[2] != 0 {
-                    self.memory.write(a[2], &[0; 8])?;
+                    self.memory.write(a[2], &old.to_le_bytes())?;
+                }
+                if a[1] != 0 {
+                    let mut bytes = [0u8; 8];
+                    self.memory.read(a[1], &mut bytes)?;
+                    let set = u64::from_le_bytes(bytes);
+                    let new = match a[0] {
+                        0 => old | set,
+                        1 => old & !set,
+                        2 => set,
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    self.shared.set_blocked(new);
                 }
                 Ok(0)
             }
+            Call::RtSigsuspend => {
+                let mut bytes = [0u8; 8];
+                self.memory.read(a[0], &mut bytes)?;
+                self.restore_mask = Some(self.shared.blocked());
+                self.shared.set_blocked(u64::from_le_bytes(bytes));
+                self.wait_for_signal();
+                Err(Errno::EINTR)
+            }
+            Call::Pause => {
+                self.wait_for_signal();
+                Err(Errno::EINTR)
+            }
+            Call::Sigaltstack => {
+                // No alternate stack yet: report it disabled.
+                if a[1] != 0 {
+                    let mut stack = [0u8; 24];
+                    stack[8..12].copy_from_slice(&2i32.to_le_bytes());
+                    self.memory.write(a[1], &stack)?;
+                }
+                Ok(0)
+            }
+            Call::Fork | Call::Vfork => self.fork(0, 0, 0, 0, 0),
+            #[cfg(not(target_arch = "aarch64"))]
+            Call::Clone => self.fork(a[0], a[1], a[2], a[3], a[4]),
+            #[cfg(target_arch = "aarch64")]
+            Call::Clone => self.fork(a[0], a[1], a[2], a[4], a[3]),
+            Call::Execve => self.exec(a[0], a[1], a[2]),
+            Call::Wait4 => {
+                const WNOHANG: u64 = 1;
+                let which = i64::from(a[0] as i32);
+                match self.shared.wait(which, a[2] & WNOHANG != 0)? {
+                    None => Ok(0),
+                    Some((pid, exit)) => {
+                        if a[1] != 0 {
+                            self.memory.write(a[1], &exit.status().to_le_bytes())?;
+                        }
+                        if a[3] != 0 {
+                            self.memory.write(a[3], &[0; 144])?;
+                        }
+                        Ok(u64::from(pid))
+                    }
+                }
+            }
+            Call::Kill => {
+                family::kill(&self.shared, i64::from(a[0] as i32), a[1] as u8).map(|()| 0)
+            }
+            Call::Tkill => {
+                family::kill(&self.shared, i64::from(a[0] as i32).max(1), a[1] as u8).map(|()| 0)
+            }
+            Call::Tgkill => {
+                family::kill(&self.shared, i64::from(a[1] as i32).max(1), a[2] as u8).map(|()| 0)
+            }
+            Call::Pipe | Call::Pipe2 => {
+                let flags = if call == Call::Pipe2 { a[1] } else { 0 };
+                let close_on_exec = flags & abi::O_CLOEXEC != 0;
+                let (reader, writer) = crate::pipe::pipe();
+                let read_fd = self.files.add(reader, close_on_exec)?;
+                let write_fd = match self.files.add(writer, close_on_exec) {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        let _ = self.files.close(read_fd as u64);
+                        return Err(error);
+                    }
+                };
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&(read_fd as i32).to_le_bytes());
+                bytes[4..].copy_from_slice(&(write_fd as i32).to_le_bytes());
+                self.memory.write(a[0], &bytes)?;
+                Ok(0)
+            }
+            Call::Setpgid => {
+                let target = match a[0] as u32 {
+                    0 => self.shared.clone(),
+                    pid => family::find(pid)
+                        .filter(|target| {
+                            target.pid == self.shared.pid || self.shared.is_parent_of(target)
+                        })
+                        .ok_or(Errno::ESRCH)?,
+                };
+                target.set_group(a[1] as u32).map(|()| 0)
+            }
+            Call::Getpgid => match a[0] as u32 {
+                0 => Ok(u64::from(self.shared.group())),
+                pid => family::find(pid)
+                    .map(|target| u64::from(target.group()))
+                    .ok_or(Errno::ESRCH),
+            },
+            Call::Getpgrp => Ok(u64::from(self.shared.group())),
+            Call::Setsid => self.shared.new_session().map(u64::from),
+            Call::Getsid => match a[0] as u32 {
+                0 => Ok(u64::from(self.shared.session())),
+                pid => family::find(pid)
+                    .map(|target| u64::from(target.session()))
+                    .ok_or(Errno::ESRCH),
+            },
+            Call::Umask => {
+                let old = self.umask;
+                self.umask = (a[0] & 0o777) as u16;
+                Ok(u64::from(old))
+            }
+            Call::Getrusage => {
+                self.memory.write(a[1], &[0; 144])?;
+                Ok(0)
+            }
+            Call::Times => {
+                if a[0] != 0 {
+                    self.memory.write(a[0], &[0; 32])?;
+                }
+                Ok(time::now().as_millis() as u64 / 10)
+            }
+            Call::Gettimeofday => {
+                if a[0] != 0 {
+                    let now = time::now();
+                    let mut out = [0u8; 16];
+                    out[..8].copy_from_slice(&(now.as_secs() + BOOT_EPOCH).to_le_bytes());
+                    out[8..].copy_from_slice(&u64::from(now.subsec_micros()).to_le_bytes());
+                    self.memory.write(a[0], &out)?;
+                }
+                Ok(0)
+            }
+            Call::Sysinfo => {
+                let mut info = [0u8; 112];
+                info[..8].copy_from_slice(&time::now().as_secs().to_le_bytes());
+                info[104..108].copy_from_slice(&1u32.to_le_bytes());
+                self.memory.write(a[0], &info)?;
+                Ok(0)
+            }
+            Call::Truncate => {
+                let path = self.path(a[0])?;
+                let location = self.vfs.resolve(&self.cwd, &path, true)?;
+                location.inode().truncate(a[1]).map(|()| 0)
+            }
+            Call::Ftruncate => {
+                let file = self.files.get(a[0])?;
+                file.vfs()
+                    .ok_or(Errno::EINVAL)?
+                    .inode()
+                    .truncate(a[1])
+                    .map(|()| 0)
+            }
+            Call::Symlink => {
+                let (target, path) = (self.path(a[0])?, self.path(a[1])?);
+                self.vfs.symlink(&self.cwd, &target, &path).map(|()| 0)
+            }
+            Call::Symlinkat => {
+                let (target, path) = (self.path(a[0])?, self.path(a[2])?);
+                let base = self.base(a[1])?;
+                self.vfs.symlink(&base, &target, &path).map(|()| 0)
+            }
+            Call::Link => {
+                let (existing, path) = (self.path(a[0])?, self.path(a[1])?);
+                self.vfs.link(&self.cwd, &existing, &path).map(|()| 0)
+            }
+            Call::Linkat => {
+                let existing = self.path(a[1])?;
+                let path = self.path(a[3])?;
+                let (from, to) = (self.base(a[0])?, self.base(a[2])?);
+                let target = self.vfs.resolve(&from, &existing, false)?;
+                let (directory, name) = self.vfs.resolve_parent(&to, &path)?;
+                directory.inode().link(name, target.inode()).map(|()| 0)
+            }
+            Call::Ignored => Ok(0),
             Call::ArchPrctl => self.arch_prctl(a[0], a[1]),
             Call::ClockGettime => {
                 let now = time::now();
@@ -462,8 +947,7 @@ impl Process {
             }
             Call::Nanosleep => {
                 let duration = self.timespec(a[0])?;
-                kestrel_sched::sleep(duration);
-                Ok(0)
+                self.sleep_until(time::now() + duration)
             }
             Call::ClockNanosleep => {
                 let duration = self.timespec(a[2])?;
@@ -473,11 +957,10 @@ impl Process {
                     } else {
                         Duration::ZERO
                     };
-                    kestrel_sched::sleep_until(duration.saturating_sub(epoch));
+                    self.sleep_until(duration.saturating_sub(epoch))
                 } else {
-                    kestrel_sched::sleep(duration);
+                    self.sleep_until(time::now() + duration)
                 }
-                Ok(0)
             }
             Call::SchedYield => {
                 kestrel_core::task::yield_now();
@@ -490,7 +973,7 @@ impl Process {
                 Ok(bytes.len() as u64)
             }
             Call::Prlimit64 => {
-                if a[0] != 0 && a[0] != u64::from(self.pid) {
+                if a[0] != 0 && a[0] != u64::from(self.shared.pid) {
                     return Err(Errno::ESRCH);
                 }
                 if a[3] != 0 {
@@ -506,7 +989,21 @@ impl Process {
                 }
                 Ok(0)
             }
-            Call::Exit | Call::ExitGroup => unreachable!("handled before"),
+            Call::Exit | Call::ExitGroup | Call::RtSigreturn => unreachable!("handled before"),
+        }
+    }
+
+    /// Sleep until `deadline`, or until a signal comes (`EINTR`).
+    fn sleep_until(&self, deadline: Duration) -> Result<u64> {
+        loop {
+            if self.shared.interrupted() {
+                return Err(Errno::EINTR);
+            }
+            let left = deadline.saturating_sub(time::now());
+            if left.is_zero() {
+                return Ok(0);
+            }
+            kestrel_sched::park_timeout(left);
         }
     }
 
@@ -524,9 +1021,11 @@ impl Process {
     fn open(&mut self, directory: u64, path: u64, flags: u64, mode: u64) -> Result<u64> {
         let path = self.path(path)?;
         let base = self.base(directory)?;
-        let file = self
-            .vfs
-            .open(&base, &path, abi::open_options(flags, mode))?;
+        let file = self.vfs.open(
+            &base,
+            &path,
+            abi::open_options(flags, mode & !u64::from(self.umask)),
+        )?;
         let metadata = file.inode().metadata();
         let file: Arc<dyn File> = match metadata.kind {
             FileType::CharDevice => open_device(metadata.rdev)?,
@@ -587,7 +1086,7 @@ impl Process {
                 &base,
                 &path,
                 FileType::Directory,
-                (mode & 0o7777) as u16,
+                (mode & 0o7777 & !u64::from(self.umask)) as u16,
                 (0, 0),
             )
             .map(|_| 0)
@@ -663,9 +1162,15 @@ impl Process {
                 terminal.set_termios(crate::tty::Termios::from_bytes(&bytes));
                 Ok(0)
             }
-            TIOCSPGRP => Ok(0),
+            TIOCSPGRP => {
+                let mut group = [0u8; 4];
+                self.memory.read(argument, &mut group)?;
+                terminal.set_foreground(u32::from_le_bytes(group));
+                Ok(0)
+            }
             TIOCGPGRP => {
-                self.memory.write(argument, &self.pid.to_le_bytes())?;
+                let group = terminal.foreground().unwrap_or_else(|| self.shared.group());
+                self.memory.write(argument, &group.to_le_bytes())?;
                 Ok(0)
             }
             TIOCGWINSZ => {
