@@ -668,9 +668,13 @@ impl Device {
             0
         };
         let p0 = kind << 1 | packet << 3 | fifo;
-        // Transfer complete and not ready events, the endpoint number.
+        // Transfer-complete events, and not-ready events on the control
+        // endpoint only, where they start status stages: on a bulk
+        // endpoint the host's every request for data the console has not
+        // queued would be one, and would keep it polling.
+        let not_ready = if kind == 0 { 1 << 10 } else { 0 };
         let p1 =
-            1 << 8 | 1 << 10 | (endpoint as u32) << 25 | interval.saturating_sub(1).min(13) << 16;
+            1 << 8 | not_ready | (endpoint as u32) << 25 | interval.saturating_sub(1).min(13) << 16;
         self.command(endpoint, DEPCMD_SETEPCONFIG, [p0, p1, 0], 0)?;
         self.command(endpoint, DEPCMD_SETTRANSFRESOURCE, [1, 0, 0], 0)?;
         let enabled = self.core.read(DALEPENA);
