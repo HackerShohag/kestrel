@@ -94,9 +94,28 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - The self-test passes on the phone (95 tests), BusyBox's shell script among them. The phone has no keyboard, so the tests that need typing say "not exercised". Read over the USB serial console.
 - The first attempt ran the initramfs's placeholder `/init` instead of the self-test, because the boot loader appends `init=/init`. That is why the first program is named with `rdinit=`.
 
+### Stage 5: drivers, translated from Linux
+
+#### 2026-11-21: milestone 5.1, the driver model and what the core needed for it
+
+Added
+
+- **`kestrel-driver`** (`drivers/base`): `registers!` (typed register blocks, checked against the claimed range once; read-only registers cannot be written), `dma_layout!` and `DmaArray` (structures in a device's memory layout, little-endian, bounds-checked), and PCI drivers: match tables, `probe` that claims each matching function and binds the first driver whose probe succeeds, a registry with `bound_device` and `unbind`, `interrupt` (MSI where safe, else the legacy pin) and `next_interrupt` as a future. Host tests; the self-test drives QEMU's edu device with a driver written this way.
+- **MSI** for PCI functions (`IrqLine::msi`). On x86 the message names a VT-d interrupt remapping entry that accepts that function's requests only. On AArch64 MSI needs the GIC's ITS, not driven yet.
+- **Legacy PCI interrupts** (`IrqLine::intx`), routed by the host bridge's `interrupt-map` in the device tree (AArch64). x86 would need ACPI `_PRT`.
+- **VT-d interrupt remapping**, on whenever DMA is, with compatibility-format interrupts off; the I/O APIC's entries are in remappable format. Invalidations now go through VT-d's queued invalidation interface. A unit that cannot remap interrupts is not used: no DMA there.
+- **Device ordering**: register writes come after earlier memory writes are visible to devices and register reads before later memory reads (Linux's `writel`/`readl`), and `dma::write_barrier`/`read_barrier` order DMA memory. Matters on AArch64.
+- `cargo xtask linux-source`: Linux 7.3.5, the release drivers are translated from, checked against kernel.org's SHA-256 and unpacked under `target/linux/`.
+
+Fixed
+
+- **A device could raise any interrupt vector by writing to the interrupt window** (`0xFEE00000`), and a safe driver chooses where its device writes. Vector 17 reached the alignment-check handler, which read an error code the interrupt never pushed: the kernel double-faulted. With interrupt remapping such writes are blocked; QEMU's VT-d lets them through regardless, so vectors 17, 21, 29 and 30 (the exceptions with an error code that an interrupt can carry, none of which the kernel lets happen) are now taken as unexpected interrupts. A self-test has the device try it.
+
+The build passed the self-test on the OnePlus 6 (102 tests; the PCI ones are not exercised there).
+
 ### Stage 4: I/O stacks and the Linux ABI
 
-#### 2026-11-21: milestone 4.9, threads, /proc, events and LTP; Stage 4 complete
+#### 2026-11-21: milestone 4.9 (first part), threads, /proc, events and LTP
 
 Added
 
@@ -108,7 +127,7 @@ Added
 - **`SA_RESTART`**: a call that a signal handler with the flag interrupts is made again after the handler, as on Linux; without the flag it fails with `EINTR`.
 - **`MAP_SHARED`** of files and anonymous memory: the frames stay shared across `fork`, and file mappings are written back by `msync`, `munmap` and at exit. `msync`, `fallocate`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`.
 - **Record locks**: `fcntl`'s `F_GETLK`, `F_SETLK`, `F_SETLKW` and the open file description forms, with `EDEADLK` for a wait that would close a cycle.
-- **LTP**: `cargo xtask ltp` downloads LTP 20240930, builds its system call tests and runs them in QEMU, with a watchdog that records a test that hangs the machine and boots again after it. First full runs: on x86-64, 486 tests, 265 passed, 193 failed, 28 not applicable: a **pass rate of 57.9%**; on AArch64, 472 tests, 252 passed, 193 failed, 27 not applicable: **56.6%**. No test hangs the machine. Not run on the phone. The rest of the failures, grouped, are in the developer's guide's list of what is missing.
+- **LTP**: `cargo xtask ltp` downloads LTP 20240930, builds its system call tests and runs them in QEMU, with a watchdog that records a test that hangs the machine and boots again after it. First full runs: on x86-64, 486 tests, 265 passed, 193 failed, 28 not applicable: a **pass rate of 57.9%**; on AArch64, 472 tests, 252 passed, 193 failed, 27 not applicable: **56.6%**. No test hangs the machine. Not run on the phone. The milestone goes on: the target is 90% of the tests that need no hardware Kestrel lacks, with the work it still owes (copy-on-write `fork`, job control, alternate signal stacks and full signal frames, POSIX timers, block device files and `mount`). The rest of the failures, grouped, are in the developer's guide's list of what is missing.
 - `KESTREL_QEMU_ARGS` adds arguments to every QEMU `xtask` starts (a monitor socket for a hung machine, for example).
 
 Fixed

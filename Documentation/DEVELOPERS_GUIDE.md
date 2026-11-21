@@ -191,6 +191,7 @@ kernel/
   linux/                kestrel-linux: the Linux ABI
 mm/                     kestrel-mem: memory policy
 drivers/
+  base/                 kestrel-driver: the driver model (typed registers and DMA memory, PCI drivers)
   fbcon/                kestrel-fbcon: text console on a framebuffer
 fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
   lfs/                  kestrel-lfs: Kestrel's native log-structured file system
@@ -351,6 +352,43 @@ Rules for code inside a future:
 
 - Do not block the worker: no `Mutex::lock`, `kestrel_sched::sleep`, `IrqLine::wait`, `Task::join` or `block_on`. Use the async forms.
 - A waker may be called from interrupt context. Wakers from this crate only take spin locks and unpark a task, which is fine there.
+
+### drivers/base (kestrel-driver)
+
+The driver model every driver is written against, in safe code on top of the core's handles. No driver writes a raw register offset or a raw byte of DMA memory.
+
+```rust
+registers! {
+    struct EduRegisters {
+        0x00 => ro identification: u32,
+        0x08 => rw factorial: u32,
+        0x60 => wo interrupt_raise: u32,
+    }
+}
+dma_layout! {
+    struct Descriptor { address: u64, len: u32, flags: u16, next: u16 }
+}
+
+struct EduDriver;
+impl PciDriver for EduDriver {
+    fn name(&self) -> &'static str { "edu" }
+    fn matches(&self) -> &'static [PciMatch] { &[PciMatch::Device { vendor: 0x1234, device: 0x11E8 }] }
+    fn probe(&self, function: PciFunction) -> Result<pci::Device, String> {
+        let registers = EduRegisters::new(function.bar(0)?)?;   // checked against the BAR's size once
+        let interrupt = pci::interrupt(&function)?;             // MSI if safe here, else the pin
+        Ok(Arc::new(Edu { registers, interrupt, function }))
+    }
+}
+pci::probe(&[&EDU_DRIVER]);                                     // claims matching functions
+```
+
+| Module | Role |
+| --- | --- |
+| `registers` | `registers!`: a register block with offsets, widths and access (`ro`, `wo`, `rw`), checked against the range when made; `reg().read()`, `.write(v)`, `.modify(f)`; a write to a read-only register does not compile (host tests) |
+| `dma` | `dma_layout!`: structures as a device lays them out (in order, little-endian, unpadded); `DmaArray`, an array of them in a DMA buffer (host tests) |
+| `pci` | `PciDriver`, `PciMatch`, `probe` (claim every matching function nobody holds; the first driver whose probe succeeds keeps it), `bound`, `bound_device` (lend the driver's device out), `unbind`; `interrupt` (MSI, else INTx) and `next_interrupt` (a future) |
+
+The self-test's edu driver (`init/src/selftest/driver.rs`) is a complete example.
 
 ### drivers/fbcon (kestrel-fbcon)
 
@@ -529,6 +567,7 @@ A no_std Rust program that uses Linux system calls only, so it runs on Linux as 
 | `board.rs` | Boot images for real machines: completing a board's device tree so that the boot loader's overlay merges into it, checking the tree with the kernel's own parser, packaging |
 | `busybox.rs` | Downloading, checking and building BusyBox for the initramfs |
 | `ltp.rs` | Building LTP's system call tests, running them in QEMU with a hang watchdog, the pass rate |
+| `linux.rs` | `linux-source`: downloading and unpacking the Linux release drivers are translated from |
 | `cpio.rs` | Writing the initramfs (cpio "newc") |
 
 ## 6. Boot flow
@@ -687,7 +726,10 @@ buffer.read(0, &mut bytes);                                 // what it wrote
 - Without an IOMMU (the OnePlus 6 at present, or a QEMU machine without one) there is no DMA: `DmaSpace::new` and `set_bus_master(true)` return `NoIommu`.
 - Spaces and buffers live in a table of the core's; the handles are names. Dropping a buffer unmaps and flushes before its memory is freed. Dropping a space, or the end of the domain that made it, stops its devices mastering the bus, detaches them and flushes first. A function claimed in a domain is revoked with it, like any claim. A handle that outlives what it names panics on use.
 - `DmaBuffer::read` and `write` copy; there is no reference into memory a device may change at any moment.
-- Not done yet: interrupt remapping and MSI (drivers wait on legacy lines), memory reserved by firmware for devices (RMRR), page-granular remapping of buffers into user space.
+- Interrupts: `IrqLine::msi(&function)` (one MSI, edge-triggered; the function has to master the bus for its messages) and `IrqLine::intx(&function)` (the legacy pin, level-triggered). On x86 MSI goes through VT-d interrupt remapping: the message names a remapping entry that accepts that function's requests only. Interrupt remapping is on whenever DMA is: a device write to the interrupt window is otherwise an interrupt with any vector. The pin's routing is known on AArch64 (the host bridge's `interrupt-map`) and not on x86 (ACPI `_PRT`, which needs AML); MSI on AArch64 needs the GIC's ITS, not driven yet. So x86 drivers use MSI and AArch64 drivers the pin; `kestrel_driver::pci::interrupt` picks.
+- Vectors 17, 21, 29 and 30 are exceptions with an error code that the kernel never lets happen (`CR0.AM` and CET are off); a device that sends one as an interrupt (QEMU's VT-d does not block compatibility-format interrupts) gets an unexpected interrupt, counted in `irq::unexpected_count`, not an exception handler reading a missing error code.
+- Ordering: `IoMem` writes come after every earlier memory write is visible to devices, and reads before later memory reads (Linux's `writel` and `readl`), so a doorbell finds the descriptors written before it. Within DMA memory use `dma::write_barrier()` between writing a descriptor and publishing its index, and `dma::read_barrier()` between reading an index and the descriptors it covers.
+- Not done yet: MSI-X (5.2), memory reserved by firmware for devices (RMRR), page-granular remapping of buffers into user space.
 
 ### Choosing a lock
 
@@ -876,6 +918,12 @@ If a piece of code makes a decision (which task runs next, which frame to hand o
 
 No external crates in the kernel or the loader, and no C code. `xtask` uses the host build of `kestrel-core` to check device trees with the kernel's own parser; it has no other dependency.
 
+### Translating a Linux driver
+
+Drivers from Linux are rewritten in safe Rust against `kestrel-driver`, from one pinned release, the latest stable one when it was pinned: Linux 7.3.5, which `cargo xtask linux-source` downloads (checked against kernel.org's SHA-256) and unpacks under `target/linux/`. No C enters the tree; the C file is read next to the rewrite, and differential traces under QEMU check that both drive the device the same way.
+
+A translated file is a derived work of the C it comes from. It starts with the SPDX line of that file (GPL-2.0-only, or the file's own GPL-2.0-compatible terms), then the copyright lines of the C file, then a line saying which file of Linux 7.3.5 it is translated from. The authors get an entry in `CREDITS`. It never carries only the name of whoever translated it.
+
 ### Style
 
 - `cargo fmt --all` before committing.
@@ -887,7 +935,7 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 
 | Kind | Where | Runs with |
 | --- | --- | --- |
-| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/fbcon`, `fs`, `fs/lfs`, `block` and `kernel/linux` | `cargo test -p kestrel-core`, `-p kestrel-fbcon`, `-p kestrel-vfs`, `-p kestrel-lfs`, `-p kestrel-blk`, `-p kestrel-linux` (all: `make check`) |
+| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/base`, `drivers/fbcon`, `fs`, `fs/lfs`, `block`, `net` and `kernel/linux` | `cargo test -p kestrel-core`, `-p kestrel-driver`, `-p kestrel-fbcon`, `-p kestrel-vfs`, `-p kestrel-lfs`, `-p kestrel-blk`, `-p kestrel-net`, `-p kestrel-linux` (all: `make check`) |
 | In-kernel self-test | `init/src/selftest.rs` and `init/src/selftest/` | `make test ARCH=x86`, `make test ARCH=arm64` (or `cargo xtask test --arch ...`) |
 | Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash --arch x86`, `cargo xtask crash --arch arm64` |
 | Board device tree | `check()` in `tools/xtask/src/board.rs` | `cargo xtask bootimg` |
@@ -902,7 +950,7 @@ Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest
 
 ```
 cargo xtask ltp --arch x86 --kvm          # builds LTP once (C, under target/ltp/), runs it, reports
-KESTREL_LTP_ONLY='fcntl*' cargo xtask ltp --arch x86     # a subset, by shell pattern
+KESTREL_LTP_ONLY='fcntl* mknod*' cargo xtask ltp --arch x86   # a subset, by shell patterns
 KESTREL_LTP_TRACE=1 ...                   # with linux.trace: every system call of the tests
 KESTREL_LTP_DEBUG=1 ...                   # 40 s into each test, where every thread is
 ```
