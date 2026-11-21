@@ -130,6 +130,8 @@ const HUNG: i32 = 99;
 /// No new output for this long: the machine is taken to have hung.
 const QUIET: Duration = Duration::from_secs(300);
 
+const FIRMWARE_STALL: &str = "the firmware did not start the kernel";
+
 /// The test the next boot goes on after, for the initramfs.
 static AFTER: Mutex<Option<String>> = Mutex::new(None);
 
@@ -355,8 +357,19 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     // What every boot printed, one after the other.
     let mut console = String::new();
     *AFTER.lock().unwrap() = None;
+    let mut stalls = 0;
     for boot in 1.. {
-        let (text, hung) = boot_once(root, options, &console)?;
+        let (text, hung) = match boot_once(root, options, &console) {
+            Ok(outcome) => outcome,
+            // OVMF under KVM sometimes fails to start anything (see
+            // `cargo xtask test`): that boot says nothing; try it again.
+            Err(error) if error == FIRMWARE_STALL && stalls < 5 => {
+                stalls += 1;
+                println!("xtask: ltp: the firmware did not start the kernel; booting again");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         console.push_str(&text);
         let Some(test) = hung else { break };
         println!("LTP-RESULT {test} {HUNG} (the machine stopped answering; boot {boot} ends)");
@@ -420,6 +433,12 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
         }
         if text.contains("LTP-DONE") || child.try_wait().map_err(|e| e.to_string())?.is_some() {
             break;
+        }
+        if text.contains("No bootable option or device was found") {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(FIRMWARE_STALL.into());
         }
         if last_change.elapsed() > QUIET {
             // The test that started and has no result.
