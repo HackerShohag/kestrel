@@ -243,7 +243,7 @@ impl Kq {
                     Ok(after) => state.waiting.push(Waiting {
                         user_data: sqe.user_data,
                         op,
-                        deadline: Some(time::now() + after),
+                        deadline: Some(time::now().saturating_add(after)),
                     }),
                     Err(error) => self.post(state, Cqe::new(sqe.user_data, Err(error))),
                 }

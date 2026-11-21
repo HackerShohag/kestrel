@@ -140,7 +140,7 @@ pub fn poll(
         .flatten()
         .filter_map(|file| file.deadline())
         .min();
-    let end = timeout.map(|timeout| time::now() + timeout);
+    let end = timeout.map(|timeout| time::now().saturating_add(timeout));
     loop {
         if let Some(result) = scan() {
             return result;

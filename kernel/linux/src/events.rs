@@ -173,7 +173,10 @@ impl Timer {
         } else {
             let periods = ((now - deadline).as_nanos() / self.interval.as_nanos()) as u64 + 1;
             self.expired += periods;
-            self.deadline = Some(deadline + self.interval * periods as u32);
+            // Saturating: an interval a program chose may be absurd.
+            let step = self.interval.as_nanos().saturating_mul(u128::from(periods));
+            let step = Duration::from_nanos(u64::try_from(step).unwrap_or(u64::MAX));
+            self.deadline = Some(deadline.saturating_add(step));
         }
     }
 }
@@ -206,7 +209,7 @@ impl TimerFd {
         } else if absolute {
             Some(value.saturating_sub(self.realtime))
         } else {
-            Some(now + value)
+            Some(now.saturating_add(value))
         };
         *self.timer.lock() = Timer {
             deadline,
@@ -394,7 +397,7 @@ impl Epoll {
     /// `epoll_wait`: up to `max` ready files, waiting up to `timeout` (for
     /// ever with `None`) for the first.
     pub fn wait(&self, max: usize, timeout: Option<Duration>) -> Result<Vec<(u32, u64)>> {
-        let end = timeout.map(|timeout| time::now() + timeout);
+        let end = timeout.map(|timeout| time::now().saturating_add(timeout));
         loop {
             let found = self.ready(max);
             if !found.is_empty() {

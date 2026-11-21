@@ -85,6 +85,14 @@ pub fn wall_clock() -> Duration {
     Duration::from_secs(BOOT_EPOCH) + time::now()
 }
 
+/// `base + offset` for an address a program gave: `EFAULT`, as Linux has
+/// it, when it would run past the end of the address space. Arithmetic on
+/// what a program passes is never left to overflow (a debug kernel would
+/// panic, a release kernel wrap).
+fn user_address(base: u64, offset: u64) -> Result<u64> {
+    base.checked_add(offset).ok_or(Errno::EFAULT)
+}
+
 /// `chown`'s owner and group; -1 leaves one as it is.
 fn owner(uid: u64, gid: u64) -> Change {
     let id = |value: u64| (value as u32 != u32::MAX).then_some(value as u32);
@@ -334,7 +342,11 @@ fn load(
             write: segment.access.write,
             execute: segment.access.execute,
         };
-        let end = page_up(segment.address + segment.memory_size).ok_or(Errno::ENOEXEC)?;
+        let end = segment
+            .address
+            .checked_add(segment.memory_size)
+            .and_then(page_up)
+            .ok_or(Errno::ENOEXEC)?;
         let mut page = page_down(segment.address);
         while page < end {
             let entry = pages.entry(page).or_insert(perms);
@@ -786,7 +798,7 @@ impl Process {
         loop {
             let mut pointer = [0u8; 8];
             self.memory()
-                .read(address + 8 * list.len() as u64, &mut pointer)?;
+                .read(user_address(address, 8 * list.len() as u64)?, &mut pointer)?;
             let pointer = u64::from_le_bytes(pointer);
             if pointer == 0 {
                 return Ok(list);
@@ -1185,7 +1197,8 @@ impl Process {
                 let mut total = 0u64;
                 for index in 0..a[2] {
                     let mut vector = [0; 16];
-                    self.memory().read(a[1] + 16 * index, &mut vector)?;
+                    self.memory()
+                        .read(user_address(a[1], 16 * index)?, &mut vector)?;
                     let base = u64::from_le_bytes(vector[..8].try_into().expect("8 bytes"));
                     let len = u64::from_le_bytes(vector[8..].try_into().expect("8 bytes")) as usize;
                     let mut buffer = alloc::vec![0; len.min(1 << 20)];
@@ -1340,7 +1353,10 @@ impl Process {
             }
             Call::TimerfdSettime => {
                 const TFD_TIMER_ABSTIME: u64 = 1;
-                let (interval, value) = (self.timespec(a[2])?, self.timespec(a[2] + 16)?);
+                let (interval, value) = (
+                    self.timespec(a[2])?,
+                    self.timespec(user_address(a[2], 16)?)?,
+                );
                 let file = self.files().get(a[0])?;
                 let timer = file.as_timer().ok_or(Errno::EINVAL)?;
                 let old = timer.set(value, interval, a[1] & TFD_TIMER_ABSTIME != 0);
@@ -1703,7 +1719,7 @@ impl Process {
             }
             Call::Nanosleep => {
                 let duration = self.timespec(a[0])?;
-                self.sleep_until(time::now() + duration)
+                self.sleep_until(time::now().saturating_add(duration))
             }
             Call::ClockNanosleep => {
                 let duration = self.timespec(a[2])?;
@@ -1715,7 +1731,7 @@ impl Process {
                     };
                     self.sleep_until(duration.saturating_sub(epoch))
                 } else {
-                    self.sleep_until(time::now() + duration)
+                    self.sleep_until(time::now().saturating_add(duration))
                 }
             }
             Call::SchedYield => {
@@ -1879,7 +1895,7 @@ impl Process {
                 } else {
                     let timeout = self.timespec(a[3])?;
                     Some(if operation == WAIT {
-                        time::now() + timeout
+                        time::now().saturating_add(timeout)
                     } else if a[1] & CLOCK_REALTIME != 0 {
                         timeout.saturating_sub(Duration::from_secs(BOOT_EPOCH))
                     } else {
@@ -1961,7 +1977,7 @@ impl Process {
         let data_at = EPOLL_EVENT - 8;
         event[data_at..data_at + 8].copy_from_slice(&data.to_le_bytes());
         self.memory().write(
-            address + (index * EPOLL_EVENT) as u64,
+            user_address(address, (index * EPOLL_EVENT) as u64)?,
             &event[..EPOLL_EVENT],
         )
     }
@@ -2108,9 +2124,12 @@ impl Process {
                     }
                 }
                 // No address, no control messages, no flags.
-                self.memory().write(a[1] + 8, &0u32.to_le_bytes())?;
-                self.memory().write(a[1] + 40, &0u64.to_le_bytes())?;
-                self.memory().write(a[1] + 48, &0u32.to_le_bytes())?;
+                self.memory()
+                    .write(user_address(a[1], 8)?, &0u32.to_le_bytes())?;
+                self.memory()
+                    .write(user_address(a[1], 40)?, &0u64.to_le_bytes())?;
+                self.memory()
+                    .write(user_address(a[1], 48)?, &0u32.to_le_bytes())?;
                 Ok(len as u64)
             }
             Call::Shutdown => {
@@ -2248,7 +2267,8 @@ impl Process {
         let mut list = Vec::new();
         for index in 0..count {
             let mut entry = [0u8; 16];
-            self.memory().read(iov + 16 * index, &mut entry)?;
+            self.memory()
+                .read(user_address(iov, 16 * index)?, &mut entry)?;
             let base = u64::from_le_bytes(entry[..8].try_into().expect("8 bytes"));
             let len = u64::from_le_bytes(entry[8..].try_into().expect("8 bytes")) as usize;
             list.push((base, len.min(io::MAX_TRANSFER)));
@@ -2300,13 +2320,16 @@ impl Process {
         self.memory().read(message, &mut header)?;
         let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
         if let (Some(from), true) = (from, name != 0) {
-            self.write_sockaddr(name, message + 8, from)?;
+            self.write_sockaddr(name, user_address(message, 8)?, from)?;
         } else {
-            self.memory().write(message + 8, &0u32.to_le_bytes())?;
+            self.memory()
+                .write(user_address(message, 8)?, &0u32.to_le_bytes())?;
         }
         // No control messages, no flags.
-        self.memory().write(message + 40, &0u64.to_le_bytes())?;
-        self.memory().write(message + 48, &0u32.to_le_bytes())?;
+        self.memory()
+            .write(user_address(message, 40)?, &0u64.to_le_bytes())?;
+        self.memory()
+            .write(user_address(message, 48)?, &0u32.to_le_bytes())?;
         Ok(len as u64)
     }
 
@@ -2794,14 +2817,16 @@ impl Process {
         } else {
             self.memory().find_space(len).ok_or(Errno::ENOMEM)?
         };
+        let end = start.checked_add(len).ok_or(Errno::ENOMEM)?;
+        offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
         if flags & MAP_SHARED != 0 {
             // Shared, with the file (written back) or with the children.
             let file = file.map(|file| (file, offset));
             self.memory()
-                .add_shared(start, start + len, protection_bits, file)?;
+                .add_shared(start, end, protection_bits, file)?;
             return Ok(start);
         }
-        self.memory().add(start, start + len, protection_bits)?;
+        self.memory().add(start, end, protection_bits)?;
         if let Some(file) = file {
             // A private copy of the file's contents, a page at a time: the
             // mapping's size is the program's to choose, and the kernel

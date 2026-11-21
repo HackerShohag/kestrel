@@ -55,7 +55,7 @@ pub fn set(pid: u32, timer: Option<(Duration, Duration)>) -> Option<(Duration, D
         }
         if let Some((after, interval)) = timer {
             let timer = Timer {
-                deadline: now + after,
+                deadline: now.saturating_add(after),
                 interval,
             };
             alarms.timers.insert(pid, timer);
@@ -93,9 +93,9 @@ fn run() {
                 let timer = alarms.timers.remove(&pid).expect("queued timers are kept");
                 if !timer.interval.is_zero() {
                     // At the interval from when it was due, not from now.
-                    let mut next = timer.deadline + timer.interval;
+                    let mut next = timer.deadline.saturating_add(timer.interval);
                     if next <= now {
-                        next = now + timer.interval;
+                        next = now.saturating_add(timer.interval);
                     }
                     alarms.timers.insert(
                         pid,

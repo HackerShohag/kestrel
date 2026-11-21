@@ -896,7 +896,7 @@ pub fn sleep_until(deadline: Duration) {
 
 /// Block the calling task for at least `duration`.
 pub fn sleep(duration: Duration) {
-    sleep_until(time::now() + duration);
+    sleep_until(time::now().saturating_add(duration));
 }
 
 /// Block the calling task until it is unparked or `timeout` has passed.
@@ -905,7 +905,10 @@ pub fn sleep(duration: Duration) {
 /// Like [`task::park`] this can return `true` without a matching unpark;
 /// callers re-check their condition.
 pub fn park_timeout(timeout: Duration) -> bool {
-    let sleeper = POLICY.add_timer(time::now() + timeout, Target::Task(Task::current()));
+    let sleeper = POLICY.add_timer(
+        time::now().saturating_add(timeout),
+        Target::Task(Task::current()),
+    );
     task::park();
     if sleeper.expired.load(Ordering::Acquire) {
         return false;

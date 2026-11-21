@@ -61,6 +61,7 @@ mod nr {
     pub const GETITIMER: u64 = 36;
     pub const FUTEX: u64 = 202;
     pub const FTRUNCATE: u64 = 77;
+    pub const RECVMSG: u64 = 47;
     pub const EVENTFD2: u64 = 290;
     pub const TIMERFD_CREATE: u64 = 283;
     pub const TIMERFD_SETTIME: u64 = 286;
@@ -137,6 +138,7 @@ mod nr {
     pub const GETITIMER: u64 = 102;
     pub const FUTEX: u64 = 98;
     pub const FTRUNCATE: u64 = 46;
+    pub const RECVMSG: u64 = 212;
     pub const EVENTFD2: u64 = 19;
     pub const TIMERFD_CREATE: u64 = 85;
     pub const TIMERFD_SETTIME: u64 = 86;
@@ -1556,6 +1558,44 @@ fn shared_memory(checks: &mut Checks) {
     );
 }
 
+/// Arguments at the edge of the address space and of time: errors, never
+/// a kernel that falls over (the kernel once panicked on an overflow here).
+fn hostile_arguments(checks: &mut Checks) {
+    const FIXED_ANONYMOUS: u64 = 0x10 | 0x20 | 0x02;
+    let top = syscall(
+        nr::MMAP,
+        [
+            0xffff_ffff_ffff_f000,
+            0x2000,
+            3,
+            FIXED_ANONYMOUS,
+            u64::MAX,
+            0,
+        ],
+    ) == -12;
+    let mut pair = [0i32; 2];
+    syscall(
+        nr::SOCKETPAIR,
+        [1, SOCK_STREAM, 0, pair.as_mut_ptr() as u64, 0, 0],
+    );
+    write(pair[0] as u64, b"x");
+    let edge = syscall(nr::RECVMSG, [pair[1] as u64, u64::MAX - 4, 0x40, 0, 0, 0]) == -14;
+    call(nr::CLOSE, pair[0] as u64, 0, 0);
+    call(nr::CLOSE, pair[1] as u64, 0, 0);
+    let timer = call(nr::TIMERFD_CREATE, 1, 0, 0) as u64;
+    let forever = [i64::MAX as u64, 999_999_999, i64::MAX as u64, 999_999_999];
+    let armed = syscall(
+        nr::TIMERFD_SETTIME,
+        [timer, 0, forever.as_ptr() as u64, 0, 0, 0],
+    ) == 0;
+    call(nr::CLOSE, timer, 0, 0);
+    checks.check(
+        "hostile arguments",
+        top && edge && armed,
+        "an mmap past the top, a message at the end of memory, or an endless timer was not refused or taken",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -1824,6 +1864,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     event_files(&mut checks);
     unix_sockets(&mut checks);
     shared_memory(&mut checks);
+    hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {

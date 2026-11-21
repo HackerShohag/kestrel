@@ -114,7 +114,7 @@ impl WaitQueue {
         if let Some(result) = condition() {
             return Some(result);
         }
-        let deadline = time::now() + timeout;
+        let deadline = time::now().saturating_add(timeout);
         let me = Task::current();
         loop {
             self.insert(&me);
