@@ -291,6 +291,32 @@ const PROTECTED_CAPABILITIES: &[(u8, u16)] = &[(0x05, 0x18), (0x11, 0x0C)];
 /// BARs).
 const PROTECTED_EXTENDED: &[u16] = &[0x0F, 0x10, 0x13, 0x15, 0x1B, 0x24];
 
+/// Where capability `id` starts in configuration space, if the function
+/// has it. The walk is bounded: a function could link its list into a
+/// loop.
+pub fn find_capability(config: &dyn Config, id: u8) -> Option<u16> {
+    if config.read16(0x06) & 1 << 4 == 0 {
+        return None;
+    }
+    let mut at = u16::from(config.read8(0x34)) & !3;
+    for _ in 0..48 {
+        if at < 0x40 {
+            return None;
+        }
+        if config.read8(at) == id {
+            return Some(at);
+        }
+        at = u16::from(config.read8(at + 1)) & !3;
+    }
+    None
+}
+
+/// The MSI capability's identifier and its message control bits: enable,
+/// and 64-bit addresses.
+pub const CAPABILITY_MSI: u8 = 0x05;
+const MSI_ENABLE: u16 = 1;
+const MSI_64_BIT: u16 = 1 << 7;
+
 /// The ranges of configuration space, past the header, that safe code may
 /// not write.
 pub fn protected_ranges(config: &dyn Config) -> Vec<(u16, u16)> {
@@ -355,8 +381,9 @@ mod machine {
     use alloc::vec::Vec;
 
     use super::{
-        Allocator, BarKind, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO, COMMAND_MEMORY, Config,
-        FunctionInfo, PciAddress, Window, probe_bars, protected_ranges, write_allowed,
+        Allocator, BarKind, CAPABILITY_MSI, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO,
+        COMMAND_MEMORY, Config, FunctionInfo, MSI_64_BIT, MSI_ENABLE, PciAddress, Window,
+        find_capability, probe_bars, protected_ranges, write_allowed,
     };
     use crate::io::{Claim, IoError, IoMem};
     use crate::mm::kspace;
@@ -415,6 +442,9 @@ mod machine {
         space: Option<(usize, u64)>,
         /// Whether the function masters the bus. Only while in a space.
         enabled: bool,
+        /// The interrupt line that turned the function's MSI on, by its
+        /// identifier (`irq`), if one did.
+        msi: Option<u64>,
     }
 
     struct Pci {
@@ -572,6 +602,7 @@ mod machine {
                             master: SpinLock::new(Master {
                                 space: None,
                                 enabled: false,
+                                msi: None,
                             }),
                         });
                     }
@@ -731,6 +762,48 @@ mod machine {
             Ok(())
         }
 
+        /// The function's place in the core's list, which outlives this
+        /// handle. For `irq`.
+        pub(crate) fn index(&self) -> usize {
+            self.index
+        }
+
+        /// Turn on the function's MSI, one vector, sending `data` to
+        /// `address`, on behalf of interrupt line `line`. `Unsupported`
+        /// without an MSI capability (or one that cannot reach `address`),
+        /// `Busy` if another line has it.
+        pub(crate) fn enable_msi(&self, line: u64, address: u64, data: u16) -> Result<(), IoError> {
+            let function = self.function();
+            let mut master = function.master.lock();
+            self.claim.check();
+            if master.msi.is_some() {
+                return Err(IoError::Busy);
+            }
+            let at =
+                find_capability(&function.config, CAPABILITY_MSI).ok_or(IoError::Unsupported)?;
+            let control = function.config.read16(at + 2);
+            let wide = control & MSI_64_BIT != 0;
+            if !wide && address > u64::from(u32::MAX) {
+                return Err(IoError::Unsupported);
+            }
+            // Off while it changes; one vector (multiple message enable 0).
+            function
+                .config
+                .write16(at + 2, control & !(MSI_ENABLE | 0x70));
+            function.config.write32(at + 4, address as u32);
+            if wide {
+                function.config.write32(at + 8, (address >> 32) as u32);
+                function.config.write16(at + 12, data);
+            } else {
+                function.config.write16(at + 8, data);
+            }
+            function
+                .config
+                .write16(at + 2, control & !0x70 | MSI_ENABLE);
+            master.msi = Some(line);
+            Ok(())
+        }
+
         /// Let the function master the bus, or stop it. It may only while
         /// it is in a DMA space (`DmaSpace::attach`); otherwise this is
         /// `NoIommu`.
@@ -760,12 +833,36 @@ mod machine {
         }
     }
 
+    /// Turn MSI off for function `index`, if interrupt line `line` turned
+    /// it on: a line that outlived its function's handle must not touch
+    /// what the next holder set up.
+    pub(crate) fn disable_msi(index: usize, line: u64) {
+        let function = &pci().functions[index];
+        let mut master = function.master.lock();
+        if master.msi == Some(line) {
+            switch_msi_off(function, &mut master);
+        }
+    }
+
+    fn switch_msi_off(function: &Function, master: &mut Master) {
+        if master.msi.take().is_some()
+            && let Some(at) = find_capability(&function.config, CAPABILITY_MSI)
+        {
+            let control = function.config.read16(at + 2);
+            function.config.write16(at + 2, control & !MSI_ENABLE);
+        }
+    }
+
     /// Stop the function mastering the bus and take it out of its DMA
-    /// space: all of it, or only if it is in `only`.
+    /// space: all of it, or only if it is in `only`. A function let go of
+    /// entirely (`only` is `None`) also stops sending MSI.
     fn leave(function: &Function, only: Option<(usize, u64)>) {
         let mut master = function.master.lock();
         if only.is_some() && master.space != only {
             return;
+        }
+        if only.is_none() {
+            switch_msi_off(function, &mut master);
         }
         master.enabled = false;
         let command = function.config.read16(COMMAND);
@@ -809,7 +906,7 @@ mod machine {
 #[cfg(target_os = "none")]
 pub use machine::{PciFunction, find, functions};
 #[cfg(target_os = "none")]
-pub(crate) use machine::{detach_space, init, revoke};
+pub(crate) use machine::{detach_space, disable_msi, init, revoke};
 
 #[cfg(test)]
 mod tests {
@@ -1033,5 +1130,27 @@ mod tests {
         fake.set(0x40, 0x4005); // MSI pointing at itself
         fake.set(0x100, 0x1000_000F); // ATS pointing at itself
         assert_eq!(protected_ranges(&fake), vec![(0x40, 0x58), (0x100, 0x1000)]);
+        assert_eq!(find_capability(&fake, CAPABILITY_MSI), Some(0x40));
+        assert_eq!(find_capability(&fake, 0x11), None);
+    }
+
+    #[test]
+    fn finds_capabilities() {
+        let fake = Fake::new();
+        // Without the status bit the pointer means nothing.
+        fake.set(0x34, 0x40);
+        fake.set(0x40, 0x5005);
+        assert_eq!(find_capability(&fake, CAPABILITY_MSI), None);
+        fake.set(0x04, 1 << 20);
+        fake.set(0x40, 0x5001); // power management, next 0x50
+        fake.set(0x50, 0x6005); // MSI, next 0x60
+        fake.set(0x60, 0x0011); // MSI-X, last
+        assert_eq!(find_capability(&fake, 0x01), Some(0x40));
+        assert_eq!(find_capability(&fake, CAPABILITY_MSI), Some(0x50));
+        assert_eq!(find_capability(&fake, 0x11), Some(0x60));
+        assert_eq!(find_capability(&fake, 0x10), None);
+        // A pointer into the header ends the list.
+        fake.set(0x60, 0x2011);
+        assert_eq!(find_capability(&fake, 0x10), None);
     }
 }

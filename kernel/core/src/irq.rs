@@ -85,8 +85,13 @@ pub enum IrqError {
     Busy,
     /// Every slot for device lines is in use.
     NoVector,
-    /// No interrupt controller serves the line.
+    /// No interrupt controller serves the line, or (for MSI) the machine
+    /// has no safe way to deliver message-signalled interrupts: on x86
+    /// that takes interrupt remapping, on AArch64 the GIC's ITS, which the
+    /// core does not drive yet.
     NoController,
+    /// The device has no MSI capability.
+    Unsupported,
 }
 
 /// Who to tell when an interrupt arrives.
@@ -101,8 +106,9 @@ struct Line {
     /// The line's place in the table, which is how the architecture
     /// reports its interrupts.
     slot: usize,
-    /// The line as the interrupt controller numbers it.
-    source: u32,
+    /// A wired line as the interrupt controller numbers it; `None` for a
+    /// message-signalled one, which no controller masks.
+    source: Option<u32>,
     level_triggered: bool,
     /// Interrupts that arrived and were not collected yet.
     pending: AtomicU64,
@@ -112,6 +118,40 @@ struct Line {
     owner: u64,
     /// Set when the line was taken away because its domain ended.
     revoked: AtomicBool,
+    /// What a message-signalled line has to give back.
+    msi: Option<Msi>,
+}
+
+struct Msi {
+    /// The PCI function, by its place in the core's list.
+    function: usize,
+    /// This line's identifier, which the function remembers.
+    id: u64,
+    /// What the architecture made the message from.
+    handle: usize,
+}
+
+/// Identifiers of message-signalled lines.
+static NEXT_MSI: AtomicU64 = AtomicU64::new(1);
+
+impl Line {
+    fn set_masked(&self, masked: bool) {
+        if let Some(source) = self.source {
+            intc::set_line_masked(source, masked);
+        }
+    }
+
+    /// Mask the line or give back what its message was made of. Called
+    /// with the line out of the table, or about to be.
+    fn release(&self) {
+        match &self.msi {
+            None => self.set_masked(true),
+            Some(msi) => {
+                crate::pci::disable_msi(msi.function, msi.id);
+                intc::msi_release(msi.handle);
+            }
+        }
+    }
 }
 
 static LINES: SpinLock<[Option<Arc<Line>>; intc::DEVICE_LINES]> =
@@ -133,7 +173,11 @@ impl IrqLine {
         let boot_cpu = cpu::get(0).expect("the boot CPU exists");
         let line = {
             let mut lines = LINES.lock();
-            if lines.iter().flatten().any(|line| line.source == source) {
+            if lines
+                .iter()
+                .flatten()
+                .any(|line| line.source == Some(source))
+            {
                 return Err(IrqError::Busy);
             }
             let slot = lines
@@ -144,12 +188,13 @@ impl IrqLine {
             // heap: the line outlives whoever claims it from a domain.
             let line = Arc::new(Line {
                 slot,
-                source,
+                source: Some(source),
                 level_triggered,
                 pending: AtomicU64::new(0),
                 waiter: SpinLock::new(None),
                 owner: crate::mm::domain_heap::current_owner(),
                 revoked: AtomicBool::new(false),
+                msi: None,
             });
             lines[slot] = Some(line.clone());
             line
@@ -157,7 +202,7 @@ impl IrqLine {
         // Registered first, routed second: an interrupt can arrive as soon
         // as the line is unmasked.
         let routed = intc::route(
-            line.source,
+            source,
             line.slot,
             boot_cpu.hw_id.load(Ordering::Acquire),
             line.level_triggered,
@@ -168,7 +213,51 @@ impl IrqLine {
             // Dropping the handle unregisters the line again.
             return Err(IrqError::NoController);
         }
-        intc::set_line_masked(handle.line.source, false);
+        handle.line.set_masked(false);
+        Ok(handle)
+    }
+
+    /// Take the MSI of PCI function `function`: one interrupt, delivered
+    /// to the boot CPU, edge-triggered. The function has to master the
+    /// bus for its messages to arrive.
+    pub fn msi(function: &crate::pci::PciFunction) -> Result<IrqLine, IrqError> {
+        let boot_cpu = cpu::get(0).expect("the boot CPU exists");
+        let requester = function.info().address.requester_id();
+        let id = NEXT_MSI.fetch_add(1, Ordering::Relaxed);
+        let (line, message) = {
+            let mut lines = LINES.lock();
+            let slot = lines
+                .iter()
+                .position(Option::is_none)
+                .ok_or(IrqError::NoVector)?;
+            let message =
+                intc::msi_compose(slot, boot_cpu.hw_id.load(Ordering::Acquire), requester)
+                    .ok_or(IrqError::NoController)?;
+            let line = Arc::new(Line {
+                slot,
+                source: None,
+                level_triggered: false,
+                pending: AtomicU64::new(0),
+                waiter: SpinLock::new(None),
+                owner: crate::mm::domain_heap::current_owner(),
+                revoked: AtomicBool::new(false),
+                msi: Some(Msi {
+                    function: function.index(),
+                    id,
+                    handle: message.handle,
+                }),
+            });
+            lines[slot] = Some(line.clone());
+            (line, message)
+        };
+        // From here on dropping the handle gives everything back.
+        let handle = IrqLine { line };
+        function
+            .enable_msi(id, message.address, message.data)
+            .map_err(|error| match error {
+                crate::io::IoError::Unsupported => IrqError::Unsupported,
+                _ => IrqError::Busy,
+            })?;
         Ok(handle)
     }
 
@@ -220,7 +309,7 @@ impl IrqLine {
             // A level-triggered line was masked when it fired; the driver
             // has dealt with the device by the time it waits again.
             if self.line.level_triggered {
-                intc::set_line_masked(self.line.source, false);
+                self.line.set_masked(false);
             }
             *self.line.waiter.lock() = Some(Waiter::Task(Task::current()));
             // An interrupt between the check above and the registration
@@ -243,7 +332,7 @@ impl IrqLine {
             return Poll::Ready(count);
         }
         if self.line.level_triggered {
-            intc::set_line_masked(self.line.source, false);
+            self.line.set_masked(false);
         }
         *self.line.waiter.lock() = Some(Waiter::Waker(context.waker().clone()));
         // An interrupt between the check above and the registration found
@@ -264,7 +353,7 @@ impl Drop for IrqLine {
             .as_ref()
             .is_some_and(|line| Arc::ptr_eq(line, &self.line))
         {
-            intc::set_line_masked(self.line.source, true);
+            self.line.release();
             *slot = None;
         }
     }
@@ -281,7 +370,7 @@ pub(crate) fn revoke(owner: u64) {
             if slot.as_ref().is_some_and(|line| line.owner == owner)
                 && let Some(line) = slot.take()
             {
-                intc::set_line_masked(line.source, true);
+                line.release();
                 line.revoked.store(true, Ordering::Release);
                 revoked.push(line);
             }
@@ -306,7 +395,7 @@ fn handle_device(slot: usize) {
     // A level-triggered line stays asserted until the driver has serviced
     // the device; mask it so that it does not fire again right away.
     if line.level_triggered {
-        intc::set_line_masked(line.source, true);
+        line.set_masked(true);
     }
     line.pending.fetch_add(1, Ordering::AcqRel);
     let waiter = line.waiter.lock().take();

@@ -645,3 +645,11 @@ pub(crate) fn set_entry(index: usize, remap: Option<Remap>) {
         unit.lock().invalidate_interrupt_entry(index);
     }
 }
+
+/// Give back entry `index`, emptying it first.
+pub(crate) fn free_entry(index: usize) {
+    set_entry(index, None);
+    if let Some(iommu) = IOMMU.get() {
+        iommu.interrupts.lock().used[index] = false;
+    }
+}

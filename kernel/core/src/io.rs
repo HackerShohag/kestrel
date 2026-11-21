@@ -119,6 +119,8 @@ pub enum IoError {
     /// The machine has no IOMMU that covers the device, so it may not
     /// master the bus.
     NoIommu,
+    /// The device lacks what was asked of it (an MSI capability, say).
+    Unsupported,
 }
 
 /// I/O ports exist on x86 only.

@@ -410,3 +410,19 @@ pub(crate) fn set_line_masked(source: u32, masked: bool) {
         1 << (source % 32),
     );
 }
+
+/// What a function's MSI capability is programmed with, and what to give
+/// back when the interrupt goes.
+pub(crate) struct MsiMessage {
+    pub(crate) address: u64,
+    pub(crate) data: u16,
+    pub(crate) handle: usize,
+}
+
+/// Message-signalled interrupts go through the GIC's ITS, which the core
+/// does not drive yet: none.
+pub(crate) fn msi_compose(_slot: usize, _hardware_id: u64, _requester: u16) -> Option<MsiMessage> {
+    None
+}
+
+pub(crate) fn msi_release(_handle: usize) {}

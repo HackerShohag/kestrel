@@ -8,6 +8,7 @@
 //! through the I/O APICs on vectors chosen here; the timer and the
 //! inter-processor interrupts come from the local APIC.
 
+use super::iommu::{self, Remap};
 use super::{apic, ioapic};
 use crate::acpi;
 use crate::irq::Interrupt;
@@ -125,4 +126,46 @@ pub(crate) fn route(
 /// Mask or unmask device line `source`.
 pub(crate) fn set_line_masked(source: u32, masked: bool) {
     ioapic::set_masked(source, masked);
+}
+
+/// What a function's MSI capability is programmed with, and what to give
+/// back when the interrupt goes.
+pub(crate) struct MsiMessage {
+    pub(crate) address: u64,
+    pub(crate) data: u16,
+    pub(crate) handle: usize,
+}
+
+/// The message that delivers device line `slot` to the CPU with
+/// `hardware_id`, accepted only from PCI requester `requester`. It needs
+/// interrupt remapping: without it a message names its vector itself, and
+/// nothing ties it to the device.
+pub(crate) fn msi_compose(slot: usize, hardware_id: u64, requester: u16) -> Option<MsiMessage> {
+    if !iommu::remapping() {
+        return None;
+    }
+    let index = iommu::allocate_entry()?;
+    iommu::set_entry(
+        index,
+        Some(Remap {
+            vector: (DEVICE_BASE as usize + slot) as u8,
+            apic_id: hardware_id as u32,
+            level_triggered: false,
+            source: Some(requester),
+        }),
+    );
+    // Remappable format (bit 4), the entry's index in bits 19:5 and 2,
+    // no subhandle: the data is not looked at.
+    let index64 = index as u64;
+    let address = 0xFEE0_0000 | (index64 & 0x7FFF) << 5 | 1 << 4 | (index64 >> 15 & 1) << 2;
+    Some(MsiMessage {
+        address,
+        data: 0,
+        handle: index,
+    })
+}
+
+/// Give back what [`msi_compose`] took for a message.
+pub(crate) fn msi_release(handle: usize) {
+    iommu::free_entry(handle);
 }

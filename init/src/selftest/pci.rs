@@ -12,6 +12,7 @@ use core::time::Duration;
 
 use kestrel_core::dma::{self, DmaSpace};
 use kestrel_core::io::{IoError, IoMem};
+use kestrel_core::irq::{IrqError, IrqLine};
 use kestrel_core::pci::{self, COMMAND, COMMAND_BUS_MASTER, FunctionInfo, PciFunction};
 use kestrel_domain::Domain;
 
@@ -26,6 +27,9 @@ pub(super) mod edu {
     pub const FACTORIAL: usize = 0x08;
     pub const STATUS: usize = 0x20;
     pub const STATUS_COMPUTING: u32 = 1;
+    pub const INTERRUPT_STATUS: usize = 0x24;
+    pub const INTERRUPT_RAISE: usize = 0x60;
+    pub const INTERRUPT_ACKNOWLEDGE: usize = 0x64;
     pub const DMA_SOURCE: usize = 0x80;
     pub const DMA_DESTINATION: usize = 0x88;
     pub const DMA_COUNT: usize = 0x90;
@@ -323,6 +327,69 @@ pub fn dma_cannot_raise_interrupts() -> Result<(), String> {
     if !blocked.get() {
         kestrel_core::kprintln!("        (the IOMMU let the interrupt through; it was dropped)");
     }
+    Ok(())
+}
+
+/// The device's MSI, through the core: it arrives on the line, the device
+/// cannot be given a second one, and after the line is dropped nothing
+/// arrives anywhere.
+pub fn msi_arrives() -> Result<(), String> {
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    let line = match IrqLine::msi(&function) {
+        Ok(line) => line,
+        Err(IrqError::NoController) => {
+            kestrel_core::kprintln!(
+                "        (no safe MSI delivery on this machine; not exercised)"
+            );
+            return Ok(());
+        }
+        Err(other) => return Err(alloc::format!("MSI: {other:?}")),
+    };
+    // Messages are writes the device makes, so it has to master the bus.
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    space
+        .attach(&function)
+        .map_err(error("attaching the device"))?;
+    function
+        .set_bus_master(true)
+        .map_err(error("bus mastering"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    check!(
+        IrqLine::msi(&function).err() == Some(IrqError::Busy),
+        "the device's MSI was handed out twice"
+    );
+    for round in 0..3 {
+        registers.write32(edu::INTERRUPT_RAISE, 1);
+        let arrived = wait_until(Duration::from_secs(2), || line.take() > 0);
+        check!(arrived, "interrupt {round} did not arrive");
+        check!(
+            registers.read32(edu::INTERRUPT_STATUS) & 1 != 0,
+            "the device does not say it raised the interrupt"
+        );
+        registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+    }
+    let unexpected = kestrel_core::irq::unexpected_count();
+    drop(line);
+    registers.write32(edu::INTERRUPT_RAISE, 1);
+    // Neither as MSI (off, and its remapping entry gone) nor anywhere
+    // else.
+    let stray = wait_until(Duration::from_millis(200), || {
+        kestrel_core::irq::unexpected_count() > unexpected
+    });
+    registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+    check!(!stray, "an interrupt arrived after its line was dropped");
+    // The next holder of the device gets its MSI again.
+    drop(registers);
+    drop(function);
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device again"))?;
+    check!(
+        IrqLine::msi(&function).is_ok(),
+        "the device's MSI stayed taken after its holder let go"
+    );
     Ok(())
 }
 
