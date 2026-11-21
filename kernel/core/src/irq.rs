@@ -125,6 +125,8 @@ struct Line {
 struct Msi {
     /// The PCI function, by its place in the core's list.
     function: usize,
+    /// The MSI-X table entry, or `None` for MSI.
+    entry: Option<usize>,
     /// This line's identifier, which the function remembers.
     id: u64,
     /// What the architecture made the message from.
@@ -147,7 +149,10 @@ impl Line {
         match &self.msi {
             None => self.set_masked(true),
             Some(msi) => {
-                crate::pci::disable_msi(msi.function, msi.id);
+                match msi.entry {
+                    None => crate::pci::disable_msi(msi.function, msi.id),
+                    Some(entry) => crate::pci::disable_msix_entry(msi.function, entry, msi.id),
+                }
                 intc::msi_release(msi.handle);
             }
         }
@@ -237,6 +242,22 @@ impl IrqLine {
     /// to the boot CPU, edge-triggered. The function has to master the
     /// bus for its messages to arrive.
     pub fn msi(function: &crate::pci::PciFunction) -> Result<IrqLine, IrqError> {
+        Self::message(function, None)
+    }
+
+    /// Take MSI-X table entry `entry` of PCI function `function` (count
+    /// them with `PciFunction::msix_entries`): one interrupt, delivered to
+    /// the boot CPU, edge-triggered. The first such line turns MSI-X on
+    /// with every other entry masked; MSI and MSI-X exclude each other.
+    pub fn msix(function: &crate::pci::PciFunction, entry: usize) -> Result<IrqLine, IrqError> {
+        Self::message(function, Some(entry))
+    }
+
+    /// A message-signalled line: MSI, or MSI-X entry `entry`.
+    fn message(
+        function: &crate::pci::PciFunction,
+        entry: Option<usize>,
+    ) -> Result<IrqLine, IrqError> {
         let boot_cpu = cpu::get(0).expect("the boot CPU exists");
         let requester = function.info().address.requester_id();
         let id = NEXT_MSI.fetch_add(1, Ordering::Relaxed);
@@ -259,6 +280,7 @@ impl IrqLine {
                 revoked: AtomicBool::new(false),
                 msi: Some(Msi {
                     function: function.index(),
+                    entry,
                     id,
                     handle: message.handle,
                 }),
@@ -268,12 +290,16 @@ impl IrqLine {
         };
         // From here on dropping the handle gives everything back.
         let handle = IrqLine { line };
-        function
-            .enable_msi(id, message.address, message.data)
-            .map_err(|error| match error {
-                crate::io::IoError::Unsupported => IrqError::Unsupported,
-                _ => IrqError::Busy,
-            })?;
+        match entry {
+            None => function.enable_msi(id, message.address, message.data),
+            Some(entry) => {
+                function.enable_msix_entry(id, entry, message.address, u32::from(message.data))
+            }
+        }
+        .map_err(|error| match error {
+            crate::io::IoError::Unsupported => IrqError::Unsupported,
+            _ => IrqError::Busy,
+        })?;
         Ok(handle)
     }
 

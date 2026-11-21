@@ -393,6 +393,31 @@ pub fn find_capability(config: &dyn Config, id: u8) -> Option<u16> {
 pub const CAPABILITY_MSI: u8 = 0x05;
 const MSI_ENABLE: u16 = 1;
 const MSI_64_BIT: u16 = 1 << 7;
+/// The MSI-X capability's identifier and its message control bits: the
+/// table size (minus one), the function mask and enable.
+pub const CAPABILITY_MSIX: u8 = 0x11;
+const MSIX_TABLE_SIZE: u16 = 0x7FF;
+const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+const MSIX_ENABLE: u16 = 1 << 15;
+/// Bytes per MSI-X table entry, and the vector control word's mask bit.
+const MSIX_ENTRY: usize = 16;
+const MSIX_ENTRY_MASKED: u32 = 1;
+
+/// Where an MSI-X table is and how many entries it has, from the
+/// capability's table word and message control, if it lies inside one of
+/// `bars`. The values come from the device, so a table that would reach
+/// past its BAR is refused: the core would otherwise write wherever a
+/// device said.
+pub fn msix_table(table: u32, control: u16, bars: &[Option<Bar>; 6]) -> Option<(u64, usize)> {
+    let bar = bars.get((table & 7) as usize).copied().flatten()?;
+    if bar.kind == BarKind::Io {
+        return None;
+    }
+    let offset = u64::from(table & !7);
+    let entries = usize::from(control & MSIX_TABLE_SIZE) + 1;
+    let end = offset.checked_add((entries * MSIX_ENTRY) as u64)?;
+    (end <= bar.size).then(|| (bar.address + offset, entries))
+}
 
 /// The ranges of configuration space, past the header, that safe code may
 /// not write.
@@ -458,13 +483,15 @@ mod machine {
     use alloc::vec::Vec;
 
     use super::{
-        Allocator, BarKind, CAPABILITY_MSI, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO,
-        COMMAND_MEMORY, Config, FunctionInfo, InterruptMap, MSI_64_BIT, MSI_ENABLE, PciAddress,
-        Window, find_capability, probe_bars, protected_ranges, write_allowed,
+        Allocator, BarKind, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER,
+        COMMAND_IO, COMMAND_MEMORY, Config, FunctionInfo, InterruptMap, MSI_64_BIT, MSI_ENABLE,
+        MSIX_ENABLE, MSIX_ENTRY, MSIX_ENTRY_MASKED, MSIX_FUNCTION_MASK, PciAddress, Window,
+        find_capability, msix_table, probe_bars, protected_ranges, write_allowed,
     };
     use crate::fdt::{Fdt, Node};
     use crate::io::{Claim, IoError, IoMem};
     use crate::mm::kspace;
+    use crate::mm::{PAGE_SIZE, align_up};
     use crate::sync::{Once, SpinLock};
 
     /// One function's configuration space, mapped at `self.0`.
@@ -526,6 +553,42 @@ mod machine {
         /// The interrupt line that turned the function's MSI on, by its
         /// identifier (`irq`), if one did.
         msi: Option<u64>,
+        /// Which line owns each MSI-X table entry, once MSI-X is on.
+        msix: Option<Vec<Option<u64>>>,
+        /// Where the core mapped the MSI-X table and how many entries it
+        /// has, once it did: kept, as mappings of device memory are never
+        /// removed.
+        msix_table: Option<(usize, usize)>,
+    }
+
+    impl Function {
+        /// The MSI-X capability's offset, and the core's mapping of the
+        /// table with its length in entries, mapping it the first time.
+        fn msix(&self, master: &mut Master) -> Result<(u16, usize, usize), IoError> {
+            let at = find_capability(&self.config, CAPABILITY_MSIX).ok_or(IoError::Unsupported)?;
+            if let Some((table, entries)) = master.msix_table {
+                return Ok((at, table, entries));
+            }
+            let control = self.config.read16(at + 2);
+            let (paddr, entries) = msix_table(self.config.read32(at + 4), control, &self.info.bars)
+                .ok_or(IoError::Unsupported)?;
+            let start = paddr as usize & !(PAGE_SIZE - 1);
+            let end = align_up(paddr as usize + entries * MSIX_ENTRY, PAGE_SIZE);
+            let mapped = kspace::map_device(start, end - start).ok_or(IoError::OutOfMemory)?;
+            let table = mapped + (paddr as usize - start);
+            master.msix_table = Some((table, entries));
+            Ok((at, table, entries))
+        }
+    }
+
+    /// Write 32-bit word `word` of MSI-X table entry `entry`.
+    fn write_msix(table: usize, entry: usize, word: usize, value: u32) {
+        // SAFETY: `table` is the core's mapping of the table, as device
+        // memory, checked to lie inside one of the function's memory BARs
+        // (`msix_table`); callers keep `entry` below the table's length
+        // and `word` below 4. The table's registers aim interrupts, which
+        // interrupt remapping confines to the function's own entries.
+        unsafe { ((table + entry * MSIX_ENTRY + word * 4) as *mut u32).write_volatile(value) }
     }
 
     struct Pci {
@@ -720,6 +783,8 @@ mod machine {
                                 space: None,
                                 enabled: false,
                                 msi: None,
+                                msix: None,
+                                msix_table: None,
                             }),
                         });
                     }
@@ -900,7 +965,7 @@ mod machine {
             let function = self.function();
             let mut master = function.master.lock();
             self.claim.check();
-            if master.msi.is_some() {
+            if master.msi.is_some() || master.msix.is_some() {
                 return Err(IoError::Busy);
             }
             let at =
@@ -925,6 +990,66 @@ mod machine {
                 .config
                 .write16(at + 2, control & !0x70 | MSI_ENABLE);
             master.msi = Some(line);
+            Ok(())
+        }
+
+        /// How many MSI-X table entries the function has, if it has MSI-X.
+        pub fn msix_entries(&self) -> Option<usize> {
+            let function = self.function();
+            let at = find_capability(&function.config, CAPABILITY_MSIX)?;
+            let control = function.config.read16(at + 2);
+            msix_table(function.config.read32(at + 4), control, &function.info.bars)
+                .map(|(_, entries)| entries)
+        }
+
+        /// Aim MSI-X table entry `entry` at `address` with `data` and
+        /// unmask it, on behalf of interrupt line `line`, turning MSI-X on
+        /// with every other entry masked if it was off. `Unsupported`
+        /// without MSI-X or past the table, `Busy` if MSI is on or another
+        /// line has the entry.
+        pub(crate) fn enable_msix_entry(
+            &self,
+            line: u64,
+            entry: usize,
+            address: u64,
+            data: u32,
+        ) -> Result<(), IoError> {
+            let function = self.function();
+            let mut master = function.master.lock();
+            self.claim.check();
+            if master.msi.is_some() {
+                return Err(IoError::Busy);
+            }
+            let (at, table, entries) = function.msix(&mut master)?;
+            if entry >= entries {
+                return Err(IoError::Unsupported);
+            }
+            if master.msix.is_none() {
+                // On with the function masked, every entry masked, then
+                // the function unmasked: nothing fires before its entry is
+                // written.
+                let control = function.config.read16(at + 2);
+                function
+                    .config
+                    .write16(at + 2, control | MSIX_ENABLE | MSIX_FUNCTION_MASK);
+                for index in 0..entries {
+                    write_msix(table, index, 3, MSIX_ENTRY_MASKED);
+                }
+                function
+                    .config
+                    .write16(at + 2, (control | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
+                master.msix = Some(alloc::vec![None; entries]);
+            }
+            let owners = master.msix.as_mut().expect("MSI-X was just turned on");
+            if owners[entry].is_some() {
+                return Err(IoError::Busy);
+            }
+            owners[entry] = Some(line);
+            write_msix(table, entry, 3, MSIX_ENTRY_MASKED);
+            write_msix(table, entry, 0, address as u32);
+            write_msix(table, entry, 1, (address >> 32) as u32);
+            write_msix(table, entry, 2, data);
+            write_msix(table, entry, 3, 0);
             Ok(())
         }
 
@@ -968,6 +1093,22 @@ mod machine {
         }
     }
 
+    /// Mask MSI-X entry `entry` of function `index`, if interrupt line
+    /// `line` aimed it.
+    pub(crate) fn disable_msix_entry(index: usize, entry: usize, line: u64) {
+        let function = &pci().functions[index];
+        let mut master = function.master.lock();
+        let Some((table, _)) = master.msix_table else {
+            return;
+        };
+        if let Some(owners) = master.msix.as_mut()
+            && owners.get(entry).copied().flatten() == Some(line)
+        {
+            owners[entry] = None;
+            write_msix(table, entry, 3, MSIX_ENTRY_MASKED);
+        }
+    }
+
     fn switch_msi_off(function: &Function, master: &mut Master) {
         if master.msi.take().is_some()
             && let Some(at) = find_capability(&function.config, CAPABILITY_MSI)
@@ -987,6 +1128,12 @@ mod machine {
         }
         if only.is_none() {
             switch_msi_off(function, &mut master);
+            if master.msix.take().is_some()
+                && let Some(at) = find_capability(&function.config, CAPABILITY_MSIX)
+            {
+                let control = function.config.read16(at + 2);
+                function.config.write16(at + 2, control & !MSIX_ENABLE);
+            }
         }
         master.enabled = false;
         let command = function.config.read16(COMMAND);
@@ -1030,7 +1177,7 @@ mod machine {
 #[cfg(target_os = "none")]
 pub use machine::{PciFunction, find, functions};
 #[cfg(target_os = "none")]
-pub(crate) use machine::{detach_space, disable_msi, init, revoke};
+pub(crate) use machine::{detach_space, disable_msi, disable_msix_entry, init, revoke};
 
 #[cfg(test)]
 mod tests {
@@ -1302,6 +1449,36 @@ mod tests {
         );
         let cut = InterruptMap::parse(&map[..25], &[0x1800, 0, 0, 7], parents);
         assert_eq!(cut.entries.len(), 2);
+    }
+
+    #[test]
+    fn msix_tables_stay_inside_their_bar() {
+        let memory = |address, size| {
+            Some(Bar {
+                address,
+                size,
+                kind: BarKind::Memory64,
+                prefetchable: false,
+            })
+        };
+        let mut bars = [None; 6];
+        bars[1] = memory(0x1000_0000, 0x4000);
+        bars[2] = Some(Bar {
+            address: 0x1000,
+            size: 0x100,
+            kind: BarKind::Io,
+            prefetchable: false,
+        });
+        // Eight entries at 0x3000 in BAR 1: 128 bytes.
+        assert_eq!(msix_table(0x3000 | 1, 7, &bars), Some((0x1000_3000, 8)));
+        // The last 16 bytes of the BAR hold one more.
+        assert_eq!(msix_table(0x3FF0 | 1, 0, &bars), Some((0x1000_3FF0, 1)));
+        // One byte too far, a missing BAR, an I/O BAR, an absurd offset.
+        assert_eq!(msix_table(0x3FF0 | 1, 1, &bars), None);
+        assert_eq!(msix_table(0x0 | 3, 0, &bars), None);
+        assert_eq!(msix_table(0x0 | 2, 0, &bars), None);
+        assert_eq!(msix_table(0xFFFF_FFF8 | 1, 0x7FF, &bars), None);
+        assert_eq!(msix_table(7, 0, &bars), None);
     }
 
     #[test]
