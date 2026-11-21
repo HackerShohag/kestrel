@@ -425,14 +425,14 @@ At boot `init/src/rootfs.rs` formats a 32 MiB RAM disk and mounts it at `/data` 
 
 ### kernel/linux (kestrel-linux)
 
-Runs unmodified static Linux programs, in safe Rust. One thread per process so far. The first process runs on the task that calls `Process::run`; each `fork` spawns a task for the child.
+Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; what a process's threads share (memory, descriptors, working directory, signal actions, umask) is its `Group`. The first thread runs on the task that calls `Process::run`; `fork` and `clone` spawn a task for each new thread.
 
 | Module | Role |
 | --- | --- |
 | `elf` | Static executables, fixed or position independent; dynamic ones (with an interpreter) are refused (host tests) |
 | `stack` | The stack a program starts with: argc, argv, envp, the auxiliary vector (host tests) |
 | `abi` | What differs between x86-64 and AArch64: system call numbers, `struct stat`, `O_*` flags (host tests) |
-| `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect` |
+| `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect`, `msync`. Shared mappings keep their frames across `fork` and write back to their file |
 | `file` | `File`, what a descriptor refers to: VFS files, `/dev/console`, `/dev/null`, `/dev/zero`, a capture buffer; the descriptor table |
 | `process` | `Process::start` (load) and `run`; `fork`, `execve`, signal delivery; the system calls |
 | `family` | The process table: `Shared` (what other processes see of one: parent, children, group, session, pending and blocked signals), `wait`, `kill`, `signal_group` |
@@ -441,6 +441,13 @@ Runs unmodified static Linux programs, in safe Rust. One thread per process so f
 | `poll` | `poll` and `ppoll`. Files report their `readiness`; pipes and the terminal call `poll::notify` when it changes |
 | `kq` | The format of `kq` queues: header, submissions, completions, operations (host tests) |
 | `ring` | `kq` queues: `kq_setup`, `kq_enter`, operations kept while their file would make them wait |
+| `futex` | `futex`: waiters keyed by their process's memory and the word's address, or by the frame for a shared mapping |
+| `locks` | Record locks: `fcntl`'s POSIX and open file description locks, with deadlock detection |
+| `alarm` | `alarm` and `setitimer(ITIMER_REAL)`, kept by one kernel task |
+| `socket` | `kestrel-net`'s sockets as files, and the waiting the network stack leaves to its caller |
+| `procfs` | `/proc`: a directory per process, `self`, `mounts`, `meminfo` and the rest, made when read |
+| `events` | `eventfd`, `timerfd`, `epoll` |
+| `unix` | Unix domain stream sockets and `socketpair` |
 | `io` | `io::execute`: carrying out an operation, for a queue (`Mode::Try`) or a POSIX call (`Mode::Wait`) |
 | `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
 | `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
@@ -460,8 +467,12 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 - User memory is reached only through `Memory::read`, `write` and `read_string`, which map pages on demand and turn a bad address into `EFAULT`.
 - A CPU exception the memory cannot resolve ends the process with the signal Linux would send (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGTRAP`).
 - Signals are taken at the top of `Process::run`'s loop, before each return to user mode. A handler gets a frame below the red zone: a `siginfo` with the signal number, then a zeroed `ucontext`. On x86-64 the return address is pushed; on AArch64 it goes in `x30`. The saved context stays in the kernel (`Process::saved`), so `rt_sigreturn` cannot be fed a forged one. Without `SA_RESTORER`, the handler returns to a page at `STACK_TOP` that holds `rt_sigreturn`.
-- A wait a program makes has to end with `EINTR` when a signal comes: check `family::interrupted()` in the wait's condition (`Shared::send` unparks the process's task).
+- A wait a program makes has to end with `EINTR` when a signal comes: check `family::interrupted()` in the wait's condition (`Shared::send` unparks the process's task). When the handler has `SA_RESTART` and the call is one Linux restarts (`restart_kind` in `process.rs`), the call is rewound instead of failing: the program counter goes back over the system call instruction and the call is made again after the handler returns.
 - Locks: never hold two processes' `state` locks at once, and do not take `TABLE` while holding one. The lock checker treats all processes as one lock class.
+- The parts of a `Group` each have a lock, held for one step and never across a wait or a call on a file: a thread blocked in `read` holds nothing the others need. `self.memory()` and `self.files()` lock for one statement, so two of them in one statement, or one in a `match` scrutinee whose arms lock again, deadlock; bind the result first.
+- Threads: `family::Thread` has the thread's identifier, pending signals, blocked mask and task; signals to the process go to any thread that does not block them. `exit` ends a thread, `exit_group` and fatal signals all of them. A thread is dropped before it says it ended, and the last one announces the process's end once nothing holds the group: a parent woken by `wait4` finds the memory freed and the descriptors closed, as on Linux.
+- `/proc` sees a process's files, working directory and memory through `family::Inspect`, which `Group` implements; the process table holds it weakly.
+- `poll`, `epoll` and blocking reads of timers wait on `poll::notify` and on the earliest `File::deadline` of their files.
 - `fork` copies every page at once. Copy-on-write needs a write-protect fault hook on shared frames in `VmSpace` and comes later.
 - POSIX `read`, `write`, `pread64`, `pwrite64` and `close` are `kq` operations carried out with `Mode::Wait`: a new operation goes into `kq::Op` and `io::execute`, and both paths have it. A file that can make a reader or writer wait implements `try_read`/`try_write` (returning `EAGAIN`) as well as `readiness`.
 
@@ -517,6 +528,7 @@ A no_std Rust program that uses Linux system calls only, so it runs on Linux as 
 | `image.rs` | ELF to flat arm64 `Image` |
 | `board.rs` | Boot images for real machines: completing a board's device tree so that the boot loader's overlay merges into it, checking the tree with the kernel's own parser, packaging |
 | `busybox.rs` | Downloading, checking and building BusyBox for the initramfs |
+| `ltp.rs` | Building LTP's system call tests, running them in QEMU with a hang watchdog, the pass rate |
 | `cpio.rs` | Writing the initramfs (cpio "newc") |
 
 ## 6. Boot flow
@@ -886,6 +898,17 @@ Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest
 
 `cargo xtask test` also types: it puts `typist` on the kernel command line and answers every `KESTREL-TYPE` line the self-test prints by typing the next of a fixed list of inputs (`TYPED` in `tools/xtask/src/main.rs`) into the serial console. A test that needs input prints the marker and reads; without `typist` it says it was not exercised.
 
+**LTP.** The Linux Test Project's system call tests measure how much of Linux's behaviour Kestrel has, as a pass rate:
+
+```
+cargo xtask ltp --arch x86 --kvm          # builds LTP once (C, under target/ltp/), runs it, reports
+KESTREL_LTP_ONLY='fcntl*' cargo xtask ltp --arch x86     # a subset, by shell pattern
+KESTREL_LTP_TRACE=1 ...                   # with linux.trace: every system call of the tests
+KESTREL_LTP_DEBUG=1 ...                   # 40 s into each test, where every thread is
+```
+
+`cargo xtask ltp` downloads LTP 20240930 (checked against its SHA-256), builds the tests of the directories in `SUITES` (`tools/xtask/src/ltp.rs`) statically, and boots with them in the initramfs and a runner script as `rdinit`. Exit status 0 is a pass, 32 (`TCONF`) means not applicable here, anything else a failure. When the console stays quiet for five minutes the test that was running is recorded as having hung the machine (a failure, listed apart), and a new boot goes on after it. The results, with the end of each failing test's output, are in `target/ltp/<arch>/results.txt`; the whole console in `console.txt`.
+
 The Stage 4 exit gate is "busybox: a shell script runs" (fork, exec, pipes, signals and jobs through BusyBox's `ash`) and "busybox: the shell reads the terminal" (an interactive shell reading a typed line). Both need `cargo xtask busybox` first; without BusyBox they say "not exercised".
 
 The machines `xtask` boots are QEMU's `q35` with `intel-iommu` and `virt` with `iommu=smmuv3`, each with an `edu` device: a PCI test device with a DMA engine, which the PCI, DMA and Tier 1 tests drive. Tests that need something a machine lacks (the device, an IOMMU, protection keys, the Tier 2 program) say "not exercised" and pass. The Stage 3 exit gate is three tests: "supervision: every injected fault is recovered" (language domains), "tier 1: every injected fault is recovered" (a driver with a device and DMA) and the Tier 2 tests.
@@ -941,10 +964,10 @@ Credit goes to whoever did the work:
 
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
-- Processes: copy-on-write `fork` (needs a write-protect fault hook in the core; every page is copied now), threads (`CLONE_THREAD`, with `futex`), job control (stop and continue signals are ignored), `sigaltstack`, full `siginfo` and `ucontext` in signal frames, CPU-time accounting (`getrusage` and `times` report zeros), users and groups (everything runs as root).
-- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), `mount` from user space and `/proc/mounts` (so `df` cannot find mount points), `O_DIRECT`, `mmap` of files and dynamic (interpreted) ELF programs, `/proc`, `/sys`, `renameat2`'s exchange.
-- Network: Unix domain sockets and `socketpair`, IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect. Only the wall-clock interval timer (`ITIMER_REAL`) exists.
-- Waiting: `epoll` and per-file wake-ups for `poll` (one queue wakes every poller now), `eventfd`, `timerfd`.
+- Processes: copy-on-write `fork` (needs a write-protect fault hook in the core; every page is copied now), job control (stop and continue signals are ignored), `sigaltstack`, full `siginfo` and `ucontext` in signal frames, CPU-time accounting (`getrusage` and `times` report zeros), users and groups (everything runs as root), robust futexes, CPU affinity (reported, not applied).
+- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), `mount` from user space, `O_DIRECT`, dynamic (interpreted) ELF programs, most of `/sys`, `renameat2`'s exchange, pseudo-terminals.
+- Network: Unix domain datagram sockets and passing descriptors (`SCM_RIGHTS`), IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect. Only the wall-clock interval timer (`ITIMER_REAL`) exists.
+- Waiting: per-file wake-ups (one queue wakes every poller and `epoll` waiter now), edge-triggered `epoll` (taken as level-triggered), `signalfd`.
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: roll-forward after a crash (what was written since the last checkpoint is lost), an on-disk segment usage table (mounting reads every inode), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
 - Hardware: an RTC, real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
