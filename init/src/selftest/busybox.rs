@@ -64,11 +64,11 @@ fn shell(arguments: &[&[u8]], input: Arc<dyn File>) -> Result<(Exit, String), St
 /// substitution through a pipe, an applet run by `execve`, `||`, a loop, a
 /// trap on a signal the shell sends itself, a job in the background, and
 /// an exit status.
-const SCRIPT: &str = "echo start; echo $((6*7)); x=$(echo piped | cat); echo $x; ls /etc; \
+const SCRIPT: &str = "echo start; echo $((6*7)); x=$(echo piped | cat); echo $x; ls /etc/hostname; \
                       false || echo or; for i in 1 2 3; do printf $i; done; echo; \
                       trap 'echo trapped' USR1; kill -USR1 $$; \
                       sleep 0 & wait $!; echo waited $?; exit 3";
-const EXPECTED: &str = "start\n42\npiped\nhostname\nor\n123\ntrapped\nwaited 0\n";
+const EXPECTED: &str = "start\n42\npiped\n/etc/hostname\nor\n123\ntrapped\nwaited 0\n";
 
 pub fn a_shell_script_runs() -> Result<(), String> {
     if !present() {

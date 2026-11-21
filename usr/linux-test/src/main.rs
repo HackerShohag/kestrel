@@ -60,6 +60,7 @@ mod nr {
     pub const PPOLL: u64 = 271;
     pub const GETITIMER: u64 = 36;
     pub const FUTEX: u64 = 202;
+    pub const FTRUNCATE: u64 = 77;
     pub const EVENTFD2: u64 = 290;
     pub const TIMERFD_CREATE: u64 = 283;
     pub const TIMERFD_SETTIME: u64 = 286;
@@ -135,6 +136,7 @@ mod nr {
     pub const PPOLL: u64 = 73;
     pub const GETITIMER: u64 = 102;
     pub const FUTEX: u64 = 98;
+    pub const FTRUNCATE: u64 = 46;
     pub const EVENTFD2: u64 = 19;
     pub const TIMERFD_CREATE: u64 = 85;
     pub const TIMERFD_SETTIME: u64 = 86;
@@ -1501,6 +1503,59 @@ fn unix_sockets(checks: &mut Checks) {
     );
 }
 
+/// `MAP_SHARED`: a page a child writes and its parent reads, and a file
+/// mapping that writes back.
+fn shared_memory(checks: &mut Checks) {
+    const SHARED_ANONYMOUS: u64 = 0x01 | 0x20;
+    let page = syscall(nr::MMAP, [0, 4096, 3, SHARED_ANONYMOUS, u64::MAX, 0]);
+    let mapped = page > 0;
+    if mapped {
+        let child = fork();
+        if child == 0 {
+            // SAFETY: the page was mapped readable and writable above.
+            unsafe { (page as *mut u64).write_volatile(0x5ade) };
+            exit(0);
+        }
+        wait(child);
+    }
+    // SAFETY: as above.
+    let seen = mapped && unsafe { (page as *const u64).read_volatile() } == 0x5ade;
+    checks.check(
+        "shared memory across fork",
+        seen,
+        "a MAP_SHARED page was not shared with a child",
+    );
+
+    let fd = open("/tmp/linux-test-map", 0o102, 0o644);
+    let sized = fd >= 0 && call(nr::FTRUNCATE, fd as u64, 4096, 0) == 0;
+    let map = syscall(nr::MMAP, [0, 4096, 3, 0x01, fd as u64, 0]);
+    if map > 0 {
+        // SAFETY: mapped readable and writable just now.
+        unsafe {
+            core::ptr::copy_nonoverlapping(b"through a mapping".as_ptr(), map as *mut u8, 17)
+        };
+        call(nr::MUNMAP, map as u64, 4096, 0);
+    }
+    let mut back = [0u8; 17];
+    let read = syscall(
+        nr::PREAD64,
+        [fd as u64, back.as_mut_ptr() as u64, 17, 0, 0, 0],
+    );
+    call(nr::CLOSE, fd as u64, 0, 0);
+    let mut buffer = [0; 128];
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-map", &mut buffer),
+        0,
+    );
+    checks.check(
+        "shared file mapping",
+        sized && map > 0 && read == 17 && &back == b"through a mapping",
+        "what was written through a MAP_SHARED file mapping did not reach the file",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -1768,6 +1823,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     system_files(&mut checks);
     event_files(&mut checks);
     unix_sockets(&mut checks);
+    shared_memory(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {
