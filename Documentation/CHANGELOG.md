@@ -96,6 +96,30 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-21: milestone 4.9, threads, /proc, events and LTP; Stage 4 complete
+
+Added
+
+- **Threads**: `clone` with `CLONE_THREAD`, `CLONE_VM`, `CLONE_SIGHAND`, `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`/`CLEARTID` and `CLONE_VFORK`: what glibc's and musl's `pthread_create` use. What a process's threads share (memory, descriptors, working directory, signal actions, umask) is its `Group`; each thread has its own pending signals and mask. `exit` ends a thread, `exit_group`, `execve` and fatal signals all of them. `gettid`, `tgkill`, `set_tid_address`, `sched_getaffinity`/`setaffinity` (reported, not applied).
+- **`futex`**: wait, wake, requeue, compare-requeue and the bitset forms, with timeouts; keyed by the address in the process, or by the frame for shared mappings, so processes sharing memory meet too.
+- **`/proc`**: a directory per process (`status`, `stat`, `cmdline`, `comm`, `maps`, `fd/`, `cwd`, `exe`), `self`, `cpuinfo`, `meminfo`, `mounts`, `filesystems`, `loadavg`, `uptime`, `version`, and `/proc/sys` (`fs`, `kernel`, `vm`). **`/dev`** gained `full`, `random`, `urandom`, `tty` and the `stdin`/`stdout`/`stderr` links; **`/sys`** has the CPU lists. All three are mounted at boot.
+- **`eventfd`**, **`timerfd`** and **`epoll`** (level-triggered, with `EPOLLONESHOT`; `epoll_wait` and `epoll_pwait`).
+- **Unix domain stream sockets**: `socketpair`, and `bind`/`listen`/`connect` by path or in the abstract name space.
+- **`SA_RESTART`**: a call that a signal handler with the flag interrupts is made again after the handler, as on Linux; without the flag it fails with `EINTR`.
+- **`MAP_SHARED`** of files and anonymous memory: the frames stay shared across `fork`, and file mappings are written back by `msync`, `munmap` and at exit. `msync`, `fallocate`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`.
+- **Record locks**: `fcntl`'s `F_GETLK`, `F_SETLK`, `F_SETLKW` and the open file description forms, with `EDEADLK` for a wait that would close a cycle.
+- **LTP**: `cargo xtask ltp` downloads LTP 20240930, builds its system call tests and runs them in QEMU, with a watchdog that records a test that hangs the machine and boots again after it. First full runs: on x86-64, 486 tests, 265 passed, 193 failed, 28 not applicable: a **pass rate of 57.9%**; on AArch64, 472 tests, 252 passed, 193 failed, 27 not applicable: **56.6%**. No test hangs the machine. Not run on the phone. The rest of the failures, grouped, are in the developer's guide's list of what is missing.
+- `KESTREL_QEMU_ARGS` adds arguments to every QEMU `xtask` starts (a monitor socket for a hung machine, for example).
+
+Fixed
+
+- **A CPU spinning on a spin lock now answers TLB flush requests.** A CPU that unmapped pages while holding a spin lock waited for every CPU with the address space loaded to flush; a CPU spinning on the same lock had interrupts masked and never did, so both stopped for good. LTP's `fcntl34` and `fcntl36` stopped the whole machine this way (a process's `Memory` lock held across `munmap`).
+- Kernel panics a program could cause: an `mmap` whose end overflowed, and a private file mapping copied into one huge allocation. Every address and length from a program is now checked arithmetic, deadlines saturate.
+- A race between two threads faulting in the same page killed one of them with `SIGSEGV`.
+- A parent woken by `wait4` could see the child's memory not yet freed: a process now announces its end only after its last thread is gone.
+- TCP kept a closed connection's buffers until `TIME_WAIT` ended.
+- The LTP runner treats a firmware that hangs silently (OVMF under KVM) like one that says it found nothing: it boots again.
+
 #### 2026-11-17: file gaps closed: rename, attributes, times, statfs
 
 Added
