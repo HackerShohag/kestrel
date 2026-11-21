@@ -717,10 +717,19 @@ fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
 
     let mut command = Command::new("qemu-system-x86_64");
     command
-        .args(["-machine", "q35"])
-        // VT-d, so that devices can be given DMA; before the devices it
-        // translates for.
-        .args(["-device", "intel-iommu"])
+        // QEMU remaps interrupts only with the I/O APIC outside KVM's
+        // kernel part.
+        .args([
+            "-machine",
+            if options.kvm {
+                "q35,kernel-irqchip=split"
+            } else {
+                "q35"
+            },
+        ])
+        // VT-d, so that devices can be given DMA (the core uses it only
+        // with interrupt remapping); before the devices it translates for.
+        .args(["-device", "intel-iommu,intremap=on,eim=on"])
         .args(["-smp", &options.smp.to_string()])
         .args(["-m", &format!("{}M", options.memory_mib)])
         .args([

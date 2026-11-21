@@ -42,6 +42,11 @@ const ICR_ALL_BUT_SELF: u32 = 0b11 << 18;
 /// Set once the boot CPU's local APIC is enabled.
 static READY: AtomicBool = AtomicBool::new(false);
 static X2APIC: AtomicBool = AtomicBool::new(false);
+/// Whether the local APICs run in x2APIC mode, with 32-bit identifiers.
+pub(crate) fn x2apic() -> bool {
+    X2APIC.load(Ordering::Relaxed)
+}
+
 /// Virtual address of the xAPIC registers; unused in x2APIC mode.
 static MMIO_BASE: AtomicUsize = AtomicUsize::new(0);
 
