@@ -641,9 +641,9 @@ The example uses the x86-64 register names. `UserContext` and the fields of `Ret
 
 - On x86-64 `execute` validates the context first. A kernel or non-canonical `rip`, `rsp` or segment base is reported as a general-protection exception without entering user mode; `rflags` is masked to the bits a program may own. On AArch64 no register value can harm the kernel (a bad program counter is an exception in EL0 like any other); only the processor state is reduced to the condition flags.
 - User memory is untyped. The core never forms a Rust reference to it; it copies bytes through the direct map with an opaque copy in assembly.
-- A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns the frame only after every CPU with the space loaded has flushed the page. Do not call `unmap` while holding a spin lock.
+- A frame mapped into a `VmSpace` is kept alive by that space. `unmap` returns the frame only after every CPU with the space loaded has flushed the page. It may be called with a spin lock held (kestrel-linux holds a process's `Memory` lock across `munmap`): a CPU that waits for that lock has interrupts masked, so it answers flush requests from its spin loop (`vm::serve_flush_while_spinning`); an address space it has to give up there is freed later, at its next flush interrupt or address-space switch.
 - To remove many pages use `unmap_range`: it costs one round of flush requests to the other CPUs for the whole range, where `unmap` in a loop costs one round per page.
-- A CPU keeps the last user address space loaded until another one is activated, `vm::leave_user_space()` is called, or the last `VmSpace` handle is dropped. Dropping the last handle takes the space off every CPU and frees it; like `unmap`, that waits for other CPUs, so do not do it while holding a spin lock.
+- A CPU keeps the last user address space loaded until another one is activated, `vm::leave_user_space()` is called, or the last `VmSpace` handle is dropped. Dropping the last handle takes the space off every CPU and frees it; like `unmap`, that waits for other CPUs, and freeing a whole space takes a while, so better not with a spin lock held.
 - The user program used by the self-test is machine code in a byte array, one per architecture; its source is in the comment at the top of `arch/<arch>/selftest/user.rs`. To change it, assemble (GNU `as` with `.intel_syntax noprefix` for x86-64, `clang --target=aarch64-none-elf -c` for AArch64), dump the bytes with `objcopy -O binary`, and update the label offsets from `nm`.
 
 ### Devices
@@ -905,6 +905,12 @@ cargo xtask ltp --arch x86 --kvm          # builds LTP once (C, under target/ltp
 KESTREL_LTP_ONLY='fcntl*' cargo xtask ltp --arch x86     # a subset, by shell pattern
 KESTREL_LTP_TRACE=1 ...                   # with linux.trace: every system call of the tests
 KESTREL_LTP_DEBUG=1 ...                   # 40 s into each test, where every thread is
+```
+
+A machine that hangs can be asked where every CPU is. `KESTREL_QEMU_ARGS` adds arguments to every QEMU `xtask` starts; with a monitor socket, `info registers -a` gives each CPU's program counter and flags (`IF` clear in `RFL` means interrupts masked), and `addr2line -f -i -e target/x86_64-unknown-none/debug/kestrel ADDRESS` names the code, inlined frames included:
+
+```
+KESTREL_QEMU_ARGS="-monitor unix:/tmp/mon.sock,server,nowait" KESTREL_LTP_ONLY='fcntl3[46]*' cargo xtask ltp --arch x86 --kvm
 ```
 
 `cargo xtask ltp` downloads LTP 20240930 (checked against its SHA-256), builds the tests of the directories in `SUITES` (`tools/xtask/src/ltp.rs`) statically, and boots with them in the initramfs and a runner script as `rdinit`. Exit status 0 is a pass, 32 (`TCONF`) means not applicable here, anything else a failure. When the console stays quiet for five minutes the test that was running is recorded as having hung the machine (a failure, listed apart), and a new boot goes on after it. The results, with the end of each failing test's output, are in `target/ltp/<arch>/results.txt`; the whole console in `console.txt`.
