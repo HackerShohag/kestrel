@@ -205,6 +205,11 @@ const TESTS: &[(&str, Test)] = &[
         "dma: a device reaches only its buffers",
         pci::dma_reaches_only_its_buffers,
     ),
+    #[cfg(target_arch = "x86_64")]
+    (
+        "dma: a device cannot raise interrupts by writing",
+        pci::dma_cannot_raise_interrupts,
+    ),
     (
         "dma: DMA ends with its domain",
         pci::dma_ends_with_its_domain,

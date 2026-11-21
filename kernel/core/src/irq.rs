@@ -37,6 +37,15 @@ pub(crate) fn handle(id: u32) {
     task::note_quiescent();
 }
 
+/// Interrupts nothing was set up for, since boot.
+static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
+
+/// How many interrupts arrived that nothing was set up for: spurious
+/// ones, or ones a device sent where it should not have.
+pub fn unexpected_count() -> u64 {
+    UNEXPECTED.load(Ordering::Relaxed)
+}
+
 fn dispatch(id: u32) {
     match intc::classify(id) {
         Interrupt::Timer => {
@@ -62,6 +71,7 @@ fn dispatch(id: u32) {
             intc::end_of_interrupt(id);
         }
         Interrupt::Unknown => {
+            UNEXPECTED.fetch_add(1, Ordering::Relaxed);
             crate::warn!("unexpected interrupt {}", id);
             intc::end_of_interrupt(id);
         }

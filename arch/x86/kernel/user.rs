@@ -385,7 +385,7 @@ impl UserContext {
         // Still with interrupts masked, on whatever CPU the program ran.
         let reason = if !trapped {
             ReturnReason::Syscall
-        } else if self.trap_vector < 32 {
+        } else if self.trap_vector < 32 && !super::trap::STRAY.contains(&self.trap_vector) {
             let vector = self.trap_vector as u8;
             ReturnReason::Exception {
                 vector,

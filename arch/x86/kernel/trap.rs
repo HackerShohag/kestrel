@@ -44,8 +44,10 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
-// Vectors 8, 10..=14, 17, 21, 29 and 30 come with a CPU-pushed error code.
-// The other stubs push a zero so that every frame has the same shape.
+// Vectors 8, 10..=14 come with a CPU-pushed error code. The other stubs
+// push a zero so that every frame has the same shape. Vectors 17, 21, 29 and
+// 30 would have one too, as exceptions, but the kernel never enables what
+// raises them (see `STRAY`), so they only arrive as interrupts, without.
 //
 // `trap_common` runs with the stack holding: vector, error code, rip, cs,
 // rflags, rsp, ss. The saved CS (at rsp + 24) tells whether the trap came
@@ -89,11 +91,11 @@ TRAP_ERR 13
 TRAP_ERR 14
 TRAP_NOERR 15
 TRAP_NOERR 16
-TRAP_ERR 17
+TRAP_NOERR 17
 TRAP_NOERR 18
 TRAP_NOERR 19
 TRAP_NOERR 20
-TRAP_ERR 21
+TRAP_NOERR 21
 TRAP_NOERR 22
 TRAP_NOERR 23
 TRAP_NOERR 24
@@ -101,8 +103,8 @@ TRAP_NOERR 25
 TRAP_NOERR 26
 TRAP_NOERR 27
 TRAP_NOERR 28
-TRAP_ERR 29
-TRAP_ERR 30
+TRAP_NOERR 29
+TRAP_NOERR 30
 TRAP_NOERR 31
 
 .altmacro
@@ -221,6 +223,16 @@ const EXCEPTION_NAMES: [&str; 32] = [
     "reserved",
 ];
 
+/// Exception vectors that, as exceptions, come with an error code, and that
+/// the kernel never lets happen: alignment check (needs `CR0.AM`), control
+/// protection (CET), VMM communication (SEV-ES guests) and security
+/// exception (SVM). A device can still send them as interrupts (an MSI
+/// with that vector, where the IOMMU does not block it), which push no
+/// error code: their stubs push none either, and they are handled as the
+/// unexpected interrupts they are. The other exceptions with an error code
+/// have vectors below 16, which an interrupt cannot carry.
+pub(crate) const STRAY: [u64; 4] = [17, 21, 29, 30];
+
 /// The interrupt flag in a saved `RFLAGS`.
 const RFLAGS_INTERRUPTS: u64 = 1 << 9;
 const BREAKPOINT: u64 = 3;
@@ -251,7 +263,7 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
                 ),
             }
         }
-        vector @ 0..32 => panic!(
+        vector @ 0..32 if !STRAY.contains(&vector) => panic!(
             "unhandled exception {}: {} (error code {:#x})\n{:#x?}",
             vector, EXCEPTION_NAMES[vector as usize], frame.error_code, frame
         ),

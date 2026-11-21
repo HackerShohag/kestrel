@@ -7,6 +7,7 @@
 use core::arch::asm;
 
 pub(crate) const CR0_WRITE_PROTECT: usize = 1 << 16;
+pub(crate) const CR0_ALIGNMENT_MASK: usize = 1 << 18;
 pub(crate) const CR4_GLOBAL_PAGES: usize = 1 << 7;
 
 pub(crate) fn read_cr0() -> usize {
@@ -72,6 +73,7 @@ pub(crate) const CR4_UMIP: usize = 1 << 11;
 pub(crate) const CR4_OSXSAVE: usize = 1 << 18;
 pub(crate) const CR4_SMEP: usize = 1 << 20;
 pub(crate) const CR4_SMAP: usize = 1 << 21;
+pub(crate) const CR4_CET: usize = 1 << 23;
 pub(crate) const CR4_PKS: usize = 1 << 24;
 
 pub(crate) const MSR_APIC_BASE: u32 = 0x1B;

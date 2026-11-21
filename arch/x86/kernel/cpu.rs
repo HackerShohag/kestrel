@@ -122,7 +122,9 @@ pub(crate) fn protection_keys() -> bool {
 /// Access prevention can stay on for good because the core reaches user
 /// memory only through the direct map, never through user addresses.
 pub(crate) fn enable_protections() {
-    let mut cr4 = regs::read_cr4() | regs::CR4_GLOBAL_PAGES;
+    // Control-flow enforcement stays off whatever the firmware left: its
+    // exception is one of `trap::STRAY`.
+    let mut cr4 = (regs::read_cr4() | regs::CR4_GLOBAL_PAGES) & !regs::CR4_CET;
     if regs::cpuid_max() >= 7 {
         let features = regs::cpuid(7, 0);
         if features.ebx & (1 << 7) != 0 {
@@ -143,9 +145,11 @@ pub(crate) fn enable_protections() {
     }
     // SAFETY: each bit is set only if CPUID reports the feature. The kernel
     // maps nothing of its own as user-accessible, so the supervisor-mode
-    // restrictions do not affect it.
+    // restrictions do not affect it. Alignment checking goes off (so that
+    // no alignment-check exception can happen, see `trap::STRAY`), which
+    // only removes faults.
     unsafe {
-        regs::write_cr0(regs::read_cr0() | regs::CR0_WRITE_PROTECT);
+        regs::write_cr0((regs::read_cr0() | regs::CR0_WRITE_PROTECT) & !regs::CR0_ALIGNMENT_MASK);
         regs::write_cr4(cr4);
     }
     set_key_rights(0);

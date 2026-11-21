@@ -666,8 +666,9 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
     let mut command = Command::new(Arch::Aarch64.qemu());
     command
         .args(["-machine", "virt,gic-version=3,iommu=smmuv3"])
-        // A PCI test device with a DMA engine, for the self-test.
-        .args(["-device", "edu"])
+        // A PCI test device with a DMA engine, for the self-test. It cuts
+        // DMA addresses to 28 bits unless told otherwise.
+        .args(["-device", "edu,dma_mask=0xffffffff"])
         .args(["-smp", &options.smp.to_string()])
         .args(["-m", &format!("{}M", options.memory_mib)])
         .arg("-kernel")
@@ -742,7 +743,7 @@ fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
         ])
         .args(["-drive", &format!("format=raw,file={}", esp.display())])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        .args(["-device", "edu"])
+        .args(["-device", "edu,dma_mask=0xffffffff"])
         .args([
             "-serial",
             "stdio",

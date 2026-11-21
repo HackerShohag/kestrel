@@ -267,6 +267,65 @@ pub fn dma_reaches_only_its_buffers() -> Result<(), String> {
     Ok(())
 }
 
+/// A device write to the interrupt window (`0xFEE00000` up) is not
+/// translated like other DMA: it is an interrupt, with the vector the write
+/// names. Interrupt remapping blocks it and reports it. QEMU's VT-d lets
+/// compatibility-format interrupts through even so; there the interrupt
+/// arrives, and has to be harmless: vector 17 is an exception that would
+/// push an error code, and is taken as an unexpected interrupt instead.
+/// (On AArch64 the SMMU translates every write, the MSI doorbell too,
+/// which `dma_reaches_only_its_buffers` covers.)
+#[cfg(target_arch = "x86_64")]
+pub fn dma_cannot_raise_interrupts() -> Result<(), String> {
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    if !dma::available() {
+        return no_iommu();
+    }
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    space
+        .attach(&function)
+        .map_err(error("attaching the device"))?;
+    function
+        .set_bus_master(true)
+        .map_err(error("bus mastering"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    // Vector 0x11, alignment check, in the message's data: an exception
+    // handler that expects an error code.
+    let source = space.allocate(4096, false).map_err(error("a buffer"))?;
+    source.write(0, &0x11u32.to_le_bytes());
+    check!(
+        copy(&registers, source.io_address(), edu::BUFFER, 4, false),
+        "the device did not read the message"
+    );
+    let _ = dma::faults();
+    let unexpected = kestrel_core::irq::unexpected_count();
+    check!(
+        copy(&registers, edu::BUFFER, 0xFEE0_0000, 4, true),
+        "the device did not finish the write"
+    );
+    let requester = info.address.requester_id();
+    let blocked = core::cell::Cell::new(false);
+    let handled = wait_until(Duration::from_secs(1), || {
+        let found = dma::faults()
+            .iter()
+            .any(|fault| fault.requester == requester);
+        blocked.set(blocked.get() || found);
+        blocked.get() || kestrel_core::irq::unexpected_count() > unexpected
+    });
+    check!(
+        handled,
+        "a write to the interrupt window was neither blocked nor taken as an interrupt"
+    );
+    if !blocked.get() {
+        kestrel_core::kprintln!("        (the IOMMU let the interrupt through; it was dropped)");
+    }
+    Ok(())
+}
+
 pub fn dma_ends_with_its_domain() -> Result<(), String> {
     let Some(info) = find_edu() else {
         return Ok(());
