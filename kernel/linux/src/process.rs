@@ -34,6 +34,7 @@ use crate::file::{File, Files, VfsFile, open_device};
 use crate::futex;
 use crate::io::{self, Mode};
 use crate::kq::{self, Op};
+use crate::limits::{self, Limit, Limits};
 use crate::locks;
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
 use crate::poll::{self, PollFd};
@@ -143,6 +144,8 @@ pub struct Group {
     umask: AtomicU32,
     /// `personality`: which Linux the process asked to look like.
     personality: AtomicU32,
+    /// `getrlimit` and the rest.
+    limits: SpinLock<Limits>,
 }
 
 impl Group {
@@ -162,6 +165,7 @@ impl Group {
             actions: SpinLock::new(actions),
             umask: AtomicU32::new(umask),
             personality: AtomicU32::new(0),
+            limits: SpinLock::new(Limits::new(STACK_SIZE, crate::file::MAX_FILES as u64)),
         })
     }
 
@@ -172,6 +176,22 @@ impl Group {
 }
 
 impl family::Inspect for Group {
+    fn limit(&self, resource: usize) -> Result<Limit> {
+        self.limits.lock().get(resource)
+    }
+
+    fn set_limit(&self, resource: usize, new: Limit) -> Result<()> {
+        self.limits
+            .lock()
+            .set(resource, new, true, crate::file::MAX_FILES as u64)?;
+        if resource == limits::RLIMIT_NOFILE {
+            self.files
+                .lock()
+                .set_limit(usize::try_from(new.soft).unwrap_or(usize::MAX));
+        }
+        Ok(())
+    }
+
     fn files(&self) -> Vec<(usize, String)> {
         let files = self.files.lock().entries();
         files
@@ -742,6 +762,9 @@ impl Process {
                 self.group.personality.load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
+            // Bound first: both locks are of one class.
+            let limits = self.group.limits.lock().clone();
+            *group.limits.lock() = limits;
             let shared = Shared::new_child(&self.shared);
             shared.set_ignored(signal::ignored(&actions));
             let inspect: Arc<dyn family::Inspect> = group.clone();
@@ -972,9 +995,19 @@ impl Process {
                         );
                     }
                 }
-                let len = u32::try_from(a[2]).unwrap_or(u32::MAX);
+                let mut len = u32::try_from(a[2]).unwrap_or(u32::MAX);
                 if matches!(call, Call::Pread64 | Call::Pwrite64) && (a[3] as i64) < 0 {
                     return Err(Errno::EINVAL);
+                }
+                // RLIMIT_FSIZE, for writes to regular files.
+                if matches!(call, Call::Write | Call::Pwrite64)
+                    && let Ok(file) = self.files().get(a[0])
+                    && let Some(position) = match call {
+                        Call::Pwrite64 => Some(a[3]),
+                        _ => write_position(&*file),
+                    }
+                {
+                    len = self.file_size_allows(&*file, position, len as usize)? as u32;
                 }
                 let op = match call {
                     Call::Read => Op::Read {
@@ -1755,6 +1788,7 @@ impl Process {
             Call::Truncate => {
                 let path = self.path(a[0])?;
                 let location = self.vfs.resolve(&self.cwd(), &path, true)?;
+                self.size_within_limit(a[1])?;
                 location.inode().truncate(a[1]).map(|()| 0)
             }
             Call::Ftruncate => {
@@ -1764,6 +1798,7 @@ impl Process {
                 if (a[1] as i64) < 0 || file.access_mode() == 0 {
                     return Err(Errno::EINVAL);
                 }
+                self.size_within_limit(a[1])?;
                 file.vfs()
                     .ok_or(Errno::EINVAL)?
                     .inode()
@@ -1779,6 +1814,7 @@ impl Process {
                 if mode != 0 {
                     return Err(Errno::EOPNOTSUPP);
                 }
+                self.size_within_limit((offset as u64).saturating_add(len as u64))?;
                 let file = self.files().get(a[0])?;
                 if file.access_mode() == 0 {
                     return Err(Errno::EBADF);
@@ -1902,21 +1938,23 @@ impl Process {
                 Ok(bytes.len() as u64)
             }
             Call::Prlimit64 => {
-                if a[0] != 0 && a[0] != u64::from(self.shared.pid) {
-                    return Err(Errno::ESRCH);
-                }
-                if a[3] != 0 {
-                    let limit: u64 = match a[1] {
-                        3 => STACK_SIZE,
-                        7 => crate::file::MAX_FILES as u64,
-                        _ => u64::MAX,
+                let target: Arc<dyn family::Inspect> =
+                    if a[0] == 0 || a[0] == u64::from(self.shared.pid) {
+                        self.group.clone()
+                    } else {
+                        family::find(a[0] as u32)
+                            .and_then(|shared| shared.inspect())
+                            .ok_or(Errno::ESRCH)?
                     };
-                    let mut out = [0u8; 16];
-                    out[..8].copy_from_slice(&limit.to_le_bytes());
-                    out[8..].copy_from_slice(&limit.to_le_bytes());
-                    self.memory().write(a[3], &out)?;
-                }
-                Ok(0)
+                self.rlimit(&*target, a[1], a[2], a[3])
+            }
+            Call::Getrlimit => {
+                let group = self.group.clone();
+                self.rlimit(&*group, a[0], 0, a[1])
+            }
+            Call::Setrlimit => {
+                let group = self.group.clone();
+                self.rlimit(&*group, a[0], a[1], 0)
             }
             Call::Exit | Call::ExitGroup | Call::RtSigreturn => unreachable!("handled before"),
         }
@@ -2610,6 +2648,59 @@ impl Process {
         Ok(done)
     }
 
+    /// `prlimit64` on `target`: the old limit `resource` to `old`, then the
+    /// new one from `new` (either address may be 0).
+    fn rlimit(
+        &mut self,
+        target: &dyn family::Inspect,
+        resource: u64,
+        new: u64,
+        old: u64,
+    ) -> Result<u64> {
+        let resource = usize::try_from(resource).map_err(|_| Errno::EINVAL)?;
+        let current = target.limit(resource)?;
+        let wanted = if new != 0 {
+            let mut bytes = [0u8; 16];
+            self.memory().read(new, &mut bytes)?;
+            Some(Limit::from_bytes(&bytes))
+        } else {
+            None
+        };
+        if old != 0 {
+            self.memory().write(old, &current.to_bytes())?;
+        }
+        if let Some(wanted) = wanted {
+            target.set_limit(resource, wanted)?;
+        }
+        Ok(0)
+    }
+
+    /// How much of a `len`-byte write at `position` to a regular file
+    /// `RLIMIT_FSIZE` lets through. At or past the limit nothing: the
+    /// process gets `SIGXFSZ` and the write `EFBIG`, as on Linux.
+    fn file_size_allows(&self, file: &dyn File, position: u64, len: usize) -> Result<usize> {
+        let limit = self.group.limits.lock().get(limits::RLIMIT_FSIZE)?.soft;
+        if limit == limits::INFINITY || file.metadata().kind != FileType::Regular {
+            return Ok(len);
+        }
+        if position >= limit {
+            self.shared.send(signal::SIGXFSZ);
+            return Err(Errno::EFBIG);
+        }
+        Ok(len.min((limit - position) as usize))
+    }
+
+    /// Whether a file may be made `size` bytes long under `RLIMIT_FSIZE`;
+    /// if not, `SIGXFSZ` and `EFBIG`.
+    fn size_within_limit(&self, size: u64) -> Result<()> {
+        let limit = self.group.limits.lock().get(limits::RLIMIT_FSIZE)?.soft;
+        if size > limit {
+            self.shared.send(signal::SIGXFSZ);
+            return Err(Errno::EFBIG);
+        }
+        Ok(())
+    }
+
     /// The descriptor `fd`, if it is more than an `O_PATH` place: calls
     /// that read or change the file itself refuse those with `EBADF`.
     fn not_path_only(&self, fd: u64) -> Result<Arc<dyn File>> {
@@ -2674,6 +2765,14 @@ impl Process {
                 return Err(Errno::EINVAL);
             }
             vectors.push((base, len as usize));
+        }
+        // RLIMIT_FSIZE: the vectors are cut where the limit is.
+        if write && let Some(position) = offset.or_else(|| write_position(&*file)) {
+            let mut allowed = self.file_size_allows(&*file, position, sum as usize)?;
+            for vector in &mut vectors {
+                vector.1 = vector.1.min(allowed);
+                allowed -= vector.1;
+            }
         }
         let nowait = flags & 8 != 0 || self.files().nonblocking(a[0]);
         let mut total = 0u64;
@@ -3222,6 +3321,17 @@ impl Process {
 }
 
 /// The signal a CPU exception means.
+/// Where a plain `write` to `file` goes, for a file that has a place: the
+/// end when it appends.
+fn write_position(file: &dyn File) -> Option<u64> {
+    let open = file.vfs()?;
+    Some(if open.options().append {
+        open.inode().metadata().size
+    } else {
+        open.position()
+    })
+}
+
 /// `si_code` of a `SIGSEGV`: nothing mapped there, or a mapping that does
 /// not allow the access.
 const SEGV_MAPERR: i32 = 1;

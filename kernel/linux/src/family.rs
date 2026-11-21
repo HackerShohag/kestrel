@@ -59,6 +59,10 @@ pub trait Inspect: Send + Sync {
     fn cwd(&self) -> String;
     /// Its memory regions: start, end, and `rwxp` permissions.
     fn maps(&self) -> Vec<(u64, u64, [u8; 4])>;
+    /// Its resource limit `resource` (`EINVAL` past the last).
+    fn limit(&self, resource: usize) -> kestrel_vfs::Result<crate::limits::Limit>;
+    /// Change it, as everybody may (all run as root so far).
+    fn set_limit(&self, resource: usize, new: crate::limits::Limit) -> kestrel_vfs::Result<()>;
 }
 
 /// What a process runs: the program's path and its arguments.

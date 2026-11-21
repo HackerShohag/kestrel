@@ -34,6 +34,7 @@ extern crate alloc;
 pub mod abi;
 pub mod elf;
 pub mod kq;
+pub mod limits;
 pub mod signal;
 pub mod stack;
 pub mod tty;

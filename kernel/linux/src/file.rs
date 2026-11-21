@@ -429,10 +429,33 @@ struct Entry {
 }
 
 /// A process's file descriptors.
-#[derive(Clone, Default)]
-pub struct Files(Vec<Option<Entry>>);
+#[derive(Clone)]
+pub struct Files {
+    entries: Vec<Option<Entry>>,
+    /// `RLIMIT_NOFILE`: descriptors are below it.
+    limit: usize,
+}
+
+impl Default for Files {
+    fn default() -> Files {
+        Files {
+            entries: Vec::new(),
+            limit: MAX_FILES,
+        }
+    }
+}
 
 impl Files {
+    /// Change `RLIMIT_NOFILE` (at most [`MAX_FILES`]). Descriptors at or
+    /// above it stay open, as on Linux; new ones go below it.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(MAX_FILES);
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Put `file` at the lowest free descriptor from `from` on.
     pub fn add_from(
         &mut self,
@@ -440,8 +463,8 @@ impl Files {
         file: Arc<dyn File>,
         close_on_exec: bool,
     ) -> Result<usize> {
-        let free = (from..MAX_FILES)
-            .find(|&fd| self.0.get(fd).is_none_or(Option::is_none))
+        let free = (from..self.limit)
+            .find(|&fd| self.entries.get(fd).is_none_or(Option::is_none))
             .ok_or(Errno::EMFILE)?;
         self.set(free, file, close_on_exec)?;
         Ok(free)
@@ -453,13 +476,13 @@ impl Files {
 
     /// Put `file` at `fd`, closing what was there.
     pub fn set(&mut self, fd: usize, file: Arc<dyn File>, close_on_exec: bool) -> Result<()> {
-        if fd >= MAX_FILES {
+        if fd >= self.limit {
             return Err(Errno::EBADF);
         }
-        if self.0.len() <= fd {
-            self.0.resize(fd + 1, None);
+        if self.entries.len() <= fd {
+            self.entries.resize(fd + 1, None);
         }
-        self.0[fd] = Some(Entry {
+        self.entries[fd] = Some(Entry {
             file,
             close_on_exec,
             nonblocking: Arc::new(AtomicBool::new(false)),
@@ -470,7 +493,7 @@ impl Files {
     fn entry(&self, fd: u64) -> Result<&Entry> {
         usize::try_from(fd)
             .ok()
-            .and_then(|fd| self.0.get(fd)?.as_ref())
+            .and_then(|fd| self.entries.get(fd)?.as_ref())
             .ok_or(Errno::EBADF)
     }
 
@@ -479,7 +502,7 @@ impl Files {
     pub fn copy(&mut self, fd: u64, to: usize, close_on_exec: bool) -> Result<()> {
         let entry = self.entry(fd)?.clone();
         self.set(to, entry.file.clone(), close_on_exec)?;
-        self.0[to].as_mut().expect("just set").nonblocking = entry.nonblocking;
+        self.entries[to].as_mut().expect("just set").nonblocking = entry.nonblocking;
         Ok(())
     }
 
@@ -506,7 +529,7 @@ impl Files {
     pub fn get(&self, fd: u64) -> Result<Arc<dyn File>> {
         let entry = usize::try_from(fd)
             .ok()
-            .and_then(|fd| self.0.get(fd)?.as_ref())
+            .and_then(|fd| self.entries.get(fd)?.as_ref())
             .ok_or(Errno::EBADF)?;
         Ok(entry.file.clone())
     }
@@ -514,14 +537,14 @@ impl Files {
     pub fn close(&mut self, fd: u64) -> Result<()> {
         let slot = usize::try_from(fd)
             .ok()
-            .and_then(|fd| self.0.get_mut(fd))
+            .and_then(|fd| self.entries.get_mut(fd))
             .ok_or(Errno::EBADF)?;
         slot.take().map(|_| ()).ok_or(Errno::EBADF)
     }
 
     /// Every open descriptor and its file.
     pub fn entries(&self) -> Vec<(usize, Arc<dyn File>)> {
-        self.0
+        self.entries
             .iter()
             .enumerate()
             .filter_map(|(fd, entry)| Some((fd, entry.as_ref()?.file.clone())))
@@ -530,7 +553,7 @@ impl Files {
 
     /// `execve`: close every descriptor marked close-on-exec.
     pub fn close_on_exec_all(&mut self) {
-        for slot in &mut self.0 {
+        for slot in &mut self.entries {
             if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
                 *slot = None;
             }
@@ -540,7 +563,7 @@ impl Files {
     pub fn close_on_exec(&self, fd: u64) -> Result<bool> {
         let entry = usize::try_from(fd)
             .ok()
-            .and_then(|fd| self.0.get(fd)?.as_ref())
+            .and_then(|fd| self.entries.get(fd)?.as_ref())
             .ok_or(Errno::EBADF)?;
         Ok(entry.close_on_exec)
     }
@@ -548,7 +571,7 @@ impl Files {
     pub fn set_close_on_exec(&mut self, fd: u64, on: bool) -> Result<()> {
         let entry = usize::try_from(fd)
             .ok()
-            .and_then(|fd| self.0.get_mut(fd)?.as_mut())
+            .and_then(|fd| self.entries.get_mut(fd)?.as_mut())
             .ok_or(Errno::EBADF)?;
         entry.close_on_exec = on;
         Ok(())

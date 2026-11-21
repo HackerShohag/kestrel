@@ -41,6 +41,8 @@ mod nr {
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;
     pub const MKNODAT: u64 = 259;
+    pub const PRLIMIT64: u64 = 302;
+    pub const GETRLIMIT: u64 = 97;
     pub const FCHDIR: u64 = 81;
     pub const PERSONALITY: u64 = 135;
     pub const CLOCK_GETRES: u64 = 229;
@@ -122,6 +124,8 @@ mod nr {
     pub const OPENAT: u64 = 56;
     pub const MKDIRAT: u64 = 34;
     pub const MKNODAT: u64 = 33;
+    pub const PRLIMIT64: u64 = 261;
+    pub const GETRLIMIT: u64 = 163;
     pub const FCHDIR: u64 = 50;
     pub const PERSONALITY: u64 = 92;
     pub const CLOCK_GETRES: u64 = 114;
@@ -687,6 +691,82 @@ fn rings(checks: &mut Checks) {
 
 /// A file on `/data`, Kestrel's log-structured file system: written,
 /// made durable, read back. Skipped where there is no `/data` (Linux).
+/// Resource limits that take effect: descriptors and file size. Run in a
+/// child, which may lower its limits for good.
+fn limits(checks: &mut Checks) {
+    const RLIMIT_FSIZE: u64 = 1;
+    const RLIMIT_NOFILE: u64 = 7;
+    const SIGXFSZ: u64 = 25;
+    let child = fork();
+    if child == 0 {
+        // Ten descriptors: 0 to 9.
+        let ten = [10u64, 10];
+        let lowered = syscall(
+            nr::PRLIMIT64,
+            [0, RLIMIT_NOFILE, ten.as_ptr() as u64, 0, 0, 0],
+        ) == 0;
+        let mut opened = [0i64; 20];
+        let mut count = 0;
+        let mut last = 0;
+        while count < 20 {
+            last = open("/", O_DIRECTORY, 0);
+            if last < 0 {
+                break;
+            }
+            opened[count] = last;
+            count += 1;
+        }
+        let files_stop = lowered && last == -24 && count <= 10;
+        for fd in &opened[..count] {
+            call(nr::CLOSE, *fd as u64, 0, 0);
+        }
+        // 100 bytes of file at most; SIGXFSZ ignored, so the write fails.
+        let action = [1u64, 0, 0, 0];
+        syscall(
+            nr::RT_SIGACTION,
+            [SIGXFSZ, action.as_ptr() as u64, 0, 8, 0, 0],
+        );
+        let hundred = [100u64, 100];
+        syscall(
+            nr::PRLIMIT64,
+            [0, RLIMIT_FSIZE, hundred.as_ptr() as u64, 0, 0, 0],
+        );
+        let fd = open("/tmp/linux-test-limit", 0o102, 0o600);
+        let data = [7u8; 150];
+        let cut = fd >= 0 && write(fd as u64, &data) == 100;
+        let refused = write(fd as u64, &data) == -27;
+        let truncated = call(nr::FTRUNCATE, fd as u64, 200, 0) == -27;
+        let mut back = [0u64; 2];
+        let read_back =
+            call(nr::GETRLIMIT, RLIMIT_FSIZE, back.as_mut_ptr() as u64, 0) == 0 && back == hundred;
+        let mut buffer = [0; 128];
+        call(
+            nr::UNLINKAT,
+            AT_FDCWD,
+            path("/tmp/linux-test-limit", &mut buffer),
+            0,
+        );
+        // Which part failed, one bit each.
+        let failed = u64::from(!files_stop)
+            | u64::from(!cut) << 1
+            | u64::from(!refused) << 2
+            | u64::from(!truncated) << 3
+            | u64::from(!read_back) << 4;
+        exit(failed);
+    }
+    let status = wait(child);
+    checks.check(
+        "resource limits",
+        status == Some(0),
+        "RLIMIT_NOFILE (1), the cut write (2), EFBIG (4), ftruncate (8) or getrlimit (16) failed",
+    );
+    if status != Some(0) {
+        print("    resource limits failed: ");
+        print_number(u64::from(status.unwrap_or(255)));
+        print("\n");
+    }
+}
+
 /// A FIFO between two processes, `fchdir`, `personality`, `clock_getres`.
 fn fifos(checks: &mut Checks) {
     const S_IFIFO: u64 = 0o010000;
@@ -1944,6 +2024,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     unix_sockets(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
+    limits(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
