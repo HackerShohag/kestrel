@@ -5,14 +5,20 @@
 //! Pipes: a buffer between a writing end and a reading end. Reading waits
 //! for data and returns 0 once every writer has gone; writing waits for
 //! room and fails with `EPIPE` (and `SIGPIPE`) once every reader has gone.
+//!
+//! A FIFO (a named pipe, made with `mknod` or `mkfifo`) is a pipe that
+//! processes reach through a node in the file system: [`open_fifo`] gives
+//! every opener an end of the same pipe, which lives while any end does.
+//! Opening one end waits for the other, unless the opener asked not to
+//! wait.
 
-use alloc::collections::VecDeque;
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_sync::WaitQueue;
-use kestrel_vfs::{Errno, FileType, Metadata, Result};
+use kestrel_vfs::{Errno, FileType, Inode, Metadata, Result};
 
 use crate::family;
 use crate::file::{File, Readiness};
@@ -26,7 +32,13 @@ struct Pipe {
     data: SpinLock<VecDeque<u8>>,
     readers: AtomicUsize,
     writers: AtomicUsize,
+    /// How many times each end was opened: an opener waiting for the
+    /// other end goes on when one opened, even if it is gone again.
+    reader_opens: AtomicU64,
+    writer_opens: AtomicU64,
     changed: WaitQueue,
+    /// The file system node of a FIFO, which its ends report.
+    node: Option<Arc<dyn Inode>>,
 }
 
 pub struct ReadEnd(Arc<Pipe>);
@@ -38,9 +50,94 @@ pub fn pipe() -> (Arc<dyn File>, Arc<dyn File>) {
         data: SpinLock::new(VecDeque::new()),
         readers: AtomicUsize::new(1),
         writers: AtomicUsize::new(1),
+        reader_opens: AtomicU64::new(1),
+        writer_opens: AtomicU64::new(1),
         changed: WaitQueue::new(),
+        node: None,
     });
     (Arc::new(ReadEnd(pipe.clone())), Arc::new(WriteEnd(pipe)))
+}
+
+/// The pipe of each FIFO that has an open end, by file system and inode.
+static FIFOS: SpinLock<BTreeMap<(u64, u64), Weak<Pipe>>> = SpinLock::new(BTreeMap::new());
+
+/// Open the FIFO at `node` for reading, writing or both. Without
+/// `nonblocking`, a reader waits until a writer has opened it and a writer
+/// until a reader has (`EINTR` if a signal comes first). With it, a reader
+/// does not wait, and a writer fails with `ENXIO` while there is no
+/// reader. Opened for both, nothing waits.
+pub fn open_fifo(
+    node: Arc<dyn Inode>,
+    read: bool,
+    write: bool,
+    nonblocking: bool,
+) -> Result<Arc<dyn File>> {
+    let metadata = node.metadata();
+    let key = (metadata.device, metadata.inode);
+    let pipe = {
+        let mut fifos = FIFOS.lock();
+        fifos.retain(|_, pipe| pipe.strong_count() > 0);
+        match fifos.get(&key).and_then(Weak::upgrade) {
+            Some(pipe) => pipe,
+            None => {
+                let pipe = Arc::new(Pipe {
+                    data: SpinLock::new(VecDeque::new()),
+                    readers: AtomicUsize::new(0),
+                    writers: AtomicUsize::new(0),
+                    reader_opens: AtomicU64::new(0),
+                    writer_opens: AtomicU64::new(0),
+                    changed: WaitQueue::new(),
+                    node: Some(node),
+                });
+                fifos.insert(key, Arc::downgrade(&pipe));
+                pipe
+            }
+        }
+    };
+    if read && write {
+        pipe.readers.fetch_add(1, Ordering::AcqRel);
+        pipe.writers.fetch_add(1, Ordering::AcqRel);
+        pipe.reader_opens.fetch_add(1, Ordering::AcqRel);
+        pipe.writer_opens.fetch_add(1, Ordering::AcqRel);
+        pipe.notify();
+        return Ok(Arc::new(BothEnds(ReadEnd(pipe.clone()), WriteEnd(pipe))));
+    }
+    if write && nonblocking && pipe.readers.load(Ordering::Acquire) == 0 {
+        return Err(Errno::ENXIO);
+    }
+    // The end exists from here on, so that dropping it undoes the count.
+    let (end, others, other_opens): (Arc<dyn File>, &AtomicUsize, &AtomicU64) = if read {
+        pipe.readers.fetch_add(1, Ordering::AcqRel);
+        pipe.reader_opens.fetch_add(1, Ordering::AcqRel);
+        (
+            Arc::new(ReadEnd(pipe.clone())),
+            &pipe.writers,
+            &pipe.writer_opens,
+        )
+    } else {
+        pipe.writers.fetch_add(1, Ordering::AcqRel);
+        pipe.writer_opens.fetch_add(1, Ordering::AcqRel);
+        (
+            Arc::new(WriteEnd(pipe.clone())),
+            &pipe.readers,
+            &pipe.reader_opens,
+        )
+    };
+    pipe.notify();
+    if nonblocking {
+        return Ok(end);
+    }
+    let seen = other_opens.load(Ordering::Acquire);
+    pipe.changed.wait_until(|| {
+        if others.load(Ordering::Acquire) > 0 || other_opens.load(Ordering::Acquire) != seen {
+            Some(Ok(()))
+        } else if family::interrupted() {
+            Some(Err(Errno::EINTR))
+        } else {
+            None
+        }
+    })?;
+    Ok(end)
 }
 
 impl Pipe {
@@ -91,6 +188,9 @@ fn broken() -> Errno {
 }
 
 fn metadata(pipe: &Pipe) -> Metadata {
+    if let Some(node) = &pipe.node {
+        return node.metadata();
+    }
     Metadata {
         device: 0,
         // Unique while the pipe lives: where it is.
@@ -208,5 +308,44 @@ impl Drop for WriteEnd {
     fn drop(&mut self) {
         self.0.writers.fetch_sub(1, Ordering::AcqRel);
         self.0.notify();
+    }
+}
+
+/// A FIFO opened for reading and writing at once.
+struct BothEnds(ReadEnd, WriteEnd);
+
+impl File for BothEnds {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.0.read(buffer)
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.0.try_read(buffer)
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<usize> {
+        self.1.write(bytes)
+    }
+
+    fn try_write(&self, bytes: &[u8]) -> Result<usize> {
+        self.1.try_write(bytes)
+    }
+
+    fn metadata(&self) -> Metadata {
+        self.0.metadata()
+    }
+
+    fn access_mode(&self) -> u64 {
+        2
+    }
+
+    fn readiness(&self) -> Readiness {
+        let read = self.0.readiness();
+        let write = self.1.readiness();
+        Readiness {
+            readable: read.readable,
+            writable: write.writable,
+            hangup: false,
+        }
     }
 }

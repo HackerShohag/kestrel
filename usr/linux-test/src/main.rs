@@ -40,6 +40,10 @@ mod nr {
     pub const CLOCK_GETTIME: u64 = 228;
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;
+    pub const MKNODAT: u64 = 259;
+    pub const FCHDIR: u64 = 81;
+    pub const PERSONALITY: u64 = 135;
+    pub const CLOCK_GETRES: u64 = 229;
     pub const NEWFSTATAT: u64 = 262;
     pub const UNLINKAT: u64 = 263;
     pub const READLINKAT: u64 = 267;
@@ -117,6 +121,10 @@ mod nr {
     pub const CLOCK_GETTIME: u64 = 113;
     pub const OPENAT: u64 = 56;
     pub const MKDIRAT: u64 = 34;
+    pub const MKNODAT: u64 = 33;
+    pub const FCHDIR: u64 = 50;
+    pub const PERSONALITY: u64 = 92;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const NEWFSTATAT: u64 = 79;
     pub const UNLINKAT: u64 = 35;
     pub const READLINKAT: u64 = 78;
@@ -679,6 +687,77 @@ fn rings(checks: &mut Checks) {
 
 /// A file on `/data`, Kestrel's log-structured file system: written,
 /// made durable, read back. Skipped where there is no `/data` (Linux).
+/// A FIFO between two processes, `fchdir`, `personality`, `clock_getres`.
+fn fifos(checks: &mut Checks) {
+    const S_IFIFO: u64 = 0o010000;
+    const O_WRONLY: u64 = 1;
+    const O_NONBLOCK: u64 = 0o4000;
+    let mut buffer = [0; 128];
+    let made = call(
+        nr::MKNODAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-fifo", &mut buffer),
+        S_IFIFO | 0o600,
+    ) == 0;
+    let mut status = [0u8; 160];
+    let typed = stat("/tmp/linux-test-fifo", &mut status) == 0
+        && u32::from_le_bytes(
+            status[nr::MODE_OFFSET..nr::MODE_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        ) == 0o010600;
+    // Each side's open waits for the other.
+    let child = fork();
+    if child == 0 {
+        let fd = open("/tmp/linux-test-fifo", O_WRONLY, 0);
+        let ok = fd >= 0 && write(fd as u64, b"fifo") == 4;
+        exit(if ok { 0 } else { 1 });
+    }
+    let fd = open("/tmp/linux-test-fifo", 0, 0);
+    let mut got = [0u8; 8];
+    let read = read_to_end(fd as u64, 8, &mut got);
+    call(nr::CLOSE, fd as u64, 0, 0);
+    let passed = fd >= 0 && read == 4 && got[..4] == *b"fifo" && wait(child) == Some(0);
+    // No reader: a writer that will not wait is refused.
+    let refused = open("/tmp/linux-test-fifo", O_WRONLY | O_NONBLOCK, 0) == -6;
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-fifo", &mut buffer),
+        0,
+    );
+    checks.check(
+        "a FIFO between two processes",
+        made && typed && passed && refused,
+        "mknod did not make a FIFO, or its ends did not meet",
+    );
+
+    let directory = open("/tmp", O_DIRECTORY, 0);
+    let mut cwd = [0u8; 64];
+    let moved = directory >= 0
+        && call(nr::FCHDIR, directory as u64, 0, 0) == 0
+        && call(nr::GETCWD, cwd.as_mut_ptr() as u64, 64, 0) == 5
+        && cwd[..5] == *b"/tmp\0";
+    call(nr::CHDIR, path("/", &mut buffer), 0, 0);
+    call(nr::CLOSE, directory as u64, 0, 0);
+    const UNAME26: u64 = 0x0020000;
+    let plain = call(nr::PERSONALITY, 0xFFFF_FFFF, 0, 0) == 0;
+    call(nr::PERSONALITY, UNAME26, 0, 0);
+    let mut name = [0u8; 6 * 65];
+    call(nr::UNAME, name.as_mut_ptr() as u64, 0, 0);
+    let old = name[130..134] == *b"2.6.";
+    let restored = call(nr::PERSONALITY, 0, 0, 0) == UNAME26 as i64;
+    let mut resolution = [u64::MAX; 2];
+    // CLOCK_MONOTONIC_COARSE.
+    let fine =
+        call(nr::CLOCK_GETRES, 6, resolution.as_mut_ptr() as u64, 0) == 0 && resolution == [0, 1];
+    checks.check(
+        "fchdir, personality, clock_getres",
+        moved && plain && old && restored && fine,
+        "fchdir did not move, UNAME26 did not show 2.6, or clock_getres failed",
+    );
+}
+
 fn disk_files(checks: &mut Checks) {
     let mut status = [0u8; 160];
     if stat("/data", &mut status) != 0 {
@@ -1864,6 +1943,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     event_files(&mut checks);
     unix_sockets(&mut checks);
     shared_memory(&mut checks);
+    fifos(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]

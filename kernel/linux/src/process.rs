@@ -75,6 +75,8 @@ const AT_FDCWD: u64 = (-100i64) as u64;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
+/// `personality`'s flag for programs that want a 2.6 version number.
+const UNAME26: u32 = 0x0020000;
 /// The wall clock at boot: 2026-11-17 00:00 UTC, until there is a real
 /// clock to read.
 const BOOT_EPOCH: u64 = 1_794_873_600;
@@ -139,6 +141,8 @@ pub struct Group {
     /// What each signal does.
     actions: SpinLock<[Action; signal::NSIG as usize]>,
     umask: AtomicU32,
+    /// `personality`: which Linux the process asked to look like.
+    personality: AtomicU32,
 }
 
 impl Group {
@@ -157,6 +161,7 @@ impl Group {
             cwd: SpinLock::new(cwd),
             actions: SpinLock::new(actions),
             umask: AtomicU32::new(umask),
+            personality: AtomicU32::new(0),
         })
     }
 
@@ -704,6 +709,10 @@ impl Process {
             let files = self.files().clone();
             let actions = *self.group.actions.lock();
             let group = Group::new(self.vfs, memory, files, self.cwd(), actions, self.umask());
+            group.personality.store(
+                self.group.personality.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
             let shared = Shared::new_child(&self.shared);
             shared.set_ignored(signal::ignored(&actions));
             let inspect: Arc<dyn family::Inspect> = group.clone();
@@ -898,8 +907,11 @@ impl Process {
     }
 
     /// Where a `*at` call's relative paths start.
-    fn base(&self, directory: u64) -> Result<Arc<Location>> {
-        if directory == AT_FDCWD || directory as i32 == -100 {
+    /// Where `path` starts for an `*at` call with descriptor `directory`.
+    /// An absolute path ignores the descriptor, whatever it is, as on
+    /// Linux.
+    fn base(&self, directory: u64, path: &str) -> Result<Arc<Location>> {
+        if path.starts_with('/') || directory == AT_FDCWD || directory as i32 == -100 {
             return Ok(self.cwd());
         }
         let file = self.files().get(directory)?;
@@ -1267,6 +1279,25 @@ impl Process {
                 *self.group.cwd.lock() = location;
                 Ok(0)
             }
+            Call::Fchdir => {
+                let file = self.files().get(a[0])?;
+                let location = file.vfs().ok_or(Errno::ENOTDIR)?.location().clone();
+                if location.inode().kind() != FileType::Directory {
+                    return Err(Errno::ENOTDIR);
+                }
+                *self.group.cwd.lock() = location;
+                Ok(0)
+            }
+            Call::Mknod => self.mknod(AT_FDCWD, a[0], a[1], a[2]),
+            Call::Mknodat => self.mknod(a[0], a[1], a[2], a[3]),
+            Call::Personality => {
+                let old = self.group.personality.load(Ordering::Relaxed);
+                // 0xffffffff asks without changing anything.
+                if a[0] as u32 != u32::MAX {
+                    self.group.personality.store(a[0] as u32, Ordering::Relaxed);
+                }
+                Ok(u64::from(old))
+            }
             Call::Mkdir => self.mkdir(AT_FDCWD, a[0], a[1]),
             Call::Mkdirat => self.mkdir(a[0], a[1], a[2]),
             Call::Rmdir => self.unlink(AT_FDCWD, a[0], AT_REMOVEDIR),
@@ -1302,10 +1333,17 @@ impl Process {
             Call::Madvise => Ok(0),
             Call::Uname => {
                 let mut name = [0u8; 6 * 65];
+                // UNAME26: programs that cannot parse a version above 2.6
+                // see 6.6 as 2.6.66, as Linux shows them.
+                let release = if self.group.personality.load(Ordering::Relaxed) & UNAME26 != 0 {
+                    "2.6.66-kestrel"
+                } else {
+                    "6.6.0-kestrel"
+                };
                 let fields = [
                     "Linux",
                     "kestrel",
-                    "6.6.0-kestrel",
+                    release,
                     "#1 SMP",
                     abi::MACHINE_NAME,
                     "(none)",
@@ -1664,7 +1702,7 @@ impl Process {
             }
             Call::Symlinkat => {
                 let (target, path) = (self.path(a[0])?, self.path(a[2])?);
-                let base = self.base(a[1])?;
+                let base = self.base(a[1], &path)?;
                 self.vfs.symlink(&base, &target, &path).map(|()| 0)
             }
             Call::Link => {
@@ -1674,7 +1712,11 @@ impl Process {
             Call::Linkat => {
                 let existing = self.path(a[1])?;
                 let path = self.path(a[3])?;
-                let (from, to) = (self.base(a[0])?, self.base(a[2])?);
+                // AT_SYMLINK_FOLLOW, AT_EMPTY_PATH.
+                if a[4] & !0x1400 != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let (from, to) = (self.base(a[0], &existing)?, self.base(a[2], &path)?);
                 let target = self.vfs.resolve(&from, &existing, false)?;
                 let (directory, name) = self.vfs.resolve_parent(&to, &path)?;
                 directory.inode().link(name, target.inode()).map(|()| 0)
@@ -1715,6 +1757,18 @@ impl Process {
                 out[..8].copy_from_slice(&seconds.to_le_bytes());
                 out[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_le_bytes());
                 self.memory().write(a[1], &out)?;
+                Ok(0)
+            }
+            Call::ClockGetres => {
+                if !matches!(a[0], 0..=9 | 11) {
+                    return Err(Errno::EINVAL);
+                }
+                // Every clock reads the core's clock to the nanosecond.
+                if a[1] != 0 {
+                    let mut out = [0u8; 16];
+                    out[8..].copy_from_slice(&1u64.to_le_bytes());
+                    self.memory().write(a[1], &out)?;
+                }
                 Ok(0)
             }
             Call::Nanosleep => {
@@ -1784,7 +1838,10 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let (old, new) = (self.path(old)?, self.path(new)?);
-        let (from, to) = (self.base(old_directory)?, self.base(new_directory)?);
+        let (from, to) = (
+            self.base(old_directory, &old)?,
+            self.base(new_directory, &new)?,
+        );
         if flags & RENAME_NOREPLACE != 0 && self.vfs.stat(&to, &new, false).is_ok() {
             return Err(Errno::EEXIST);
         }
@@ -1811,7 +1868,7 @@ impl Process {
                     .clone()
             }
         } else {
-            let base = self.base(directory)?;
+            let base = self.base(directory, &path)?;
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             self.vfs.resolve(&base, &path, follow)?.inode().clone()
         };
@@ -2481,7 +2538,7 @@ impl Process {
 
     fn open(&mut self, directory: u64, path: u64, flags: u64, mode: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let base = self.base(directory)?;
+        let base = self.base(directory, &path)?;
         let file = self.vfs.open(
             &base,
             &path,
@@ -2490,6 +2547,15 @@ impl Process {
         let metadata = file.inode().metadata();
         let file: Arc<dyn File> = match metadata.kind {
             FileType::CharDevice => open_device(metadata.rdev)?,
+            FileType::Fifo => {
+                let access = flags & 3;
+                crate::pipe::open_fifo(
+                    file.inode().clone(),
+                    access != 1,
+                    access != 0,
+                    flags & abi::O_NONBLOCK != 0,
+                )?
+            }
             _ => Arc::new(VfsFile(file)),
         };
         let fd = self.files().add(file, flags & abi::O_CLOEXEC != 0)?;
@@ -2504,7 +2570,7 @@ impl Process {
             let file = self.files().get(directory)?;
             file.metadata()
         } else {
-            let base = self.base(directory)?;
+            let base = self.base(directory, &path)?;
             self.vfs
                 .stat(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
         };
@@ -2543,9 +2609,41 @@ impl Process {
         Ok(bytes.len() as u64)
     }
 
+    /// `mknod`: a regular file, FIFO, device node or socket node at
+    /// `path`; `device` in Linux's encoding.
+    fn mknod(&mut self, directory: u64, path: u64, mode: u64, device: u64) -> Result<u64> {
+        let kind = match mode & 0o170000 {
+            0 | 0o100000 => FileType::Regular,
+            0o010000 => FileType::Fifo,
+            0o020000 => FileType::CharDevice,
+            0o060000 => FileType::BlockDevice,
+            0o140000 => FileType::Socket,
+            0o040000 => return Err(Errno::EPERM),
+            _ => return Err(Errno::EINVAL),
+        };
+        let rdev = if matches!(kind, FileType::CharDevice | FileType::BlockDevice) {
+            let major = (device >> 8 & 0xFFF | device >> 32 & !0xFFF) as u32;
+            let minor = (device & 0xFF | device >> 12 & !0xFF) as u32;
+            (major, minor)
+        } else {
+            (0, 0)
+        };
+        let path = self.path(path)?;
+        let base = self.base(directory, &path)?;
+        self.vfs
+            .make_node(
+                &base,
+                &path,
+                kind,
+                (mode & 0o7777 & !u64::from(self.umask())) as u16,
+                rdev,
+            )
+            .map(|_| 0)
+    }
+
     fn mkdir(&mut self, directory: u64, path: u64, mode: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let base = self.base(directory)?;
+        let base = self.base(directory, &path)?;
         self.vfs
             .make_node(
                 &base,
@@ -2559,7 +2657,7 @@ impl Process {
 
     fn unlink(&mut self, directory: u64, path: u64, flags: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let base = self.base(directory)?;
+        let base = self.base(directory, &path)?;
         self.vfs
             .unlink(&base, &path, flags & AT_REMOVEDIR != 0)
             .map(|()| 0)
@@ -2567,7 +2665,7 @@ impl Process {
 
     fn readlink(&mut self, directory: u64, path: u64, out: u64, size: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let base = self.base(directory)?;
+        let base = self.base(directory, &path)?;
         let target = self.vfs.resolve(&base, &path, false)?.inode().read_link()?;
         let len = target.len().min(size as usize);
         self.memory().write(out, &target.as_bytes()[..len])?;
@@ -2576,7 +2674,7 @@ impl Process {
 
     fn access(&mut self, directory: u64, path: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let base = self.base(directory)?;
+        let base = self.base(directory, &path)?;
         self.vfs.resolve(&base, &path, true).map(|_| 0)
     }
 
