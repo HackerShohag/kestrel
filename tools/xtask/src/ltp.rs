@@ -169,8 +169,9 @@ pub fn debug() -> bool {
     std::env::var("KESTREL_LTP_DEBUG").is_ok_and(|value| value == "1")
 }
 
-/// Only the tests whose names match this shell pattern, from
-/// `KESTREL_LTP_ONLY` (for example `gettid*`), or all of them.
+/// Only the tests whose names match these shell patterns (separated by
+/// spaces), from `KESTREL_LTP_ONLY` (for example `gettid* fchdir*`), or
+/// all of them.
 pub fn only() -> Option<String> {
     std::env::var("KESTREL_LTP_ONLY")
         .ok()
@@ -187,7 +188,8 @@ pattern='*'
 # After a boot that hung, the next one goes on after the test that hung.
 after=''
 [ -f /ltp/after ] && read after < /ltp/after
-for test in /ltp/bin/$pattern; do
+for test in $(for one in $pattern; do echo /ltp/bin/$one; done); do
+    [ -e \"$test\" ] || continue
     name=${test##*/}
     if [ -n \"$after\" ]; then
         [ \"$name\" = \"$after\" ] && after=''
