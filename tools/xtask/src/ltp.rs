@@ -124,8 +124,18 @@ pub const SUITES: &[&str] = &[
 
 /// LTP's exit status for "not applicable here".
 const TCONF: i32 = 32;
-/// The runner's for "left out: known to hang the kernel".
-const KNOWN_HANG: i32 = 77;
+/// What xtask records for a test during which the machine stopped
+/// answering: a failure, listed apart.
+const HUNG: i32 = 99;
+/// No new output for this long: the machine is taken to have hung.
+const QUIET: Duration = Duration::from_secs(300);
+
+/// The test the next boot goes on after, for the initramfs.
+static AFTER: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn after() -> Option<String> {
+    AFTER.lock().unwrap().clone()
+}
 
 pub fn dir(root: &Path, arch: Arch) -> PathBuf {
     root.join("target/ltp").join(arch.dir())
@@ -172,13 +182,18 @@ export TMPDIR=/tmp LTPROOT=/ltp PATH=/ltp/bin:/bin:/sbin:/usr/bin:/usr/sbin
 cd /tmp
 pattern='*'
 [ -f /ltp/only ] && read pattern < /ltp/only
+# After a boot that hung, the next one goes on after the test that hung.
+after=''
+[ -f /ltp/after ] && read after < /ltp/after
 for test in /ltp/bin/$pattern; do
     name=${test##*/}
+    if [ -n \"$after\" ]; then
+        [ \"$name\" = \"$after\" ] && after=''
+        continue
+    fi
     # Helpers that other tests start are not tests.
     case $name in *_child* | *helper*) continue ;; esac
-    # Known to hang the kernel (see the list of deferred work): left out
-    # so that the rest runs, and counted as such.
-    case $name in fcntl36 | fcntl36_64) echo \"LTP-RESULT $name 77\"; continue ;; esac
+    echo \"LTP-START $name\"
     # KESTREL_LTP_DEBUG: 40 s in, show where every thread is.
     if [ -f /ltp/debug ]; then
         ( sleep 40; for status in /proc/[0-9]*/status; do grep -E '^(Name|Pid|Kestrel)' $status | sed 's/^/LTP-DEBUG /'; done ) &
@@ -336,6 +351,30 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         }
         .into(),
     );
+    let started = Instant::now();
+    // What every boot printed, one after the other.
+    let mut console = String::new();
+    *AFTER.lock().unwrap() = None;
+    for boot in 1.. {
+        let (text, hung) = boot_once(root, options, &console)?;
+        console.push_str(&text);
+        let Some(test) = hung else { break };
+        println!("LTP-RESULT {test} {HUNG} (the machine stopped answering; boot {boot} ends)");
+        console.push_str(&format!("\nLTP-RESULT {test} {HUNG}\n"));
+        if started.elapsed() > Duration::from_secs(4 * 3600) {
+            println!("xtask: ltp: no end after four hours; stopping");
+            break;
+        }
+        *AFTER.lock().unwrap() = Some(test);
+    }
+    *AFTER.lock().unwrap() = None;
+    report(root, options.arch, &console)
+}
+
+/// One boot: until the runner is done, QEMU ends, or nothing has been
+/// printed for `QUIET`. Returns what it printed, and the test that was
+/// running if it went quiet.
+fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Option<String>)> {
     let image = crate::build(options)?;
     let mut child = crate::qemu(options, &image)?
         .stdin(Stdio::null())
@@ -356,12 +395,21 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
             }
         })
     };
-    let started = Instant::now();
     let mut shown = 0;
+    let mut length = 0;
+    let mut last_change = Instant::now();
+    let mut hung = None;
     loop {
         let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-        // Kept as it comes, so that a run cut short still says how far it got.
-        let _ = fs::write(dir(root, options.arch).join("console.txt"), &text);
+        if text.len() != length {
+            length = text.len();
+            last_change = Instant::now();
+            // Kept as it comes, so that a run cut short says how far it got.
+            let _ = fs::write(
+                dir(root, options.arch).join("console.txt"),
+                format!("{before}{text}"),
+            );
+        }
         for line in text
             .lines()
             .filter(|line| line.starts_with("LTP-RESULT"))
@@ -373,8 +421,16 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         if text.contains("LTP-DONE") || child.try_wait().map_err(|e| e.to_string())?.is_some() {
             break;
         }
-        if started.elapsed() > Duration::from_secs(3 * 3600) {
-            println!("xtask: ltp: no end after three hours; stopping");
+        if last_change.elapsed() > QUIET {
+            // The test that started and has no result.
+            hung = text
+                .lines()
+                .filter_map(|line| line.trim_end_matches('\r').strip_prefix("LTP-START "))
+                .next_back()
+                .map(str::to_string);
+            if hung.is_none() {
+                return Err("the machine went quiet before the first test".into());
+            }
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -384,7 +440,7 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let _ = child.wait();
     let _ = reader.join();
     let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-    report(root, options.arch, &text)
+    Ok((text, hung))
 }
 
 /// Count the results, write them to `target/ltp/<arch>/results.txt`, and
@@ -413,10 +469,14 @@ fn report(root: &Path, arch: Arch, console: &str) -> Result<()> {
     }
     let passed = results.values().filter(|&&code| code == 0).count();
     let skipped = results.values().filter(|&&code| code == TCONF).count();
-    let left_out = results.values().filter(|&&code| code == KNOWN_HANG).count();
+    let hung: Vec<&String> = results
+        .iter()
+        .filter(|(_, code)| **code == HUNG)
+        .map(|(name, _)| name)
+        .collect();
     let failed: Vec<&String> = results
         .iter()
-        .filter(|(_, code)| **code != 0 && **code != TCONF && **code != KNOWN_HANG)
+        .filter(|(_, code)| **code != 0 && **code != TCONF)
         .map(|(name, _)| name)
         .collect();
     let run = passed + failed.len();
@@ -426,11 +486,18 @@ fn report(root: &Path, arch: Arch, console: &str) -> Result<()> {
         100.0 * passed as f64 / run as f64
     };
     let mut summary = format!(
-        "LTP {VERSION} on Kestrel ({}): {} tests, {passed} passed, {} failed, {skipped} not applicable (TCONF), {left_out} left out (known to hang)\npass rate: {rate:.1}% of the tests that ran\n",
+        "LTP {VERSION} on Kestrel ({}): {} tests, {passed} passed, {} failed ({} of them hung the machine), {skipped} not applicable (TCONF)\npass rate: {rate:.1}% of the tests that ran\n",
         arch.dir(),
         results.len(),
-        failed.len()
+        failed.len(),
+        hung.len()
     );
+    if !hung.is_empty() {
+        summary.push_str("\nhung the machine (boot ended, the run went on after it):\n");
+        for name in &hung {
+            summary.push_str(&format!("  {name}\n"));
+        }
+    }
     summary.push_str("\nfailed:\n");
     for name in &failed {
         summary.push_str(&format!("  {name} ({})\n", results[*name]));

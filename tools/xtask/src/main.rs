@@ -558,6 +558,10 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
         if let Some(only) = &only {
             archive.add("ltp/only", cpio::Kind::File(only), 0o644);
         }
+        let after = ltp::after().map(|test| format!("{test}\n").into_bytes());
+        if let Some(after) = &after {
+            archive.add("ltp/after", cpio::Kind::File(after), 0o644);
+        }
         if ltp::debug() {
             archive.add("ltp/debug", cpio::Kind::File(b""), 0o644);
         }
