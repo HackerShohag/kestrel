@@ -217,6 +217,22 @@ impl IrqLine {
         Ok(handle)
     }
 
+    /// Take the legacy interrupt pin of PCI function `function`, routed as
+    /// the firmware describes: level-triggered and possibly shared with
+    /// other functions' pins (a second taker gets `Busy` for now).
+    /// `NoController` where the routing is not known: on x86 it is in
+    /// ACPI's `_PRT`, which takes an AML interpreter.
+    pub fn intx(function: &crate::pci::PciFunction) -> Result<IrqLine, IrqError> {
+        let (number, level_triggered) = function.intx().ok_or(IrqError::NoController)?;
+        #[cfg(target_arch = "aarch64")]
+        return Self::spi(number, level_triggered);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (number, level_triggered);
+            Err(IrqError::NoController)
+        }
+    }
+
     /// Take the MSI of PCI function `function`: one interrupt, delivered
     /// to the boot CPU, edge-triggered. The function has to master the
     /// bus for its messages to arrive.

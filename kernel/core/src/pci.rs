@@ -291,6 +291,83 @@ const PROTECTED_CAPABILITIES: &[(u8, u16)] = &[(0x05, 0x18), (0x11, 0x0C)];
 /// BARs).
 const PROTECTED_EXTENDED: &[u16] = &[0x0F, 0x10, 0x13, 0x15, 0x1B, 0x24];
 
+/// Where a host bridge's legacy interrupt pins go, from its device tree
+/// node's `interrupt-map`: for each (masked) PCI address and pin, a shared
+/// peripheral interrupt of the GIC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptMap {
+    mask: [u32; 4],
+    entries: Vec<([u32; 4], u32, bool)>,
+}
+
+impl InterruptMap {
+    /// Parse `interrupt-map` with `interrupt-map-mask`, for a bridge with
+    /// three address cells and one interrupt cell (the PCI binding's).
+    /// `parent_cells` gives an interrupt parent's `#address-cells` and
+    /// `#interrupt-cells` by phandle. Entries for anything but a GIC shared
+    /// peripheral interrupt (three cells, type 0) are skipped; a map that
+    /// does not parse ends where it stops making sense.
+    pub fn parse(
+        map: &[u32],
+        mask: &[u32],
+        parent_cells: impl Fn(u32) -> Option<(usize, usize)>,
+    ) -> InterruptMap {
+        let mut mask_cells = [!0u32; 4];
+        for (cell, &value) in mask_cells.iter_mut().zip(mask) {
+            *cell = value;
+        }
+        let mut entries = Vec::new();
+        let mut at = 0;
+        while let Some(child) = map.get(at..at + 4) {
+            let Some(&phandle) = map.get(at + 4) else {
+                break;
+            };
+            let Some((address_cells, interrupt_cells)) = parent_cells(phandle) else {
+                break;
+            };
+            let start = at + 5 + address_cells;
+            let Some(specifier) = map.get(start..start + interrupt_cells) else {
+                break;
+            };
+            if let [0, number, flags] = *specifier {
+                let mut key = [0; 4];
+                for (index, cell) in key.iter_mut().enumerate() {
+                    *cell = child[index] & mask_cells[index];
+                }
+                // Flags 4 and 8: level-triggered, active high or low.
+                entries.push((key, number, flags & 0xC != 0));
+            }
+            at = start + interrupt_cells;
+        }
+        InterruptMap {
+            mask: mask_cells,
+            entries,
+        }
+    }
+
+    /// The shared peripheral interrupt that pin `pin` (1 is INTA) of a
+    /// function on the bridge's own bus arrives on, and whether it is
+    /// level-triggered.
+    pub fn route(&self, address: PciAddress, pin: u8) -> Option<(u32, bool)> {
+        let child = [
+            u32::from(address.bus) << 16
+                | u32::from(address.device) << 11
+                | u32::from(address.function) << 8,
+            0,
+            0,
+            u32::from(pin),
+        ];
+        let mut key = [0; 4];
+        for (index, cell) in key.iter_mut().enumerate() {
+            *cell = child[index] & self.mask[index];
+        }
+        self.entries
+            .iter()
+            .find(|(entry, _, _)| *entry == key)
+            .map(|&(_, number, level)| (number, level))
+    }
+}
+
 /// Where capability `id` starts in configuration space, if the function
 /// has it. The walk is bounded: a function could link its list into a
 /// loop.
@@ -382,9 +459,10 @@ mod machine {
 
     use super::{
         Allocator, BarKind, CAPABILITY_MSI, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO,
-        COMMAND_MEMORY, Config, FunctionInfo, MSI_64_BIT, MSI_ENABLE, PciAddress, Window,
-        find_capability, probe_bars, protected_ranges, write_allowed,
+        COMMAND_MEMORY, Config, FunctionInfo, InterruptMap, MSI_64_BIT, MSI_ENABLE, PciAddress,
+        Window, find_capability, probe_bars, protected_ranges, write_allowed,
     };
+    use crate::fdt::{Fdt, Node};
     use crate::io::{Claim, IoError, IoMem};
     use crate::mm::kspace;
     use crate::sync::{Once, SpinLock};
@@ -428,6 +506,9 @@ mod machine {
 
     struct Function {
         info: FunctionInfo,
+        /// The shared peripheral interrupt its legacy pin arrives on, and
+        /// whether it is level-triggered, where the firmware says.
+        intx: Option<(u32, bool)>,
         config: Ecam,
         protected: Vec<(u16, u16)>,
         /// What the function may do with the bus. Held while configuration
@@ -461,6 +542,28 @@ mod machine {
         ecam: usize,
         buses: (u8, u8),
         windows: Option<Vec<Window>>,
+        /// Where the legacy interrupt pins go, from the device tree.
+        interrupts: Option<InterruptMap>,
+    }
+
+    /// A host bridge node's `interrupt-map`, if it has one in the PCI
+    /// binding's shape.
+    fn interrupt_map(tree: Fdt<'static>, node: &Node<'static>) -> Option<InterruptMap> {
+        if node.u32("#address-cells") != Some(3) || node.u32("#interrupt-cells") != Some(1) {
+            return None;
+        }
+        let map: Vec<u32> = node.cells("interrupt-map").collect();
+        let mask: Vec<u32> = node.cells("interrupt-map-mask").collect();
+        if map.is_empty() {
+            return None;
+        }
+        Some(InterruptMap::parse(&map, &mask, |phandle| {
+            let parent = tree.by_phandle(phandle)?;
+            Some((
+                parent.u32("#address-cells").unwrap_or(0) as usize,
+                parent.u32("#interrupt-cells")? as usize,
+            ))
+        }))
     }
 
     fn bridges() -> Vec<Bridge> {
@@ -475,6 +578,9 @@ mod machine {
                     ecam: entry.base as usize + (usize::from(entry.start_bus) << 20),
                     buses: (entry.start_bus, entry.end_bus),
                     windows: None,
+                    // That is in ACPI's _PRT, which takes an AML
+                    // interpreter.
+                    interrupts: None,
                 });
             }
         }
@@ -498,6 +604,7 @@ mod machine {
                                 &ranges,
                                 node.parent_address_cells() as usize,
                             )),
+                            interrupts: interrupt_map(tree, &node),
                         });
                     }
                 }
@@ -584,14 +691,24 @@ mod machine {
                             command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER) | decode,
                         );
                         let protected = protected_ranges(&config);
+                        let address = PciAddress {
+                            segment: bridge.segment,
+                            bus,
+                            device,
+                            function,
+                        };
+                        // Functions behind PCI bridges would need their
+                        // pins swizzled up to the root bus: not yet.
+                        let pin = config.read8(0x3D);
+                        let intx = bridge
+                            .interrupts
+                            .as_ref()
+                            .filter(|_| bus == bridge.buses.0 && (1..=4).contains(&pin))
+                            .and_then(|map| map.route(address, pin));
                         found.push(Function {
+                            intx,
                             info: FunctionInfo {
-                                address: PciAddress {
-                                    segment: bridge.segment,
-                                    bus,
-                                    device,
-                                    function,
-                                },
+                                address,
                                 vendor: id as u16,
                                 device: (id >> 16) as u16,
                                 class,
@@ -760,6 +877,13 @@ mod machine {
             }
             master.space = Some(space);
             Ok(())
+        }
+
+        /// The shared peripheral interrupt the function's legacy pin
+        /// arrives on, and whether it is level-triggered, if the firmware
+        /// says. For `irq`.
+        pub(crate) fn intx(&self) -> Option<(u32, bool)> {
+            self.function().intx
         }
 
         /// The function's place in the core's list, which outlives this
@@ -1132,6 +1256,52 @@ mod tests {
         assert_eq!(protected_ranges(&fake), vec![(0x40, 0x58), (0x100, 0x1000)]);
         assert_eq!(find_capability(&fake, CAPABILITY_MSI), Some(0x40));
         assert_eq!(find_capability(&fake, 0x11), None);
+    }
+
+    #[test]
+    fn routes_pins_of_qemu_virt() {
+        // QEMU virt's PCIe interrupt-map: four slots by four pins onto
+        // SPIs 3 to 6, swizzled, level-triggered; the GIC (phandle 0x8002)
+        // has two address cells and three interrupt cells.
+        let mut map = Vec::new();
+        for slot in 0..4u32 {
+            for pin in 0..4u32 {
+                map.extend([
+                    slot << 11,
+                    0,
+                    0,
+                    pin + 1,
+                    0x8002,
+                    0,
+                    0,
+                    0,
+                    3 + (slot + pin) % 4,
+                    4,
+                ]);
+            }
+        }
+        let parents = |phandle| (phandle == 0x8002).then_some((2, 3));
+        let routes = InterruptMap::parse(&map, &[0x1800, 0, 0, 7], parents);
+        let at = |device| PciAddress {
+            segment: 0,
+            bus: 0,
+            device,
+            function: 0,
+        };
+        assert_eq!(routes.route(at(0), 1), Some((3, true)));
+        assert_eq!(routes.route(at(1), 1), Some((4, true)));
+        assert_eq!(routes.route(at(2), 3), Some((3, true)));
+        // Slot 5 is slot 1 under the mask.
+        assert_eq!(routes.route(at(5), 2), Some((5, true)));
+        assert_eq!(routes.route(at(0), 5), None);
+        // An unknown parent ends the map; a cut-off map keeps what parsed.
+        assert!(
+            InterruptMap::parse(&map, &[0x1800, 0, 0, 7], |_| None)
+                .entries
+                .is_empty()
+        );
+        let cut = InterruptMap::parse(&map[..25], &[0x1800, 0, 0, 7], parents);
+        assert_eq!(cut.entries.len(), 2);
     }
 
     #[test]

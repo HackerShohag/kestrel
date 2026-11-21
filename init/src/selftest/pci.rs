@@ -393,6 +393,46 @@ pub fn msi_arrives() -> Result<(), String> {
     Ok(())
 }
 
+/// The device's legacy interrupt pin, routed as the firmware says: it
+/// arrives, the line stays masked until the driver waits again (it is
+/// level-triggered), and it arrives again after the device was told to
+/// lower it and raise it anew.
+pub fn intx_arrives() -> Result<(), String> {
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    let line = match IrqLine::intx(&function) {
+        Ok(line) => line,
+        Err(IrqError::NoController) => {
+            kestrel_core::kprintln!(
+                "        (legacy interrupt routing unknown here; not exercised)"
+            );
+            return Ok(());
+        }
+        Err(other) => return Err(alloc::format!("INTx: {other:?}")),
+    };
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    for round in 0..3 {
+        registers.write32(edu::INTERRUPT_RAISE, 1);
+        // Blocks until the interrupt comes: the test's time limit catches
+        // one that never does.
+        let count = line.wait();
+        check!(count > 0, "round {round} woke without an interrupt");
+        check!(
+            registers.read32(edu::INTERRUPT_STATUS) & 1 != 0,
+            "the device does not say it raised the interrupt"
+        );
+        registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+    }
+    check!(
+        IrqLine::intx(&function).err() == Some(IrqError::Busy),
+        "the pin was handed out twice"
+    );
+    Ok(())
+}
+
 pub fn dma_ends_with_its_domain() -> Result<(), String> {
     let Some(info) = find_edu() else {
         return Ok(());

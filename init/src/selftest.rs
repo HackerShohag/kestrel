@@ -206,6 +206,10 @@ const TESTS: &[(&str, Test)] = &[
         pci::dma_reaches_only_its_buffers,
     ),
     ("pci: a device's MSI arrives", pci::msi_arrives),
+    (
+        "pci: a device's legacy interrupt arrives",
+        pci::intx_arrives,
+    ),
     #[cfg(target_arch = "x86_64")]
     (
         "dma: a device cannot raise interrupts by writing",
