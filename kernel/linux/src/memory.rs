@@ -143,10 +143,18 @@ impl Memory {
     }
 
     /// Every region: start, end, and what it allows.
-    pub fn regions(&self) -> Vec<(u64, u64, Protection)> {
+    /// Every region: start, end, protection, and whether it is shared.
+    pub fn regions(&self) -> Vec<(u64, u64, Protection, bool)> {
         self.regions
             .iter()
-            .map(|(&start, region)| (start, region.end, region.protection))
+            .map(|(&start, region)| {
+                (
+                    start,
+                    region.end,
+                    region.protection,
+                    region.shared.is_some(),
+                )
+            })
             .collect()
     }
 
@@ -208,6 +216,11 @@ impl Memory {
             else {
                 continue;
             };
+            // A file open for reading only was never mapped writable, so
+            // nothing was written to the mapping (access mode 0).
+            if file.access_mode() == 0 {
+                continue;
+            }
             let (from, to) = (at.max(start), region.end.min(end));
             let mut page = from;
             while page < to {
@@ -226,6 +239,11 @@ impl Memory {
             }
         }
         Ok(())
+    }
+
+    /// Whether a region covers `address`, whatever it allows.
+    pub fn is_mapped(&self, address: u64) -> bool {
+        self.region(address).is_some()
     }
 
     /// The region that holds `address`.
@@ -254,7 +272,9 @@ impl Memory {
     fn clear(&mut self, start: u64, end: u64) -> Result<()> {
         self.split(start);
         self.split(end);
-        self.write_back(start, end)?;
+        // Unmapping does not fail because the file refused what was
+        // written to the mapping; msync is how a program finds out.
+        let _ = self.write_back(start, end);
         let doomed: Vec<u64> = self.regions.range(start..end).map(|(&at, _)| at).collect();
         for at in doomed {
             self.regions.remove(&at);
@@ -386,10 +406,14 @@ impl Memory {
             self.read(at, &mut chunk)?;
             if let Some(end) = chunk.iter().position(|&byte| byte == 0) {
                 text.extend_from_slice(&chunk[..end]);
+                // `max` counts the terminating zero, as PATH_MAX does.
+                if text.len() >= max {
+                    return Err(Errno::ENAMETOOLONG);
+                }
                 return Ok(text);
             }
             text.extend_from_slice(&chunk);
-            if text.len() > max {
+            if text.len() >= max {
                 return Err(Errno::ENAMETOOLONG);
             }
             at += len as u64;

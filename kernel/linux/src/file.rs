@@ -45,6 +45,12 @@ pub trait File: Send + Sync {
         Err(Errno::ESPIPE)
     }
 
+    /// How many bytes a read would get now without waiting, for
+    /// `FIONREAD`; `None` where that means nothing.
+    fn readable_bytes(&self) -> Option<usize> {
+        None
+    }
+
     fn metadata(&self) -> Metadata;
 
     fn read_dir(&self, _fits: &mut dyn FnMut(&DirEntry) -> bool) -> Result<Vec<DirEntry>> {
@@ -155,6 +161,12 @@ impl Drop for VfsFile {
 impl File for VfsFile {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.0.read(buffer)
+    }
+
+    fn readable_bytes(&self) -> Option<usize> {
+        let metadata = self.0.inode().metadata();
+        (metadata.kind == FileType::Regular)
+            .then(|| metadata.size.saturating_sub(self.0.position()) as usize)
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {

@@ -35,7 +35,7 @@ const GLOBALS: [&str; 7] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 8] = [
+const PER_PROCESS: [(&str, FileType); 9] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
@@ -44,15 +44,19 @@ const PER_PROCESS: [(&str, FileType); 8] = [
     ("maps", FileType::Regular),
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
+    ("task", FileType::Directory),
 ];
 
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
 /// has them. Read-only.
 const SYS_DIRECTORIES: [&str; 3] = ["fs", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 11] = [
+const SYS: [(&str, &str, &str); 13] = [
     ("fs", "file-max", "1048576\n"),
     ("fs", "nr_open", "1024\n"),
     ("fs", "pipe-max-size", "65536\n"),
+    // Pages of pipe buffers per user: 0 is "no limit", which is so here.
+    ("fs", "pipe-user-pages-hard", "0\n"),
+    ("fs", "pipe-user-pages-soft", "0\n"),
     ("kernel", "hostname", "kestrel\n"),
     ("kernel", "osrelease", "6.6.0-kestrel\n"),
     ("kernel", "ostype", "Linux\n"),
@@ -75,6 +79,51 @@ enum Node {
     /// One of `PER_PROCESS`.
     Entry(u32, usize),
     Fd(u32, usize),
+    /// `/proc/<pid>/task/<tid>` and its `stat`.
+    Thread(u32, u32),
+    ThreadStat(u32, u32),
+}
+
+/// A thread's state as `stat` shows it: running in user mode, or in a
+/// system call (most of which wait).
+fn thread_state(call: Option<u64>) -> char {
+    if call.is_some() { 'S' } else { 'R' }
+}
+
+/// A process's state: a zombie, running if any thread is, else sleeping.
+fn process_state(shared: &Shared) -> char {
+    if shared.is_zombie() {
+        'Z'
+    } else if shared.thread_calls().iter().any(|(_, call)| call.is_none()) {
+        'R'
+    } else {
+        'S'
+    }
+}
+
+/// A `stat` line (proc(5)'s 52 fields; what is not kept is 0) for `id`, a
+/// process or one of its threads.
+fn stat_line(shared: &Shared, id: u32, state: char) -> String {
+    let size: u64 = shared.inspect().map_or(0, |inspect| {
+        inspect
+            .maps()
+            .iter()
+            .map(|(start, end, _)| end - start)
+            .sum()
+    });
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{id} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 0 {size} 0",
+        comm(shared),
+        shared.parent_pid(),
+        shared.group(),
+        shared.session(),
+        shared.thread_count()
+    );
+    out.push_str(&" 0".repeat(52 - 23));
+    out.push('\n');
+    out
 }
 
 pub struct ProcInode {
@@ -126,7 +175,8 @@ impl ProcInode {
             Node::Root | Node::Process(_) | Node::Sys | Node::SysDirectory(_) => {
                 FileType::Directory
             }
-            Node::SysFile(_) => FileType::Regular,
+            Node::SysFile(_) | Node::ThreadStat(..) => FileType::Regular,
+            Node::Thread(..) => FileType::Directory,
             Node::SelfLink | Node::Fd(..) => FileType::Symlink,
             Node::Global(_) => FileType::Regular,
             Node::Entry(_, index) => PER_PROCESS[index].1,
@@ -144,6 +194,8 @@ impl ProcInode {
             Node::Process(pid) => u64::from(pid) << 16,
             Node::Entry(pid, index) => u64::from(pid) << 16 | (1 + index as u64),
             Node::Fd(pid, fd) => u64::from(pid) << 16 | 0x8000 | fd as u64,
+            Node::Thread(_, tid) => 1 << 62 | u64::from(tid) << 1,
+            Node::ThreadStat(_, tid) => 1 << 62 | u64::from(tid) << 1 | 1,
         }
     }
 
@@ -153,6 +205,15 @@ impl ProcInode {
         match self.node {
             Node::Global(index) => self.global(GLOBALS[index], &mut out),
             Node::SysFile(index) => out.push_str(SYS[index].2),
+            Node::ThreadStat(pid, tid) => {
+                let shared = process(pid)?;
+                let (_, call) = shared
+                    .thread_calls()
+                    .into_iter()
+                    .find(|&(thread, _)| thread == tid)
+                    .ok_or(Errno::ENOENT)?;
+                out = stat_line(&shared, tid, thread_state(call));
+            }
             Node::Entry(pid, index) => {
                 let shared = process(pid)?;
                 match PER_PROCESS[index].0 {
@@ -166,10 +227,10 @@ impl ProcInode {
                         let _ = writeln!(out, "{}", comm(&shared));
                     }
                     "status" => {
-                        let state = if shared.is_zombie() {
-                            "Z (zombie)"
-                        } else {
-                            "S (sleeping)"
+                        let state = match process_state(&shared) {
+                            'Z' => "Z (zombie)",
+                            'R' => "R (running)",
+                            _ => "S (sleeping)",
                         };
                         let _ = write!(
                             out,
@@ -195,28 +256,7 @@ impl ProcInode {
                             }
                         }
                     }
-                    "stat" => {
-                        let state = if shared.is_zombie() { 'Z' } else { 'S' };
-                        let size: u64 = shared.inspect().map_or(0, |inspect| {
-                            inspect
-                                .maps()
-                                .iter()
-                                .map(|(start, end, _)| end - start)
-                                .sum()
-                        });
-                        // The 52 fields of proc(5); what is not kept is 0.
-                        let _ = write!(
-                            out,
-                            "{pid} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 0 {size} 0",
-                            comm(&shared),
-                            shared.parent_pid(),
-                            shared.group(),
-                            shared.session(),
-                            shared.thread_count()
-                        );
-                        out.push_str(&" 0".repeat(52 - 23));
-                        out.push('\n');
-                    }
+                    "stat" => out = stat_line(&shared, pid, process_state(&shared)),
                     "maps" => {
                         for (start, end, perms) in shared
                             .inspect()
@@ -375,6 +415,17 @@ impl Inode for ProcInode {
                     .ok_or(Errno::ENOENT)?;
                 Ok(self.at(Node::Fd(pid, fd)))
             }
+            Node::Entry(pid, index) if PER_PROCESS[index].0 == "task" => {
+                let tid: u32 = name.parse().map_err(|_| Errno::ENOENT)?;
+                process(pid)?
+                    .thread_calls()
+                    .iter()
+                    .find(|&&(thread, _)| thread == tid)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::Thread(pid, tid)))
+            }
+            Node::Thread(pid, tid) if name == "stat" => Ok(self.at(Node::ThreadStat(pid, tid))),
+            Node::Thread(..) => Err(Errno::ENOENT),
             _ => Err(Errno::ENOTDIR),
         }
     }
@@ -432,6 +483,22 @@ impl Inode for ProcInode {
                         FileType::Symlink,
                     ));
                 }
+            }
+            Node::Entry(pid, slot) if PER_PROCESS[slot].0 == "task" => {
+                for (tid, _) in process(pid)?.thread_calls() {
+                    entries.push((
+                        alloc::format!("{tid}"),
+                        1 << 62 | u64::from(tid) << 1,
+                        FileType::Directory,
+                    ));
+                }
+            }
+            Node::Thread(_, tid) => {
+                entries.push((
+                    String::from("stat"),
+                    1 << 62 | u64::from(tid) << 1 | 1,
+                    FileType::Regular,
+                ));
             }
             _ => return Err(Errno::ENOTDIR),
         }

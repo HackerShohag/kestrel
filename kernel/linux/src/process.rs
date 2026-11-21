@@ -189,14 +189,15 @@ impl family::Inspect for Group {
         let regions = self.memory.lock().regions();
         regions
             .into_iter()
-            .map(|(start, end, protection)| {
+            .map(|(start, end, protection, shared)| {
+                let kind = if shared { b's' } else { b'p' };
                 let perms = match protection.0 {
-                    None => *b"---p",
+                    None => [b'-', b'-', b'-', kind],
                     Some(perms) => [
                         b'r',
                         if perms.write { b'w' } else { b'-' },
                         if perms.execute { b'x' } else { b'-' },
-                        b'p',
+                        kind,
                     ],
                 };
                 (start, end, perms)
@@ -249,10 +250,9 @@ enum Restart {
 fn restart_kind(call: Call) -> Option<Restart> {
     use Call::*;
     match call {
-        Read | Write | Readv | Writev | Pread64 | Pwrite64 | Wait4 | Futex | Accept | Accept4
-        | Recvfrom | Sendto | Recvmsg | Sendmsg | Sendfile | Open | Openat | Ioctl | Fcntl => {
-            Some(Restart::Restartable)
-        }
+        Read | Write | Readv | Writev | Preadv | Pwritev | Preadv2 | Pwritev2 | Pread64
+        | Pwrite64 | Wait4 | Futex | Accept | Accept4 | Recvfrom | Sendto | Recvmsg | Sendmsg
+        | Sendfile | Open | Openat | Ioctl | Fcntl => Some(Restart::Restartable),
         Poll | Ppoll | EpollWait | EpollPwait | Nanosleep | ClockNanosleep | Pause
         | RtSigsuspend => Some(Restart::WithoutHandler),
         _ => None,
@@ -526,14 +526,36 @@ impl Process {
                     {
                         continue;
                     }
-                    // A fault the program cannot go on from ends the
-                    // whole process. Say where, as Linux logs segfaults.
-                    let exit = Exit::Signal(signal_for(reason));
+                    // A handler for the fault's signal that it does not
+                    // block runs, with where it happened; otherwise the
+                    // fault ends the whole process (Linux forces it even
+                    // when the signal is blocked or ignored).
+                    let number = signal_for(reason);
+                    let action = self.group.actions.lock()[usize::from(number - 1)];
+                    let blocked = self.thread.blocked() & signal::bit(number) != 0;
+                    if !matches!(action.handler, SIG_DFL | SIG_IGN) && !blocked {
+                        let address = reason.memory_fault().unwrap_or(self.context.pc() as usize);
+                        let code = if number != SIGSEGV {
+                            0
+                        } else if self.memory().is_mapped(address as u64) {
+                            SEGV_ACCERR
+                        } else {
+                            SEGV_MAPERR
+                        };
+                        if self
+                            .push_frame(number, action, Some((code, address as u64)))
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                    }
+                    // Say where, as Linux logs segfaults.
+                    let exit = Exit::Signal(number);
                     kestrel_core::warn!(
                         "linux: thread {} of process {} killed by signal {} at {:#x}: {:?}",
                         self.thread.tid,
                         self.shared.pid,
-                        signal_for(reason),
+                        number,
                         self.context.pc(),
                         reason
                     );
@@ -586,7 +608,7 @@ impl Process {
                     {
                         self.rewind(call, arguments);
                     }
-                    if self.push_frame(number, action).is_err() {
+                    if self.push_frame(number, action, None).is_err() {
                         return Some(Exit::Signal(SIGSEGV));
                     }
                     break;
@@ -605,8 +627,9 @@ impl Process {
 
     /// Make the program call `action`'s handler for signal `number`, on its
     /// stack, returning to its restorer (or the trampoline), which calls
-    /// `rt_sigreturn`.
-    fn push_frame(&mut self, number: u8, action: Action) -> Result<()> {
+    /// `rt_sigreturn`. A fault's `siginfo` says what and where (`si_code`,
+    /// `si_addr`).
+    fn push_frame(&mut self, number: u8, action: Action, fault: Option<(i32, u64)>) -> Result<()> {
         let mask = self
             .restore_mask
             .take()
@@ -616,6 +639,10 @@ impl Process {
         let base = sp.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
         let mut frame = alloc::vec![0u8; 1152];
         frame[..4].copy_from_slice(&i32::from(number).to_le_bytes());
+        if let Some((code, address)) = fault {
+            frame[8..12].copy_from_slice(&code.to_le_bytes());
+            frame[16..24].copy_from_slice(&address.to_le_bytes());
+        }
         self.memory().write(base, &frame)?;
         let restorer = if action.flags & SA_RESTORER != 0 {
             action.restorer
@@ -648,8 +675,10 @@ impl Process {
             blocked |= signal::bit(number);
         }
         self.thread.set_blocked(blocked);
+        // SA_RESETHAND: the default action comes back; the flags stay, as
+        // on Linux.
         if action.flags & SA_RESETHAND != 0 {
-            self.group.actions.lock()[usize::from(number - 1)] = Action::default();
+            self.group.actions.lock()[usize::from(number - 1)].handler = SIG_DFL;
             self.actions_changed();
         }
         Ok(())
@@ -906,11 +935,15 @@ impl Process {
         String::from_utf8(bytes).map_err(|_| Errno::ENOENT)
     }
 
-    /// Where a `*at` call's relative paths start.
     /// Where `path` starts for an `*at` call with descriptor `directory`.
     /// An absolute path ignores the descriptor, whatever it is, as on
     /// Linux.
+    /// An empty path (without `AT_EMPTY_PATH`, which callers handle) is
+    /// `ENOENT` before the descriptor is looked at.
     fn base(&self, directory: u64, path: &str) -> Result<Arc<Location>> {
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
         if path.starts_with('/') || directory == AT_FDCWD || directory as i32 == -100 {
             return Ok(self.cwd());
         }
@@ -940,6 +973,9 @@ impl Process {
                     }
                 }
                 let len = u32::try_from(a[2]).unwrap_or(u32::MAX);
+                if matches!(call, Call::Pread64 | Call::Pwrite64) && (a[3] as i64) < 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let op = match call {
                     Call::Read => Op::Read {
                         fd: a[0],
@@ -1001,15 +1037,18 @@ impl Process {
                     ..Change::default()
                 },
             ),
-            Call::Fchmod => self.change(
-                a[0],
-                0,
-                AT_EMPTY_PATH,
-                Change {
-                    permissions: Some(a[1] as u16),
-                    ..Change::default()
-                },
-            ),
+            Call::Fchmod => {
+                self.not_path_only(a[0])?;
+                self.change(
+                    a[0],
+                    0,
+                    AT_EMPTY_PATH,
+                    Change {
+                        permissions: Some(a[1] as u16),
+                        ..Change::default()
+                    },
+                )
+            }
             Call::Fchmodat => self.change(
                 a[0],
                 a[1],
@@ -1020,7 +1059,30 @@ impl Process {
                 },
             ),
             Call::Chown => self.change(AT_FDCWD, a[0], 0, owner(a[1], a[2])),
-            Call::Fchown => self.change(a[0], 0, AT_EMPTY_PATH, owner(a[1], a[2])),
+            Call::Fchown => {
+                self.not_path_only(a[0])?;
+                self.change(a[0], 0, AT_EMPTY_PATH, owner(a[1], a[2]))
+            }
+            Call::Setxattr
+            | Call::Lsetxattr
+            | Call::Getxattr
+            | Call::Lgetxattr
+            | Call::Listxattr
+            | Call::Llistxattr
+            | Call::Removexattr
+            | Call::Lremovexattr => {
+                let path = self.path(a[0])?;
+                let follow = !matches!(
+                    call,
+                    Call::Lsetxattr | Call::Lgetxattr | Call::Llistxattr | Call::Lremovexattr
+                );
+                self.vfs.resolve(&self.cwd(), &path, follow)?;
+                self.xattr(call)
+            }
+            Call::Fsetxattr | Call::Fgetxattr | Call::Flistxattr | Call::Fremovexattr => {
+                self.not_path_only(a[0])?;
+                self.xattr(call)
+            }
             Call::Lchown => self.change(AT_FDCWD, a[0], AT_SYMLINK_NOFOLLOW, owner(a[1], a[2])),
             Call::Fchownat => self.change(a[0], a[1], a[4], owner(a[2], a[3])),
             Call::Utimensat => {
@@ -1088,10 +1150,32 @@ impl Process {
             Call::Socket => self.socket(a[0], a[1], a[2]),
             Call::Socketpair => {
                 const AF_UNIX: u64 = 1;
+                const AF_INET: u64 = 2;
+                const AF_INET6: u64 = 10;
+                // Linux's order: the domain, the type, the protocol, and
+                // only then whether the domain makes pairs.
+                let kind = a[1] & 0xf;
+                if !matches!(a[0], AF_UNIX | AF_INET | AF_INET6) {
+                    return Err(Errno::EAFNOSUPPORT);
+                }
+                if !matches!(kind, 1 | 2 | 3 | 5)
+                    || a[1] & !(0xf | abi::O_CLOEXEC | abi::O_NONBLOCK) != 0
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let protocol_fits = match a[0] {
+                    AF_UNIX => a[2] == 0 || a[2] == 1,
+                    // TCP for streams, UDP for datagrams.
+                    _ => a[2] == 0 || (kind, a[2]) == (1, 6) || (kind, a[2]) == (2, 17),
+                };
+                if !protocol_fits {
+                    return Err(Errno::EPROTONOSUPPORT);
+                }
                 if a[0] != AF_UNIX {
                     return Err(Errno::EOPNOTSUPP);
                 }
-                if a[1] & 0xf != 1 {
+                if kind != 1 {
+                    // Only stream pairs so far.
                     return Err(Errno::EPROTONOSUPPORT);
                 }
                 let (first, second) = UnixSocket::pair();
@@ -1201,34 +1285,12 @@ impl Process {
                     a[3],
                 )
             }
-            Call::Readv | Call::Writev => {
-                let file = self.files().get(a[0])?;
-                if a[2] > 1024 {
-                    return Err(Errno::EINVAL);
-                }
-                let mut total = 0u64;
-                for index in 0..a[2] {
-                    let mut vector = [0; 16];
-                    self.memory()
-                        .read(user_address(a[1], 16 * index)?, &mut vector)?;
-                    let base = u64::from_le_bytes(vector[..8].try_into().expect("8 bytes"));
-                    let len = u64::from_le_bytes(vector[8..].try_into().expect("8 bytes")) as usize;
-                    let mut buffer = alloc::vec![0; len.min(1 << 20)];
-                    let done = if call == Call::Writev {
-                        self.memory().read(base, &mut buffer)?;
-                        file.write(&buffer)?
-                    } else {
-                        let read = file.read(&mut buffer)?;
-                        self.memory().write(base, &buffer[..read])?;
-                        read
-                    };
-                    total += done as u64;
-                    if done < len {
-                        break;
-                    }
-                }
-                Ok(total)
-            }
+            Call::Readv
+            | Call::Writev
+            | Call::Preadv
+            | Call::Pwritev
+            | Call::Preadv2
+            | Call::Pwritev2 => self.vectored(call, a),
             Call::Open => self.open(AT_FDCWD, a[0], a[1], a[2]),
             Call::Openat => self.open(a[0], a[1], a[2], a[3]),
             Call::Lseek => {
@@ -1290,6 +1352,15 @@ impl Process {
             }
             Call::Mknod => self.mknod(AT_FDCWD, a[0], a[1], a[2]),
             Call::Mknodat => self.mknod(a[0], a[1], a[2], a[3]),
+            Call::RtSigpending => {
+                // The set is 8 bytes; a larger size is refused as on Linux.
+                if a[1] > 8 {
+                    return Err(Errno::EINVAL);
+                }
+                let pending = self.thread.pending().to_le_bytes();
+                self.memory().write(a[0], &pending[..a[1] as usize])?;
+                Ok(0)
+            }
             Call::Personality => {
                 let old = self.group.personality.load(Ordering::Relaxed);
                 // 0xffffffff asks without changing anything.
@@ -1309,6 +1380,11 @@ impl Process {
             Call::Faccessat => self.access(a[0], a[1]),
             Call::Dup => Ok(self.files().copy_from(a[0], 0, false)? as u64),
             Call::Dup2 | Call::Dup3 => {
+                // Flags first: Linux refuses bad ones before it looks at
+                // the descriptors.
+                if call == Call::Dup3 && a[2] & !abi::O_CLOEXEC != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 self.files().get(a[0])?;
                 if a[0] == a[1] {
                     return if call == Call::Dup2 {
@@ -1384,13 +1460,19 @@ impl Process {
                 } else {
                     Duration::ZERO
                 };
-                if !matches!(a[0], 0 | 1 | 7 | 8 | 9) {
+                if !matches!(a[0], 0 | 1 | 7 | 8 | 9)
+                    || a[1] & !(abi::O_CLOEXEC | abi::O_NONBLOCK) != 0
+                {
                     return Err(Errno::EINVAL);
                 }
                 self.add_file(Arc::new(TimerFd::new(realtime)), a[1])
             }
             Call::TimerfdSettime => {
                 const TFD_TIMER_ABSTIME: u64 = 1;
+                const TFD_TIMER_CANCEL_ON_SET: u64 = 2;
+                if a[1] & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let (interval, value) = (
                     self.timespec(a[2])?,
                     self.timespec(user_address(a[2], 16)?)?,
@@ -1413,6 +1495,9 @@ impl Process {
                     return Err(Errno::EINVAL);
                 }
                 let flags = if call == Call::EpollCreate1 { a[0] } else { 0 };
+                if flags & !abi::O_CLOEXEC != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 self.add_file(Arc::new(Epoll::new()), flags)
             }
             Call::EpollCtl => {
@@ -1535,6 +1620,15 @@ impl Process {
             Call::Execve => self.exec(a[0], a[1], a[2]),
             Call::Wait4 => {
                 const WNOHANG: u64 = 1;
+                // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL,
+                // __WCLONE.
+                if a[2] as u32 & !(1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                // The lowest pid has no negation, as on Linux.
+                if a[0] as i32 == i32::MIN {
+                    return Err(Errno::ESRCH);
+                }
                 let which = i64::from(a[0] as i32);
                 match self.shared.wait(which, a[2] & WNOHANG != 0)? {
                     None => Ok(0),
@@ -1773,19 +1867,24 @@ impl Process {
             }
             Call::Nanosleep => {
                 let duration = self.timespec(a[0])?;
-                self.sleep_until(time::now().saturating_add(duration))
+                self.sleep_for(duration, a[1])
             }
             Call::ClockNanosleep => {
+                if !matches!(a[0], 0..=9 | 11) {
+                    return Err(Errno::EINVAL);
+                }
                 let duration = self.timespec(a[2])?;
-                if a[1] & 1 != 0 {
+                if a[1] & 1 == 0 {
+                    // Relative: what is left goes to `rem` if a signal
+                    // ends the sleep early.
+                    self.sleep_for(duration, a[3])
+                } else {
                     let epoch = if matches!(a[0], 0 | 5 | 8 | 11) {
                         Duration::from_secs(BOOT_EPOCH)
                     } else {
                         Duration::ZERO
                     };
                     self.sleep_until(duration.saturating_sub(epoch))
-                } else {
-                    self.sleep_until(time::now().saturating_add(duration))
                 }
             }
             Call::SchedYield => {
@@ -2511,6 +2610,129 @@ impl Process {
         Ok(done)
     }
 
+    /// The descriptor `fd`, if it is more than an `O_PATH` place: calls
+    /// that read or change the file itself refuse those with `EBADF`.
+    fn not_path_only(&self, fd: u64) -> Result<Arc<dyn File>> {
+        let file = self.files().get(fd)?;
+        if file.vfs().is_some_and(|open| open.options().path) {
+            return Err(Errno::EBADF);
+        }
+        Ok(file)
+    }
+
+    /// Extended attributes, once the file was found: none of Kestrel's
+    /// file systems keeps any, so there is nothing to list and nothing to
+    /// get, set or remove.
+    fn xattr(&self, call: Call) -> Result<u64> {
+        match call {
+            Call::Listxattr | Call::Llistxattr | Call::Flistxattr => Ok(0),
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
+    /// `readv`, `writev` and their positioned forms: `preadv` and
+    /// `pwritev` at an offset, `preadv2` and `pwritev2` at an offset or (-1)
+    /// the file position, with `RWF_*` flags.
+    fn vectored(&mut self, call: Call, a: [u64; 6]) -> Result<u64> {
+        // RWF_HIPRI, RWF_DSYNC, RWF_SYNC, RWF_NOWAIT.
+        const KNOWN: u64 = 1 | 2 | 4 | 8;
+        let write = matches!(call, Call::Writev | Call::Pwritev | Call::Pwritev2);
+        let (offset, flags) = match call {
+            Call::Readv | Call::Writev => (None, 0),
+            Call::Preadv | Call::Pwritev => {
+                if (a[3] as i64) < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                (Some(a[3]), 0)
+            }
+            _ => match a[3] as i64 {
+                -1 => (None, a[5]),
+                at if at < 0 => return Err(Errno::EINVAL),
+                at => (Some(at as u64), a[5]),
+            },
+        };
+        // The descriptor first, as on Linux: a bad one is EBADF whatever
+        // the flags say.
+        let file = self.files().get(a[0])?;
+        if flags & !KNOWN != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if a[2] > 1024 {
+            return Err(Errno::EINVAL);
+        }
+        let mut vectors = Vec::new();
+        let mut sum = 0u64;
+        for index in 0..a[2] {
+            let mut vector = [0; 16];
+            self.memory()
+                .read(user_address(a[1], 16 * index)?, &mut vector)?;
+            let base = u64::from_le_bytes(vector[..8].try_into().expect("8 bytes"));
+            let len = u64::from_le_bytes(vector[8..].try_into().expect("8 bytes"));
+            // The lengths have to add up to something a result can say.
+            sum = sum.saturating_add(len);
+            if sum > i64::MAX as u64 {
+                return Err(Errno::EINVAL);
+            }
+            vectors.push((base, len as usize));
+        }
+        let nowait = flags & 8 != 0 || self.files().nonblocking(a[0]);
+        let mut total = 0u64;
+        for (base, len) in vectors {
+            let mut buffer = alloc::vec![0; len.min(1 << 20)];
+            let at = offset.map(|offset| offset + total);
+            let done = if write {
+                self.memory().read(base, &mut buffer)?;
+                let result = match (at, nowait) {
+                    (Some(at), _) => file.write_at(at, &buffer),
+                    (None, true) => file.try_write(&buffer),
+                    (None, false) => file.write(&buffer),
+                };
+                match result {
+                    Ok(done) => done,
+                    Err(_) if total > 0 => break,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let result = match (at, nowait) {
+                    (Some(at), _) => file.read_at(at, &mut buffer),
+                    (None, true) => file.try_read(&mut buffer),
+                    (None, false) => file.read(&mut buffer),
+                };
+                let read = match result {
+                    Ok(read) => read,
+                    Err(_) if total > 0 => break,
+                    Err(error) => return Err(error),
+                };
+                self.memory().write(base, &buffer[..read])?;
+                read
+            };
+            total += done as u64;
+            if done < len {
+                break;
+            }
+        }
+        // RWF_DSYNC, RWF_SYNC: as if the file were opened O_SYNC.
+        if write && flags & (2 | 4) != 0 {
+            file.sync()?;
+        }
+        Ok(total)
+    }
+
+    /// Sleep for `duration`. If a signal ends it early (`EINTR`), the time
+    /// left goes to the `struct timespec` at `remaining`, if that is not 0.
+    fn sleep_for(&self, duration: Duration, remaining: u64) -> Result<u64> {
+        let deadline = time::now().saturating_add(duration);
+        let slept = self.sleep_until(deadline);
+        if slept == Err(Errno::EINTR) && remaining != 0 {
+            let left = deadline.saturating_sub(time::now());
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&left.as_secs().to_le_bytes());
+            out[8..].copy_from_slice(&u64::from(left.subsec_nanos()).to_le_bytes());
+            self.memory().write(remaining, &out)?;
+        }
+        slept
+    }
+
     /// Sleep until `deadline`, or until a signal comes (`EINTR`).
     fn sleep_until(&self, deadline: Duration) -> Result<u64> {
         loop {
@@ -2546,6 +2768,8 @@ impl Process {
         )?;
         let metadata = file.inode().metadata();
         let file: Arc<dyn File> = match metadata.kind {
+            // O_PATH: the node itself, whatever is behind it.
+            _ if flags & abi::O_PATH != 0 => Arc::new(VfsFile(file)),
             FileType::CharDevice => open_device(metadata.rdev)?,
             FileType::Fifo => {
                 let access = flags & 3;
@@ -2656,6 +2880,10 @@ impl Process {
     }
 
     fn unlink(&mut self, directory: u64, path: u64, flags: u64) -> Result<u64> {
+        // AT_REMOVEDIR is the only flag; Linux checks before anything else.
+        if flags & !AT_REMOVEDIR != 0 {
+            return Err(Errno::EINVAL);
+        }
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
         self.vfs
@@ -2665,8 +2893,14 @@ impl Process {
 
     fn readlink(&mut self, directory: u64, path: u64, out: u64, size: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let base = self.base(directory, &path)?;
-        let target = self.vfs.resolve(&base, &path, false)?.inode().read_link()?;
+        // An empty path reads the link the descriptor is (`O_PATH`).
+        let target = if path.is_empty() {
+            let file = self.files().get(directory)?;
+            file.vfs().ok_or(Errno::ENOENT)?.inode().read_link()?
+        } else {
+            let base = self.base(directory, &path)?;
+            self.vfs.resolve(&base, &path, false)?.inode().read_link()?
+        };
         let len = target.len().min(size as usize);
         self.memory().write(out, &target.as_bytes()[..len])?;
         Ok(len as u64)
@@ -2827,7 +3061,15 @@ impl Process {
         const TCSETSF2: u64 = 0x402C_542D;
         const SPEED: u32 = 115_200;
         const FIONBIO: u64 = 0x5421;
+        const FIONREAD: u64 = 0x541B;
         let file = self.files().get(fd)?;
+        if request == FIONREAD
+            && let Some(count) = file.readable_bytes()
+        {
+            let count = i32::try_from(count).unwrap_or(i32::MAX);
+            self.memory().write(argument, &count.to_le_bytes())?;
+            return Ok(0);
+        }
         if request == FIONBIO {
             let mut on = [0u8; 4];
             self.memory().read(argument, &mut on)?;
@@ -2980,6 +3222,11 @@ impl Process {
 }
 
 /// The signal a CPU exception means.
+/// `si_code` of a `SIGSEGV`: nothing mapped there, or a mapping that does
+/// not allow the access.
+const SEGV_MAPERR: i32 = 1;
+const SEGV_ACCERR: i32 = 2;
+
 fn signal_for(reason: ReturnReason) -> u8 {
     if reason.memory_fault().is_some() {
         return SIGSEGV;

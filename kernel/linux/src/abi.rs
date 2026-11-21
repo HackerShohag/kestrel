@@ -14,6 +14,10 @@ pub enum Call {
     Write,
     Readv,
     Writev,
+    Preadv,
+    Pwritev,
+    Preadv2,
+    Pwritev2,
     Pread64,
     Open,
     Openat,
@@ -32,6 +36,7 @@ pub enum Call {
     Mknod,
     Mknodat,
     Personality,
+    RtSigpending,
     ClockGetres,
     Rmdir,
     Unlink,
@@ -124,6 +129,18 @@ pub enum Call {
     Renameat2,
     Chmod,
     Fchmod,
+    Setxattr,
+    Lsetxattr,
+    Fsetxattr,
+    Getxattr,
+    Lgetxattr,
+    Fgetxattr,
+    Listxattr,
+    Llistxattr,
+    Flistxattr,
+    Removexattr,
+    Lremovexattr,
+    Fremovexattr,
     Fchmodat,
     Chown,
     Fchown,
@@ -238,6 +255,22 @@ pub fn call(number: u64) -> Option<Call> {
         17 => Pread64,
         19 => Readv,
         20 => Writev,
+        188 => Setxattr,
+        189 => Lsetxattr,
+        190 => Fsetxattr,
+        191 => Getxattr,
+        192 => Lgetxattr,
+        193 => Fgetxattr,
+        194 => Listxattr,
+        195 => Llistxattr,
+        196 => Flistxattr,
+        197 => Removexattr,
+        198 => Lremovexattr,
+        199 => Fremovexattr,
+        295 => Preadv,
+        296 => Pwritev,
+        327 => Preadv2,
+        328 => Pwritev2,
         21 => Access,
         24 => SchedYield,
         28 => Madvise,
@@ -253,6 +286,7 @@ pub fn call(number: u64) -> Option<Call> {
         81 => Fchdir,
         133 => Mknod,
         135 => Personality,
+        127 => RtSigpending,
         229 => ClockGetres,
         259 => Mknodat,
         83 => Mkdir,
@@ -349,6 +383,7 @@ pub fn call(number: u64) -> Option<Call> {
         50 => Fchdir,
         33 => Mknodat,
         92 => Personality,
+        136 => RtSigpending,
         114 => ClockGetres,
         56 => Openat,
         57 => Close,
@@ -358,6 +393,22 @@ pub fn call(number: u64) -> Option<Call> {
         64 => Write,
         65 => Readv,
         66 => Writev,
+        5 => Setxattr,
+        6 => Lsetxattr,
+        7 => Fsetxattr,
+        8 => Getxattr,
+        9 => Lgetxattr,
+        10 => Fgetxattr,
+        11 => Listxattr,
+        12 => Llistxattr,
+        13 => Flistxattr,
+        14 => Removexattr,
+        15 => Lremovexattr,
+        16 => Fremovexattr,
+        69 => Preadv,
+        70 => Pwritev,
+        286 => Preadv2,
+        287 => Pwritev2,
         67 => Pread64,
         78 => Readlinkat,
         79 => Newfstatat,
@@ -472,6 +523,7 @@ pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 pub const O_NONBLOCK: u64 = 0o4000;
+pub const O_PATH: u64 = 0o10000000;
 #[cfg(not(target_arch = "aarch64"))]
 pub const O_DIRECTORY: u64 = 0o200000;
 #[cfg(not(target_arch = "aarch64"))]
@@ -483,6 +535,16 @@ pub const O_NOFOLLOW: u64 = 0o100000;
 
 /// What `open`'s `flags` and `mode` ask the VFS for.
 pub fn open_options(flags: u64, mode: u64) -> OpenOptions {
+    // O_PATH keeps only O_DIRECTORY and O_NOFOLLOW (and O_CLOEXEC, which is
+    // the descriptor's), as on Linux.
+    if flags & O_PATH != 0 {
+        return OpenOptions {
+            directory: flags & O_DIRECTORY != 0,
+            no_follow: flags & O_NOFOLLOW != 0,
+            path: true,
+            ..OpenOptions::default()
+        };
+    }
     let access = flags & O_ACCMODE;
     OpenOptions {
         read: access == 0 || access == 2,
@@ -493,6 +555,7 @@ pub fn open_options(flags: u64, mode: u64) -> OpenOptions {
         truncate: flags & O_TRUNC != 0,
         directory: flags & O_DIRECTORY != 0,
         no_follow: flags & O_NOFOLLOW != 0,
+        path: false,
         permissions: (mode & 0o7777) as u16,
     }
 }

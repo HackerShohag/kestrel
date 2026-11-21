@@ -233,6 +233,10 @@ impl File for ReadEnd {
         metadata(&self.0)
     }
 
+    fn readable_bytes(&self) -> Option<usize> {
+        Some(self.0.data.lock().len())
+    }
+
     fn access_mode(&self) -> u64 {
         0
     }
@@ -333,6 +337,10 @@ impl File for BothEnds {
 
     fn metadata(&self) -> Metadata {
         self.0.metadata()
+    }
+
+    fn readable_bytes(&self) -> Option<usize> {
+        self.0.readable_bytes()
     }
 
     fn access_mode(&self) -> u64 {

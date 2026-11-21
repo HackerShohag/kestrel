@@ -194,6 +194,16 @@ impl Thread {
         None
     }
 
+    /// The signals waiting for this thread: its own and its process's
+    /// (`rt_sigpending`). Those it does not block are delivered before it
+    /// could ask, so in practice these are blocked ones.
+    pub fn pending(&self) -> u64 {
+        let shared = self
+            .process()
+            .map_or(0, |process| process.pending.load(Ordering::Acquire));
+        self.pending.load(Ordering::Acquire) | shared
+    }
+
     /// Whether a wait of this thread should end: a signal it can take, the
     /// process ending, or the thread doomed.
     pub fn interrupted(&self) -> bool {
