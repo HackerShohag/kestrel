@@ -20,17 +20,20 @@ extern crate alloc;
 pub mod cpio;
 pub mod errno;
 pub mod inode;
+pub mod permission;
 pub mod ramfs;
 pub mod sparse;
 pub mod vfs;
 
 pub use errno::{Errno, Result};
 pub use inode::{Change, DirEntry, FileType, FsStats, Inode, Metadata, Times};
+pub use permission::Credentials;
 pub use vfs::{Location, OpenFile, OpenOptions, Vfs, Whence};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permission::Credentials;
     use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -73,6 +76,112 @@ mod tests {
     fn mkdir(vfs: &Vfs, at: &Arc<Location>, path: &str) {
         vfs.make_node(at, path, FileType::Directory, 0o755, (0, 0))
             .unwrap();
+    }
+
+    #[test]
+    fn credentials_are_checked() {
+        use crate::inode::Change;
+        let (vfs, root) = tree();
+        let user = Credentials {
+            uid: 100,
+            gid: 100,
+            groups: alloc::vec![50],
+            privileged: false,
+        };
+        let other = Credentials {
+            uid: 200,
+            gid: 200,
+            groups: alloc::vec::Vec::new(),
+            privileged: false,
+        };
+        let read_only = OpenOptions {
+            read: true,
+            ..OpenOptions::default()
+        };
+        let create = OpenOptions {
+            write: true,
+            create: true,
+            permissions: 0o600,
+            ..OpenOptions::default()
+        };
+        // Root's 0600 file and 0700 directory keep a user out.
+        write(&vfs, &root, "/secret", b"x");
+        let private = |path: &str, bits: u16| {
+            vfs.resolve(&root, path, true)
+                .unwrap()
+                .inode()
+                .set_attributes(&Change {
+                    permissions: Some(bits),
+                    ..Change::default()
+                })
+                .unwrap();
+        };
+        private("/secret", 0o600);
+        assert_eq!(
+            vfs.open_as(&user, &root, "/secret", read_only).err(),
+            Some(Errno::EACCES)
+        );
+        mkdir(&vfs, &root, "/locked");
+        write(&vfs, &root, "/locked/inside", b"y");
+        private("/locked", 0o700);
+        assert_eq!(
+            vfs.stat_as(&user, &root, "/locked/inside", true).err(),
+            Some(Errno::EACCES)
+        );
+        // Not in a 0755 directory of root's, but in a sticky 1777 one,
+        // where the file is the user's.
+        assert_eq!(
+            vfs.open_as(&user, &root, "/new", create).err(),
+            Some(Errno::EACCES)
+        );
+        mkdir(&vfs, &root, "/tmp");
+        private("/tmp", 0o1777);
+        vfs.open_as(&user, &root, "/tmp/mine", create).unwrap();
+        let mine = vfs.stat(&root, "/tmp/mine", true).unwrap();
+        assert_eq!((mine.uid, mine.gid, mine.permissions), (100, 100, 0o600));
+        // Opened as made, though 0600 is not the other's; the other may
+        // not remove it.
+        assert_eq!(
+            vfs.open_as(&other, &root, "/tmp/mine", read_only).err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            vfs.unlink_as(&other, &root, "/tmp/mine", false).err(),
+            Some(Errno::EPERM)
+        );
+        // A set-group-ID directory passes its group on, to directories as
+        // the bit too.
+        mkdir(&vfs, &root, "/shared");
+        vfs.resolve(&root, "/shared", true)
+            .unwrap()
+            .inode()
+            .set_attributes(&Change {
+                permissions: Some(0o2777),
+                gid: Some(50),
+                ..Change::default()
+            })
+            .unwrap();
+        vfs.make_node_as(
+            &user,
+            &root,
+            "/shared/sub",
+            FileType::Directory,
+            0o755,
+            (0, 0),
+        )
+        .unwrap();
+        let sub = vfs.stat(&root, "/shared/sub", true).unwrap();
+        assert_eq!((sub.gid, sub.permissions & 0o2000), (50, 0o2000));
+        // Renaming away from a sticky directory follows the same rule.
+        assert_eq!(
+            vfs.rename_as(&other, &root, "/tmp/mine", &root, "/tmp/stolen")
+                .err(),
+            Some(Errno::EPERM)
+        );
+        vfs.rename_as(&user, &root, "/tmp/mine", &root, "/tmp/moved")
+            .unwrap();
+        // The forms without credentials are the kernel's: everything goes.
+        assert!(vfs.open(&root, "/secret", read_only).is_ok());
     }
 
     #[test]

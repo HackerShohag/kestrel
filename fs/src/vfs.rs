@@ -8,6 +8,14 @@
 //! from. That is all `..` needs, also across a mount: the root of a
 //! mounted file system was reached from the directory the mount point is
 //! in. There is no cache of names; every lookup asks the file system.
+//!
+//! Every operation has a form that takes the caller's [`Credentials`]
+//! (`resolve_as`, `open_as`...) and checks permissions as Linux does:
+//! searching each directory on the way, reading or writing what is
+//! opened, writing the directory an entry is made in or removed from
+//! (with the sticky bit's rule). New nodes belong to the caller, or take
+//! the group of a set-group-ID directory. The forms without `_as` act as
+//! the kernel itself, with every right.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -16,7 +24,8 @@ use alloc::vec::Vec;
 use kestrel_core::sync::SpinLock;
 
 use crate::errno::{Errno, Result};
-use crate::inode::{DirEntry, FileType, Inode, Metadata};
+use crate::inode::{Change, DirEntry, FileType, Inode, Metadata};
+use crate::permission::{Credentials, EXECUTE, READ, ROOT, SET_GID, WRITE};
 
 /// How many symbolic links one resolution may follow.
 pub const SYMLINK_MAX: usize = 40;
@@ -94,7 +103,7 @@ impl Vfs {
     /// Mount the file system whose root directory is `root` on the
     /// directory at `path`.
     pub fn mount(&self, start: &Arc<Location>, path: &str, root: Arc<dyn Inode>) -> Result<()> {
-        let point = self.resolve(start, path, true)?;
+        let point = self.resolve_as(&ROOT, start, path, true)?;
         if point.inode.kind() != FileType::Directory || root.kind() != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
@@ -157,12 +166,24 @@ impl Vfs {
         path: &str,
         follow: bool,
     ) -> Result<Arc<Location>> {
+        self.resolve_as(&ROOT, start, path, follow)
+    }
+
+    /// [`resolve`](Vfs::resolve), searching each directory as `creds`.
+    pub fn resolve_as(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        path: &str,
+        follow: bool,
+    ) -> Result<Arc<Location>> {
         let mut links = 0;
-        self.walk(start, path, follow, &mut links)
+        self.walk(creds, start, path, follow, &mut links)
     }
 
     fn walk(
         &self,
+        creds: &Credentials,
         start: &Arc<Location>,
         path: &str,
         follow: bool,
@@ -187,6 +208,9 @@ impl Vfs {
             if here.inode.kind() != FileType::Directory {
                 return Err(Errno::ENOTDIR);
             }
+            // Going through a directory, `.` and `..` too, takes search
+            // permission on it.
+            creds.check(&here.inode.metadata(), EXECUTE)?;
             match name {
                 "." => continue,
                 ".." => {
@@ -205,7 +229,7 @@ impl Vfs {
                     return Err(Errno::ELOOP);
                 }
                 let target = inode.read_link()?;
-                here = self.walk(&here, &target, true, links)?;
+                here = self.walk(creds, &here, &target, true, links)?;
                 continue;
             }
             here = Arc::new(Location {
@@ -224,6 +248,16 @@ impl Vfs {
     /// make something report `EEXIST` instead, as Linux does).
     pub fn resolve_parent<'a>(
         &self,
+        start: &Arc<Location>,
+        path: &'a str,
+    ) -> Result<(Arc<Location>, &'a str)> {
+        self.resolve_parent_as(&ROOT, start, path)
+    }
+
+    /// [`resolve_parent`](Vfs::resolve_parent) as `creds`.
+    pub fn resolve_parent_as<'a>(
+        &self,
+        creds: &Credentials,
         start: &Arc<Location>,
         path: &'a str,
     ) -> Result<(Arc<Location>, &'a str)> {
@@ -246,11 +280,13 @@ impl Vfs {
         let directory = match directory {
             "" if trimmed.starts_with('/') => self.root.clone(),
             "" => start.clone(),
-            directory => self.resolve(start, directory, true)?,
+            directory => self.resolve_as(creds, start, directory, true)?,
         };
         if directory.inode.kind() != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
+        // The entry is looked up in it.
+        creds.check(&directory.inode.metadata(), EXECUTE)?;
         if name == "." || name == ".." {
             return Err(Errno::EINVAL);
         }
@@ -267,15 +303,34 @@ impl Vfs {
         path: &str,
         options: OpenOptions,
     ) -> Result<OpenFile> {
-        let location = match self.resolve(start, path, !options.no_follow) {
+        self.open_as(&ROOT, start, path, options)
+    }
+
+    /// [`open`](Vfs::open) as `creds`: the file has to allow what is asked
+    /// (`O_PATH` asks nothing); a file made now is opened whatever its
+    /// mode says, as on Linux.
+    pub fn open_as(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        path: &str,
+        options: OpenOptions,
+    ) -> Result<OpenFile> {
+        let mut made = false;
+        let location = match self.resolve_as(creds, start, path, !options.no_follow) {
             Ok(_) if options.create && options.exclusive => return Err(Errno::EEXIST),
             Ok(location) => location,
             Err(Errno::ENOENT) if options.create => {
-                let (directory, name) = self.resolve_parent(start, path)?;
-                let inode =
-                    directory
-                        .inode
-                        .create(name, FileType::Regular, options.permissions, (0, 0))?;
+                let (directory, name) = self.resolve_parent_as(creds, start, path)?;
+                let inode = self.make_in(
+                    creds,
+                    &directory,
+                    name,
+                    FileType::Regular,
+                    options.permissions,
+                    (0, 0),
+                )?;
+                made = true;
                 Arc::new(Location {
                     inode,
                     parent: Some(directory),
@@ -283,6 +338,15 @@ impl Vfs {
             }
             Err(error) => return Err(error),
         };
+        if !made && !options.path {
+            let want = if options.read { READ } else { 0 }
+                | if options.write || options.truncate {
+                    WRITE
+                } else {
+                    0
+                };
+            creds.check(&location.inode.metadata(), want)?;
+        }
         let kind = location.inode.kind();
         if options.no_follow && kind == FileType::Symlink && !options.path {
             return Err(Errno::ELOOP);
@@ -314,25 +378,106 @@ impl Vfs {
         permissions: u16,
         rdev: (u32, u32),
     ) -> Result<Arc<dyn Inode>> {
+        self.make_node_as(&ROOT, start, path, kind, permissions, rdev)
+    }
+
+    /// [`make_node`](Vfs::make_node) as `creds`.
+    pub fn make_node_as(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        path: &str,
+        kind: FileType,
+        permissions: u16,
+        rdev: (u32, u32),
+    ) -> Result<Arc<dyn Inode>> {
         let (directory, name) = self
-            .resolve_parent(start, path)
+            .resolve_parent_as(creds, start, path)
             .map_err(|error| match error {
                 Errno::EINVAL => Errno::EEXIST,
                 other => other,
             })?;
-        directory.inode.create(name, kind, permissions, rdev)
+        self.make_in(creds, &directory, name, kind, permissions, rdev)
+    }
+
+    /// Make `name` in `directory` as `creds`: writing the directory, and
+    /// owned by the caller (the directory's group if it is set-group-ID,
+    /// which a new directory inherits too).
+    fn make_in(
+        &self,
+        creds: &Credentials,
+        directory: &Arc<Location>,
+        name: &str,
+        kind: FileType,
+        permissions: u16,
+        rdev: (u32, u32),
+    ) -> Result<Arc<dyn Inode>> {
+        let parent = directory.inode.metadata();
+        creds.check(&parent, WRITE | EXECUTE)?;
+        let (uid, gid, set_gid) = creds.new_owner(&parent);
+        let permissions = if set_gid && kind == FileType::Directory {
+            permissions | SET_GID
+        } else {
+            permissions
+        };
+        let inode = directory.inode.create(name, kind, permissions, rdev)?;
+        Self::own(&inode, uid, gid)?;
+        Ok(inode)
+    }
+
+    /// Give a node just made its owner, unless that is root's, which every
+    /// node starts with.
+    fn own(inode: &Arc<dyn Inode>, uid: u32, gid: u32) -> Result<()> {
+        if (uid, gid) == (0, 0) {
+            return Ok(());
+        }
+        inode.set_attributes(&Change {
+            uid: Some(uid),
+            gid: Some(gid),
+            ..Change::default()
+        })
     }
 
     /// Make a symbolic link at `path` that points at `target`.
     pub fn symlink(&self, start: &Arc<Location>, target: &str, path: &str) -> Result<()> {
-        let (directory, name) = self.resolve_parent(start, path)?;
-        directory.inode.symlink(name, target).map(|_| ())
+        self.symlink_as(&ROOT, start, target, path)
+    }
+
+    /// [`symlink`](Vfs::symlink) as `creds`.
+    pub fn symlink_as(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        target: &str,
+        path: &str,
+    ) -> Result<()> {
+        let (directory, name) = self.resolve_parent_as(creds, start, path)?;
+        let parent = directory.inode.metadata();
+        creds.check(&parent, WRITE | EXECUTE)?;
+        let inode = directory.inode.symlink(name, target)?;
+        let (uid, gid, _) = creds.new_owner(&parent);
+        Self::own(&inode, uid, gid)
     }
 
     /// Give the file at `existing` the new name `path`.
     pub fn link(&self, start: &Arc<Location>, existing: &str, path: &str) -> Result<()> {
-        let target = self.resolve(start, existing, false)?;
-        let (directory, name) = self.resolve_parent(start, path)?;
+        self.link_as(&ROOT, start, existing, start, path, false)
+    }
+
+    /// `linkat` as `creds`: `existing` (from `from`, following a link at
+    /// its end with `follow`) gets the name `path` (from `to`).
+    pub fn link_as(
+        &self,
+        creds: &Credentials,
+        from: &Arc<Location>,
+        existing: &str,
+        to: &Arc<Location>,
+        path: &str,
+        follow: bool,
+    ) -> Result<()> {
+        let target = self.resolve_as(creds, from, existing, follow)?;
+        let (directory, name) = self.resolve_parent_as(creds, to, path)?;
+        creds.check(&directory.inode.metadata(), WRITE | EXECUTE)?;
         directory.inode.link(name, &target.inode)
     }
 
@@ -346,9 +491,32 @@ impl Vfs {
         new_start: &Arc<Location>,
         new: &str,
     ) -> Result<()> {
-        let (from, name) = self.resolve_parent(old_start, old)?;
-        let (to, new_name) = self.resolve_parent(new_start, new)?;
+        self.rename_as(&ROOT, old_start, old, new_start, new)
+    }
+
+    /// [`rename`](Vfs::rename) as `creds`: removing the old name (and a
+    /// name it replaces) and making the new one have to be allowed, and a
+    /// directory that moves to another parent has to be writable itself.
+    pub fn rename_as(
+        &self,
+        creds: &Credentials,
+        old_start: &Arc<Location>,
+        old: &str,
+        new_start: &Arc<Location>,
+        new: &str,
+    ) -> Result<()> {
+        let (from, name) = self.resolve_parent_as(creds, old_start, old)?;
+        let (to, new_name) = self.resolve_parent_as(creds, new_start, new)?;
         let source = from.inode.lookup(name)?.metadata();
+        creds.may_remove(&from.inode.metadata(), &source)?;
+        let target_directory = to.inode.metadata();
+        match to.inode.lookup(new_name) {
+            Ok(replaced) => creds.may_remove(&target_directory, &replaced.metadata())?,
+            Err(_) => creds.check(&target_directory, WRITE | EXECUTE)?,
+        }
+        if source.kind == FileType::Directory && from.identity() != to.identity() {
+            creds.check(&source, WRITE)?;
+        }
         if from.inode.metadata().device != to.inode.metadata().device {
             return Err(Errno::EXDEV);
         }
@@ -371,7 +539,20 @@ impl Vfs {
 
     /// Remove the name `path`; with `directory`, an empty directory.
     pub fn unlink(&self, start: &Arc<Location>, path: &str, directory: bool) -> Result<()> {
-        let (parent, name) = self.resolve_parent(start, path)?;
+        self.unlink_as(&ROOT, start, path, directory)
+    }
+
+    /// [`unlink`](Vfs::unlink) as `creds`.
+    pub fn unlink_as(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        path: &str,
+        directory: bool,
+    ) -> Result<()> {
+        let (parent, name) = self.resolve_parent_as(creds, start, path)?;
+        let child = parent.inode.lookup(name)?.metadata();
+        creds.may_remove(&parent.inode.metadata(), &child)?;
         if directory {
             // The directory itself, not what may be mounted on it.
             let metadata = parent.inode.lookup(name)?.metadata();
@@ -385,7 +566,21 @@ impl Vfs {
 
     /// What `stat` (with `follow`) or `lstat` reports for `path`.
     pub fn stat(&self, start: &Arc<Location>, path: &str, follow: bool) -> Result<Metadata> {
-        Ok(self.resolve(start, path, follow)?.inode.metadata())
+        self.stat_as(&ROOT, start, path, follow)
+    }
+
+    /// [`stat`](Vfs::stat) as `creds`.
+    pub fn stat_as(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        path: &str,
+        follow: bool,
+    ) -> Result<Metadata> {
+        Ok(self
+            .resolve_as(creds, start, path, follow)?
+            .inode
+            .metadata())
     }
 
     /// The path of `location` from the root, as `getcwd` reports it.
