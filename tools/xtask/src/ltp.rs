@@ -420,7 +420,8 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
     };
     let mut shown = 0;
     let mut length = 0;
-    let mut last_change = Instant::now();
+    let started = Instant::now();
+    let mut last_change = started;
     let mut hung = None;
     loop {
         let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
@@ -444,7 +445,12 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
         if text.contains("LTP-DONE") || child.try_wait().map_err(|e| e.to_string())?.is_some() {
             break;
         }
-        if text.contains("No bootable option or device was found") {
+        // The firmware either says it found nothing, or (OVMF under KVM)
+        // hangs before it starts the loader.
+        let stalled = text.contains("No bootable option or device was found")
+            || (!text.contains(options.arch.started_marker())
+                && started.elapsed() > crate::FIRMWARE_TIMEOUT);
+        if stalled {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();

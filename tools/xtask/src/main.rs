@@ -101,7 +101,7 @@ impl Arch {
 
     /// A line that shows the machine got as far as running our code: the
     /// loader's first line, or the kernel's where there is no loader.
-    fn started_marker(self) -> &'static str {
+    pub fn started_marker(self) -> &'static str {
         match self {
             Arch::X86_64 => LOADER_MARKER,
             Arch::Aarch64 => "kestrel-core: entered",
@@ -114,7 +114,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 const LOADER_MARKER: &str = "kestrel-boot: started";
 /// How long the firmware gets to start the loader. OVMF under KVM
 /// occasionally hangs before it boots anything; such a run is repeated.
-const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const FIRMWARE_TIMEOUT: Duration = Duration::from_secs(20);
 const FIRMWARE_ATTEMPTS: u32 = 6;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -695,10 +695,21 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
     command
 }
 
+/// QEMU for `options`, with `KESTREL_QEMU_ARGS` (split at white space)
+/// added: a monitor socket to look at a machine that hung, for example.
 fn qemu(options: &Options, esp: &Path) -> Result<Command> {
-    if options.arch == Arch::Aarch64 {
-        return Ok(qemu_aarch64(options, esp));
+    let mut command = if options.arch == Arch::Aarch64 {
+        qemu_aarch64(options, esp)
+    } else {
+        qemu_x86(options, esp)?
+    };
+    if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
+        command.args(extra.split_whitespace());
     }
+    Ok(command)
+}
+
+fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
     let (code, vars_template) = find_ovmf()?;
     // The firmware writes to its variable store, so it gets a private copy.
     let vars = workspace_root().join("target/OVMF_VARS.fd");
