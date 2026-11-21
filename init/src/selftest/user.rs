@@ -18,6 +18,7 @@ use kestrel_core::arch::user::{ReturnReason, UserContext};
 use kestrel_core::cpu;
 use kestrel_core::mm::PAGE_SIZE;
 use kestrel_core::mm::vm::{self, UFrame, USER_END, VmError, VmPerms, VmSpace};
+use kestrel_core::sync::SpinLock;
 use kestrel_core::task::Task;
 
 use super::wait_until;
@@ -590,6 +591,71 @@ pub fn unmap_range_is_one_flush() -> Result<(), String> {
         after_frames == before_frames,
         "{} frames leaked",
         before_frames as isize - after_frames as isize
+    );
+    Ok(())
+}
+
+pub fn lock_waiter_answers_flushes() -> Result<(), String> {
+    // Another CPU has the address space loaded and waits for a spin lock
+    // this task holds, with interrupts masked as spin locks have them.
+    // Unmapping a page now asks that CPU to flush and waits for it; the
+    // waiter has to answer from its spin loop, or both CPUs stop for good
+    // (LTP's fcntl34 found this: `Memory`'s lock held across `munmap`).
+    if cpu::online_count() < 2 {
+        kestrel_core::kprintln!("        (one CPU; not exercised)");
+        return Ok(());
+    }
+    let vm = address_space()?;
+    let data = UFrame::alloc_zeroed().ok_or_else(oom)?;
+    vm.map(DATA, data, VmPerms::READ)
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    let lock = Arc::new(SpinLock::new(()));
+    // 1: the address space is loaded on the waiter's CPU; 2: the waiter is
+    // about to take the lock; 3: it got it.
+    let stage = Arc::new(AtomicUsize::new(0));
+    let waiter_cpu = (cpu::current_id() + 1) % cpu::online_count();
+    let nudger = Nudger::start()?;
+    let waiter = {
+        let (vm, lock, stage) = (vm.clone(), lock.clone(), stage.clone());
+        kestrel_sched::spawn_on(waiter_cpu, "lock waiter", move || {
+            let mut context = context(TOUCH);
+            // Back from user mode the space stays loaded on this CPU.
+            while !matches!(context.execute(&vm), ReturnReason::Interrupted) {}
+            stage.store(1, Ordering::SeqCst);
+            while stage.load(Ordering::SeqCst) != 2 {
+                core::hint::spin_loop();
+            }
+            drop(lock.lock());
+            stage.store(3, Ordering::SeqCst);
+            vm::leave_user_space();
+        })
+        .ok_or_else(oom)?
+    };
+    let loaded = wait_until(Duration::from_secs(10), || {
+        stage.load(Ordering::SeqCst) == 1
+    });
+    nudger.stop();
+    let unmapped = if loaded {
+        let guard = lock.lock();
+        stage.store(2, Ordering::SeqCst);
+        // Give the waiter time to reach its spin loop.
+        let until = kestrel_core::time::now() + Duration::from_millis(5);
+        while kestrel_core::time::now() < until {
+            core::hint::spin_loop();
+        }
+        let unmapped = vm.unmap(DATA);
+        drop(guard);
+        unmapped.map(|_| ())
+    } else {
+        stage.store(2, Ordering::SeqCst);
+        Ok(())
+    };
+    waiter.join();
+    check!(loaded, "the waiter never ran its program");
+    unmapped.map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    check!(
+        stage.load(Ordering::SeqCst) == 3,
+        "the waiter never got the lock"
     );
     Ok(())
 }

@@ -282,6 +282,10 @@ const TESTS: &[(&str, Test)] = &[
         "user mode: the last handle frees the address space",
         user::last_handle_frees_the_address_space,
     ),
+    (
+        "user mode: a CPU waiting for a spin lock answers flushes",
+        user::lock_waiter_answers_flushes,
+    ),
     #[cfg(target_arch = "x86_64")]
     ("devices: port claims", device::port_claims),
     (

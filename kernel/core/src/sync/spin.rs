@@ -57,6 +57,10 @@ impl<T: ?Sized> SpinLock<T> {
             .is_err()
         {
             while self.locked.load(Ordering::Relaxed) {
+                // The holder may be waiting for this CPU to flush its
+                // translation cache, and interrupts are masked here.
+                #[cfg(target_os = "none")]
+                crate::mm::vm::serve_flush_while_spinning();
                 core::hint::spin_loop();
             }
         }

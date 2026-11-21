@@ -57,6 +57,10 @@ pub(crate) struct CpuLocal {
     pub(crate) quiescent: AtomicU64,
     /// The user address space loaded on this CPU, kept alive while it is.
     pub(crate) active_vm: Cell<Option<Arc<VmInner>>>,
+    /// An address space taken off this CPU while it waited for a spin lock,
+    /// to be freed at the next point where freeing is safe (see
+    /// `mm::vm::serve_flush_while_spinning`).
+    pub(crate) released_vm: Cell<Option<Arc<VmInner>>>,
     /// Number of translation-cache flushes other CPUs have asked for.
     pub(crate) flush_requested: AtomicU64,
     /// Number of those requests that have been served.
@@ -99,6 +103,7 @@ impl CpuLocal {
             need_resched: Cell::new(false),
             quiescent: AtomicU64::new(0),
             active_vm: Cell::new(None),
+            released_vm: Cell::new(None),
             flush_requested: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),
             kernel_flush_seen: AtomicU64::new(0),

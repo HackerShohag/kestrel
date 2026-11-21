@@ -435,6 +435,7 @@ impl VmSpace {
         if let Some(previous) = current {
             previous.active.fetch_and(!bit, Ordering::SeqCst);
         }
+        drop(cpu.released_vm.take());
     }
 
     /// Remove the translations for `pages` from every CPU that has this
@@ -583,6 +584,46 @@ pub(crate) fn handle_flush_request(cpu: &CpuLocal) {
         // interrupts masked.
         drop(released);
     }
+    drop(cpu.released_vm.take());
+}
+
+/// Serve the flush requests aimed at the calling CPU while it waits for a
+/// spin lock. Spin locks mask interrupts, and a CPU that holds the lock
+/// may be in [`shoot_down`] waiting for this one: without this, neither
+/// would ever go on.
+///
+/// The CPU may be anywhere inside the kernel here, in the middle of
+/// changing its frame or heap cache for instance, so nothing is freed: an
+/// address space evicted now waits in `released_vm` for the next interrupt
+/// that serves a flush or the next address-space switch.
+pub(crate) fn serve_flush_while_spinning() {
+    let irq = IrqGuard::new();
+    let cpu = cpu::local(&irq);
+    let requested = cpu.flush_requested.load(Ordering::SeqCst);
+    if cpu.flush_done.load(Ordering::SeqCst) >= requested {
+        return;
+    }
+    let current = cpu.active_vm.take();
+    let retired = current
+        .as_ref()
+        .is_some_and(|current| current.retired.load(Ordering::SeqCst));
+    cpu.active_vm.set(current);
+    if retired {
+        // An earlier eviction still waits to be freed; storing this one
+        // would free that one here. Leave the request to the interrupt.
+        // (It cannot happen: a space is loaded only by `activate`, which
+        // frees the waiting one first.)
+        let waiting = cpu.released_vm.take();
+        let occupied = waiting.is_some();
+        cpu.released_vm.set(waiting);
+        if occupied {
+            return;
+        }
+        cpu.released_vm.set(evict_if_retired(cpu));
+    }
+    arch::flush_all();
+    serve_kernel_flush(cpu);
+    cpu.flush_done.fetch_max(requested, Ordering::SeqCst);
 }
 
 /// Switch the calling CPU back to the kernel's own address space and drop
@@ -600,7 +641,7 @@ pub fn leave_user_space() {
                 .active
                 .fetch_and(!(1 << cpu.index()), Ordering::SeqCst);
         }
-        previous
+        (previous, cpu.released_vm.take())
     };
     // Freeing a whole address space can take a while; do it with
     // interrupts enabled again.
