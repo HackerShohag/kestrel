@@ -342,7 +342,17 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         build(root, options.arch)?;
     }
     options.ltp = true;
-    options.memory_mib = options.memory_mib.max(1536);
+    // The initramfs is in memory twice (the archive, and unpacked), with
+    // room besides for the tests.
+    let size: usize = built(root, options.arch)?
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, data)| data.len())
+        .sum();
+    options.memory_mib = options
+        .memory_mib
+        .max(1536)
+        .max((3 * size >> 20) as u32 + 768);
     // KESTREL_LTP_TRACE=1 logs every system call of the tests.
     let trace = std::env::var("KESTREL_LTP_TRACE").is_ok_and(|value| value == "1");
     options.cmdline = Some(
