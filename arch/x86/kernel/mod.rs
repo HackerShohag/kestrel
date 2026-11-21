@@ -47,6 +47,19 @@ pub(crate) fn publish_tables() {}
 /// ones executed from now on. On x86-64 they always are.
 pub(crate) fn sync_instruction_cache(_vaddr: usize, _len: usize) {}
 
+/// Order this CPU's memory writes before its later writes, as devices see
+/// them. x86 keeps stores in order, also towards devices; only the
+/// compiler has to be stopped from moving them.
+pub(crate) fn dma_write_barrier() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Order this CPU's memory reads after its earlier reads, as devices wrote
+/// them. x86 keeps loads in order; only the compiler has to be stopped.
+pub(crate) fn dma_read_barrier() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Mask interrupts on this CPU and say whether they were enabled.
 pub(crate) fn irq_disable_save() -> bool {
     let flags: u64;

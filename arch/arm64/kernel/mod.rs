@@ -161,6 +161,22 @@ pub(crate) unsafe fn clear_user_root() {
     flush_all();
 }
 
+/// Order this CPU's memory writes before its later writes, as devices
+/// see them: what a driver put in DMA memory before it rings a doorbell,
+/// or before it publishes an index in that memory. Linux's `dma_wmb`.
+pub(crate) fn dma_write_barrier() {
+    // SAFETY: a barrier changes no state.
+    unsafe { asm!("dmb oshst", options(nostack, preserves_flags)) }
+}
+
+/// Order this CPU's memory reads after its earlier reads, as devices
+/// wrote them: a descriptor read after the index that says it is done, or
+/// after a register that says so. Linux's `dma_rmb`.
+pub(crate) fn dma_read_barrier() {
+    // SAFETY: a barrier changes no state.
+    unsafe { asm!("dmb oshld", options(nostack, preserves_flags)) }
+}
+
 /// Make sure that page-table entries written so far are seen by the next
 /// instructions. Without this, an access right after a page was mapped can
 /// still fault.

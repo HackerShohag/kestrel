@@ -399,19 +399,22 @@ impl IoMem {
 macro_rules! register_access {
     ($read:ident, $write:ident, $type:ty) => {
         impl IoMem {
-            #[doc = concat!("Read the `", stringify!($type), "` register at `offset`.")]
+            #[doc = concat!("Read the `", stringify!($type), "` register at `offset`. Reads of memory after it see what the device wrote before it answered (Linux's `readl`).")]
             pub fn $read(&self, offset: usize) -> $type {
                 let address = self.register(offset, size_of::<$type>()) as *const $type;
                 // SAFETY: the address is inside this handle's mapping of
                 // device memory, checked for bounds and alignment. Device
                 // registers are not Rust objects; a volatile access is the
                 // way to reach them.
-                unsafe { address.read_volatile() }
+                let value = unsafe { address.read_volatile() };
+                crate::arch::dma_read_barrier();
+                value
             }
 
-            #[doc = concat!("Write the `", stringify!($type), "` register at `offset`.")]
+            #[doc = concat!("Write the `", stringify!($type), "` register at `offset`, after every earlier write to memory is visible to devices (Linux's `writel`): a doorbell finds the descriptors written before it.")]
             pub fn $write(&self, offset: usize, value: $type) {
                 let address = self.register(offset, size_of::<$type>()) as *mut $type;
+                crate::arch::dma_write_barrier();
                 // SAFETY: as for reading. The range was checked at claim
                 // time to contain no RAM and none of the core's devices.
                 unsafe { address.write_volatile(value) }

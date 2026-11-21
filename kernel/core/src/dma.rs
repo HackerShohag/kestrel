@@ -167,6 +167,20 @@ pub(crate) fn init() {
     iommu::init();
 }
 
+/// Order the calling CPU's writes to DMA memory before its later ones as
+/// devices see them: a descriptor before the index that publishes it.
+/// Register writes (`IoMem`) order themselves.
+pub fn write_barrier() {
+    crate::arch::dma_write_barrier();
+}
+
+/// Order the calling CPU's reads of DMA memory after its earlier ones as
+/// devices wrote them: what a descriptor says after the index that says it
+/// is done.
+pub fn read_barrier() {
+    crate::arch::dma_read_barrier();
+}
+
 /// Whether the machine has an IOMMU the core drives.
 pub fn available() -> bool {
     iommu::levels() > 0
