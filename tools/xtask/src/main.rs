@@ -27,6 +27,7 @@ mod cpio;
 mod fat;
 mod image;
 mod kconfig;
+mod ltp;
 mod menuconfig;
 
 use std::io::{Read, Write};
@@ -139,6 +140,8 @@ struct Options {
     cmdline: Option<String>,
     /// An initramfs to boot with instead of the self-test's.
     initrd: Option<PathBuf>,
+    /// Put the LTP tests and their runner into the initramfs.
+    ltp: bool,
 }
 
 fn main() -> ExitCode {
@@ -146,11 +149,16 @@ fn main() -> ExitCode {
     let command = args.next().unwrap_or_else(|| "help".into());
     let root = workspace_root();
     let result = parse_options(args).and_then(|mut options| match command.as_str() {
-        "build" | "run" | "test" | "crash" | "bootimg" | "busybox" => {
+        "build" | "run" | "test" | "crash" | "bootimg" | "busybox" | "ltp" | "ltp-build" => {
             configure(&root, &mut options)?;
             match command.as_str() {
                 "build" => build(&options).map(|_| ()),
                 "busybox" => busybox::build(&root, options.arch),
+                "ltp-build" => ltp::build(&root, options.arch),
+                "ltp" => {
+                    options.require_emulated("ltp")?;
+                    ltp::run(&root, &mut options)
+                }
                 "run" => run(&options),
                 "test" => test(options),
                 "crash" => crash(options),
@@ -227,6 +235,9 @@ Building and running (they read .config):
   busybox         - Download and build a static BusyBox (C, kept in target/);
                     once built, the initramfs carries it and the self-test
                     runs its shell
+  ltp             - Build the Linux Test Project's system call tests (C, kept
+                    in target/) if needed, run them on the kernel in QEMU and
+                    report the pass rate (ltp-build: build only)
 
 Checks:
   audit           - The unsafe rules, the core's size budget, the file headers
@@ -262,6 +273,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
         cpu: None,
         cmdline: None,
         initrd: None,
+        ltp: false,
     };
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
@@ -491,6 +503,18 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
     archive
         .add("etc", cpio::Kind::Directory, 0o755)
         .add("etc/hostname", cpio::Kind::File(b"kestrel\n"), 0o644)
+        .add(
+            "etc/passwd",
+            cpio::Kind::File(
+                b"root:x:0:0:root:/:/bin/sh\nbin:x:1:1:bin:/:/bin/false\ndaemon:x:2:2:daemon:/:/bin/false\nnobody:x:65534:65534:nobody:/:/bin/false\n",
+            ),
+            0o644,
+        )
+        .add(
+            "etc/group",
+            cpio::Kind::File(b"root:x:0:\nbin:x:1:\ndaemon:x:2:\nusers:x:100:\nnogroup:x:65534:\nnobody:x:65534:\n"),
+            0o644,
+        )
         .add("dev", cpio::Kind::Directory, 0o755)
         .add("dev/console", cpio::Kind::CharDevice(5, 1), 0o600)
         .add("dev/tty", cpio::Kind::CharDevice(5, 0), 0o666)
@@ -521,6 +545,29 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
             Some((name.to_string(), format!("{up}bin/busybox")))
         })
         .collect();
+    let tests = if options.ltp {
+        ltp::built(&workspace_root(), options.arch)?
+    } else {
+        None
+    };
+    if let Some(tests) = &tests {
+        archive.add("ltp", cpio::Kind::Directory, 0o755);
+        archive.add("ltp/bin", cpio::Kind::Directory, 0o755);
+        archive.add("ltp/run", cpio::Kind::File(ltp::RUNNER), 0o755);
+        let only = ltp::only().map(|pattern| format!("{pattern}\n").into_bytes());
+        if let Some(only) = &only {
+            archive.add("ltp/only", cpio::Kind::File(only), 0o644);
+        }
+        if ltp::debug() {
+            archive.add("ltp/debug", cpio::Kind::File(b""), 0o644);
+        }
+        // Where LTP looks for the files a test needs besides itself.
+        archive.add("ltp/testcases", cpio::Kind::Directory, 0o755);
+        archive.add("ltp/testcases/bin", cpio::Kind::Symlink("../bin"), 0o777);
+        for (name, data) in tests {
+            archive.add(&format!("ltp/bin/{name}"), cpio::Kind::File(data), 0o755);
+        }
+    }
     if let Some((binary, _)) = &busybox {
         archive.add("bin/busybox", cpio::Kind::File(binary), 0o755);
         for (name, target) in &targets {

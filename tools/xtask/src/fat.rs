@@ -19,7 +19,8 @@ const SECTOR: usize = 512;
 const CLUSTER: usize = SECTOR;
 const RESERVED_SECTORS: usize = 32;
 const FAT_COPIES: usize = 2;
-const TOTAL_SECTORS: usize = 64 * 1024 * 1024 / SECTOR;
+/// The image is a multiple of this, at least one: 64 MiB.
+const SIZE_STEP: usize = 64 * 1024 * 1024 / SECTOR;
 const END_OF_CHAIN: u32 = 0x0FFF_FFFF;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
@@ -144,7 +145,7 @@ fn add_directory(image: &mut Image, source: &Path, parent: Option<u32>) -> Resul
     Ok(cluster)
 }
 
-fn boot_sector(fat_sectors: usize) -> [u8; SECTOR] {
+fn boot_sector(total_sectors: usize, fat_sectors: usize) -> [u8; SECTOR] {
     let mut sector = [0u8; SECTOR];
     sector[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
     sector[3..11].copy_from_slice(b"KESTREL ");
@@ -155,7 +156,7 @@ fn boot_sector(fat_sectors: usize) -> [u8; SECTOR] {
     sector[21] = 0xF8; // fixed disk
     sector[24..26].copy_from_slice(&63u16.to_le_bytes());
     sector[26..28].copy_from_slice(&255u16.to_le_bytes());
-    sector[32..36].copy_from_slice(&(TOTAL_SECTORS as u32).to_le_bytes());
+    sector[32..36].copy_from_slice(&(total_sectors as u32).to_le_bytes());
     sector[36..40].copy_from_slice(&(fat_sectors as u32).to_le_bytes());
     sector[44..48].copy_from_slice(&2u32.to_le_bytes()); // root directory cluster
     sector[48..50].copy_from_slice(&1u16.to_le_bytes()); // FSInfo sector
@@ -189,25 +190,34 @@ pub fn write_image(source: &Path, target: &Path) -> Result<(), String> {
     let root = add_directory(&mut image, source, None)?;
     assert_eq!(root, 2, "the root directory is the first allocation");
 
-    // Sized for the whole image, slightly generously.
-    let fat_sectors = ((TOTAL_SECTORS + 2) * 4).div_ceil(SECTOR);
-    let data_start = RESERVED_SECTORS + FAT_COPIES * fat_sectors;
-    if data_start * SECTOR + image.data.len() > TOTAL_SECTORS * SECTOR {
-        return Err(format!(
-            "{} does not fit in the boot image",
-            source.display()
-        ));
-    }
+    // As many 64 MiB steps as the files take with the tables in front of
+    // them (one step for a kernel and an initramfs of the usual size).
+    let mut total_sectors = SIZE_STEP;
+    let (fat_sectors, data_start) = loop {
+        // Sized for the whole image, slightly generously.
+        let fat_sectors = ((total_sectors + 2) * 4).div_ceil(SECTOR);
+        let data_start = RESERVED_SECTORS + FAT_COPIES * fat_sectors;
+        if data_start * SECTOR + image.data.len() <= total_sectors * SECTOR {
+            break (fat_sectors, data_start);
+        }
+        total_sectors += SIZE_STEP;
+        if total_sectors > 64 * SIZE_STEP {
+            return Err(format!(
+                "{} does not fit in a 4 GiB boot image",
+                source.display()
+            ));
+        }
+    };
 
     let io = |e: std::io::Error| format!("writing {}: {e}", target.display());
     let mut file = File::create(target).map_err(io)?;
-    file.set_len((TOTAL_SECTORS * SECTOR) as u64).map_err(io)?;
+    file.set_len((total_sectors * SECTOR) as u64).map_err(io)?;
     let mut put = |sector: usize, bytes: &[u8]| -> Result<(), String> {
         file.seek(SeekFrom::Start((sector * SECTOR) as u64))
             .map_err(io)?;
         file.write_all(bytes).map_err(io)
     };
-    let boot = boot_sector(fat_sectors);
+    let boot = boot_sector(total_sectors, fat_sectors);
     put(0, &boot)?;
     put(1, &info_sector())?;
     put(6, &boot)?;
