@@ -281,7 +281,8 @@ impl Vfs {
         if options.directory && kind != FileType::Directory {
             return Err(Errno::ENOTDIR);
         }
-        if kind == FileType::Directory && options.write {
+        // A directory is not written to, and not "created" either.
+        if kind == FileType::Directory && (options.write || options.create) {
             return Err(Errno::EISDIR);
         }
         if options.truncate && options.write && kind == FileType::Regular {
@@ -294,7 +295,8 @@ impl Vfs {
         })
     }
 
-    /// Make a directory, FIFO or device node at `path`.
+    /// Make a directory, regular file, FIFO, socket or device node at
+    /// `path`.
     pub fn make_node(
         &self,
         start: &Arc<Location>,

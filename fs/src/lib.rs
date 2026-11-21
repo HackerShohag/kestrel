@@ -139,6 +139,16 @@ mod tests {
             vfs.open(&root, "/dir", write_only).err(),
             Some(Errno::EISDIR)
         );
+        // O_CREAT on a directory that exists, even for reading only.
+        let create_read = OpenOptions {
+            read: true,
+            create: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            vfs.open(&root, "/dir", create_read).err(),
+            Some(Errno::EISDIR)
+        );
         let directory = OpenOptions {
             read: true,
             directory: true,
