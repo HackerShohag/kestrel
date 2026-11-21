@@ -8,19 +8,16 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kestrel_core::sync::SpinLock;
 
 use crate::errno::{Errno, Result};
 use crate::inode::{Change, DirEntry, FileType, FsStats, Inode, Metadata, Times, clock};
+use crate::sparse::Sparse;
 
 /// The longest name a directory entry may have.
 pub const NAME_MAX: usize = 255;
-/// The largest file, so that one file cannot take all memory by a single
-/// write far past its end.
-pub const FILE_MAX: u64 = 1 << 30;
 
 static DEVICES: AtomicU64 = AtomicU64::new(1);
 
@@ -30,7 +27,8 @@ struct Shared {
 }
 
 enum Content {
-    File(Vec<u8>),
+    /// Sparse: a file far larger than memory takes only what it holds.
+    File(Sparse),
     Directory {
         entries: BTreeMap<String, Arc<RamInode>>,
         parent: Weak<RamInode>,
@@ -79,7 +77,7 @@ impl RamInode {
         parent: Weak<RamInode>,
     ) -> Arc<RamInode> {
         let content = match kind {
-            FileType::Regular => Content::File(Vec::new()),
+            FileType::Regular => Content::File(Sparse::default()),
             FileType::Directory => Content::Directory {
                 entries: BTreeMap::new(),
                 parent,
@@ -156,7 +154,7 @@ impl Inode for RamInode {
     fn metadata(&self) -> Metadata {
         let state = self.state.lock();
         let size = match &state.content {
-            Content::File(data) => data.len() as u64,
+            Content::File(data) => data.len(),
             Content::Link(target) => target.len() as u64,
             Content::Directory { entries, .. } => entries.len() as u64,
             Content::Node => 0,
@@ -184,48 +182,25 @@ impl Inode for RamInode {
         let Content::File(data) = &state.content else {
             return Err(self.not_a_file());
         };
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(data.len());
-        let len = buffer.len().min(data.len() - start);
-        buffer[..len].copy_from_slice(&data[start..start + len]);
-        Ok(len)
+        Ok(data.read_at(offset, buffer))
     }
 
     fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
-        let end = offset.checked_add(bytes.len() as u64).ok_or(Errno::EFBIG)?;
-        if end > FILE_MAX {
-            return Err(Errno::EFBIG);
-        }
         let mut state = self.state.lock();
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
         };
-        let (start, end) = (offset as usize, end as usize);
-        if data.len() < end {
-            data.try_reserve(end - data.len())
-                .map_err(|_| Errno::ENOSPC)?;
-            data.resize(end, 0);
-        }
-        data[start..end].copy_from_slice(bytes);
+        let written = data.write_at(offset, bytes)?;
         state.times.touch();
-        Ok(bytes.len())
+        Ok(written)
     }
 
     fn truncate(&self, len: u64) -> Result<()> {
-        if len > FILE_MAX {
-            return Err(Errno::EFBIG);
-        }
         let mut state = self.state.lock();
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
         };
-        let len = len as usize;
-        if data.len() < len {
-            data.try_reserve(len - data.len())
-                .map_err(|_| Errno::ENOSPC)?;
-        }
-        data.resize(len, 0);
+        data.truncate(len)?;
         state.times.touch();
         Ok(())
     }

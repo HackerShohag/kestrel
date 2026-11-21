@@ -68,6 +68,9 @@ pub struct OpenOptions {
     pub truncate: bool,
     pub directory: bool,
     pub no_follow: bool,
+    /// `O_PATH`: a place in the tree only, neither read nor written; with
+    /// `no_follow` it may be the link itself.
+    pub path: bool,
     /// Permission bits for a file `create` makes.
     pub permissions: u16,
 }
@@ -224,6 +227,9 @@ impl Vfs {
         start: &Arc<Location>,
         path: &'a str,
     ) -> Result<(Arc<Location>, &'a str)> {
+        if path.len() > PATH_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
         let trimmed = path.trim_end_matches('/');
         if trimmed.is_empty() {
             // The root itself.
@@ -247,6 +253,9 @@ impl Vfs {
         }
         if name == "." || name == ".." {
             return Err(Errno::EINVAL);
+        }
+        if name.len() > crate::ramfs::NAME_MAX {
+            return Err(Errno::ENAMETOOLONG);
         }
         Ok((directory, name))
     }
@@ -275,7 +284,7 @@ impl Vfs {
             Err(error) => return Err(error),
         };
         let kind = location.inode.kind();
-        if options.no_follow && kind == FileType::Symlink {
+        if options.no_follow && kind == FileType::Symlink && !options.path {
             return Err(Errno::ELOOP);
         }
         if options.directory && kind != FileType::Directory {
@@ -433,6 +442,11 @@ impl OpenFile {
         &self.location
     }
 
+    /// Where the next read or write goes.
+    pub fn position(&self) -> u64 {
+        *self.offset.lock()
+    }
+
     pub fn inode(&self) -> &Arc<dyn Inode> {
         &self.location.inode
     }
@@ -475,11 +489,18 @@ impl OpenFile {
         self.location.inode.read_at(position, buffer)
     }
 
-    /// Write at `position` without moving the offset.
+    /// Write at `position` without moving the offset. A file opened for
+    /// appending is appended to wherever `position` says, as Linux does
+    /// (`pwrite` on an `O_APPEND` file).
     pub fn write_at(&self, position: u64, data: &[u8]) -> Result<usize> {
         if !self.options.write {
             return Err(Errno::EBADF);
         }
+        let position = if self.options.append {
+            self.location.inode.metadata().size
+        } else {
+            position
+        };
         self.location.inode.write_at(position, data)
     }
 

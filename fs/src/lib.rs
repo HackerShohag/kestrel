@@ -21,6 +21,7 @@ pub mod cpio;
 pub mod errno;
 pub mod inode;
 pub mod ramfs;
+pub mod sparse;
 pub mod vfs;
 
 pub use errno::{Errno, Result};
@@ -104,6 +105,10 @@ mod tests {
         let file = vfs.open(&root, "/hello", append).unwrap();
         file.write(b"?").unwrap();
         assert_eq!(read(&vfs, &root, "/hello").last(), Some(&b'?'));
+        // Even at an offset (pwrite), as Linux does.
+        file.write_at(0, b"#").unwrap();
+        let after = read(&vfs, &root, "/hello");
+        assert_eq!((after[0], after.last()), (b'h', Some(&b'#')));
         // Truncating on open empties it.
         write(&vfs, &root, "/hello", b"x");
         assert_eq!(read(&vfs, &root, "/hello"), b"x");
