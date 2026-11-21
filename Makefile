@@ -24,7 +24,7 @@ CONFIG_TARGETS := config menuconfig oldconfig olddefconfig listnewconfig \
 	savedefconfig allnoconfig allyesconfig alldefconfig
 BUILD_TARGETS := build run test crash bootimg
 
-.PHONY: all help check clean mrproper distclean defconfig audit miri \
+.PHONY: all help check clean mrproper distclean defconfig audit miri linux-source \
 	$(CONFIG_TARGETS) $(BUILD_TARGETS)
 
 all: build
@@ -41,12 +41,13 @@ defconfig:
 $(BUILD_TARGETS):
 	@$(XTASK) $@ $(ARCHFLAGS) $(XTASKFLAGS)
 
-audit miri help:
+audit miri help linux-source:
 	@$(XTASK) $@
 
 check:
 	cargo test -p kestrel-core
 	cargo test -p kestrel-fbcon
+	cargo test -p kestrel-driver
 	cargo test -p kestrel-vfs
 	cargo test -p kestrel-blk
 	cargo test -p kestrel-lfs

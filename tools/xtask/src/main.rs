@@ -27,6 +27,7 @@ mod cpio;
 mod fat;
 mod image;
 mod kconfig;
+mod linux;
 mod ltp;
 mod menuconfig;
 
@@ -178,6 +179,7 @@ fn main() -> ExitCode {
         "menuconfig" => menuconfig::menuconfig(&root),
         "setconfig" => config::setconfig(&root, &options.rest),
         "audit" => audit::run(&root),
+        "linux-source" => linux::source(&root),
         "miri" => miri(),
         "help" | "--help" | "-h" => {
             help(&root);
@@ -196,6 +198,7 @@ fn main() -> ExitCode {
 
 /// `help`: what can be done, in the shape of Linux's `make help`.
 fn help(root: &Path) {
+    let linux_version = linux::VERSION;
     println!(
         "Kestrel: run as `make TARGET` or `cargo xtask TARGET`.
 
@@ -238,11 +241,13 @@ Building and running (they read .config):
   ltp             - Build the Linux Test Project's system call tests (C, kept
                     in target/) if needed, run them on the kernel in QEMU and
                     report the pass rate (ltp-build: build only)
+  linux-source    - Download and unpack Linux {linux_version}, the release drivers
+                    are translated from (C, kept in target/linux/)
 
 Checks:
   audit           - The unsafe rules, the core's size budget, the file headers
   miri            - The core's host tests under Miri
-  check           - Host tests: the core, the console, the VFS, the block layer,
+  check           - Host tests: the core, the console, the driver model, the VFS, the block layer,
                     the log-structured file system, the network stack, the Linux ABI,
                     the Kconfig reader
 
@@ -669,6 +674,8 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
         // A PCI test device with a DMA engine, for the self-test. It cuts
         // DMA addresses to 28 bits unless told otherwise.
         .args(["-device", "edu,dma_mask=0xffffffff"])
+        // The smallest virtio device, for the virtio transport's tests.
+        .args(["-device", "virtio-rng-pci"])
         .args(["-smp", &options.smp.to_string()])
         .args(["-m", &format!("{}M", options.memory_mib)])
         .arg("-kernel")
@@ -744,6 +751,8 @@ fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
         .args(["-drive", &format!("format=raw,file={}", esp.display())])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .args(["-device", "edu,dma_mask=0xffffffff"])
+        // The smallest virtio device, for the virtio transport's tests.
+        .args(["-device", "virtio-rng-pci"])
         .args([
             "-serial",
             "stdio",
