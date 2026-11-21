@@ -573,7 +573,7 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
         // Where LTP looks for the files a test needs besides itself.
         archive.add("ltp/testcases", cpio::Kind::Directory, 0o755);
         archive.add("ltp/testcases/bin", cpio::Kind::Symlink("../bin"), 0o777);
-        for (name, data) in tests {
+        for (name, data) in tests.iter().filter(|(name, _)| ltp::in_batch(name)) {
             archive.add(&format!("ltp/bin/{name}"), cpio::Kind::File(data), 0o755);
         }
     }

@@ -7,11 +7,12 @@
 //!
 //! LTP is C and is not part of Kestrel. One pinned release is downloaded,
 //! checked against its published SHA-256, and built statically under
-//! `target/ltp/<arch>/` (musl on x86-64, glibc on AArch64), for the test
-//! directories in [`SUITES`]. The tests go into the initramfs under
+//! `target/ltp/<arch>/` (musl on x86-64, glibc on AArch64), for every
+//! test directory of the system calls but those in [`EXCLUDED`]. The tests go into the initramfs under
 //! `/ltp/bin`, and a script run as `rdinit` runs each and prints its exit
 //! status. LTP's statuses: 0 passed, 32 not applicable here (`TCONF`);
-//! anything else failed.
+//! anything else failed. The tests are run in batches, a boot each, so
+//! that the machine needs little memory however many there are.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,101 +27,57 @@ use crate::{Arch, Options, Result};
 const VERSION: &str = "20240930";
 const SHA256: &str = "3e9e806405aa602e2d21d221d885fd4914ff2da23eb8bba3d0f0f468bdf60238";
 
-/// The directories of `testcases/kernel/syscalls` that are built and run:
-/// the calls Kestrel has.
-pub const SUITES: &[&str] = &[
-    "access",
-    "alarm",
-    "brk",
-    "chdir",
-    "chmod",
-    "chown",
-    "clock_gettime",
-    "clock_nanosleep",
-    "clone",
-    "close",
-    "creat",
-    "dup",
-    "dup2",
-    "dup3",
-    "epoll_create",
-    "epoll_create1",
-    "epoll_ctl",
-    "epoll_wait",
-    "eventfd",
-    "eventfd2",
-    "execve",
-    "exit",
-    "exit_group",
-    "faccessat",
-    "fchdir",
-    "fchmod",
-    "fchmodat",
-    "fchown",
-    "fcntl",
-    "fork",
-    "fstat",
-    "fsync",
-    "ftruncate",
-    "futex",
-    "getcwd",
-    "getdents",
-    "getpgid",
-    "getpgrp",
-    "getpid",
-    "getppid",
-    "getrandom",
-    "getsid",
-    "gettid",
-    "gettimeofday",
-    "getuid",
-    "kill",
-    "link",
-    "linkat",
-    "lseek",
-    "mkdir",
-    "mkdirat",
-    "mmap",
-    "mprotect",
-    "munmap",
-    "nanosleep",
-    "open",
-    "openat",
-    "pause",
-    "pipe",
-    "pipe2",
-    "poll",
-    "pread",
-    "pwrite",
-    "read",
-    "readlink",
-    "readlinkat",
-    "readv",
-    "rename",
-    "renameat",
-    "rmdir",
-    "sched_yield",
-    "setitimer",
-    "setpgid",
-    "setsid",
-    "sigaction",
-    "sigprocmask",
-    "socket",
-    "socketpair",
-    "stat",
-    "symlink",
-    "timerfd",
-    "truncate",
-    "umask",
-    "uname",
-    "unlink",
-    "unlinkat",
-    "utimensat",
-    "wait4",
-    "waitpid",
-    "write",
-    "writev",
+/// The directories of `testcases/kernel/syscalls` that are not built:
+/// what Kestrel leaves out by design, the interfaces of other
+/// architectures, and what would harm the run itself. Every other
+/// directory counts towards the pass rate, whether Kestrel has its call
+/// yet or not.
+pub const EXCLUDED: &[(&str, &str)] = &[
+    ("utils", "helpers, not tests"),
+    (
+        "init_module",
+        "no loadable modules: the kernel is one image",
+    ),
+    ("finit_module", "no loadable modules"),
+    ("delete_module", "no loadable modules"),
+    ("swapon", "no swap"),
+    ("swapoff", "no swap"),
+    ("bpf", "no eBPF"),
+    ("perf_event_open", "no perf events"),
+    ("mbind", "NUMA memory policy: one memory node"),
+    ("get_mempolicy", "NUMA memory policy"),
+    ("set_mempolicy", "NUMA memory policy"),
+    ("migrate_pages", "NUMA memory policy"),
+    ("move_pages", "NUMA memory policy"),
+    ("add_key", "no kernel keyrings"),
+    ("keyctl", "no kernel keyrings"),
+    ("request_key", "no kernel keyrings"),
+    ("quotactl", "no disk quotas"),
+    (
+        "ioperm",
+        "programs never reach I/O ports: devices belong to drivers",
+    ),
+    ("iopl", "programs never reach I/O ports"),
+    ("modify_ldt", "32-bit x86 segments"),
+    ("set_thread_area", "32-bit x86 thread storage"),
+    ("cacheflush", "MIPS only"),
+    ("switch", "PowerPC only"),
+    ("reboot", "would restart the machine the tests run on"),
 ];
+
+/// The suites to build: every directory of `syscalls` but the excluded.
+fn suites(source: &Path) -> Result<Vec<String>> {
+    let directory = source.join("testcases/kernel/syscalls");
+    let mut suites: Vec<String> = fs::read_dir(&directory)
+        .map_err(|e| format!("reading {}: {e}", directory.display()))?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !EXCLUDED.iter().any(|(excluded, _)| excluded == name))
+        .collect();
+    suites.sort();
+    Ok(suites)
+}
 
 /// LTP's exit status for "not applicable here".
 const TCONF: i32 = 32;
@@ -131,6 +88,25 @@ const HUNG: i32 = 99;
 const QUIET: Duration = Duration::from_secs(300);
 
 const FIRMWARE_STALL: &str = "the firmware did not start the kernel";
+
+/// The tests of the current boot, by name, or `None` for all of them.
+static BATCH: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// About this much of tests goes into one boot.
+const BATCH_BYTES: usize = 96 << 20;
+
+/// Programs that tests start; they go into every batch.
+fn is_helper(name: &str) -> bool {
+    name.contains("_child") || name.contains("helper")
+}
+
+/// Whether the initramfs of this boot carries test `name`.
+pub fn in_batch(name: &str) -> bool {
+    match &*BATCH.lock().unwrap() {
+        None => true,
+        Some(names) => is_helper(name) || names.binary_search_by(|n| n.as_str().cmp(name)).is_ok(),
+    }
+}
 
 /// The test the next boot goes on after, for the initramfs.
 static AFTER: Mutex<Option<String>> = Mutex::new(None);
@@ -304,7 +280,7 @@ pub fn build(root: &Path, arch: Arch) -> Result<()> {
         Arch::Aarch64 => "aarch64-linux-gnu-strip",
     };
     let mut count = 0;
-    for suite in SUITES {
+    for suite in &suites(&source)? {
         let directory = format!("testcases/kernel/syscalls/{suite}");
         if !source.join(&directory).exists() {
             continue;
@@ -344,13 +320,32 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         build(root, options.arch)?;
     }
     options.ltp = true;
-    // The initramfs is in memory twice (the archive, and unpacked), with
-    // room besides for the tests.
-    let size: usize = built(root, options.arch)?
-        .unwrap_or_default()
+    let tests = built(root, options.arch)?.unwrap_or_default();
+    let helpers: usize = tests
         .iter()
+        .filter(|(name, _)| is_helper(name))
         .map(|(_, data)| data.len())
         .sum();
+    // Batches of about BATCH_BYTES; a pattern (KESTREL_LTP_ONLY) picks
+    // its tests in the machine, so then there is one batch of all.
+    let mut batches: Vec<(Vec<String>, usize)> = Vec::new();
+    if only().is_some() {
+        let size = tests.iter().map(|(_, data)| data.len()).sum();
+        batches.push((tests.iter().map(|(name, _)| name.clone()).collect(), size));
+    } else {
+        for (name, data) in tests.iter().filter(|(name, _)| !is_helper(name)) {
+            match batches.last_mut() {
+                Some((names, size)) if *size + data.len() <= BATCH_BYTES => {
+                    names.push(name.clone());
+                    *size += data.len();
+                }
+                _ => batches.push((vec![name.clone()], helpers + data.len())),
+            }
+        }
+    }
+    // The initramfs is in memory twice (the archive, and unpacked), with
+    // room besides for the tests.
+    let size = batches.iter().map(|(_, size)| *size).max().unwrap_or(0);
     options.memory_mib = options
         .memory_mib
         .max(1536)
@@ -368,10 +363,26 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let started = Instant::now();
     // What every boot printed, one after the other.
     let mut console = String::new();
+    let count = batches.len();
+    for (index, (mut names, _)) in batches.into_iter().enumerate() {
+        if count > 1 {
+            println!("xtask: ltp: batch {} of {count}", index + 1);
+        }
+        names.sort();
+        *BATCH.lock().unwrap() = (count > 1).then_some(names);
+        run_batch(root, options, &mut console, started)?;
+    }
+    *BATCH.lock().unwrap() = None;
+    report(root, options.arch, &console)
+}
+
+/// Boot until every test of the current batch ran, a new boot going on
+/// after a test that hung the machine.
+fn run_batch(root: &Path, options: &Options, console: &mut String, started: Instant) -> Result<()> {
     *AFTER.lock().unwrap() = None;
     let mut stalls = 0;
     for boot in 1.. {
-        let (text, hung) = match boot_once(root, options, &console) {
+        let (text, hung) = match boot_once(root, options, console) {
             Ok(outcome) => outcome,
             // OVMF under KVM sometimes fails to start anything (see
             // `cargo xtask test`): that boot says nothing; try it again.
@@ -386,14 +397,14 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         let Some(test) = hung else { break };
         println!("LTP-RESULT {test} {HUNG} (the machine stopped answering; boot {boot} ends)");
         console.push_str(&format!("\nLTP-RESULT {test} {HUNG}\n"));
-        if started.elapsed() > Duration::from_secs(4 * 3600) {
-            println!("xtask: ltp: no end after four hours; stopping");
+        if started.elapsed() > Duration::from_secs(8 * 3600) {
+            println!("xtask: ltp: no end after eight hours; stopping");
             break;
         }
         *AFTER.lock().unwrap() = Some(test);
     }
     *AFTER.lock().unwrap() = None;
-    report(root, options.arch, &console)
+    Ok(())
 }
 
 /// One boot: until the runner is done, QEMU ends, or nothing has been
