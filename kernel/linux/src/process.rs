@@ -34,6 +34,7 @@ use crate::file::{File, Files, VfsFile, open_device};
 use crate::futex;
 use crate::io::{self, Mode};
 use crate::kq::{self, Op};
+use crate::locks;
 use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
 use crate::poll::{self, PollFd};
 use crate::ring::Kq;
@@ -42,7 +43,9 @@ use crate::ring::Kq;
 const EPOLL_EVENT: usize = 12;
 #[cfg(target_arch = "aarch64")]
 const EPOLL_EVENT: usize = 16;
-use crate::signal::{self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
+use crate::signal::{
+    self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
+};
 use crate::socket::SocketFile;
 use crate::stack::{self, Start};
 use crate::unix::{self, UnixSocket};
@@ -214,6 +217,33 @@ pub struct Process {
     saved: Vec<(UserContext, u64)>,
     /// The mask to put back once `rt_sigsuspend`'s signal is delivered.
     restore_mask: Option<u64>,
+    /// A call a signal interrupted, and how it may be restarted: its
+    /// number and arguments.
+    restart: Option<(Restart, u64, [u64; 6])>,
+}
+
+/// How an interrupted call may be restarted, as Linux does it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Restart {
+    /// After a handler with `SA_RESTART`, or when no handler runs
+    /// (`ERESTARTSYS`): reads, writes, waits for children and futexes.
+    Restartable,
+    /// Only when no handler runs (`ERESTARTNOHAND`): `poll`, sleeps, and
+    /// `pause` and `rt_sigsuspend`, which a handler always ends.
+    WithoutHandler,
+}
+
+fn restart_kind(call: Call) -> Option<Restart> {
+    use Call::*;
+    match call {
+        Read | Write | Readv | Writev | Pread64 | Pwrite64 | Wait4 | Futex | Accept | Accept4
+        | Recvfrom | Sendto | Recvmsg | Sendmsg | Sendfile | Open | Openat | Ioctl | Fcntl => {
+            Some(Restart::Restartable)
+        }
+        Poll | Ppoll | EpollWait | EpollPwait | Nanosleep | ClockNanosleep | Pause
+        | RtSigsuspend => Some(Restart::WithoutHandler),
+        _ => None,
+    }
 }
 
 /// A program loaded into a new address space, ready to start.
@@ -231,7 +261,13 @@ fn read_file(location: &Location) -> Result<Vec<u8>> {
     if metadata.size > MAX_EXECUTABLE {
         return Err(Errno::ENOMEM);
     }
-    let mut image = alloc::vec![0; metadata.size as usize];
+    // Ask for the memory rather than assume it: a failed allocation must
+    // be the program's ENOMEM, not the kernel's panic.
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(metadata.size as usize)
+        .map_err(|_| Errno::ENOMEM)?;
+    image.resize(metadata.size as usize, 0);
     let mut read = 0;
     while read < image.len() {
         let got = location.inode().read_at(read as u64, &mut image[read..])?;
@@ -400,6 +436,7 @@ impl Process {
             clear_tid: 0,
             saved: Vec::new(),
             restore_mask: None,
+            restart: None,
         })
     }
 
@@ -447,6 +484,7 @@ impl Process {
             while group.strong_count() > 0 {
                 kestrel_sched::sleep(Duration::from_millis(1));
             }
+            locks::release(locks::Owner::Process(shared.pid), None);
             shared.exit(exit);
         }
         exit
@@ -509,6 +547,7 @@ impl Process {
         if self.thread.doomed() {
             return Some(Exit::Code(0));
         }
+        let mut restart = self.restart.take();
         while let Some(number) = self.thread.take_signal() {
             let action = self.group.actions.lock()[usize::from(number - 1)];
             match action.handler {
@@ -522,12 +561,24 @@ impl Process {
                     _ => continue,
                 },
                 _ => {
+                    // A handler runs: the interrupted call starts again
+                    // after it only if both allow it.
+                    if let Some((kind, call, arguments)) = restart.take()
+                        && kind == Restart::Restartable
+                        && action.flags & SA_RESTART != 0
+                    {
+                        self.rewind(call, arguments);
+                    }
                     if self.push_frame(number, action).is_err() {
                         return Some(Exit::Signal(SIGSEGV));
                     }
                     break;
                 }
             }
+        }
+        // No handler ran: the call goes on as if never interrupted.
+        if let Some((_, call, arguments)) = restart {
+            self.rewind(call, arguments);
         }
         if let Some(mask) = self.restore_mask.take() {
             self.thread.set_blocked(mask);
@@ -664,6 +715,7 @@ impl Process {
             },
             saved: Vec::new(),
             restore_mask: None,
+            restart: None,
         };
         if flags & CLONE_CHILD_SETTID != 0 {
             child
@@ -794,12 +846,38 @@ impl Process {
                 arguments[3]
             );
         }
+        self.thread.in_call.store(number + 1, Ordering::Relaxed);
         let result = self.dispatch(call, arguments);
+        self.thread.in_call.store(0, Ordering::Relaxed);
         if TRACE.load(Ordering::Relaxed) {
             kestrel_core::kprintln!("[{}] {:?} = {:?}", self.shared.pid, call, result);
         }
+        if result == Err(Errno::EINTR) {
+            self.restart = restart_kind(call).map(|kind| (kind, number, arguments));
+        }
         self.context.set_syscall_result(errno_result(result));
         None
+    }
+
+    /// Run the interrupted call again on the way back: the program counter
+    /// back on the system call instruction, and the registers the result
+    /// overwrote as they were.
+    fn rewind(&mut self, number: u64, arguments: [u64; 6]) {
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            // `syscall` is two bytes; the number goes back into rax.
+            let _ = arguments;
+            self.context.set_pc(self.context.pc() - 2);
+            self.context.rax = number;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // `svc` is four bytes; x8 still holds the number, x0 had the
+            // first argument.
+            let _ = number;
+            self.context.set_pc(self.context.pc() - 4);
+            self.context.x[0] = arguments[0];
+        }
     }
 
     fn path(&mut self, address: u64) -> Result<String> {
@@ -825,6 +903,18 @@ impl Process {
             // The POSIX calls that are operations of a `kq` queue go the
             // same way, waiting where a queue would not.
             Call::Read | Call::Write | Call::Pread64 | Call::Pwrite64 | Call::Close => {
+                // Closing any descriptor of a file drops the process's
+                // locks on it, as POSIX has it.
+                if call == Call::Close {
+                    let file = self.files().get(a[0]);
+                    if let Ok(file) = file {
+                        let metadata = file.metadata();
+                        locks::release(
+                            locks::Owner::Process(self.shared.pid),
+                            Some((metadata.device, metadata.inode)),
+                        );
+                    }
+                }
                 let len = u32::try_from(a[2]).unwrap_or(u32::MAX);
                 let op = match call {
                     Call::Read => Op::Read {
@@ -1222,6 +1312,13 @@ impl Process {
                 Ok(u64::from(self.thread.tid))
             }
             Call::Futex => self.futex(a),
+            Call::Msync => {
+                if !a[0].is_multiple_of(4096) {
+                    return Err(Errno::EINVAL);
+                }
+                let end = a[0].checked_add(a[1]).ok_or(Errno::ENOMEM)?;
+                self.memory().write_back(a[0], end).map(|()| 0)
+            }
             Call::Eventfd | Call::Eventfd2 => {
                 const EFD_SEMAPHORE: u64 = 1;
                 let flags = if call == Call::Eventfd2 { a[1] } else { 0 };
@@ -1514,11 +1611,36 @@ impl Process {
             }
             Call::Ftruncate => {
                 let file = self.files().get(a[0])?;
+                // Never to a negative size, and only a file open for
+                // writing.
+                if (a[1] as i64) < 0 || file.access_mode() == 0 {
+                    return Err(Errno::EINVAL);
+                }
                 file.vfs()
                     .ok_or(Errno::EINVAL)?
                     .inode()
                     .truncate(a[1])
                     .map(|()| 0)
+            }
+            Call::Fallocate => {
+                // Only reserving (mode 0): the file grows to cover the range.
+                let (mode, offset, len) = (a[1], a[2] as i64, a[3] as i64);
+                if offset < 0 || len <= 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if mode != 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                let file = self.files().get(a[0])?;
+                if file.access_mode() == 0 {
+                    return Err(Errno::EBADF);
+                }
+                let inode = file.vfs().ok_or(Errno::ENODEV)?.inode().clone();
+                let end = offset.checked_add(len).ok_or(Errno::EFBIG)? as u64;
+                if inode.metadata().size < end {
+                    inode.truncate(end)?;
+                }
+                Ok(0)
             }
             Call::Symlink => {
                 let (target, path) = (self.path(a[0])?, self.path(a[1])?);
@@ -1601,6 +1723,10 @@ impl Process {
                 Ok(0)
             }
             Call::Getrandom => {
+                // GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE.
+                if a[2] & !7 != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let mut bytes = alloc::vec![0; (a[1] as usize).min(1 << 16)];
                 random_bytes(&mut bytes);
                 self.memory().write(a[0], &bytes)?;
@@ -2463,8 +2589,107 @@ impl Process {
                 .files()
                 .set_nonblocking(fd, argument & abi::O_NONBLOCK != 0)
                 .map(|()| 0),
+            5..=7 | 36..=38 => self.record_lock(fd, command, argument),
+            // Pipes are one size: 64 KiB.
+            1031 | 1032 => {
+                let file = self.files().get(fd)?;
+                if file.metadata().kind != FileType::Fifo {
+                    return Err(Errno::EBADF);
+                }
+                if command == 1031 && argument > 1 << 20 {
+                    return Err(Errno::EPERM);
+                }
+                Ok(crate::pipe::CAPACITY as u64)
+            }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// `F_GETLK`, `F_SETLK`, `F_SETLKW` (5 to 7) and their `F_OFD_*`
+    /// forms (36 to 38), on the `struct flock` at `address`.
+    fn record_lock(&mut self, fd: u64, command: u64, address: u64) -> Result<u64> {
+        const F_RDLCK: i16 = 0;
+        const F_WRLCK: i16 = 1;
+        const F_UNLCK: i16 = 2;
+        let file = self.files().get(fd)?;
+        let mut flock = [0u8; 32];
+        self.memory().read(address, &mut flock)?;
+        let kind = i16::from_le_bytes([flock[0], flock[1]]);
+        let whence = i16::from_le_bytes([flock[2], flock[3]]);
+        let start = i64::from_le_bytes(flock[8..16].try_into().expect("8 bytes"));
+        let len = i64::from_le_bytes(flock[16..24].try_into().expect("8 bytes"));
+        let pid = i32::from_le_bytes(flock[24..28].try_into().expect("4 bytes"));
+        let description = command >= 36;
+        if description && pid != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let owner = if description {
+            locks::Owner::Description(Arc::as_ptr(&file) as *const () as usize)
+        } else {
+            locks::Owner::Process(self.shared.pid)
+        };
+        let base = match whence {
+            0 => 0,
+            1 => file.seek(0, Whence::Current)? as i64,
+            2 => file.metadata().size as i64,
+            _ => return Err(Errno::EINVAL),
+        };
+        let first = base.checked_add(start).ok_or(Errno::EOVERFLOW)?;
+        let (from, to) = match len {
+            0 => (first, i64::MAX),
+            len if len > 0 => (first, first.checked_add(len).ok_or(Errno::EOVERFLOW)?),
+            len => (first + len, first),
+        };
+        if from < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let (from, to) = (
+            from as u64,
+            if to == i64::MAX { u64::MAX } else { to as u64 },
+        );
+        let write = match kind {
+            F_RDLCK => Some(false),
+            F_WRLCK => Some(true),
+            F_UNLCK => None,
+            _ => return Err(Errno::EINVAL),
+        };
+        let metadata = file.metadata();
+        let key = (metadata.device, metadata.inode);
+        if matches!(command, 5 | 36) {
+            let write = write.ok_or(Errno::EINVAL)?;
+            let mut out = flock;
+            match locks::conflict(key, owner, from, to, write) {
+                None => out[..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
+                Some(lock) => {
+                    let kind = if lock.write { F_WRLCK } else { F_RDLCK };
+                    out[..2].copy_from_slice(&kind.to_le_bytes());
+                    out[2..4].copy_from_slice(&0i16.to_le_bytes());
+                    out[8..16].copy_from_slice(&(lock.start as i64).to_le_bytes());
+                    let len = if lock.end == u64::MAX {
+                        0
+                    } else {
+                        (lock.end - lock.start) as i64
+                    };
+                    out[16..24].copy_from_slice(&len.to_le_bytes());
+                    let holder = match lock.owner {
+                        locks::Owner::Process(pid) => pid as i32,
+                        locks::Owner::Description(_) => -1,
+                    };
+                    out[24..28].copy_from_slice(&holder.to_le_bytes());
+                }
+            }
+            self.memory().write(address, &out)?;
+            return Ok(0);
+        }
+        // A read lock needs a file open for reading, a write lock one open
+        // for writing.
+        let mode = file.access_mode();
+        match write {
+            Some(false) if mode == 1 => return Err(Errno::EBADF),
+            Some(true) if mode == 0 => return Err(Errno::EBADF),
+            _ => {}
+        }
+        locks::set(key, owner, from, to, write, matches!(command, 7 | 38)).map(|()| 0)
     }
 
     fn ioctl(&mut self, fd: u64, request: u64, argument: u64) -> Result<u64> {
@@ -2557,12 +2782,7 @@ impl Process {
         }
         let protection_bits = Protection::from_bits(protection);
         let file = if flags & MAP_ANONYMOUS == 0 {
-            let file = self.files().get(fd)?;
-            if flags & MAP_SHARED != 0 && protection & 2 != 0 {
-                // Writing back to the file is not done yet.
-                return Err(Errno::ENODEV);
-            }
-            Some(file)
+            Some(self.files().get(fd)?)
         } else {
             None
         };
@@ -2574,19 +2794,38 @@ impl Process {
         } else {
             self.memory().find_space(len).ok_or(Errno::ENOMEM)?
         };
+        if flags & MAP_SHARED != 0 {
+            // Shared, with the file (written back) or with the children.
+            let file = file.map(|file| (file, offset));
+            self.memory()
+                .add_shared(start, start + len, protection_bits, file)?;
+            return Ok(start);
+        }
         self.memory().add(start, start + len, protection_bits)?;
         if let Some(file) = file {
-            // A private copy of the file's contents.
-            let mut buffer = alloc::vec![0; len as usize];
-            let mut done = 0;
-            while done < buffer.len() {
-                let read = file.read_at(offset + done as u64, &mut buffer[done..])?;
-                if read == 0 {
+            // A private copy of the file's contents, a page at a time: the
+            // mapping's size is the program's to choose, and the kernel
+            // takes no buffer of that size for it.
+            let mut page = [0u8; 4096];
+            let mut at = 0;
+            while at < len {
+                let mut filled = 0;
+                while filled < page.len() {
+                    let read = file.read_at(offset + at + filled as u64, &mut page[filled..])?;
+                    if read == 0 {
+                        break;
+                    }
+                    filled += read;
+                }
+                if filled == 0 {
                     break;
                 }
-                done += read;
+                self.memory().fill(start + at, &page[..filled])?;
+                if filled < page.len() {
+                    break;
+                }
+                at += 4096;
             }
-            self.memory().fill(start, &buffer[..done])?;
         }
         Ok(start)
     }

@@ -24,8 +24,12 @@ use kestrel_vfs::{Errno, Result};
 use crate::family;
 use crate::process::Group;
 
-/// The process (its memory, by address) and the word's address.
+/// The process (its memory, by address) and the word's address; or, for a
+/// word in shared memory, `SHARED` and where the word is in physical
+/// memory, so that every process that maps it meets there.
 type Key = (usize, u64);
+
+const SHARED: usize = usize::MAX;
 
 struct Waiter {
     task: Arc<Task>,
@@ -38,7 +42,10 @@ struct Waiter {
 static WAITERS: SpinLock<BTreeMap<Key, VecDeque<Arc<Waiter>>>> = SpinLock::new(BTreeMap::new());
 
 fn key(group: &Group, address: u64) -> Key {
-    (group as *const Group as usize, address)
+    match group.memory().lock().shared_frame(address) {
+        Some(physical) => (SHARED, physical),
+        None => (group as *const Group as usize, address),
+    }
 }
 
 fn remove(waiter: &Arc<Waiter>) {

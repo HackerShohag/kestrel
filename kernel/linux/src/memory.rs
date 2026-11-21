@@ -12,11 +12,14 @@
 //! is used.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kestrel_core::mm::PAGE_SIZE;
 use kestrel_core::mm::vm::{Access, UFrame, USER_END, VmError, VmPerms, VmSpace};
 use kestrel_vfs::{Errno, Result};
+
+use crate::file::File;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
@@ -45,10 +48,21 @@ impl Protection {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// What a shared mapping shares: its pages are the same frames in every
+/// process that has them (after `fork`), and a file's are written back.
+#[derive(Clone)]
+struct Shared {
+    /// The file and where in it the mapping's first page is.
+    file: Option<(Arc<dyn File>, u64)>,
+    /// The address of the mapping's first page.
+    base: u64,
+}
+
+#[derive(Clone)]
 struct Region {
     end: u64,
     protection: Protection,
+    shared: Option<Shared>,
 }
 
 /// A process's address space.
@@ -94,7 +108,15 @@ impl Memory {
             brk: self.brk,
         };
         for (address, frame, perms) in self.vm.pages() {
-            let page = frame.duplicate().ok_or(Errno::ENOMEM)?;
+            // A shared mapping's page is the same frame in the child.
+            let shared = self
+                .region(address as u64)
+                .is_some_and(|(_, region)| region.shared.is_some());
+            let page = if shared {
+                frame
+            } else {
+                frame.duplicate().ok_or(Errno::ENOMEM)?
+            };
             copy.vm.map(address, page, perms).map_err(vm_error)?;
         }
         Ok(copy)
@@ -128,10 +150,88 @@ impl Memory {
             .collect()
     }
 
+    /// `mmap` with `MAP_SHARED`: a region whose pages are put in place now,
+    /// zeroed or read from `file` at `offset`, so that `fork` shares them.
+    pub fn add_shared(
+        &mut self,
+        start: u64,
+        end: u64,
+        protection: Protection,
+        file: Option<(Arc<dyn File>, u64)>,
+    ) -> Result<()> {
+        self.add(start, end, protection)?;
+        let mut page = start;
+        while page < end {
+            let frame = UFrame::alloc_zeroed().ok_or(Errno::ENOMEM)?;
+            if let Some((file, offset)) = &file {
+                let mut data = alloc::vec![0u8; PAGE as usize];
+                let mut done = 0;
+                while done < data.len() {
+                    let read = file
+                        .read_at(offset + (page - start) + done as u64, &mut data[done..])
+                        .unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    done += read;
+                }
+                frame.write_bytes(0, &data).map_err(vm_error)?;
+            }
+            // `PROT_NONE` gets its frames when the protection changes.
+            if let Some(perms) = protection.0 {
+                self.vm.map(page as usize, frame, perms).map_err(vm_error)?;
+            }
+            page += PAGE;
+        }
+        let region = self.regions.get_mut(&start).expect("just added");
+        region.shared = Some(Shared { file, base: start });
+        Ok(())
+    }
+
+    /// Where `address` is in physical memory, if it is in a shared mapping:
+    /// what makes a futex there the same for every process that maps it.
+    pub fn shared_frame(&self, address: u64) -> Option<u64> {
+        let (_, region) = self.region(address)?;
+        region.shared.as_ref()?;
+        let (frame, _) = self.vm.query(page_down(address) as usize)?;
+        Some(frame.paddr() as u64 + address % PAGE)
+    }
+
+    /// Write the pages of shared file mappings in `start..end` back to
+    /// their files: `msync`, `munmap`, and the end of the process.
+    pub fn write_back(&self, start: u64, end: u64) -> Result<()> {
+        for (&at, region) in self.regions.range(..end) {
+            let Some(Shared {
+                file: Some((file, offset)),
+                base,
+            }) = &region.shared
+            else {
+                continue;
+            };
+            let (from, to) = (at.max(start), region.end.min(end));
+            let mut page = from;
+            while page < to {
+                if let Some((frame, _)) = self.vm.query(page as usize) {
+                    let mut data = alloc::vec![0u8; PAGE as usize];
+                    frame.read_bytes(0, &mut data).map_err(vm_error)?;
+                    // Not past the end of the file: a mapping may reach beyond it.
+                    let position = offset + (page - base);
+                    let size = file.metadata().size;
+                    let len = size.saturating_sub(position).min(PAGE) as usize;
+                    if len > 0 {
+                        file.write_at(position, &data[..len])?;
+                    }
+                }
+                page += PAGE;
+            }
+        }
+        Ok(())
+    }
+
     /// The region that holds `address`.
     fn region(&self, address: u64) -> Option<(u64, Region)> {
         let (&start, region) = self.regions.range(..=address).next_back()?;
-        (address < region.end).then_some((start, *region))
+        (address < region.end).then(|| (start, region.clone()))
     }
 
     /// Make sure a region starts at `address`, splitting one if needed.
@@ -143,7 +243,7 @@ impl Memory {
                 start,
                 Region {
                     end: address,
-                    ..region
+                    ..region.clone()
                 },
             );
             self.regions.insert(address, region);
@@ -154,6 +254,7 @@ impl Memory {
     fn clear(&mut self, start: u64, end: u64) -> Result<()> {
         self.split(start);
         self.split(end);
+        self.write_back(start, end)?;
         let doomed: Vec<u64> = self.regions.range(start..end).map(|(&at, _)| at).collect();
         for at in doomed {
             self.regions.remove(&at);
@@ -175,7 +276,14 @@ impl Memory {
             return Err(Errno::EINVAL);
         }
         self.clear(start, end)?;
-        self.regions.insert(start, Region { end, protection });
+        self.regions.insert(
+            start,
+            Region {
+                end,
+                protection,
+                shared: None,
+            },
+        );
         Ok(())
     }
 
@@ -321,6 +429,7 @@ impl Memory {
                 Region {
                     end: new_end,
                     protection: heap,
+                    shared: None,
                 },
             );
         } else if new_end < old_end {
@@ -332,6 +441,7 @@ impl Memory {
                     Region {
                         end: new_end,
                         protection: heap,
+                        shared: None,
                     },
                 );
             }
@@ -402,5 +512,13 @@ impl Memory {
             page += PAGE;
         }
         Ok(())
+    }
+}
+
+impl Drop for Memory {
+    /// The process's end, or `execve`: shared file mappings go to their
+    /// files.
+    fn drop(&mut self) {
+        let _ = self.write_back(0, USER_END as u64);
     }
 }

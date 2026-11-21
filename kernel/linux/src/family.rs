@@ -98,6 +98,9 @@ pub struct Thread {
     blocked: AtomicU64,
     /// Another thread called `execve`: this one has to end.
     doomed: AtomicBool,
+    /// The system call it is in, plus one; 0 while it runs its program.
+    /// For `/proc`, to see where a thread waits.
+    pub in_call: AtomicU64,
     /// The task that runs it, to wake for a signal.
     task: SpinLock<Option<Arc<Task>>>,
 }
@@ -268,6 +271,7 @@ impl Shared {
             pending: AtomicU64::new(0),
             blocked: AtomicU64::new(blocked & !UNBLOCKABLE),
             doomed: AtomicBool::new(false),
+            in_call: AtomicU64::new(0),
             task: SpinLock::new(None),
         });
         threads.push(thread.clone());
@@ -311,6 +315,20 @@ impl Shared {
             .lock()
             .iter()
             .map(|thread| thread.tid)
+            .collect()
+    }
+
+    /// Each thread, and the system call it is in (`None`: running).
+    pub fn thread_calls(&self) -> Vec<(u32, Option<u64>)> {
+        self.threads
+            .lock()
+            .iter()
+            .map(|thread| {
+                (
+                    thread.tid,
+                    thread.in_call.load(Ordering::Relaxed).checked_sub(1),
+                )
+            })
             .collect()
     }
 

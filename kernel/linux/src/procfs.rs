@@ -46,9 +46,29 @@ const PER_PROCESS: [(&str, FileType); 8] = [
     ("status", FileType::Regular),
 ];
 
+/// `/proc/sys`: the settings programs and test suites read, as Kestrel
+/// has them. Read-only.
+const SYS_DIRECTORIES: [&str; 3] = ["fs", "kernel", "vm"];
+const SYS: [(&str, &str, &str); 11] = [
+    ("fs", "file-max", "1048576\n"),
+    ("fs", "nr_open", "1024\n"),
+    ("fs", "pipe-max-size", "65536\n"),
+    ("kernel", "hostname", "kestrel\n"),
+    ("kernel", "osrelease", "6.6.0-kestrel\n"),
+    ("kernel", "ostype", "Linux\n"),
+    ("kernel", "pid_max", "4194304\n"),
+    ("kernel", "tainted", "0\n"),
+    ("kernel", "threads-max", "65536\n"),
+    ("vm", "max_map_count", "65530\n"),
+    ("vm", "overcommit_memory", "0\n"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Node {
     Root,
+    Sys,
+    SysDirectory(usize),
+    SysFile(usize),
     SelfLink,
     Global(usize),
     Process(u32),
@@ -103,7 +123,10 @@ impl ProcInode {
 
     fn kind(&self) -> FileType {
         match self.node {
-            Node::Root | Node::Process(_) => FileType::Directory,
+            Node::Root | Node::Process(_) | Node::Sys | Node::SysDirectory(_) => {
+                FileType::Directory
+            }
+            Node::SysFile(_) => FileType::Regular,
             Node::SelfLink | Node::Fd(..) => FileType::Symlink,
             Node::Global(_) => FileType::Regular,
             Node::Entry(_, index) => PER_PROCESS[index].1,
@@ -114,6 +137,9 @@ impl ProcInode {
         match self.node {
             Node::Root => 1,
             Node::SelfLink => 2,
+            Node::Sys => 20,
+            Node::SysDirectory(index) => 21 + index as u64,
+            Node::SysFile(index) => 32 + index as u64,
             Node::Global(index) => 3 + index as u64,
             Node::Process(pid) => u64::from(pid) << 16,
             Node::Entry(pid, index) => u64::from(pid) << 16 | (1 + index as u64),
@@ -126,6 +152,7 @@ impl ProcInode {
         let mut out = String::new();
         match self.node {
             Node::Global(index) => self.global(GLOBALS[index], &mut out),
+            Node::SysFile(index) => out.push_str(SYS[index].2),
             Node::Entry(pid, index) => {
                 let shared = process(pid)?;
                 match PER_PROCESS[index].0 {
@@ -152,6 +179,21 @@ impl ProcInode {
                             shared.parent_pid(),
                             shared.thread_count()
                         );
+                        // Not in Linux's status: where each thread is, by system
+                        // call number, to see what waits.
+                        for (tid, call) in shared.thread_calls() {
+                            match call {
+                                Some(number) => {
+                                    let _ = writeln!(
+                                        out,
+                                        "Kestrel-Thread:\t{tid} in system call {number}"
+                                    );
+                                }
+                                None => {
+                                    let _ = writeln!(out, "Kestrel-Thread:\t{tid} running");
+                                }
+                            }
+                        }
                     }
                     "stat" => {
                         let state = if shared.is_zombie() { 'Z' } else { 'S' };
@@ -288,12 +330,31 @@ impl Inode for ProcInode {
                 if name == "self" {
                     return Ok(self.at(Node::SelfLink));
                 }
+                if name == "sys" {
+                    return Ok(self.at(Node::Sys));
+                }
                 if let Some(index) = GLOBALS.iter().position(|&global| global == name) {
                     return Ok(self.at(Node::Global(index)));
                 }
                 let pid: u32 = name.parse().map_err(|_| Errno::ENOENT)?;
                 process(pid)?;
                 Ok(self.at(Node::Process(pid)))
+            }
+            Node::Sys => {
+                let index = SYS_DIRECTORIES
+                    .iter()
+                    .position(|&directory| directory == name)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::SysDirectory(index)))
+            }
+            Node::SysDirectory(directory) => {
+                let index = SYS
+                    .iter()
+                    .position(|&(within, entry, _)| {
+                        within == SYS_DIRECTORIES[directory] && entry == name
+                    })
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::SysFile(index)))
             }
             Node::Process(pid) => {
                 let index = PER_PROCESS
@@ -324,8 +385,21 @@ impl Inode for ProcInode {
             (String::from(".."), 1, FileType::Directory),
         ];
         match self.node {
+            Node::Sys => {
+                for (index, name) in SYS_DIRECTORIES.iter().enumerate() {
+                    entries.push((String::from(*name), 21 + index as u64, FileType::Directory));
+                }
+            }
+            Node::SysDirectory(directory) => {
+                for (index, (within, name, _)) in SYS.iter().enumerate() {
+                    if *within == SYS_DIRECTORIES[directory] {
+                        entries.push((String::from(*name), 32 + index as u64, FileType::Regular));
+                    }
+                }
+            }
             Node::Root => {
                 entries.push((String::from("self"), 2, FileType::Symlink));
+                entries.push((String::from("sys"), 20, FileType::Directory));
                 for (offset, name) in GLOBALS.iter().enumerate() {
                     entries.push((String::from(*name), 3 + offset as u64, FileType::Regular));
                 }

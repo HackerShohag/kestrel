@@ -42,6 +42,7 @@ pub const SA_SIGINFO: u64 = 0x4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
 pub const SA_RESETHAND: u64 = 0x8000_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
 
 /// The bit of `signal` in a signal set.
 pub fn bit(signal: u8) -> u64 {

@@ -142,6 +142,16 @@ impl Readiness {
 /// A file of the VFS.
 pub struct VfsFile(pub OpenFile);
 
+impl Drop for VfsFile {
+    /// The open file description goes, and its `F_OFD_*` locks with it.
+    fn drop(&mut self) {
+        crate::locks::release(
+            crate::locks::Owner::Description(self as *const VfsFile as usize),
+            None,
+        );
+    }
+}
+
 impl File for VfsFile {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.0.read(buffer)
