@@ -210,6 +210,7 @@ const TESTS: &[(&str, Test)] = &[
         "pci: a device's legacy interrupt arrives",
         pci::intx_arrives,
     ),
+    ("driver: a driver drives edu", driver::a_driver_drives_edu),
     #[cfg(target_arch = "x86_64")]
     (
         "dma: a device cannot raise interrupts by writing",
@@ -341,6 +342,7 @@ mod cores;
 #[cfg_attr(target_arch = "aarch64", path = "../../arch/arm64/selftest/device.rs")]
 mod device;
 mod domains;
+mod driver;
 mod exchange;
 mod fs;
 mod futures;

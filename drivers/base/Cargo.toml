@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-driver"
+description = "Kestrel's driver model: typed registers and DMA memory, PCI driver matching, interrupts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+# The register and DMA layouts are plain logic, which is what the host
+# tests build; the PCI side needs the core.
+[target.'cfg(target_os = "none")'.dependencies]
+kestrel-core.workspace = true

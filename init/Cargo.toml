@@ -25,6 +25,7 @@ kestrel-async.workspace = true
 kestrel-mem.workspace = true
 kestrel-cap.workspace = true
 kestrel-domain.workspace = true
+kestrel-driver.workspace = true
 kestrel-fbcon.workspace = true
 kestrel-vfs.workspace = true
 kestrel-blk.workspace = true
