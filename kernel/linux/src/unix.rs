@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use kestrel_core::sync::SpinLock;
-use kestrel_vfs::{Errno, FileType, Location, Metadata, Result, Times, Vfs};
+use kestrel_vfs::{Credentials, Errno, FileType, Location, Metadata, Result, Times, Vfs};
 
 use crate::family;
 use crate::file::{File, Readiness};
@@ -192,7 +192,14 @@ impl UnixSocket {
     }
 
     /// `bind`: a path gets a socket node; an abstract name is taken.
-    pub fn bind(&self, vfs: &Vfs, cwd: &Arc<Location>, name: Name, permissions: u16) -> Result<()> {
+    pub fn bind(
+        &self,
+        vfs: &Vfs,
+        creds: &Credentials,
+        cwd: &Arc<Location>,
+        name: Name,
+        permissions: u16,
+    ) -> Result<()> {
         let mut state = self.state.lock();
         let State::Fresh { name: None, .. } = &*state else {
             return Err(Errno::EINVAL);
@@ -212,7 +219,7 @@ impl UnixSocket {
             return Ok(());
         }
         let path = core::str::from_utf8(&name).map_err(|_| Errno::EINVAL)?;
-        vfs.make_node(cwd, path, FileType::Socket, permissions, (0, 0))
+        vfs.make_node_as(creds, cwd, path, FileType::Socket, permissions, (0, 0))
             .map_err(|error| {
                 if error == Errno::EEXIST {
                     Errno::EADDRINUSE
@@ -220,7 +227,7 @@ impl UnixSocket {
                     error
                 }
             })?;
-        let metadata = vfs.stat(cwd, path, true)?;
+        let metadata = vfs.stat_as(creds, cwd, path, true)?;
         *state = State::Fresh {
             name: Some(name),
             node: Some((metadata.device, metadata.inode)),
@@ -277,15 +284,24 @@ impl UnixSocket {
 
     /// `connect` to the socket named `name`. On Unix sockets a
     /// connection is made at once, or refused.
-    pub fn connect(&self, vfs: &Vfs, cwd: &Arc<Location>, name: Name) -> Result<()> {
+    /// Connecting takes write permission on the socket's node, as on
+    /// Linux.
+    pub fn connect(
+        &self,
+        vfs: &Vfs,
+        creds: &Credentials,
+        cwd: &Arc<Location>,
+        name: Name,
+    ) -> Result<()> {
         let listener = if name.first() == Some(&0) {
             ABSTRACT.lock().get(&name).and_then(Weak::upgrade)
         } else {
             let path = core::str::from_utf8(&name).map_err(|_| Errno::EINVAL)?;
-            let metadata = vfs.stat(cwd, path, true)?;
+            let metadata = vfs.stat_as(creds, cwd, path, true)?;
             if metadata.kind != FileType::Socket {
                 return Err(Errno::ECONNREFUSED);
             }
+            creds.check(&metadata, kestrel_vfs::permission::WRITE)?;
             BOUND
                 .lock()
                 .get(&(metadata.device, metadata.inode))

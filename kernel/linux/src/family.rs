@@ -21,6 +21,7 @@ use kestrel_core::task::Task;
 use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, Result};
 
+use crate::credentials::Ids;
 use crate::signal::{self, UNBLOCKABLE};
 
 /// How a process ended, as `wait` reports it.
@@ -91,6 +92,8 @@ pub struct Shared {
     group_exit: SpinLock<Option<Exit>>,
     /// Woken when a child exits: what `wait4` waits on.
     children_changed: WaitQueue,
+    /// Who it is: user and group IDs.
+    ids: SpinLock<Ids>,
 }
 
 /// One thread of a process.
@@ -236,6 +239,8 @@ impl Shared {
             }
             None => (pid, pid),
         };
+        // Bound first: both locks are of one class.
+        let ids = parent.map_or_else(Ids::root, |parent| parent.ids());
         let shared = Arc::new(Shared {
             pid,
             state: SpinLock::new(State {
@@ -252,12 +257,23 @@ impl Shared {
             children_changed: WaitQueue::new(),
             inspect: SpinLock::new(None),
             command: SpinLock::new(Command::default()),
+            ids: SpinLock::new(ids),
         });
         if let Some(parent) = parent {
             parent.state.lock().children.push(shared.clone());
         }
         TABLE.lock().insert(pid, Arc::downgrade(&shared));
         shared
+    }
+
+    /// Its user and group IDs.
+    pub fn ids(&self) -> Ids {
+        self.ids.lock().clone()
+    }
+
+    /// Change its IDs.
+    pub fn with_ids<R>(&self, change: impl FnOnce(&mut Ids) -> R) -> R {
+        change(&mut self.ids.lock())
     }
 
     /// A process with no parent, a group and a session of its own.
@@ -589,9 +605,13 @@ pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
     if number > signal::NSIG {
         return Err(Errno::EINVAL);
     }
+    let me = sender.ids();
     let sent = match pid {
         pid if pid > 0 => {
             let target = u32::try_from(pid).ok().and_then(find).ok_or(Errno::ESRCH)?;
+            if !me.may_signal(&target.ids()) {
+                return Err(Errno::EPERM);
+            }
             target.send(number);
             true
         }
@@ -599,10 +619,14 @@ pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
         -1 => {
             let everyone: Vec<Arc<Shared>> =
                 TABLE.lock().values().filter_map(Weak::upgrade).collect();
+            let mut sent = false;
             for process in everyone.iter().filter(|process| process.pid != sender.pid) {
-                process.send(number);
+                if me.may_signal(&process.ids()) {
+                    process.send(number);
+                    sent = true;
+                }
             }
-            everyone.len() > 1
+            sent
         }
         pid => signal_group(u32::try_from(-pid).map_err(|_| Errno::EINVAL)?, number),
     };

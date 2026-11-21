@@ -232,12 +232,21 @@ impl ProcInode {
                             'R' => "R (running)",
                             _ => "S (sleeping)",
                         };
+                        let ids = shared.ids();
                         let _ = write!(
                             out,
-                            "Name:\t{}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
+                            "Name:\t{}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\n",
                             comm(&shared),
                             state,
                             shared.parent_pid(),
+                            ids.ruid,
+                            ids.euid,
+                            ids.suid,
+                            ids.fsuid,
+                            ids.rgid,
+                            ids.egid,
+                            ids.sgid,
+                            ids.fsgid,
                             shared.thread_count()
                         );
                         // Not in Linux's status: where each thread is, by system

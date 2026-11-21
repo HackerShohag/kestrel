@@ -42,6 +42,10 @@ mod nr {
     pub const MKDIRAT: u64 = 258;
     pub const MKNODAT: u64 = 259;
     pub const PRLIMIT64: u64 = 302;
+    pub const SETUID: u64 = 105;
+    pub const GETUID: u64 = 102;
+    pub const GETEUID: u64 = 107;
+    pub const FACCESSAT: u64 = 269;
     pub const GETRLIMIT: u64 = 97;
     pub const FCHDIR: u64 = 81;
     pub const PERSONALITY: u64 = 135;
@@ -125,6 +129,10 @@ mod nr {
     pub const MKDIRAT: u64 = 34;
     pub const MKNODAT: u64 = 33;
     pub const PRLIMIT64: u64 = 261;
+    pub const SETUID: u64 = 146;
+    pub const GETUID: u64 = 174;
+    pub const GETEUID: u64 = 175;
+    pub const FACCESSAT: u64 = 48;
     pub const GETRLIMIT: u64 = 163;
     pub const FCHDIR: u64 = 50;
     pub const PERSONALITY: u64 = 92;
@@ -691,6 +699,48 @@ fn rings(checks: &mut Checks) {
 
 /// A file on `/data`, Kestrel's log-structured file system: written,
 /// made durable, read back. Skipped where there is no `/data` (Linux).
+/// A process that gave up root: its IDs, and root's file closed to it.
+/// Run in a child, which cannot become root again.
+fn credentials(checks: &mut Checks) {
+    const NOBODY: u64 = 65534;
+    const EACCES: i64 = -13;
+    const EPERM: i64 = -1;
+    let fd = open("/tmp/linux-test-private", 0o102, 0o600);
+    call(nr::CLOSE, fd as u64, 0, 0);
+    let child = fork();
+    if child == 0 {
+        let dropped = call(nr::SETUID, NOBODY, 0, 0) == 0;
+        let ids = call(nr::GETUID, 0, 0, 0) == NOBODY as i64
+            && call(nr::GETEUID, 0, 0, 0) == NOBODY as i64;
+        let refused = open("/tmp/linux-test-private", 0, 0) == EACCES;
+        let mut buffer = [0; 128];
+        // R_OK, by the real IDs.
+        let no_access = call(
+            nr::FACCESSAT,
+            AT_FDCWD,
+            path("/tmp/linux-test-private", &mut buffer),
+            4,
+        ) == EACCES;
+        let stays = call(nr::SETUID, 0, 0, 0) == EPERM;
+        exit(u64::from(
+            !(dropped && ids && refused && no_access && stays),
+        ));
+    }
+    let ok = wait(child) == Some(0);
+    let mut buffer = [0; 128];
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-private", &mut buffer),
+        0,
+    );
+    checks.check(
+        "credentials",
+        ok,
+        "a process that dropped root kept its rights or could not drop them",
+    );
+}
+
 /// Resource limits that take effect: descriptors and file size. Run in a
 /// child, which may lower its limits for good.
 fn limits(checks: &mut Checks) {
@@ -2025,6 +2075,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);
+    credentials(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]

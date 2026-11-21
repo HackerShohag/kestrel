@@ -19,7 +19,7 @@ use kestrel_core::arch::user::{ReturnReason, UserContext};
 use kestrel_core::mm::vm::{self, VmPerms, VmSpace};
 use kestrel_core::sync::{SpinLock, SpinLockGuard};
 use kestrel_core::time;
-use kestrel_vfs::{Change, Errno, FileType, Location, Result, Vfs, Whence};
+use kestrel_vfs::{Change, Credentials, Errno, FileType, Inode, Location, Result, Vfs, Whence};
 
 use crate::abi::{self, Call};
 use crate::alarm;
@@ -283,14 +283,17 @@ fn restart_kind(call: Call) -> Option<Restart> {
 struct Loaded {
     memory: Memory,
     context: UserContext,
+    /// The user and group a set-user-ID or set-group-ID program runs as.
+    set_ids: (Option<u32>, Option<u32>),
 }
 
 /// Read the whole file at `location`.
-fn read_file(location: &Location) -> Result<Vec<u8>> {
+fn read_file(location: &Location, creds: &Credentials) -> Result<Vec<u8>> {
     let metadata = location.inode().metadata();
-    if metadata.kind != FileType::Regular || metadata.permissions & 0o111 == 0 {
+    if metadata.kind != FileType::Regular {
         return Err(Errno::EACCES);
     }
+    creds.check(&metadata, kestrel_vfs::permission::EXECUTE)?;
     if metadata.size > MAX_EXECUTABLE {
         return Err(Errno::ENOMEM);
     }
@@ -317,14 +320,16 @@ fn read_file(location: &Location) -> Result<Vec<u8>> {
 /// or a script whose `#!` line names its interpreter.
 fn load(
     vfs: &'static Vfs,
+    creds: &Credentials,
     cwd: &Arc<Location>,
     path: &str,
     arguments: &[&[u8]],
     environment: &[&[u8]],
     depth: usize,
 ) -> Result<Loaded> {
-    let location = vfs.resolve(cwd, path, true)?;
-    let image = read_file(&location)?;
+    let location = vfs.resolve_as(creds, cwd, path, true)?;
+    let image = read_file(&location, creds)?;
+    let metadata = location.inode().metadata();
     if image.starts_with(b"#!") {
         if depth >= MAX_INTERPRETERS {
             return Err(Errno::ELOOP);
@@ -354,7 +359,13 @@ fn load(
         );
         list.push(path.as_bytes());
         list.extend(arguments.iter().skip(1));
-        return load(vfs, cwd, interpreter, &list, environment, depth + 1);
+        // A script's set-ID bits mean nothing, as on Linux.
+        return load(vfs, creds, cwd, interpreter, &list, environment, depth + 1).map(|loaded| {
+            Loaded {
+                set_ids: (None, None),
+                ..loaded
+            }
+        });
     }
     let parsed = elf::parse(&image, elf::MACHINE, STACK_TOP - STACK_SIZE)?;
 
@@ -435,7 +446,19 @@ fn load(
     let mut context = UserContext::new();
     context.set_pc(parsed.entry);
     context.set_stack_pointer(pointer);
-    Ok(Loaded { memory, context })
+    use kestrel_vfs::permission::{SET_GID, SET_UID};
+    let set_ids = (
+        (metadata.permissions & SET_UID != 0).then_some(metadata.uid),
+        // Set-group-ID without group execute is mandatory locking, not
+        // an identity, as on Linux.
+        (metadata.permissions & SET_GID != 0 && metadata.permissions & 0o010 != 0)
+            .then_some(metadata.gid),
+    );
+    Ok(Loaded {
+        memory,
+        context,
+        set_ids,
+    })
 }
 
 fn errno_result(result: Result<u64>) -> u64 {
@@ -451,6 +474,7 @@ impl Process {
     pub fn start(vfs: &'static Vfs, cwd: Arc<Location>, program: Program<'_>) -> Result<Process> {
         let loaded = load(
             vfs,
+            &kestrel_vfs::permission::ROOT,
             &cwd,
             program.path,
             program.arguments,
@@ -825,7 +849,17 @@ impl Process {
         let environment = self.string_list(environment)?;
         let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
         let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
-        let loaded = load(self.vfs, &self.cwd(), &path, &arguments, &environment, 0)?;
+        let loaded = load(
+            self.vfs,
+            &self.creds(),
+            &self.cwd(),
+            &path,
+            &arguments,
+            &environment,
+            0,
+        )?;
+        let (uid, gid) = loaded.set_ids;
+        self.shared.with_ids(|ids| ids.exec(uid, gid));
         // The other threads end first, as on Linux; this one becomes the
         // process's only thread.
         self.shared.doom_others(&self.thread);
@@ -958,6 +992,11 @@ impl Process {
         String::from_utf8(bytes).map_err(|_| Errno::ENOENT)
     }
 
+    /// The credentials file systems see this process with.
+    fn creds(&self) -> Credentials {
+        self.shared.ids().fs()
+    }
+
     /// Where `path` starts for an `*at` call with descriptor `directory`.
     /// An absolute path ignores the descriptor, whatever it is, as on
     /// Linux.
@@ -1056,7 +1095,7 @@ impl Process {
             Call::Rename => {
                 let (old, new) = (self.path(a[0])?, self.path(a[1])?);
                 self.vfs
-                    .rename(&self.cwd(), &old, &self.cwd(), &new)
+                    .rename_as(&self.creds(), &self.cwd(), &old, &self.cwd(), &new)
                     .map(|()| 0)
             }
             Call::Renameat => self.rename(a[0], a[1], a[2], a[3], 0),
@@ -1109,7 +1148,8 @@ impl Process {
                     call,
                     Call::Lsetxattr | Call::Lgetxattr | Call::Llistxattr | Call::Lremovexattr
                 );
-                self.vfs.resolve(&self.cwd(), &path, follow)?;
+                self.vfs
+                    .resolve_as(&self.creds(), &self.cwd(), &path, follow)?;
                 self.xattr(call)
             }
             Call::Fsetxattr | Call::Fgetxattr | Call::Flistxattr | Call::Fremovexattr => {
@@ -1117,20 +1157,28 @@ impl Process {
                 self.xattr(call)
             }
             Call::Lchown => self.change(AT_FDCWD, a[0], AT_SYMLINK_NOFOLLOW, owner(a[1], a[2])),
-            Call::Fchownat => self.change(a[0], a[1], a[4], owner(a[2], a[3])),
+            Call::Fchownat => {
+                if a[4] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                self.change(a[0], a[1], a[4], owner(a[2], a[3]))
+            }
             Call::Utimensat => {
-                let change = self.times_change(a[2])?;
+                let (change, explicit) = self.times_change(a[2])?;
                 // A null path: the descriptor itself (`futimens`).
                 let flags = if a[1] == 0 {
                     a[3] | AT_EMPTY_PATH
                 } else {
                     a[3]
                 };
-                self.change(a[0], a[1], flags, change)
+                let inode = self.change_target(a[0], a[1], flags)?;
+                self.apply_change(&inode, change, explicit)
             }
             Call::Statfs => {
                 let path = self.path(a[0])?;
-                let location = self.vfs.resolve(&self.cwd(), &path, true)?;
+                let location = self
+                    .vfs
+                    .resolve_as(&self.creds(), &self.cwd(), &path, true)?;
                 let stats = location.inode().statfs()?;
                 self.write_statfs(a[1], &stats)
             }
@@ -1367,7 +1415,9 @@ impl Process {
             }
             Call::Chdir => {
                 let path = self.path(a[0])?;
-                let location = self.vfs.resolve(&self.cwd(), &path, true)?;
+                let location = self
+                    .vfs
+                    .resolve_as(&self.creds(), &self.cwd(), &path, true)?;
                 if location.inode().kind() != FileType::Directory {
                     return Err(Errno::ENOTDIR);
                 }
@@ -1380,6 +1430,10 @@ impl Process {
                 if location.inode().kind() != FileType::Directory {
                     return Err(Errno::ENOTDIR);
                 }
+                self.creds().check(
+                    &location.inode().metadata(),
+                    kestrel_vfs::permission::EXECUTE,
+                )?;
                 *self.group.cwd.lock() = location;
                 Ok(0)
             }
@@ -1409,8 +1463,9 @@ impl Process {
             Call::Unlinkat => self.unlink(a[0], a[1], a[2]),
             Call::Readlink => self.readlink(AT_FDCWD, a[0], a[1], a[2]),
             Call::Readlinkat => self.readlink(a[0], a[1], a[2], a[3]),
-            Call::Access => self.access(AT_FDCWD, a[0]),
-            Call::Faccessat => self.access(a[0], a[1]),
+            Call::Access => self.access(AT_FDCWD, a[0], a[1], 0),
+            Call::Faccessat => self.access(a[0], a[1], a[2], 0),
+            Call::Faccessat2 => self.access(a[0], a[1], a[2], a[3]),
             Call::Dup => Ok(self.files().copy_from(a[0], 0, false)? as u64),
             Call::Dup2 | Call::Dup3 => {
                 // Flags first: Linux refuses bad ones before it looks at
@@ -1466,7 +1521,82 @@ impl Process {
             Call::Getpid => Ok(u64::from(self.shared.pid)),
             Call::Gettid => Ok(u64::from(self.thread.tid)),
             Call::Getppid => Ok(u64::from(self.shared.parent_pid())),
-            Call::Getuid | Call::Geteuid | Call::Getgid | Call::Getegid => Ok(0),
+            Call::Getuid => Ok(u64::from(self.shared.ids().ruid)),
+            Call::Geteuid => Ok(u64::from(self.shared.ids().euid)),
+            Call::Getgid => Ok(u64::from(self.shared.ids().rgid)),
+            Call::Getegid => Ok(u64::from(self.shared.ids().egid)),
+            Call::Setuid => self
+                .shared
+                .with_ids(|ids| ids.setuid(a[0] as u32))
+                .map(|()| 0),
+            Call::Setgid => self
+                .shared
+                .with_ids(|ids| ids.setgid(a[0] as u32))
+                .map(|()| 0),
+            Call::Setreuid => self
+                .shared
+                .with_ids(|ids| ids.setreuid(a[0] as u32, a[1] as u32))
+                .map(|()| 0),
+            Call::Setregid => self
+                .shared
+                .with_ids(|ids| ids.setregid(a[0] as u32, a[1] as u32))
+                .map(|()| 0),
+            Call::Setresuid => self
+                .shared
+                .with_ids(|ids| ids.setresuid(a[0] as u32, a[1] as u32, a[2] as u32))
+                .map(|()| 0),
+            Call::Setresgid => self
+                .shared
+                .with_ids(|ids| ids.setresgid(a[0] as u32, a[1] as u32, a[2] as u32))
+                .map(|()| 0),
+            Call::Getresuid | Call::Getresgid => {
+                let ids = self.shared.ids();
+                let values = if call == Call::Getresuid {
+                    [ids.ruid, ids.euid, ids.suid]
+                } else {
+                    [ids.rgid, ids.egid, ids.sgid]
+                };
+                for (address, value) in a[..3].iter().zip(values) {
+                    self.memory().write(*address, &value.to_le_bytes())?;
+                }
+                Ok(0)
+            }
+            Call::Setfsuid => Ok(u64::from(
+                self.shared.with_ids(|ids| ids.setfsuid(a[0] as u32)),
+            )),
+            Call::Setfsgid => Ok(u64::from(
+                self.shared.with_ids(|ids| ids.setfsgid(a[0] as u32)),
+            )),
+            Call::Getgroups => {
+                let groups = self.shared.ids().groups;
+                if a[0] == 0 {
+                    return Ok(groups.len() as u64);
+                }
+                if (a[0] as i32) < groups.len() as i32 {
+                    return Err(Errno::EINVAL);
+                }
+                let bytes: Vec<u8> = groups
+                    .iter()
+                    .flat_map(|group| group.to_le_bytes())
+                    .collect();
+                self.memory().write(a[1], &bytes)?;
+                Ok(groups.len() as u64)
+            }
+            Call::Setgroups => {
+                let count = a[0] as i32;
+                if count < 0 || count as usize > crate::credentials::GROUPS_MAX {
+                    return Err(Errno::EINVAL);
+                }
+                let mut bytes = alloc::vec![0u8; count as usize * 4];
+                self.memory().read(a[1], &mut bytes)?;
+                let groups = bytes
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+                    .collect();
+                self.shared
+                    .with_ids(|ids| ids.setgroups(groups))
+                    .map(|()| 0)
+            }
             Call::SetTidAddress => {
                 self.clear_tid = a[0];
                 Ok(u64::from(self.thread.tid))
@@ -1787,7 +1917,9 @@ impl Process {
             }
             Call::Truncate => {
                 let path = self.path(a[0])?;
-                let location = self.vfs.resolve(&self.cwd(), &path, true)?;
+                let location = self
+                    .vfs
+                    .resolve_as(&self.creds(), &self.cwd(), &path, true)?;
                 self.size_within_limit(a[1])?;
                 location.inode().truncate(a[1]).map(|()| 0)
             }
@@ -1828,16 +1960,23 @@ impl Process {
             }
             Call::Symlink => {
                 let (target, path) = (self.path(a[0])?, self.path(a[1])?);
-                self.vfs.symlink(&self.cwd(), &target, &path).map(|()| 0)
+                self.vfs
+                    .symlink_as(&self.creds(), &self.cwd(), &target, &path)
+                    .map(|()| 0)
             }
             Call::Symlinkat => {
                 let (target, path) = (self.path(a[0])?, self.path(a[2])?);
                 let base = self.base(a[1], &path)?;
-                self.vfs.symlink(&base, &target, &path).map(|()| 0)
+                self.vfs
+                    .symlink_as(&self.creds(), &base, &target, &path)
+                    .map(|()| 0)
             }
             Call::Link => {
                 let (existing, path) = (self.path(a[0])?, self.path(a[1])?);
-                self.vfs.link(&self.cwd(), &existing, &path).map(|()| 0)
+                let cwd = self.cwd();
+                self.vfs
+                    .link_as(&self.creds(), &cwd, &existing, &cwd, &path, false)
+                    .map(|()| 0)
             }
             Call::Linkat => {
                 let existing = self.path(a[1])?;
@@ -1847,9 +1986,17 @@ impl Process {
                     return Err(Errno::EINVAL);
                 }
                 let (from, to) = (self.base(a[0], &existing)?, self.base(a[2], &path)?);
-                let target = self.vfs.resolve(&from, &existing, false)?;
-                let (directory, name) = self.vfs.resolve_parent(&to, &path)?;
-                directory.inode().link(name, target.inode()).map(|()| 0)
+                const AT_SYMLINK_FOLLOW: u64 = 0x400;
+                self.vfs
+                    .link_as(
+                        &self.creds(),
+                        &from,
+                        &existing,
+                        &to,
+                        &path,
+                        a[4] & AT_SYMLINK_FOLLOW != 0,
+                    )
+                    .map(|()| 0)
             }
             Call::Ignored => Ok(0),
             Call::Poll => {
@@ -1979,15 +2126,74 @@ impl Process {
             self.base(old_directory, &old)?,
             self.base(new_directory, &new)?,
         );
-        if flags & RENAME_NOREPLACE != 0 && self.vfs.stat(&to, &new, false).is_ok() {
+        if flags & RENAME_NOREPLACE != 0
+            && self.vfs.stat_as(&self.creds(), &to, &new, false).is_ok()
+        {
             return Err(Errno::EEXIST);
         }
-        self.vfs.rename(&from, &old, &to, &new).map(|()| 0)
+        self.vfs
+            .rename_as(&self.creds(), &from, &old, &to, &new)
+            .map(|()| 0)
     }
 
     /// Change the attributes of what `path` names from `directory`, or of
     /// `directory` itself with `AT_EMPTY_PATH` and an empty path.
     fn change(&mut self, directory: u64, path: u64, flags: u64, change: Change) -> Result<u64> {
+        let inode = self.change_target(directory, path, flags)?;
+        self.apply_change(&inode, change, false)
+    }
+
+    /// Change `inode`'s attributes as Linux lets this process: the mode
+    /// only as owner (privilege counts as owning), losing set-group-ID
+    /// when not in the file's group; the owner only with privilege, the
+    /// group as owner to one of its own groups, and then a non-directory
+    /// loses set-user-ID, and set-group-ID if it is group-executable;
+    /// times as owner, or, for "now" only (`explicit` false), with
+    /// permission to write.
+    fn apply_change(&self, inode: &Arc<dyn Inode>, change: Change, explicit: bool) -> Result<u64> {
+        use kestrel_vfs::permission::{SET_GID, SET_UID, WRITE};
+        let creds = self.creds();
+        let metadata = inode.metadata();
+        let mut change = change;
+        if let Some(bits) = change.permissions {
+            if !creds.owns(&metadata) {
+                return Err(Errno::EPERM);
+            }
+            if !creds.privileged && !creds.in_group(metadata.gid) {
+                change.permissions = Some(bits & !SET_GID);
+            }
+        }
+        let new_uid = change.uid.filter(|&uid| uid != metadata.uid);
+        let new_gid = change.gid.filter(|&gid| gid != metadata.gid);
+        if new_uid.is_some() && !creds.privileged {
+            return Err(Errno::EPERM);
+        }
+        if let Some(gid) = new_gid
+            && !creds.privileged
+            && !(creds.uid == metadata.uid && creds.in_group(gid))
+        {
+            return Err(Errno::EPERM);
+        }
+        if (change.uid.is_some() || change.gid.is_some()) && metadata.kind != FileType::Directory {
+            let mut bits = change.permissions.unwrap_or(metadata.permissions) & !SET_UID;
+            if bits & 0o010 != 0 {
+                bits &= !SET_GID;
+            }
+            if bits != metadata.permissions || change.permissions.is_some() {
+                change.permissions = Some(bits);
+            }
+        }
+        if (change.accessed.is_some() || change.modified.is_some()) && !creds.owns(&metadata) {
+            if explicit {
+                return Err(Errno::EPERM);
+            }
+            creds.check(&metadata, WRITE)?;
+        }
+        inode.set_attributes(&change).map(|()| 0)
+    }
+
+    /// The inode a `chmod`, `chown` or `utimensat` call names.
+    fn change_target(&mut self, directory: u64, path: u64, flags: u64) -> Result<Arc<dyn Inode>> {
         let path = if path == 0 {
             String::new()
         } else {
@@ -2007,26 +2213,38 @@ impl Process {
         } else {
             let base = self.base(directory, &path)?;
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-            self.vfs.resolve(&base, &path, follow)?.inode().clone()
+            self.vfs
+                .resolve_as(&self.creds(), &base, &path, follow)?
+                .inode()
+                .clone()
         };
-        inode.set_attributes(&change).map(|()| 0)
+        Ok(inode)
     }
 
     /// The times `utimensat` asks for: none means now for both, and each
     /// `struct timespec` may say `UTIME_NOW` or `UTIME_OMIT`.
-    fn times_change(&mut self, address: u64) -> Result<Change> {
+    /// The times `utimensat`'s `struct timespec[2]` at `address` asks
+    /// for, and whether any is a time given (not "now" or "leave").
+    fn times_change(&mut self, address: u64) -> Result<(Change, bool)> {
         const UTIME_NOW: i64 = (1 << 30) - 1;
         const UTIME_OMIT: i64 = (1 << 30) - 2;
         let now = wall_clock();
         if address == 0 {
-            return Ok(Change {
-                accessed: Some(now),
-                modified: Some(now),
-                ..Change::default()
-            });
+            return Ok((
+                Change {
+                    accessed: Some(now),
+                    modified: Some(now),
+                    ..Change::default()
+                },
+                false,
+            ));
         }
         let mut bytes = [0u8; 32];
         self.memory().read(address, &mut bytes)?;
+        let explicit = [8usize, 24].iter().any(|&at| {
+            let nanoseconds = i64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+            nanoseconds != UTIME_NOW && nanoseconds != UTIME_OMIT
+        });
         let time = |at: usize| -> Result<Option<Duration>> {
             let seconds = i64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
             let nanoseconds =
@@ -2040,11 +2258,14 @@ impl Process {
                 _ => Err(Errno::EINVAL),
             }
         };
-        Ok(Change {
-            accessed: time(0)?,
-            modified: time(16)?,
-            ..Change::default()
-        })
+        Ok((
+            Change {
+                accessed: time(0)?,
+                modified: time(16)?,
+                ..Change::default()
+            },
+            explicit,
+        ))
     }
 
     /// A `struct statfs`, the same on both architectures.
@@ -2247,7 +2468,7 @@ impl Process {
                 let name = self.read_sockaddr_un(a[1], a[2])?;
                 let permissions = (0o777 & !self.umask()) as u16;
                 socket
-                    .bind(self.vfs, &self.cwd(), name, permissions)
+                    .bind(self.vfs, &self.creds(), &self.cwd(), name, permissions)
                     .map(|()| 0)
             }
             Call::Listen => socket.listen(a[1] as usize).map(|()| 0),
@@ -2260,7 +2481,9 @@ impl Process {
             }
             Call::Connect => {
                 let name = self.read_sockaddr_un(a[1], a[2])?;
-                socket.connect(self.vfs, &self.cwd(), name).map(|()| 0)
+                socket
+                    .connect(self.vfs, &self.creds(), &self.cwd(), name)
+                    .map(|()| 0)
             }
             Call::Getsockname => {
                 let (own, _) = socket.names();
@@ -2860,12 +3083,17 @@ impl Process {
     fn open(&mut self, directory: u64, path: u64, flags: u64, mode: u64) -> Result<u64> {
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
-        let file = self.vfs.open(
+        let file = self.vfs.open_as(
+            &self.creds(),
             &base,
             &path,
             abi::open_options(flags, mode & !u64::from(self.umask())),
         )?;
         let metadata = file.inode().metadata();
+        // O_NOATIME, owners only.
+        if flags & 0o1000000 != 0 && !self.creds().owns(&metadata) {
+            return Err(Errno::EPERM);
+        }
         let file: Arc<dyn File> = match metadata.kind {
             // O_PATH: the node itself, whatever is behind it.
             _ if flags & abi::O_PATH != 0 => Arc::new(VfsFile(file)),
@@ -2894,8 +3122,12 @@ impl Process {
             file.metadata()
         } else {
             let base = self.base(directory, &path)?;
-            self.vfs
-                .stat(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
+            self.vfs.stat_as(
+                &self.creds(),
+                &base,
+                &path,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+            )?
         };
         self.memory().write(out, &abi::stat(&metadata))?;
         Ok(0)
@@ -2944,6 +3176,11 @@ impl Process {
             0o040000 => return Err(Errno::EPERM),
             _ => return Err(Errno::EINVAL),
         };
+        // Device nodes take privilege (CAP_MKNOD).
+        if matches!(kind, FileType::CharDevice | FileType::BlockDevice) && !self.creds().privileged
+        {
+            return Err(Errno::EPERM);
+        }
         let rdev = if matches!(kind, FileType::CharDevice | FileType::BlockDevice) {
             let major = (device >> 8 & 0xFFF | device >> 32 & !0xFFF) as u32;
             let minor = (device & 0xFF | device >> 12 & !0xFF) as u32;
@@ -2954,7 +3191,8 @@ impl Process {
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
         self.vfs
-            .make_node(
+            .make_node_as(
+                &self.creds(),
                 &base,
                 &path,
                 kind,
@@ -2968,7 +3206,8 @@ impl Process {
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
         self.vfs
-            .make_node(
+            .make_node_as(
+                &self.creds(),
                 &base,
                 &path,
                 FileType::Directory,
@@ -2986,7 +3225,7 @@ impl Process {
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
         self.vfs
-            .unlink(&base, &path, flags & AT_REMOVEDIR != 0)
+            .unlink_as(&self.creds(), &base, &path, flags & AT_REMOVEDIR != 0)
             .map(|()| 0)
     }
 
@@ -2998,17 +3237,39 @@ impl Process {
             file.vfs().ok_or(Errno::ENOENT)?.inode().read_link()?
         } else {
             let base = self.base(directory, &path)?;
-            self.vfs.resolve(&base, &path, false)?.inode().read_link()?
+            self.vfs
+                .resolve_as(&self.creds(), &base, &path, false)?
+                .inode()
+                .read_link()?
         };
         let len = target.len().min(size as usize);
         self.memory().write(out, &target.as_bytes()[..len])?;
         Ok(len as u64)
     }
 
-    fn access(&mut self, directory: u64, path: u64) -> Result<u64> {
+    /// `access` and `faccessat`: with the real IDs (the effective ones
+    /// with `AT_EACCESS`), whether `mode` (read 4, write 2, execute 1, or
+    /// 0 for existence) is allowed.
+    fn access(&mut self, directory: u64, path: u64, mode: u64, flags: u64) -> Result<u64> {
+        const AT_EACCESS: u64 = 0x200;
+        if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL);
+        }
         let path = self.path(path)?;
+        let ids = self.shared.ids();
+        let creds = if flags & AT_EACCESS != 0 {
+            ids.fs()
+        } else {
+            ids.real()
+        };
         let base = self.base(directory, &path)?;
-        self.vfs.resolve(&base, &path, true).map(|_| 0)
+        let location =
+            self.vfs
+                .resolve_as(&creds, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        if mode != 0 {
+            creds.check(&location.inode().metadata(), mode as u8)?;
+        }
+        Ok(0)
     }
 
     fn fcntl(&mut self, fd: u64, command: u64, argument: u64) -> Result<u64> {
