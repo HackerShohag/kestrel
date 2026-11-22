@@ -309,6 +309,34 @@ pub fn hostile_requests_are_refused() -> Result<(), String> {
         frame.read_bytes(usize::MAX, &mut byte) == Err(VmError::OutOfBounds),
         "overflowing read accepted"
     );
+    // A lock word: exchanged only when it holds what was expected, never
+    // misaligned or past the frame, never in a read-only page.
+    frame
+        .write_bytes(8, &7u32.to_le_bytes())
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    let mut word = [0u8; 4];
+    let swapped = frame.compare_exchange_u32(8, 7, 9);
+    let kept = frame.compare_exchange_u32(8, 7, 11);
+    frame
+        .read_bytes(8, &mut word)
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    check!(
+        swapped == Ok(Ok(7)) && kept == Ok(Err(9)) && u32::from_le_bytes(word) == 9,
+        "compare-and-exchange gave {:?} then {:?}, left {}",
+        swapped,
+        kept,
+        u32::from_le_bytes(word)
+    );
+    check!(
+        frame.compare_exchange_u32(6, 0, 0) == Err(VmError::BadAddress)
+            && frame.compare_exchange_u32(PAGE_SIZE - 2, 0, 0) == Err(VmError::OutOfBounds)
+            && frame.compare_exchange_u32(usize::MAX - 1, 0, 0) == Err(VmError::OutOfBounds),
+        "a misplaced compare-and-exchange was accepted"
+    );
+    check!(
+        vm.compare_exchange_u32(CODE as usize, 0, 0) == Err(VmError::NotWritable),
+        "compare-and-exchange in read-only code accepted"
+    );
 
     // A write that spans two pages lands in both.
     let second = UFrame::alloc_zeroed().ok_or_else(oom)?;

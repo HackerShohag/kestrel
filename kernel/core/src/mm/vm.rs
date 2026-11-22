@@ -8,12 +8,14 @@
 //! user code on another CPU may be writing to it. The core therefore never
 //! forms a Rust reference to it. All access is by copying bytes in and out
 //! through the direct map, which also means the kernel never dereferences a
-//! user address and supervisor-mode access prevention can stay on.
+//! user address and supervisor-mode access prevention can stay on. The one
+//! exception is a word that user code shares with the kernel as a lock
+//! (a futex): it is compared and exchanged in one atomic instruction.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::kspace::{self, DirectMap};
 use super::page_table::{MapError, Mapper, PageSize, PteFlags};
@@ -168,6 +170,31 @@ impl UFrame {
         // user code only make the copied bytes unpredictable.
         unsafe { arch::copy_bytes(buffer.as_mut_ptr(), source, buffer.len()) };
         Ok(())
+    }
+
+    /// Atomically replace the aligned 32-bit word at `offset` with `new` if
+    /// it is `current`, as one atomic instruction that user code on other
+    /// CPUs sees as such: `Ok` with the old value if it was replaced, `Err`
+    /// with the value found if not. For words user code uses as locks.
+    pub fn compare_exchange_u32(
+        &self,
+        offset: usize,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, VmError> {
+        Self::check(offset, 4)?;
+        if !offset.is_multiple_of(4) {
+            return Err(VmError::BadAddress);
+        }
+        let word = (phys_to_virt(self.0.paddr) + offset) as *mut u32;
+        // SAFETY: the word lies inside this frame, which is alive and
+        // mapped by the direct map, and it is 4-byte aligned, as `AtomicU32`
+        // needs. Nothing in the kernel holds a Rust reference to the frame's
+        // contents (see the module comment), and user code is not Rust: it
+        // can only make the value unpredictable, which an atomic operation
+        // copes with.
+        let word = unsafe { AtomicU32::from_ptr(word) };
+        Ok(word.compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst))
     }
 
     /// Copy bytes into the frame, starting at `offset`.
@@ -462,6 +489,22 @@ impl VmSpace {
             done += len;
         }
         Ok(())
+    }
+
+    /// [`UFrame::compare_exchange_u32`] on the word at user address
+    /// `vaddr`, honouring page permissions: the page has to be mapped and
+    /// writable, as it would have to be for the program.
+    pub fn compare_exchange_u32(
+        &self,
+        vaddr: usize,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, VmError> {
+        let (frame, perms) = self.query(vaddr).ok_or(VmError::NotMapped)?;
+        if !perms.write {
+            return Err(VmError::NotWritable);
+        }
+        frame.compare_exchange_u32(vaddr % PAGE_SIZE, current, new)
     }
 
     /// Load this address space on the calling CPU, if it is not already.
