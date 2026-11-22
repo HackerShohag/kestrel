@@ -5048,7 +5048,9 @@ impl Process {
         let command = command & !ipc::IPC_64;
         let index = number as usize;
         let control = match command {
-            ipc::IPC_STAT | ipc::SEM_STAT | 20 => SemControl::Stat,
+            ipc::IPC_STAT | ipc::SEM_STAT => SemControl::Stat { any: false },
+            // SEM_STAT_ANY
+            20 => SemControl::Stat { any: true },
             ipc::IPC_SET => {
                 let mut bytes = [0u8; 48];
                 self.memory().read(argument, &mut bytes)?;
@@ -5114,7 +5116,10 @@ impl Process {
         let command = command & !ipc::IPC_64;
         match command {
             ipc::IPC_STAT | ipc::MSG_STAT | 13 => {
-                let bytes = ipc::msgctl(id, MsgControl::Stat, &ids, now)?.expect("stat answers");
+                // MSG_STAT_ANY (13) looks whatever the permissions.
+                let any = command == 13;
+                let bytes =
+                    ipc::msgctl(id, MsgControl::Stat { any }, &ids, now)?.expect("stat answers");
                 self.memory().write(buffer, &bytes)?;
                 Ok(if command == ipc::IPC_STAT {
                     0
@@ -5158,7 +5163,9 @@ impl Process {
         let now = wall_clock().as_secs();
         match command & !ipc::IPC_64 {
             ipc::IPC_STAT | ipc::SHM_STAT | ipc::SHM_STAT_ANY => {
-                let bytes = ipc::shmctl(id, Control::Stat, &ids, now)?.expect("stat answers");
+                let any = command & !ipc::IPC_64 == ipc::SHM_STAT_ANY;
+                let bytes =
+                    ipc::shmctl(id, Control::Stat { any }, &ids, now)?.expect("stat answers");
                 self.memory().write(buffer, &bytes)?;
                 // SHM_STAT names the segment by index, and answers its ID.
                 Ok(if command & !ipc::IPC_64 == ipc::IPC_STAT {
@@ -5185,7 +5192,10 @@ impl Process {
                 .map(|_| 0)
             }
             ipc::IPC_RMID => ipc::shmctl(id, Control::Remove, &ids, now).map(|_| 0),
-            ipc::SHM_LOCK | ipc::SHM_UNLOCK => ipc::shmctl(id, Control::Lock, &ids, now).map(|_| 0),
+            ipc::SHM_LOCK | ipc::SHM_UNLOCK => {
+                let lock = command & !ipc::IPC_64 == ipc::SHM_LOCK;
+                ipc::shmctl(id, Control::Lock { lock }, &ids, now).map(|_| 0)
+            }
             ipc::IPC_INFO => {
                 let (bytes, highest) = ipc::shm_info_limits();
                 self.memory().write(buffer, &bytes)?;

@@ -12,11 +12,13 @@
 //! `filesystems`, in the formats Linux uses, so that `ps`, `df`, `free`,
 //! `tty` and C libraries read them as they would on Linux.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use kestrel_core::sync::SpinLock;
 use kestrel_core::{cpu, mm, time};
 use kestrel_vfs::{DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times, Vfs};
 
@@ -79,10 +81,34 @@ const SYS: [(&str, &str, &str); 22] = [
     ("vm", "overcommit_memory", "0\n"),
 ];
 
+/// What has been written to `/proc/sys` files, by index in `SYS`: read
+/// back instead of the default. Writing takes root (the files are 0644).
+static SYS_WRITTEN: SpinLock<BTreeMap<usize, String>> = SpinLock::new(BTreeMap::new());
+
+/// The value of `/proc/sys/<directory>/<name>` as a number, for what
+/// follows a setting (the System V limits).
+pub fn sys_number(directory: &str, name: &str) -> Option<u64> {
+    let index = SYS
+        .iter()
+        .position(|&(within, entry, _)| within == directory && entry == name)?;
+    let written = SYS_WRITTEN.lock().get(&index).cloned();
+    written
+        .as_deref()
+        .unwrap_or(SYS[index].2)
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// `/proc/sysvipc`: the System V objects, a table each.
+const SYSV_IPC: [&str; 3] = ["msg", "sem", "shm"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Node {
     Root,
     Sys,
+    SysvIpc,
+    SysvIpcFile(usize),
     SysDirectory(usize),
     SysFile(usize),
     SelfLink,
@@ -194,10 +220,13 @@ impl ProcInode {
 
     fn kind(&self) -> FileType {
         match self.node {
-            Node::Root | Node::Process(_) | Node::Sys | Node::SysDirectory(_) => {
+            Node::Root | Node::Process(_) | Node::Sys | Node::SysDirectory(_) | Node::SysvIpc => {
                 FileType::Directory
             }
-            Node::SysFile(_) | Node::ThreadStat(..) | Node::ThreadComm(..) => FileType::Regular,
+            Node::SysFile(_)
+            | Node::SysvIpcFile(_)
+            | Node::ThreadStat(..)
+            | Node::ThreadComm(..) => FileType::Regular,
             Node::Thread(..) => FileType::Directory,
             Node::SelfLink | Node::Fd(..) => FileType::Symlink,
             Node::Global(_) => FileType::Regular,
@@ -210,6 +239,8 @@ impl ProcInode {
             Node::Root => 1,
             Node::SelfLink => 2,
             Node::Sys => 20,
+            Node::SysvIpc => 16,
+            Node::SysvIpcFile(index) => 17 + index as u64,
             Node::SysDirectory(index) => 21 + index as u64,
             Node::SysFile(index) => 32 + index as u64,
             Node::Global(index) => 3 + index as u64,
@@ -227,7 +258,17 @@ impl ProcInode {
         let mut out = String::new();
         match self.node {
             Node::Global(index) => self.global(GLOBALS[index], &mut out),
-            Node::SysFile(index) => out.push_str(SYS[index].2),
+            Node::SysFile(index) => match SYS_WRITTEN.lock().get(&index) {
+                Some(value) => out.push_str(value),
+                None => out.push_str(SYS[index].2),
+            },
+            Node::SysvIpcFile(index) => {
+                out = match SYSV_IPC[index] {
+                    "msg" => crate::ipc::msg_table(),
+                    "sem" => crate::ipc::sem_table(),
+                    _ => crate::ipc::shm_table(),
+                }
+            }
             Node::ThreadStat(pid, tid) => {
                 let shared = process(pid)?;
                 let (_, call) = shared
@@ -406,9 +447,11 @@ impl Inode for ProcInode {
             device: DEVICE,
             inode: self.number(),
             kind,
-            permissions: match kind {
-                FileType::Directory => 0o555,
-                FileType::Symlink => 0o777,
+            permissions: match (kind, self.node) {
+                (FileType::Directory, _) => 0o555,
+                (FileType::Symlink, _) => 0o777,
+                // Settings root may change.
+                (_, Node::SysFile(_)) => 0o644,
                 _ => 0o444,
             },
             links: 1,
@@ -440,6 +483,43 @@ impl Inode for ProcInode {
         Ok(len)
     }
 
+    /// A setting written: it replaces the value, as a write at the start
+    /// of a `/proc/sys` file does on Linux. What is not a number where a
+    /// number is kept is `EINVAL`.
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let Node::SysFile(index) = self.node else {
+            return Err(Errno::EINVAL);
+        };
+        if offset != 0 {
+            return Ok(data.len());
+        }
+        let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+        let numeric = SYS[index]
+            .2
+            .trim()
+            .split_whitespace()
+            .all(|word| word.parse::<i64>().is_ok());
+        if numeric
+            && !text
+                .split_whitespace()
+                .all(|word| word.parse::<i64>().is_ok() || word.parse::<u64>().is_ok())
+        {
+            return Err(Errno::EINVAL);
+        }
+        let mut value = String::from(text.trim_end());
+        value.push('\n');
+        SYS_WRITTEN.lock().insert(index, value);
+        Ok(data.len())
+    }
+
+    /// Opening a setting to write it cuts it first: nothing to do.
+    fn truncate(&self, _len: u64) -> Result<()> {
+        match self.node {
+            Node::SysFile(_) => Ok(()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
         match self.node {
             Node::Root => {
@@ -448,6 +528,9 @@ impl Inode for ProcInode {
                 }
                 if name == "sys" {
                     return Ok(self.at(Node::Sys));
+                }
+                if name == "sysvipc" {
+                    return Ok(self.at(Node::SysvIpc));
                 }
                 if let Some(index) = GLOBALS.iter().position(|&global| global == name) {
                     return Ok(self.at(Node::Global(index)));
@@ -462,6 +545,13 @@ impl Inode for ProcInode {
                     .position(|&directory| directory == name)
                     .ok_or(Errno::ENOENT)?;
                 Ok(self.at(Node::SysDirectory(index)))
+            }
+            Node::SysvIpc => {
+                let index = SYSV_IPC
+                    .iter()
+                    .position(|&file| file == name)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::SysvIpcFile(index)))
             }
             Node::SysDirectory(directory) => {
                 let index = SYS
@@ -518,6 +608,11 @@ impl Inode for ProcInode {
                     entries.push((String::from(*name), 21 + index as u64, FileType::Directory));
                 }
             }
+            Node::SysvIpc => {
+                for (index, name) in SYSV_IPC.iter().enumerate() {
+                    entries.push((String::from(*name), 17 + index as u64, FileType::Regular));
+                }
+            }
             Node::SysDirectory(directory) => {
                 for (index, (within, name, _)) in SYS.iter().enumerate() {
                     if *within == SYS_DIRECTORIES[directory] {
@@ -528,6 +623,7 @@ impl Inode for ProcInode {
             Node::Root => {
                 entries.push((String::from("self"), 2, FileType::Symlink));
                 entries.push((String::from("sys"), 20, FileType::Directory));
+                entries.push((String::from("sysvipc"), 16, FileType::Directory));
                 for (offset, name) in GLOBALS.iter().enumerate() {
                     entries.push((String::from(*name), 3 + offset as u64, FileType::Regular));
                 }

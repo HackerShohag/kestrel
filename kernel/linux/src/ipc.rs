@@ -13,7 +13,9 @@
 //! `ipcperms` does; privilege (an effective user ID of 0) passes.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use kestrel_core::mm::vm::UFrame;
 use kestrel_core::sync::SpinLock;
@@ -35,6 +37,8 @@ pub const SHM_INFO: u64 = 14;
 pub const SHM_STAT_ANY: u64 = 15;
 pub const SHM_LOCK: u64 = 11;
 pub const SHM_UNLOCK: u64 = 12;
+/// In a segment's mode: `SHM_LOCK` was asked.
+const SHM_LOCKED: u16 = 0o2000;
 /// Callers may add this to a command to ask for the 64-bit layouts, which
 /// are the only ones.
 pub const IPC_64: u64 = 0x100;
@@ -152,10 +156,16 @@ pub fn shmget(key: i32, size: u64, flags: u64, ids: &Ids, pid: u32, now: u64) ->
     if key != IPC_PRIVATE && flags & IPC_CREAT == 0 {
         return Err(Errno::ENOENT);
     }
-    if size == 0 || size > SHMMAX {
+    // SHM_HUGETLB: there are no huge pages (CONFIG_HUGETLBFS is not set).
+    if flags & 0o4000 != 0 {
         return Err(Errno::EINVAL);
     }
-    if table.segments.len() >= SHMMNI {
+    let shmmax = crate::procfs::sys_number("kernel", "shmmax").unwrap_or(SHMMAX);
+    if size == 0 || size > shmmax {
+        return Err(Errno::EINVAL);
+    }
+    let shmmni = crate::procfs::sys_number("kernel", "shmmni").map_or(SHMMNI, |n| n as usize);
+    if table.segments.len() >= shmmni {
         return Err(Errno::ENOSPC);
     }
     let pages = size.div_ceil(PAGE);
@@ -259,8 +269,11 @@ fn shmid_ds(segment: &Segment) -> [u8; 112] {
 
 /// What `shmctl` asks of segment `id`.
 pub enum Control {
-    /// `IPC_STAT`, `SHM_STAT`: the `struct shmid64_ds`.
-    Stat,
+    /// `IPC_STAT`, `SHM_STAT`: the `struct shmid64_ds`; with `any`
+    /// (`SHM_STAT_ANY`) whatever the permissions.
+    Stat {
+        any: bool,
+    },
     /// `IPC_SET`: owner, group and mode bits.
     Set {
         uid: u32,
@@ -268,8 +281,11 @@ pub enum Control {
         mode: u16,
     },
     Remove,
-    /// `SHM_LOCK`, `SHM_UNLOCK`: nothing is ever swapped out here.
-    Lock,
+    /// `SHM_LOCK` (`lock`), `SHM_UNLOCK`: nothing is ever swapped out
+    /// here; the mode says it was asked.
+    Lock {
+        lock: bool,
+    },
 }
 
 /// `shmctl` on segment `id`: the bytes to give back for `Stat`.
@@ -277,8 +293,8 @@ pub fn shmctl(id: i32, control: Control, ids: &Ids, now: u64) -> Result<Option<[
     let mut table = SHM.lock();
     let segment = table.segments.get_mut(&id).ok_or(Errno::EINVAL)?;
     match control {
-        Control::Stat => {
-            if !segment.perm.allows(ids, 4) {
+        Control::Stat { any } => {
+            if !any && !segment.perm.allows(ids, 4) {
                 return Err(Errno::EACCES);
             }
             Ok(Some(shmid_ds(segment)))
@@ -289,7 +305,8 @@ pub fn shmctl(id: i32, control: Control, ids: &Ids, now: u64) -> Result<Option<[
             }
             segment.perm.uid = uid;
             segment.perm.gid = gid;
-            segment.perm.mode = mode & 0o777;
+            // The permission bits; SHM_LOCKED stays as it is.
+            segment.perm.mode = segment.perm.mode & !0o777 | mode & 0o777;
             segment.change_time = now;
             Ok(None)
         }
@@ -305,9 +322,16 @@ pub fn shmctl(id: i32, control: Control, ids: &Ids, now: u64) -> Result<Option<[
             }
             Ok(None)
         }
-        Control::Lock => {
+        Control::Lock { lock } => {
             if ids.euid != 0 && !segment.perm.owned_by(ids) {
                 return Err(Errno::EPERM);
+            }
+            // Its pages stay in memory: with no swap, they always do; the
+            // mode says so (SHM_LOCKED).
+            if lock {
+                segment.perm.mode |= SHM_LOCKED;
+            } else {
+                segment.perm.mode &= !SHM_LOCKED;
             }
             Ok(None)
         }
@@ -340,6 +364,38 @@ pub fn shm_info_usage() -> ([u8; 48], i32) {
     out[16..24].copy_from_slice(&pages.to_le_bytes());
     drop(table);
     (out, highest())
+}
+
+/// `/proc/sysvipc/shm`: a header, then a line a segment, as Linux has
+/// them.
+pub fn shm_table() -> String {
+    let mut out = String::from(
+        "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+    );
+    for (id, segment) in &SHM.lock().segments {
+        let perm = &segment.perm;
+        let _ = writeln!(
+            out,
+            "{:10} {:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:21} {:21}",
+            perm.key,
+            id,
+            perm.mode,
+            segment.size,
+            segment.cpid,
+            segment.lpid,
+            segment.attached,
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            segment.attach_time,
+            segment.detach_time,
+            segment.change_time,
+            segment.frames.len() as u64 * PAGE,
+            0
+        );
+    }
+    out
 }
 
 /// The highest segment ID in use, or 0.
@@ -411,6 +467,31 @@ struct SemSet {
 }
 
 static SEMS: SpinLock<BTreeMap<i32, SemSet>> = SpinLock::new(BTreeMap::new());
+
+/// `/proc/sysvipc/sem`: a header, then a line a set.
+pub fn sem_table() -> String {
+    let mut out = String::from(
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+    );
+    for (id, set) in SEMS.lock().iter() {
+        let perm = &set.perm;
+        let _ = writeln!(
+            out,
+            "{:10} {:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}",
+            perm.key,
+            id,
+            perm.mode,
+            set.semaphores.len(),
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            set.op_time,
+            set.change_time
+        );
+    }
+    out
+}
 static SEM_NEXT: SpinLock<i32> = SpinLock::new(1);
 static SEM_CHANGED: WaitQueue = WaitQueue::new();
 
@@ -610,8 +691,15 @@ pub fn undo(adjustments: &[(i32, u16, i32)]) {
 
 /// What `semctl` asks.
 pub enum SemControl {
-    Stat,
-    Set { uid: u32, gid: u32, mode: u16 },
+    /// With `any` (`SEM_STAT_ANY`) whatever the permissions.
+    Stat {
+        any: bool,
+    },
+    Set {
+        uid: u32,
+        gid: u32,
+        mode: u16,
+    },
     Remove,
     GetValue(usize),
     GetPid(usize),
@@ -649,8 +737,10 @@ pub fn semctl(id: i32, control: SemControl, ids: &Ids, pid: u32, now: u64) -> Re
             }
         };
         match control {
-            SemControl::Stat => {
-                read(set)?;
+            SemControl::Stat { any } => {
+                if !any {
+                    read(set)?;
+                }
                 SemAnswer::Stat(semid_ds(set))
             }
             SemControl::Set { uid, gid, mode } => {
@@ -750,27 +840,26 @@ fn semid_ds(set: &SemSet) -> Vec<u8> {
 pub fn sem_info(usage: bool) -> ([u8; 40], i32) {
     let sets = SEMS.lock();
     let semaphores: usize = sets.values().map(|set| set.semaphores.len()).sum();
+    let all = (SEMMNI * SEMMSL).min(i32::MAX as usize) as i32;
+    // struct seminfo: semmap, semmni, semmns, semmnu, semmsl, semopm,
+    // semume, semusz, semvmx, semaem. SEM_INFO puts what is in use in
+    // semusz (sets) and semaem (semaphores); IPC_INFO the limits there.
+    let (semusz, semaem) = if usage {
+        (sets.len() as i32, semaphores as i32)
+    } else {
+        (20, SEMVMX)
+    };
     let values: [i32; 10] = [
-        // semmap, semmni, semmns, semmnu, semmsl, semopm, semume, semusz,
-        // semvmx, semaem.
-        if usage {
-            sets.len() as i32
-        } else {
-            SEMMNI as i32
-        },
+        all,
         SEMMNI as i32,
-        if usage {
-            semaphores as i32
-        } else {
-            (SEMMNI * SEMMSL).min(i32::MAX as usize) as i32
-        },
-        SEMMNI as i32,
+        all,
+        all,
         SEMMSL as i32,
         SEMOPM as i32,
         SEMOPM as i32,
-        if usage { semaphores as i32 } else { 20 },
+        semusz,
         SEMVMX,
-        SEMVMX,
+        semaem,
     ];
     let mut out = [0u8; 40];
     for (index, value) in values.iter().enumerate() {
@@ -824,7 +913,8 @@ pub fn msgget(key: i32, flags: u64, ids: &Ids, now: u64) -> Result<i32> {
     if key != IPC_PRIVATE && flags & IPC_CREAT == 0 {
         return Err(Errno::ENOENT);
     }
-    if queues.len() >= MSGMNI {
+    let msgmni = crate::procfs::sys_number("kernel", "msgmni").map_or(MSGMNI, |n| n as usize);
+    if queues.len() >= msgmni {
         return Err(Errno::ENOSPC);
     }
     let mut next = QUEUE_NEXT.lock();
@@ -867,7 +957,7 @@ pub fn msgsnd(
     pid: u32,
     now: u64,
 ) -> Result<()> {
-    if kind < 1 || text.len() > MSGMAX {
+    if kind < 1 || text.len() > MSGMAX || !QUEUES.lock().contains_key(&id) {
         return Err(Errno::EINVAL);
     }
     let mut text = Some(text);
@@ -910,6 +1000,10 @@ pub fn msgrcv(
     now: u64,
 ) -> Result<(i64, Vec<u8>)> {
     let nowait = flags & IPC_NOWAIT as u64 != 0;
+    // No such queue is EINVAL; one removed during the wait, EIDRM.
+    if !QUEUES.lock().contains_key(&id) {
+        return Err(Errno::EINVAL);
+    }
     let taken = waited(&QUEUES_CHANGED, None, || {
         let mut queues = QUEUES.lock();
         let Some(queue) = queues.get_mut(&id) else {
@@ -957,7 +1051,10 @@ pub fn msgrcv(
 
 /// What `msgctl` asks.
 pub enum MsgControl {
-    Stat,
+    /// With `any` (`MSG_STAT_ANY`) whatever the permissions.
+    Stat {
+        any: bool,
+    },
     Set {
         uid: u32,
         gid: u32,
@@ -967,14 +1064,43 @@ pub enum MsgControl {
     Remove,
 }
 
+/// `/proc/sysvipc/msg`: a header, then a line a queue.
+pub fn msg_table() -> String {
+    let mut out = String::from(
+        "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
+    );
+    for (id, queue) in QUEUES.lock().iter() {
+        let perm = &queue.perm;
+        let _ = writeln!(
+            out,
+            "{:10} {:10}  {:4o}  {:10} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}",
+            perm.key,
+            id,
+            perm.mode,
+            queue.bytes,
+            queue.messages.len(),
+            queue.send_pid,
+            queue.receive_pid,
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            queue.send_time,
+            queue.receive_time,
+            queue.change_time
+        );
+    }
+    out
+}
+
 /// `msgctl` on queue `id`: a `struct msqid64_ds` for `Stat`.
 pub fn msgctl(id: i32, control: MsgControl, ids: &Ids, now: u64) -> Result<Option<[u8; 120]>> {
     let answer = {
         let mut queues = QUEUES.lock();
         let queue = queues.get_mut(&id).ok_or(Errno::EINVAL)?;
         match control {
-            MsgControl::Stat => {
-                if !queue.perm.allows(ids, 4) {
+            MsgControl::Stat { any } => {
+                if !any && !queue.perm.allows(ids, 4) {
                     return Err(Errno::EACCES);
                 }
                 let mut out = [0u8; 120];
