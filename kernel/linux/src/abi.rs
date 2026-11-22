@@ -958,5 +958,9 @@ pub fn stat(metadata: &Metadata) -> [u8; STAT_SIZE] {
 /// The machine name `uname` reports, and `AT_PLATFORM`.
 #[cfg(not(target_arch = "aarch64"))]
 pub const MACHINE_NAME: &str = "x86_64";
+
+/// The Linux release Kestrel answers to (`uname`, `/proc`): one recent
+/// enough that programs expect what Kestrel has.
+pub const RELEASE: &str = "6.6.0-kestrel";
 #[cfg(target_arch = "aarch64")]
 pub const MACHINE_NAME: &str = "aarch64";

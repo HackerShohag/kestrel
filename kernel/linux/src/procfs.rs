@@ -500,7 +500,13 @@ impl ProcInode {
                     .unwrap_or(0);
                 let _ = writeln!(out, "0.00 0.00 0.00 1/{} {last}", processes.len());
             }
-            "version" => out.push_str("Linux version 6.6.0-kestrel (kestrel) #1 SMP\n"),
+            "version" => {
+                let _ = writeln!(
+                    out,
+                    "Linux version {} (kestrel) #1 SMP",
+                    crate::abi::RELEASE
+                );
+            }
             "filesystems" => {
                 out.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\n\tkestrel-lfs\n")
             }

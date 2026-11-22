@@ -117,6 +117,31 @@ pub fn mount_system() {
         }
         vfs.mount(&top, "/proc", kestrel_linux::procfs::new(vfs))?;
         vfs.mount(&top, "/sys", ramfs::new())?;
+        // What is built in, where programs that look for kernel modules
+        // (test suites) look: Kestrel has no modules, and these drivers.
+        let modules = alloc::format!("/lib/modules/{}", kestrel_linux::abi::RELEASE);
+        for directory in ["/lib", "/lib/modules", modules.as_str()] {
+            if vfs.stat(&top, directory, true).is_err() {
+                vfs.make_node(&top, directory, FileType::Directory, 0o755, (0, 0))?;
+            }
+        }
+        for (name, text) in [
+            (
+                "modules.builtin",
+                "kernel/drivers/block/loop.ko\nkernel/drivers/block/brd.ko\n",
+            ),
+            ("modules.dep", ""),
+        ] {
+            let options = kestrel_vfs::vfs::OpenOptions {
+                write: true,
+                create: true,
+                truncate: true,
+                permissions: 0o644,
+                ..Default::default()
+            };
+            vfs.open(&top, &alloc::format!("{modules}/{name}"), options)?
+                .write(text.as_bytes())?;
+        }
         for directory in [
             "/sys/devices",
             "/sys/devices/system",

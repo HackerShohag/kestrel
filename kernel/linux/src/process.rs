@@ -2932,7 +2932,7 @@ impl Process {
                 let release = if self.group.personality.load(Ordering::Relaxed) & UNAME26 != 0 {
                     "2.6.66-kestrel"
                 } else {
-                    "6.6.0-kestrel"
+                    abi::RELEASE
                 };
                 let (host, domain) = NAMES.lock().clone();
                 let host = host.unwrap_or_else(|| String::from("kestrel"));
