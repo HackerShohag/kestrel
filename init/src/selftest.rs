@@ -82,6 +82,10 @@ const TESTS: &[(&str, Test)] = &[
         rcu::callbacks_wait_for_readers,
     ),
     (
+        "lockup detector: a CPU with interrupts masked is found",
+        rcu::lockup_detector_finds_a_masked_cpu,
+    ),
+    (
         "heap: allocation storm across CPUs",
         memory::allocation_storm,
     ),

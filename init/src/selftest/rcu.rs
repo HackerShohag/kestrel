@@ -274,3 +274,38 @@ pub fn callbacks_wait_for_readers() -> Result<(), String> {
     );
     Ok(())
 }
+
+pub fn lockup_detector_finds_a_masked_cpu() -> Result<(), String> {
+    // One CPU spins with interrupts masked for longer than the detector
+    // waits. The detector reports it, and on x86-64 the CPU answers the
+    // non-maskable interrupt it is sent with where it is.
+    if cpu::online_count() < 2 {
+        return Ok(());
+    }
+    kestrel_sched::watchdog::start(Duration::from_millis(250), 4);
+    let (found, reports) = (
+        kestrel_sched::watchdog::lockups_found(),
+        cpu::reports_made(),
+    );
+    let target = cpu::online_count() - 1;
+    let stuck = kestrel_sched::spawn_on(target, "masked", move || {
+        let _masked = kestrel_core::sync::IrqGuard::new();
+        let end = time::now() + Duration::from_secs(2);
+        while time::now() < end {
+            core::hint::spin_loop();
+        }
+    })
+    .ok_or_else(oom)?;
+    stuck.join();
+    check!(
+        kestrel_sched::watchdog::lockups_found() > found,
+        "a CPU with interrupts masked for 2 s was not reported"
+    );
+    if cfg!(target_arch = "x86_64") {
+        check!(
+            cpu::reports_made() > reports,
+            "the stuck CPU did not answer the non-maskable interrupt"
+        );
+    }
+    Ok(())
+}

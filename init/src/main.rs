@@ -168,6 +168,8 @@ fn run_init(path: &'static str) -> ExitCode {
     // it, nothing would ever fire a timer.
     kestrel_sched::init();
     kestrel_mem::init();
+    #[cfg(CONFIG_LOCKUP_DETECTOR)]
+    kestrel_sched::watchdog::start(core::time::Duration::from_millis(500), 4);
     // What is typed on the serial console reaches /dev/console. Not
     // before there is a scheduling policy: a task waiting in the core's
     // stand-in queue makes it move the running task around.

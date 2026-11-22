@@ -12,6 +12,16 @@ config DEBUG_KERNEL
 	  the lock-order checker. Say N for a release build, the same as
 	  `--release`.
 
+config LOCKUP_DETECTOR
+	bool "Detect CPUs that hang with interrupts masked"
+	default y
+	help
+	  A task interrupts every CPU twice a second and reports one that
+	  has taken no interrupt for two seconds: it spins with a spin lock
+	  held or loops with interrupts off. On x86-64 the stuck CPU is sent
+	  a non-maskable interrupt and prints where it is. Costs two
+	  interrupts per CPU per second, also on idle CPUs.
+
 config SELFTEST
 	bool "Run the self-test at boot"
 	default y

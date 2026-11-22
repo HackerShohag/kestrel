@@ -51,6 +51,8 @@
 
 extern crate alloc;
 
+pub mod watchdog;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
 use alloc::sync::Arc;
