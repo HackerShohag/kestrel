@@ -45,6 +45,7 @@ use crate::ring::Kq;
 const EPOLL_EVENT: usize = 12;
 #[cfg(target_arch = "aarch64")]
 const EPOLL_EVENT: usize = 16;
+use crate::mountapi;
 use crate::signal::{
     self, Action, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
     SIGPROF, SIGVTALRM,
@@ -2450,6 +2451,13 @@ impl Process {
                 Ok(0)
             }
             Call::Mount => self.mount(a[0], a[1], a[2], a[3], a[4]),
+            Call::Fsopen => self.fsopen(a[0], a[1]),
+            Call::Fsconfig => self.fsconfig(a),
+            Call::Fsmount => self.fsmount(a[0], a[1], a[2]),
+            Call::Fspick => self.fspick(a[0], a[1], a[2]),
+            Call::OpenTree => self.open_tree(a[0], a[1], a[2]),
+            Call::MoveMount => self.move_mount(a),
+            Call::MountSetattr => self.mount_setattr(a),
             Call::Shmget => crate::ipc::shmget(
                 a[0] as i32,
                 a[1],
@@ -7027,23 +7035,323 @@ impl Process {
             let name = self.memory().read_string(kind, 64)?;
             match name.as_slice() {
                 b"tmpfs" | b"ramfs" => {
-                    // size=, or half the memory, as Linux's default.
-                    let memory = kestrel_core::mm::frame::stats().total as u64 * 4096;
                     let options = if data != 0 {
                         self.memory().read_string(data, 4096)?
                     } else {
                         Vec::new()
                     };
-                    let options = core::str::from_utf8(&options).unwrap_or("");
-                    let limit =
-                        kestrel_vfs::ramfs::size_option(options, memory).unwrap_or(memory / 2);
-                    kestrel_vfs::ramfs::tmpfs(limit)
+                    Self::new_tmpfs(core::str::from_utf8(&options).unwrap_or(""))
                 }
                 b"proc" => crate::procfs::new(self.vfs),
                 _ => return Err(Errno::ENODEV),
             }
         };
         self.vfs.mount_flags(&cwd, &target, root, kept).map(|()| 0)
+    }
+
+    /// A tmpfs as `mount` and `fsconfig` make it: `size=` from `options`,
+    /// or half the memory, as Linux's default.
+    fn new_tmpfs(options: &str) -> Arc<dyn kestrel_vfs::Inode> {
+        let memory = kestrel_core::mm::frame::stats().total as u64 * 4096;
+        let limit = kestrel_vfs::ramfs::size_option(options, memory).unwrap_or(memory / 2);
+        kestrel_vfs::ramfs::tmpfs(limit)
+    }
+
+    /// The mount API's object at `fd` (`EBADF` if none is open there,
+    /// `EINVAL` if it is another file).
+    fn mount_object(&self, fd: u64) -> Result<Arc<dyn File>> {
+        let file = self.files().get(fd)?;
+        if file.mount_object().is_none() {
+            return Err(Errno::EINVAL);
+        }
+        Ok(file)
+    }
+
+    /// `fsopen`: a context for a new file system of the type `name`.
+    fn fsopen(&mut self, name: u64, flags: u64) -> Result<u64> {
+        const FSOPEN_CLOEXEC: u64 = 1;
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if flags & !FSOPEN_CLOEXEC != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let name = self.memory().read_string(name, 64)?;
+        let kind = mountapi::Kind::named(&name)?;
+        let context = mountapi::Context::new(mountapi::Target::New(kind));
+        let cloexec = if flags & FSOPEN_CLOEXEC != 0 {
+            abi::O_CLOEXEC
+        } else {
+            0
+        };
+        self.add_file(Arc::new(mountapi::Object::Context(context)), cloexec)
+    }
+
+    /// `fsconfig`: set an option of a context, make its file system
+    /// (`FSCONFIG_CMD_CREATE`) or reconfigure the mount it picked
+    /// (`FSCONFIG_CMD_RECONFIGURE`). The arguments each command takes are
+    /// checked first, as on Linux.
+    fn fsconfig(&mut self, a: [u64; 6]) -> Result<u64> {
+        const SET_FLAG: u64 = 0;
+        const SET_STRING: u64 = 1;
+        const SET_BINARY: u64 = 2;
+        const SET_PATH: u64 = 3;
+        const SET_PATH_EMPTY: u64 = 4;
+        const SET_FD: u64 = 5;
+        const CMD_CREATE: u64 = 6;
+        const CMD_RECONFIGURE: u64 = 7;
+        const CMD_CREATE_EXCL: u64 = 8;
+        let (fd, command, key, value, aux) = (a[0], a[1], a[2], a[3], a[4] as i32);
+        if (fd as i32) < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let wrong = match command {
+            SET_FLAG => key == 0 || value != 0 || aux != 0,
+            SET_STRING => key == 0 || value == 0 || aux != 0,
+            SET_BINARY => key == 0 || value == 0 || aux <= 0,
+            SET_PATH | SET_PATH_EMPTY => key == 0 || value == 0 || (aux != -100 && aux < 0),
+            SET_FD => key == 0 || value != 0 || aux < 0,
+            CMD_CREATE | CMD_RECONFIGURE | CMD_CREATE_EXCL => key != 0 || value != 0 || aux != 0,
+            _ => return Err(Errno::EOPNOTSUPP),
+        };
+        if wrong {
+            return Err(Errno::EINVAL);
+        }
+        let file = self.mount_object(fd)?;
+        let Some(mountapi::Object::Context(context)) = file.mount_object() else {
+            return Err(Errno::EINVAL);
+        };
+        match command {
+            CMD_CREATE | CMD_CREATE_EXCL => {
+                let mountapi::Target::New(kind) = context.target else {
+                    return Err(Errno::EINVAL);
+                };
+                let root = match kind {
+                    mountapi::Kind::Tmpfs => Self::new_tmpfs(&context.options()),
+                    mountapi::Kind::Proc => crate::procfs::new(self.vfs),
+                };
+                context.set_created(root)?;
+            }
+            CMD_RECONFIGURE => {
+                let mountapi::Target::Picked { start, path } = &context.target else {
+                    return Err(Errno::EINVAL);
+                };
+                if let Some(read_only) = context.read_only() {
+                    let flags = self.vfs.flags_at(start, path)?;
+                    let flags = if read_only {
+                        flags | kestrel_vfs::vfs::MOUNT_READ_ONLY
+                    } else {
+                        flags & !kestrel_vfs::vfs::MOUNT_READ_ONLY
+                    };
+                    self.vfs.set_flags(start, path, flags)?;
+                }
+            }
+            _ => {
+                let key = String::from_utf8(self.memory().read_string(key, 256)?)
+                    .map_err(|_| Errno::EINVAL)?;
+                let value = match command {
+                    SET_STRING | SET_PATH | SET_PATH_EMPTY => Some(
+                        String::from_utf8(self.memory().read_string(value, 4096)?)
+                            .map_err(|_| Errno::EINVAL)?,
+                    ),
+                    _ => None,
+                };
+                context.set(key, value)?;
+            }
+        }
+        Ok(0)
+    }
+
+    /// `fsmount`: the file system a context made, as a mount not attached
+    /// anywhere yet, with the `MOUNT_ATTR_*` flags `attributes`.
+    fn fsmount(&mut self, fd: u64, flags: u64, attributes: u64) -> Result<u64> {
+        const FSMOUNT_CLOEXEC: u64 = 1;
+        if flags & !FSMOUNT_CLOEXEC != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut mount_flags = mountapi::flags_of_attributes(attributes)?;
+        let file = self.mount_object(fd)?;
+        let Some(mountapi::Object::Context(context)) = file.mount_object() else {
+            return Err(Errno::EINVAL);
+        };
+        let (root, read_only) = context.created().ok_or(Errno::EINVAL)?;
+        if read_only {
+            mount_flags |= kestrel_vfs::vfs::MOUNT_READ_ONLY;
+        }
+        let detached = mountapi::Detached {
+            root,
+            flags: core::sync::atomic::AtomicU32::new(mount_flags),
+            attached: core::sync::atomic::AtomicBool::new(false),
+        };
+        let cloexec = if flags & FSMOUNT_CLOEXEC != 0 {
+            abi::O_CLOEXEC
+        } else {
+            0
+        };
+        self.add_file(Arc::new(mountapi::Object::Detached(detached)), cloexec)
+    }
+
+    /// Where an `*at` call's `path` from `directory` is, as a starting
+    /// point and a path the VFS can find again: with `empty_ok` an empty
+    /// path is the descriptor's own file.
+    fn place(&self, directory: u64, path: &str, empty_ok: bool) -> Result<(Arc<Location>, String)> {
+        if path.is_empty() && empty_ok {
+            let file = self.files().get(directory)?;
+            let location = file.vfs().ok_or(Errno::EINVAL)?.location().clone();
+            return Ok((location, String::from(".")));
+        }
+        Ok((self.base(directory, path)?, String::from(path)))
+    }
+
+    /// `fspick`: a context for reconfiguring the mount at `path`.
+    fn fspick(&mut self, directory: u64, path: u64, flags: u64) -> Result<u64> {
+        const FSPICK_CLOEXEC: u64 = 1;
+        const FSPICK_EMPTY_PATH: u64 = 8;
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if flags & !0xF != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let path = self.path(path)?;
+        let (start, path) = self.place(directory, &path, flags & FSPICK_EMPTY_PATH != 0)?;
+        // Only the root of a mount can be picked.
+        self.vfs.flags_at(&start, &path)?;
+        let context = mountapi::Context::new(mountapi::Target::Picked { start, path });
+        let cloexec = if flags & FSPICK_CLOEXEC != 0 {
+            abi::O_CLOEXEC
+        } else {
+            0
+        };
+        self.add_file(Arc::new(mountapi::Object::Context(context)), cloexec)
+    }
+
+    /// `open_tree`: the file at `path` as an `O_PATH` descriptor, or with
+    /// `OPEN_TREE_CLONE` a copy of the mounted tree there (a bind mount
+    /// not attached anywhere yet).
+    fn open_tree(&mut self, directory: u64, path: u64, flags: u64) -> Result<u64> {
+        const OPEN_TREE_CLONE: u64 = 1;
+        const AT_NO_AUTOMOUNT: u64 = 0x800;
+        const AT_RECURSIVE: u64 = 0x8000;
+        let known = OPEN_TREE_CLONE
+            | abi::O_CLOEXEC
+            | AT_EMPTY_PATH
+            | AT_NO_AUTOMOUNT
+            | AT_RECURSIVE
+            | AT_SYMLINK_NOFOLLOW;
+        if flags & !known != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let clone = flags & OPEN_TREE_CLONE != 0;
+        if clone && self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let path = self.path(path)?;
+        let (start, path) = self.place(directory, &path, flags & AT_EMPTY_PATH != 0)?;
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let creds = self.creds();
+        let location = self.vfs.resolve_as(&creds, &start, &path, follow)?;
+        let cloexec = flags & abi::O_CLOEXEC;
+        if clone {
+            let root = location.inode().clone();
+            let mount_flags = self.vfs.flags_of(root.metadata().device);
+            let detached = mountapi::Detached {
+                root,
+                flags: core::sync::atomic::AtomicU32::new(mount_flags),
+                attached: core::sync::atomic::AtomicBool::new(false),
+            };
+            return self.add_file(Arc::new(mountapi::Object::Detached(detached)), cloexec);
+        }
+        let options = kestrel_vfs::vfs::OpenOptions {
+            path: true,
+            no_follow: !follow,
+            ..Default::default()
+        };
+        let open = self.vfs.open_location(&creds, location, options)?;
+        self.add_file(Arc::new(VfsFile::path_only(open)), cloexec)
+    }
+
+    /// `move_mount`: attach a mount `fsmount` or `open_tree` made at the
+    /// place `to` names. Moving a mount that is attached is not supported
+    /// (`EINVAL`).
+    fn move_mount(&mut self, a: [u64; 6]) -> Result<u64> {
+        const F_EMPTY_PATH: u64 = 0x4;
+        const T_EMPTY_PATH: u64 = 0x40;
+        if a[4] & !0x377 != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let (from_path, to_path) = (self.path(a[1])?, self.path(a[3])?);
+        let file = if from_path.is_empty() && a[4] & F_EMPTY_PATH != 0 {
+            self.files().get(a[0])?
+        } else {
+            // Inside a detached tree, or an attached mount: found, but not
+            // movable here.
+            let from = self.files().get(a[0]);
+            if let Ok(file) = &from
+                && let Some(mountapi::Object::Detached(detached)) = file.mount_object()
+            {
+                detached.root.lookup(&from_path)?;
+                return Err(Errno::EINVAL);
+            }
+            let start = self.base(a[0], &from_path)?;
+            self.vfs
+                .resolve_as(&self.creds(), &start, &from_path, true)?;
+            return Err(Errno::EINVAL);
+        };
+        let Some(mountapi::Object::Detached(detached)) = file.mount_object() else {
+            return Err(Errno::EINVAL);
+        };
+        let (start, path) = self.place(a[2], &to_path, a[4] & T_EMPTY_PATH != 0)?;
+        if detached.attached.load(Ordering::Acquire) {
+            return Err(Errno::EINVAL);
+        }
+        let flags = detached.flags.load(Ordering::Acquire);
+        self.vfs
+            .mount_flags(&start, &path, detached.root.clone(), flags)?;
+        detached.attached.store(true, Ordering::Release);
+        Ok(0)
+    }
+
+    /// `mount_setattr`: set and clear `MOUNT_ATTR_*` flags of the mount at
+    /// `path` (a detached one, or the root of an attached one).
+    fn mount_setattr(&mut self, a: [u64; 6]) -> Result<u64> {
+        const AT_NO_AUTOMOUNT: u64 = 0x800;
+        const AT_RECURSIVE: u64 = 0x8000;
+        if a[2] & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_RECURSIVE) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        // struct mount_attr: attr_set, attr_clr, propagation, userns_fd.
+        if a[4] < 32 {
+            return Err(Errno::EINVAL);
+        }
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let mut raw = [0u8; 32];
+        self.memory().read(a[3], &mut raw)?;
+        let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
+        let (set, clear) = (
+            mountapi::flags_of_attributes(word(0))?,
+            mountapi::flags_of_attributes(word(8))?,
+        );
+        let path = self.path(a[1])?;
+        if path.is_empty() && a[2] & AT_EMPTY_PATH != 0 {
+            let file = self.files().get(a[0])?;
+            if let Some(mountapi::Object::Detached(detached)) = file.mount_object() {
+                let flags = detached.flags.load(Ordering::Acquire);
+                detached
+                    .flags
+                    .store((flags | set) & !clear, Ordering::Release);
+                return Ok(0);
+            }
+        }
+        let (start, path) = self.place(a[0], &path, a[2] & AT_EMPTY_PATH != 0)?;
+        let flags = self.vfs.flags_at(&start, &path)?;
+        self.vfs.set_flags(&start, &path, (flags | set) & !clear)?;
+        Ok(0)
     }
 
     /// `shmat`: attach segment `id` at `address` (rounded down with

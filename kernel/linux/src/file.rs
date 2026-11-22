@@ -118,6 +118,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The mount API's object this is (`fsopen`, `fsmount`, `open_tree`).
+    fn mount_object(&self) -> Option<&crate::mountapi::Object> {
+        None
+    }
+
     /// The `epoll` set this is, for `epoll_ctl` and `epoll_wait`.
     fn epoll(&self) -> Option<&crate::events::Epoll> {
         None

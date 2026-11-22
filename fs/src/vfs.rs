@@ -254,6 +254,22 @@ impl Vfs {
         Ok(())
     }
 
+    /// The flags of the mount whose root `path` shows (the last of mounts
+    /// stacked there); `EINVAL` if it shows no mounted root.
+    pub fn flags_at(&self, start: &Arc<Location>, path: &str) -> Result<u32> {
+        let identity = self.resolve(start, path, true)?.identity();
+        self.mounts
+            .lock()
+            .iter()
+            .rev()
+            .find(|(_, root, _, _)| {
+                let metadata = root.metadata();
+                (metadata.device, metadata.inode) == identity
+            })
+            .map(|mount| mount.3)
+            .ok_or(Errno::EINVAL)
+    }
+
     /// The flags of the mounts of the file system with `device`.
     pub fn flags_of(&self, device: u64) -> u32 {
         self.mounts

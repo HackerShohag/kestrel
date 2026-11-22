@@ -46,6 +46,11 @@ mod nr {
     pub const CLOCK_GETTIME: u64 = 228;
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;
+    pub const UMOUNT2: u64 = 166;
+    pub const FSOPEN: u64 = 430;
+    pub const FSCONFIG: u64 = 431;
+    pub const FSMOUNT: u64 = 432;
+    pub const MOVE_MOUNT: u64 = 429;
     pub const MKNODAT: u64 = 259;
     pub const PRLIMIT64: u64 = 302;
     pub const SETUID: u64 = 105;
@@ -165,6 +170,11 @@ mod nr {
     pub const CLOCK_GETTIME: u64 = 113;
     pub const OPENAT: u64 = 56;
     pub const MKDIRAT: u64 = 34;
+    pub const UMOUNT2: u64 = 39;
+    pub const FSOPEN: u64 = 430;
+    pub const FSCONFIG: u64 = 431;
+    pub const FSMOUNT: u64 = 432;
+    pub const MOVE_MOUNT: u64 = 429;
     pub const MKNODAT: u64 = 33;
     pub const PRLIMIT64: u64 = 261;
     pub const SETUID: u64 = 146;
@@ -2553,6 +2563,57 @@ fn passing_files(checks: &mut Checks) {
     );
 }
 
+/// The mount API: a tmpfs made with `fsopen` and `fsconfig`, mounted
+/// with `fsmount` and attached with `move_mount`, is a file system of its
+/// own at the mount point.
+fn mount_api(checks: &mut Checks) {
+    const FSCONFIG_CMD_CREATE: u64 = 6;
+    const MOVE_MOUNT_F_EMPTY_PATH: u64 = 4;
+    const DEVICE_OFFSET: usize = 0;
+    let mut buffer = [0; 128];
+    call(
+        nr::MKDIRAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-mnt", &mut buffer),
+        0o755,
+    );
+    let context = syscall(nr::FSOPEN, [b"tmpfs\0".as_ptr() as u64, 0, 0, 0, 0, 0]);
+    let created = context >= 0
+        && syscall(
+            nr::FSCONFIG,
+            [context as u64, FSCONFIG_CMD_CREATE, 0, 0, 0, 0],
+        ) == 0;
+    let mount = syscall(nr::FSMOUNT, [context as u64, 0, 0, 0, 0, 0]);
+    let attached = mount >= 0
+        && syscall(
+            nr::MOVE_MOUNT,
+            [
+                mount as u64,
+                b"\0".as_ptr() as u64,
+                AT_FDCWD,
+                path("/tmp/linux-test-mnt", &mut buffer),
+                MOVE_MOUNT_F_EMPTY_PATH,
+                0,
+            ],
+        ) == 0;
+    let (mut below, mut above) = ([0u8; 160], [0u8; 160]);
+    let device = |status: &[u8; 160]| {
+        u64::from_le_bytes(status[DEVICE_OFFSET..DEVICE_OFFSET + 8].try_into().unwrap())
+    };
+    let other = stat("/tmp", &mut below) == 0
+        && stat("/tmp/linux-test-mnt", &mut above) == 0
+        && device(&below) != device(&above);
+    let unmounted = call(nr::UMOUNT2, path("/tmp/linux-test-mnt", &mut buffer), 0, 0) == 0;
+    for fd in [context, mount] {
+        call(nr::CLOSE, fd as u64, 0, 0);
+    }
+    checks.check(
+        "mount api",
+        created && attached && other && unmounted,
+        "fsopen, fsconfig, fsmount and move_mount did not mount a tmpfs",
+    );
+}
+
 /// A thread that ends holding a robust futex leaves it marked: the lock
 /// word gets `FUTEX_OWNER_DIED` in place of its identifier.
 fn robust_futexes(checks: &mut Checks) {
@@ -3093,6 +3154,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     affinity(&mut checks);
     robust_futexes(&mut checks);
     passing_files(&mut checks);
+    mount_api(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);
