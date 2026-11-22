@@ -84,6 +84,9 @@ const TCONF: i32 = 32;
 /// What xtask records for a test during which the machine stopped
 /// answering: a failure, listed apart.
 const HUNG: i32 = 99;
+/// What xtask records for a test during which the machine ended (the
+/// kernel panicked, or QEMU stopped): a failure, listed apart.
+const ENDED: i32 = 98;
 /// No new output for this long: the machine is taken to have hung.
 const QUIET: Duration = Duration::from_secs(300);
 
@@ -352,7 +355,7 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     options.memory_mib = options
         .memory_mib
         .max(1536)
-        .max((3 * size >> 20) as u32 + 768);
+        .max(((3 * size) >> 20) as u32 + 768);
     // KESTREL_LTP_TRACE=1 logs every system call of the tests.
     let trace = std::env::var("KESTREL_LTP_TRACE").is_ok_and(|value| value == "1");
     options.cmdline = Some(
@@ -397,9 +400,14 @@ fn run_batch(root: &Path, options: &Options, console: &mut String, started: Inst
             Err(error) => return Err(error),
         };
         console.push_str(&text);
-        let Some(test) = hung else { break };
-        println!("LTP-RESULT {test} {HUNG} (the machine stopped answering; boot {boot} ends)");
-        console.push_str(&format!("\nLTP-RESULT {test} {HUNG}\n"));
+        let Some((test, code)) = hung else { break };
+        let how = if code == HUNG {
+            "the machine stopped answering"
+        } else {
+            "the machine ended"
+        };
+        println!("LTP-RESULT {test} {code} ({how}; boot {boot} ends)");
+        console.push_str(&format!("\nLTP-RESULT {test} {code}\n"));
         if started.elapsed() > Duration::from_secs(8 * 3600) {
             println!("xtask: ltp: no end after eight hours; stopping");
             break;
@@ -410,10 +418,15 @@ fn run_batch(root: &Path, options: &Options, console: &mut String, started: Inst
     Ok(())
 }
 
-/// One boot: until the runner is done, QEMU ends, or nothing has been
-/// printed for `QUIET`. Returns what it printed, and the test that was
-/// running if it went quiet.
-fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Option<String>)> {
+/// One boot: until the runner is done, QEMU ends, the kernel panics, or
+/// nothing has been printed for `QUIET`. Returns what it printed, and,
+/// when the boot ended before the runner was done, the test that was
+/// running with [`HUNG`] or [`ENDED`].
+fn boot_once(
+    root: &Path,
+    options: &Options,
+    before: &str,
+) -> Result<(String, Option<(String, i32)>)> {
     let image = crate::build(options)?;
     let mut child = crate::qemu(options, &image)?
         .stdin(Stdio::null())
@@ -438,7 +451,7 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
     let mut length = 0;
     let started = Instant::now();
     let mut last_change = started;
-    let mut hung = None;
+    let mut ended: Option<(String, i32)> = None;
     loop {
         let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
         if text.len() != length {
@@ -458,7 +471,25 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
             println!("{line}");
             shown += 1;
         }
-        if text.contains("LTP-DONE") || child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        // The test that started and has no result.
+        let last_started = || {
+            text.lines()
+                .filter_map(|line| line.trim_end_matches('\r').strip_prefix("LTP-START "))
+                .next_back()
+                .map(str::to_string)
+        };
+        if text.contains("LTP-DONE") {
+            break;
+        }
+        // A panic, or a machine that stopped, ends this boot; the test
+        // that was running is to blame, and the next boot goes on after
+        // it.
+        let panicked = text.contains("KERNEL PANIC");
+        if panicked || child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            if panicked {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            ended = last_started().map(|test| (test, ENDED));
             break;
         }
         // The firmware either says it found nothing, or (OVMF under KVM)
@@ -473,13 +504,8 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
             return Err(FIRMWARE_STALL.into());
         }
         if last_change.elapsed() > QUIET {
-            // The test that started and has no result.
-            hung = text
-                .lines()
-                .filter_map(|line| line.trim_end_matches('\r').strip_prefix("LTP-START "))
-                .next_back()
-                .map(str::to_string);
-            if hung.is_none() {
+            ended = last_started().map(|test| (test, HUNG));
+            if ended.is_none() {
                 return Err("the machine went quiet before the first test".into());
             }
             break;
@@ -491,7 +517,7 @@ fn boot_once(root: &Path, options: &Options, before: &str) -> Result<(String, Op
     let _ = child.wait();
     let _ = reader.join();
     let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-    Ok((text, hung))
+    Ok((text, ended))
 }
 
 /// Count the results, write them to `target/ltp/<arch>/results.txt`, and
@@ -525,6 +551,11 @@ fn report(root: &Path, arch: Arch, console: &str) -> Result<()> {
         .filter(|(_, code)| **code == HUNG)
         .map(|(name, _)| name)
         .collect();
+    let ended: Vec<&String> = results
+        .iter()
+        .filter(|(_, code)| **code == ENDED)
+        .map(|(name, _)| name)
+        .collect();
     let failed: Vec<&String> = results
         .iter()
         .filter(|(_, code)| **code != 0 && **code != TCONF)
@@ -537,12 +568,19 @@ fn report(root: &Path, arch: Arch, console: &str) -> Result<()> {
         100.0 * passed as f64 / run as f64
     };
     let mut summary = format!(
-        "LTP {VERSION} on Kestrel ({}): {} tests, {passed} passed, {} failed ({} of them hung the machine), {skipped} not applicable (TCONF)\npass rate: {rate:.1}% of the tests that ran\n",
+        "LTP {VERSION} on Kestrel ({}): {} tests, {passed} passed, {} failed ({} of them hung the machine, {} ended it), {skipped} not applicable (TCONF)\npass rate: {rate:.1}% of the tests that ran\n",
         arch.dir(),
         results.len(),
         failed.len(),
-        hung.len()
+        hung.len(),
+        ended.len()
     );
+    if !ended.is_empty() {
+        summary.push_str("\nended the machine (kernel panic or stop; the run went on after it):\n");
+        for name in &ended {
+            summary.push_str(&format!("  {name}\n"));
+        }
+    }
     if !hung.is_empty() {
         summary.push_str("\nhung the machine (boot ended, the run went on after it):\n");
         for name in &hung {
