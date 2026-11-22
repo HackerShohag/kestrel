@@ -51,6 +51,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The block device this is, for its `ioctl`s.
+    fn block_device(&self) -> Option<&crate::blockdev::BlockFile> {
+        None
+    }
+
     fn metadata(&self) -> Metadata;
 
     fn read_dir(&self, _fits: &mut dyn FnMut(&DirEntry) -> bool) -> Result<Vec<DirEntry>> {

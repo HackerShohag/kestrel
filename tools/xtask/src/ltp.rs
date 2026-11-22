@@ -158,6 +158,9 @@ pub fn only() -> Option<String> {
 /// output when it failed.
 pub const RUNNER: &[u8] = b"#!/bin/sh
 export TMPDIR=/tmp LTPROOT=/ltp PATH=/ltp/bin:/bin:/sbin:/usr/bin:/usr/sbin
+# Tests that want a device of their own get the spare RAM disk, with tmpfs
+# on it: the file systems Kestrel has are not made on devices yet.
+export LTP_DEV=/dev/ram0 LTP_DEV_FS_TYPE=tmpfs
 cd /tmp
 pattern='*'
 [ -f /ltp/only ] && read pattern < /ltp/only

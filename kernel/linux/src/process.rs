@@ -1437,6 +1437,19 @@ impl Process {
                 *self.group.cwd.lock() = location;
                 Ok(0)
             }
+            Call::Mount => self.mount(a[0], a[1], a[2], a[3]),
+            Call::Umount2 => {
+                // MNT_FORCE, MNT_DETACH, MNT_EXPIRE, UMOUNT_NOFOLLOW.
+                if a[1] & !0xF != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                let path = self.path(a[0])?;
+                let cwd = self.cwd();
+                self.vfs.unmount_as(&self.creds(), &cwd, &path).map(|()| 0)
+            }
             Call::Mknod => self.mknod(AT_FDCWD, a[0], a[1], a[2]),
             Call::Mknodat => self.mknod(a[0], a[1], a[2], a[3]),
             Call::RtSigpending => {
@@ -1920,6 +1933,18 @@ impl Process {
                 let location = self
                     .vfs
                     .resolve_as(&self.creds(), &self.cwd(), &path, true)?;
+                let metadata = location.inode().metadata();
+                if metadata.kind == FileType::Directory {
+                    return Err(Errno::EISDIR);
+                }
+                if self.vfs.is_read_only(metadata.device) {
+                    return Err(Errno::EROFS);
+                }
+                self.creds()
+                    .check(&metadata, kestrel_vfs::permission::WRITE)?;
+                if (a[1] as i64) < 0 {
+                    return Err(Errno::EINVAL);
+                }
                 self.size_within_limit(a[1])?;
                 location.inode().truncate(a[1]).map(|()| 0)
             }
@@ -2154,6 +2179,9 @@ impl Process {
         use kestrel_vfs::permission::{SET_GID, SET_UID, WRITE};
         let creds = self.creds();
         let metadata = inode.metadata();
+        if self.vfs.is_read_only(metadata.device) {
+            return Err(Errno::EROFS);
+        }
         let mut change = change;
         if let Some(bits) = change.permissions {
             if !creds.owns(&metadata) {
@@ -3098,6 +3126,7 @@ impl Process {
             // O_PATH: the node itself, whatever is behind it.
             _ if flags & abi::O_PATH != 0 => Arc::new(VfsFile(file)),
             FileType::CharDevice => open_device(metadata.rdev)?,
+            FileType::BlockDevice => crate::blockdev::open(metadata.rdev, file)?,
             FileType::Fifo => {
                 let access = flags & 3;
                 crate::pipe::open_fifo(
@@ -3162,6 +3191,56 @@ impl Process {
         }
         self.memory().write(out, &bytes)?;
         Ok(bytes.len() as u64)
+    }
+
+    /// `mount`: a new `tmpfs` (or `ramfs`) or `proc` on `target`, or with
+    /// `MS_BIND` what `source` names. Remounting and changing propagation
+    /// change nothing here, so they succeed on a mount point. Another file
+    /// system type is `ENODEV`: none is mounted from a device yet.
+    fn mount(&mut self, source: u64, target: u64, kind: u64, flags: u64) -> Result<u64> {
+        const MS_REMOUNT: u64 = 32;
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const PROPAGATION: u64 = 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20;
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let target = self.path(target)?;
+        let cwd = self.cwd();
+        const MS_RDONLY: u64 = 1;
+        let point = self.vfs.resolve_as(&self.creds(), &cwd, &target, true)?;
+        if flags & MS_REMOUNT != 0 {
+            return self
+                .vfs
+                .set_read_only(&cwd, &target, flags & MS_RDONLY != 0)
+                .map(|()| 0);
+        }
+        if flags & PROPAGATION != 0 {
+            return Ok(0);
+        }
+        if flags & MS_MOVE != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let root = if flags & MS_BIND != 0 {
+            let source = self.path(source)?;
+            self.vfs
+                .resolve_as(&self.creds(), &cwd, &source, true)?
+                .inode()
+                .clone()
+        } else {
+            if point.inode().kind() != FileType::Directory {
+                return Err(Errno::ENOTDIR);
+            }
+            let name = self.memory().read_string(kind, 64)?;
+            match name.as_slice() {
+                b"tmpfs" | b"ramfs" => kestrel_vfs::ramfs::new(),
+                b"proc" => crate::procfs::new(self.vfs),
+                _ => return Err(Errno::ENODEV),
+            }
+        };
+        self.vfs
+            .mount_with(&cwd, &target, root, flags & MS_RDONLY != 0)
+            .map(|()| 0)
     }
 
     /// `mknod`: a regular file, FIFO, device node or socket node at
@@ -3267,7 +3346,19 @@ impl Process {
             self.vfs
                 .resolve_as(&creds, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         if mode != 0 {
-            creds.check(&location.inode().metadata(), mode as u8)?;
+            let metadata = location.inode().metadata();
+            // Writing a regular file, directory or link on a read-only
+            // file system: EROFS, whoever asks.
+            if mode & 2 != 0
+                && matches!(
+                    metadata.kind,
+                    FileType::Regular | FileType::Directory | FileType::Symlink
+                )
+                && self.vfs.is_read_only(metadata.device)
+            {
+                return Err(Errno::EROFS);
+            }
+            creds.check(&metadata, mode as u8)?;
         }
         Ok(0)
     }
@@ -3408,6 +3499,9 @@ impl Process {
     }
 
     fn ioctl(&mut self, fd: u64, request: u64, argument: u64) -> Result<u64> {
+        // The request is an unsigned int; C libraries that pass an int
+        // sign-extend it, and Linux ignores the upper half.
+        let request = request as u32 as u64;
         const TCGETS: u64 = 0x5401;
         const TCSETS: u64 = 0x5402;
         const TCSETSF: u64 = 0x5404;
@@ -3422,7 +3516,23 @@ impl Process {
         const SPEED: u32 = 115_200;
         const FIONBIO: u64 = 0x5421;
         const FIONREAD: u64 = 0x541B;
+        const BLKSSZGET: u64 = 0x1268;
+        const BLKFLSBUF: u64 = 0x1261;
         let file = self.files().get(fd)?;
+        if let Some(block) = file.block_device()
+            && let Some(answer) = block.ioctl(request)
+        {
+            let value = answer?;
+            match request {
+                BLKFLSBUF => {}
+                // An int.
+                BLKSSZGET => self
+                    .memory()
+                    .write(argument, &(value as u32).to_le_bytes())?,
+                _ => self.memory().write(argument, &value.to_le_bytes())?,
+            }
+            return Ok(0);
+        }
         if request == FIONREAD
             && let Some(count) = file.readable_bytes()
         {

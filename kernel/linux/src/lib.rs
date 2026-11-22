@@ -43,6 +43,8 @@ pub mod tty;
 #[cfg(target_os = "none")]
 pub mod alarm;
 #[cfg(target_os = "none")]
+pub mod blockdev;
+#[cfg(target_os = "none")]
 pub mod console;
 #[cfg(target_os = "none")]
 pub mod events;

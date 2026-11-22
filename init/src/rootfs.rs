@@ -24,6 +24,9 @@ static DATA: Once<Lfs> = Once::new();
 const DATA_BLOCKS: u64 = 8192;
 /// Page cache blocks for `/data`: 4 MiB.
 const DATA_CACHE: usize = 1024;
+/// `/dev/ram0`, a spare RAM disk as a block device (for test suites that
+/// want a device of their own): 320 MiB, taking memory only as written.
+const RAM0_BLOCKS: u64 = 81_920;
 
 /// Make the root file system and unpack the initramfs into it. A damaged
 /// archive leaves what was unpacked before the damage.
@@ -89,6 +92,12 @@ pub fn mount_system() {
             let node = vfs.stat(&top, &path, true)?;
             kestrel_linux::file::register_node(rdev, node.device, node.inode);
         }
+        // /dev/ram0, block device 1:0 as on Linux.
+        kestrel_linux::blockdev::register(
+            (1, 0),
+            Arc::new(Disk::new(Arc::new(RamDisk::new(RAM0_BLOCKS)))),
+        );
+        vfs.make_node(&top, "/dev/ram0", FileType::BlockDevice, 0o660, (1, 0))?;
         vfs.symlink(&top, "/proc/self/fd", "/dev/fd")?;
         for (fd, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
             vfs.symlink(
