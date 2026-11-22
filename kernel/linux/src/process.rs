@@ -82,6 +82,16 @@ const UNAME26: u32 = 0x0020000;
 /// `None`: not set, "kestrel" and "(none)".
 static NAMES: SpinLock<(Option<String>, Option<String>)> = SpinLock::new((None, None));
 
+/// Whether `file` was opened for reading (not `O_PATH`, which is neither).
+fn readable(file: &Arc<dyn File>) -> bool {
+    file.access_mode() != 1 && !file.vfs().is_some_and(|open| open.options().path)
+}
+
+/// Whether `file` was opened for writing.
+fn writable(file: &Arc<dyn File>) -> bool {
+    file.access_mode() != 0 && !file.vfs().is_some_and(|open| open.options().path)
+}
+
 /// `/dev/zero`'s device number: mapping it gives anonymous memory.
 const ZERO_DEVICE: (u32, u32) = (1, 5);
 /// `wait4`'s and `waitid`'s options about threads (`__WNOTHREAD`,
@@ -2261,6 +2271,10 @@ impl Process {
             }
             Call::Waitid => self.waitid(a[0], a[1], a[2], a[3] as u32, a[4]),
             Call::Prctl => self.prctl(a),
+            Call::Splice => self.splice(a),
+            Call::Tee => self.tee(a[0], a[1], a[2], a[3]),
+            Call::Vmsplice => self.vmsplice(a[0], a[1], a[2], a[3]),
+            Call::CopyFileRange => self.copy_file_range(a),
             Call::Sethostname | Call::Setdomainname => {
                 const NAME_MAX: u64 = 64;
                 if self.shared.ids().euid != 0 {
@@ -3660,6 +3674,307 @@ impl Process {
         Ok(())
     }
 
+    /// An offset a program passes by address for `splice` and
+    /// `copy_file_range`: `None` for a null address, `EINVAL` if negative.
+    fn offset_at(&mut self, address: u64) -> Result<Option<u64>> {
+        if address == 0 {
+            return Ok(None);
+        }
+        let mut bytes = [0u8; 8];
+        self.memory().read(address, &mut bytes)?;
+        let offset = i64::from_le_bytes(bytes);
+        if offset < 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Some(offset as u64))
+    }
+
+    /// `splice`: move up to `len` bytes from one descriptor to another,
+    /// one of them a pipe, through the kernel. A file's offset may be
+    /// given (and moves instead of the file's position); a pipe's may not.
+    fn splice(&mut self, a: [u64; 6]) -> Result<u64> {
+        const SPLICE_F_NONBLOCK: u64 = 2;
+        const SPLICE_F_ALL: u64 = 0xF;
+        let (in_fd, in_at, out_fd, out_at, len, flags) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+        if flags & !SPLICE_F_ALL != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let from = self.files().get(in_fd)?;
+        let to = self.files().get(out_fd)?;
+        if !readable(&from) || !writable(&to) {
+            return Err(Errno::EBADF);
+        }
+        let (in_pipe, out_pipe) = (from.pipe().cloned(), to.pipe().cloned());
+        if in_pipe.is_none() && out_pipe.is_none() {
+            return Err(Errno::EINVAL);
+        }
+        // What Linux splices: pipes, regular files, sockets and character
+        // devices; not event files, directories or the like (EINVAL,
+        // before any wait).
+        let spliceable = |file: &Arc<dyn File>| {
+            file.pipe().is_some()
+                || file.socket().is_some()
+                || file.unix().is_some()
+                || matches!(
+                    file.metadata().kind,
+                    FileType::Regular | FileType::CharDevice
+                ) && (file.vfs().is_some() || file.metadata().kind == FileType::CharDevice)
+        };
+        if !spliceable(&from) || !spliceable(&to) {
+            return Err(Errno::EINVAL);
+        }
+        if let (Some(a), Some(b)) = (&in_pipe, &out_pipe)
+            && Arc::ptr_eq(a, b)
+        {
+            return Err(Errno::EINVAL);
+        }
+        if (in_pipe.is_some() && in_at != 0) || (out_pipe.is_some() && out_at != 0) {
+            return Err(Errno::ESPIPE);
+        }
+        if to.vfs().is_some_and(|open| open.options().append) {
+            return Err(Errno::EINVAL);
+        }
+        let mut in_offset = self.offset_at(in_at)?;
+        let mut out_offset = self.offset_at(out_at)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
+        let mut chunk = (len as usize).min(crate::pipe::CAPACITY);
+        if let Some(pipe) = &out_pipe {
+            match pipe.room() {
+                0 if nonblocking => return Err(Errno::EAGAIN),
+                0 => {}
+                room => chunk = chunk.min(room),
+            }
+        }
+        let mut buffer = alloc::vec![0u8; chunk];
+        let read = match in_offset {
+            Some(at) => from.read_at(at, &mut buffer)?,
+            None if nonblocking && in_pipe.is_some() => from.try_read(&mut buffer)?,
+            None => from.read(&mut buffer)?,
+        };
+        if read == 0 {
+            return Ok(0);
+        }
+        let wrote = match out_offset {
+            Some(at) => to.write_at(at, &buffer[..read])?,
+            None if nonblocking => to.try_write(&buffer[..read])?,
+            None => to.write(&buffer[..read])?,
+        };
+        if let Some(at) = &mut in_offset {
+            *at += read as u64;
+            self.memory().write(in_at, &at.to_le_bytes())?;
+        }
+        if let Some(at) = &mut out_offset {
+            *at += wrote as u64;
+            self.memory().write(out_at, &at.to_le_bytes())?;
+        }
+        Ok(wrote as u64)
+    }
+
+    /// `tee`: copy up to `len` bytes from one pipe to another, leaving
+    /// them in the first.
+    fn tee(&mut self, in_fd: u64, out_fd: u64, len: u64, flags: u64) -> Result<u64> {
+        const SPLICE_F_NONBLOCK: u64 = 2;
+        if flags & !0xF != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let from = self.files().get(in_fd)?;
+        let to = self.files().get(out_fd)?;
+        if !readable(&from) || !writable(&to) {
+            return Err(Errno::EBADF);
+        }
+        let (Some(source), Some(sink)) = (from.pipe().cloned(), to.pipe().cloned()) else {
+            return Err(Errno::EINVAL);
+        };
+        if Arc::ptr_eq(&source, &sink) {
+            return Err(Errno::EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
+        // Something to copy, or the end.
+        if source.len() == 0 {
+            if source.ended() {
+                return Ok(0);
+            }
+            if nonblocking {
+                return Err(Errno::EAGAIN);
+            }
+            poll::wait_for_change(None, || {
+                source.len() > 0 || source.ended() || family::interrupted()
+            });
+            if source.len() == 0 {
+                return if source.ended() {
+                    Ok(0)
+                } else {
+                    Err(Errno::EINTR)
+                };
+            }
+        }
+        let room = sink.room();
+        if room == 0 && nonblocking {
+            return Err(Errno::EAGAIN);
+        }
+        let mut buffer = alloc::vec![0u8; (len as usize).min(source.len()).min(room.max(1))];
+        let copied = source.peek(&mut buffer);
+        to.write(&buffer[..copied]).map(|wrote| wrote as u64)
+    }
+
+    /// `vmsplice`: the program's memory into a pipe (its writing end), or
+    /// out of it (its reading end), by the `iovec`s at `vectors`.
+    fn vmsplice(&mut self, fd: u64, vectors: u64, count: u64, flags: u64) -> Result<u64> {
+        const SPLICE_F_NONBLOCK: u64 = 2;
+        if flags & !0xF != 0 || count > 1024 {
+            return Err(Errno::EINVAL);
+        }
+        let file = self.files().get(fd)?;
+        if file.pipe().is_none() {
+            return Err(Errno::EBADF);
+        }
+        let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
+        let mut raw = alloc::vec![0u8; count as usize * 16];
+        self.memory().read(vectors, &mut raw)?;
+        let vectors: Vec<(u64, usize)> = raw
+            .chunks(16)
+            .map(|vector| {
+                let base = u64::from_le_bytes(vector[..8].try_into().expect("8 bytes"));
+                let len = u64::from_le_bytes(vector[8..].try_into().expect("8 bytes"));
+                (base, len as usize)
+            })
+            .collect();
+        let mut done = 0usize;
+        if file.access_mode() != 0 {
+            // Into the pipe: what fits, or (waiting) everything.
+            let pipe = file.pipe().cloned().expect("a pipe");
+            for (base, len) in vectors {
+                let mut data = alloc::vec![0u8; len.min(io::MAX_TRANSFER)];
+                self.memory().read(base, &mut data)?;
+                // Waiting only while the pipe is full, as Linux does: what
+                // fits goes, and the caller comes back for the rest.
+                if !nonblocking && done == 0 && pipe.room() == 0 {
+                    poll::wait_for_change(None, || pipe.room() > 0 || family::interrupted());
+                }
+                if pipe.room() == 0 && done > 0 {
+                    break;
+                }
+                let wrote = file.try_write(&data);
+                match wrote {
+                    Ok(wrote) => done += wrote,
+                    Err(error) if done == 0 => return Err(error),
+                    Err(_) => break,
+                }
+                if done < data.len() {
+                    break;
+                }
+            }
+        } else {
+            for (base, len) in vectors {
+                let mut data = alloc::vec![0u8; len.min(io::MAX_TRANSFER)];
+                let read = if nonblocking || done > 0 {
+                    file.try_read(&mut data)
+                } else {
+                    file.read(&mut data)
+                };
+                match read {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        self.memory().write(base, &data[..read])?;
+                        done += read;
+                        if read < data.len() {
+                            break;
+                        }
+                    }
+                    Err(error) if done == 0 => return Err(error),
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(done as u64)
+    }
+
+    /// `copy_file_range`: copy between two regular files in the kernel,
+    /// from and to the given offsets or the files' positions.
+    fn copy_file_range(&mut self, a: [u64; 6]) -> Result<u64> {
+        let (in_fd, in_at, out_fd, out_at, len, flags) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let from = self.files().get(in_fd)?;
+        let to = self.files().get(out_fd)?;
+        // In Linux's order: what the files are, then how they are open.
+        let (from_meta, to_meta) = (from.metadata(), to.metadata());
+        if from_meta.kind == FileType::Directory || to_meta.kind == FileType::Directory {
+            return Err(Errno::EISDIR);
+        }
+        if from_meta.kind != FileType::Regular
+            || to_meta.kind != FileType::Regular
+            || from.vfs().is_none()
+            || to.vfs().is_none()
+        {
+            return Err(Errno::EINVAL);
+        }
+        let appending = to.vfs().is_some_and(|open| open.options().append);
+        if !readable(&from) || !writable(&to) || appending {
+            return Err(Errno::EBADF);
+        }
+        let in_offset = self.offset_at(in_at)?;
+        let out_offset = self.offset_at(out_at)?;
+        let start_in = in_offset.unwrap_or_else(|| from.vfs().map_or(0, |open| open.position()));
+        let start_out = out_offset.unwrap_or_else(|| to.vfs().map_or(0, |open| open.position()));
+        let (Some(end_in), Some(end_out)) = (start_in.checked_add(len), start_out.checked_add(len))
+        else {
+            return Err(Errno::EOVERFLOW);
+        };
+        // Past the largest file there is.
+        if end_in > i64::MAX as u64 || end_out > i64::MAX as u64 {
+            return Err(Errno::EFBIG);
+        }
+        // Within one file, the ranges may not overlap.
+        let same = (from_meta.device, from_meta.inode) == (to_meta.device, to_meta.inode);
+        if same && start_in < start_out + len && start_out < start_in + len {
+            return Err(Errno::EINVAL);
+        }
+        // RLIMIT_FSIZE holds for the end written to.
+        if len > 0 {
+            self.size_within_limit(start_out + len)?;
+        }
+        let mut buffer = alloc::vec![0u8; (len as usize).min(64 * 1024)];
+        let mut done = 0u64;
+        while done < len {
+            let want = buffer.len().min((len - done) as usize);
+            let read = from.read_at(start_in + done, &mut buffer[..want])?;
+            if read == 0 {
+                break;
+            }
+            let wrote = to.write_at(start_out + done, &buffer[..read])?;
+            done += wrote as u64;
+            if wrote < read {
+                break;
+            }
+        }
+        // Positions move only where no offset was given.
+        match in_offset {
+            Some(at) => self.memory().write(in_at, &(at + done).to_le_bytes())?,
+            None => {
+                if let Some(open) = from.vfs() {
+                    open.seek((start_in + done) as i64, Whence::Start)?;
+                }
+            }
+        }
+        match out_offset {
+            Some(at) => self.memory().write(out_at, &(at + done).to_le_bytes())?,
+            None => {
+                if let Some(open) = to.vfs() {
+                    open.seek((start_out + done) as i64, Whence::Start)?;
+                }
+            }
+        }
+        Ok(done)
+    }
+
     /// `prctl`: what a process sets about itself.
     fn prctl(&mut self, a: [u64; 6]) -> Result<u64> {
         const LAST_CAPABILITY: u64 = 40;
@@ -4098,13 +4413,14 @@ impl Process {
         // One statement each: two guards of one lock in a statement deadlock.
         let from = self.files().get(in_fd)?;
         let to = self.files().get(out_fd)?;
-        let mut position = if offset != 0 {
-            let mut bytes = [0u8; 8];
-            self.memory().read(offset, &mut bytes)?;
-            Some(u64::from_le_bytes(bytes))
-        } else {
-            None
-        };
+        // The input readable, the output writable and not appending.
+        if !readable(&from) || !writable(&to) {
+            return Err(Errno::EBADF);
+        }
+        if to.vfs().is_some_and(|open| open.options().append) {
+            return Err(Errno::EINVAL);
+        }
+        let mut position = self.offset_at(offset)?;
         let mut buffer = alloc::vec![0u8; (count as usize).min(64 * 1024)];
         let mut done = 0u64;
         while done < count {

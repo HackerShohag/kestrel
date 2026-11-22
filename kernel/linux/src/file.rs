@@ -95,6 +95,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The pipe this is an end of, for `splice`, `tee` and `vmsplice`.
+    fn pipe(&self) -> Option<&Arc<crate::pipe::Pipe>> {
+        None
+    }
+
     /// The `signalfd` this is, for `signalfd` on it again.
     fn signalfd(&self) -> Option<&crate::events::SignalFd> {
         None

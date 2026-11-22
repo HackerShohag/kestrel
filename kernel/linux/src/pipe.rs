@@ -28,7 +28,7 @@ use crate::signal::SIGPIPE;
 /// How much a pipe holds, as on Linux.
 pub const CAPACITY: usize = 64 * 1024;
 
-struct Pipe {
+pub struct Pipe {
     data: SpinLock<VecDeque<u8>>,
     readers: AtomicUsize,
     writers: AtomicUsize,
@@ -141,6 +141,31 @@ pub fn open_fifo(
 }
 
 impl Pipe {
+    /// What `tee` copies: the first bytes, left where they are.
+    pub fn peek(&self, buffer: &mut [u8]) -> usize {
+        let data = self.data.lock();
+        let len = buffer.len().min(data.len());
+        for (slot, byte) in buffer.iter_mut().zip(data.iter()) {
+            *slot = *byte;
+        }
+        len
+    }
+
+    /// How many bytes are in it.
+    pub fn len(&self) -> usize {
+        self.data.lock().len()
+    }
+
+    /// How many more bytes fit.
+    pub fn room(&self) -> usize {
+        CAPACITY - self.len()
+    }
+
+    /// Whether every writer is gone: what is in it is the last.
+    pub fn ended(&self) -> bool {
+        self.writers.load(Ordering::Acquire) == 0
+    }
+
     /// Something changed: wake the other end, and whoever polls.
     fn notify(&self) {
         self.changed.wake_all();
@@ -207,6 +232,10 @@ fn metadata(pipe: &Pipe) -> Metadata {
 }
 
 impl File for ReadEnd {
+    fn pipe(&self) -> Option<&Arc<Pipe>> {
+        Some(&self.0)
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -252,6 +281,10 @@ impl File for ReadEnd {
 }
 
 impl File for WriteEnd {
+    fn pipe(&self) -> Option<&Arc<Pipe>> {
+        Some(&self.0)
+    }
+
     fn write(&self, bytes: &[u8]) -> Result<usize> {
         let pipe = &self.0;
         let mut done = 0;
@@ -319,6 +352,10 @@ impl Drop for WriteEnd {
 struct BothEnds(ReadEnd, WriteEnd);
 
 impl File for BothEnds {
+    fn pipe(&self) -> Option<&Arc<Pipe>> {
+        Some(&self.0.0)
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.0.read(buffer)
     }

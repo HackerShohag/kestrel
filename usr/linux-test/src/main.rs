@@ -109,6 +109,9 @@ mod nr {
     pub const SETPRIORITY: u64 = 141;
     pub const CLOCK_SETTIME: u64 = 227;
     pub const WAITID: u64 = 247;
+    pub const SPLICE: u64 = 275;
+    pub const TEE: u64 = 276;
+    pub const VMSPLICE: u64 = 278;
     pub const SIGNALFD4: u64 = 289;
     pub const RT_SIGACTION: u64 = 13;
     pub const RT_SIGPROCMASK: u64 = 14;
@@ -210,6 +213,9 @@ mod nr {
     pub const SETPRIORITY: u64 = 140;
     pub const CLOCK_SETTIME: u64 = 112;
     pub const WAITID: u64 = 95;
+    pub const SPLICE: u64 = 76;
+    pub const TEE: u64 = 77;
+    pub const VMSPLICE: u64 = 75;
     pub const SIGNALFD4: u64 = 74;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
@@ -877,6 +883,59 @@ fn job_control(checks: &mut Checks) {
         "job control and signalfd",
         stopped && continued && quiet && ended && read,
         "a stop, continue or kill was not reported, or signalfd read nothing",
+    );
+}
+
+/// Moving data through pipes in the kernel: `vmsplice` into one, `tee`
+/// a copy into another, `splice` it into a file at an offset.
+fn splicing(checks: &mut Checks) {
+    let (mut first, mut second) = ([0i32; 2], [0i32; 2]);
+    call(nr::PIPE2, first.as_mut_ptr() as u64, 0, 0);
+    call(nr::PIPE2, second.as_mut_ptr() as u64, 0, 0);
+    let data = *b"kestrel!";
+    let vector = [data.as_ptr() as u64, data.len() as u64];
+    let put = syscall(
+        nr::VMSPLICE,
+        [first[1] as u64, vector.as_ptr() as u64, 1, 0, 0, 0],
+    ) == 8;
+    let copied = syscall(nr::TEE, [first[0] as u64, second[1] as u64, 8, 0, 0, 0]) == 8;
+    let fd = open("/tmp/linux-test-splice", 0o102, 0o600);
+    let mut offset = 4u64;
+    let spliced = syscall(
+        nr::SPLICE,
+        [
+            first[0] as u64,
+            0,
+            fd as u64,
+            &mut offset as *mut u64 as u64,
+            8,
+            0,
+        ],
+    ) == 8
+        && offset == 12;
+    let mut back = [0u8; 12];
+    let read_back = syscall(
+        nr::PREAD64,
+        [fd as u64, back.as_mut_ptr() as u64, 12, 0, 0, 0],
+    ) == 12
+        && back[4..] == data
+        && back[..4] == [0; 4];
+    // The copy is still in the second pipe.
+    let mut kept = [0u8; 8];
+    let still = call(nr::READ, second[0] as u64, kept.as_mut_ptr() as u64, 8) == 8 && kept == data;
+    for fd in [first[0], first[1], second[0], second[1], fd as i32] {
+        call(nr::CLOSE, fd as u64, 0, 0);
+    }
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        b"/tmp/linux-test-splice\0".as_ptr() as u64,
+        0,
+    );
+    checks.check(
+        "splice, tee and vmsplice",
+        put && copied && spliced && read_back && still,
+        "data did not move through the pipes as asked",
     );
 }
 
@@ -2365,6 +2424,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     select_priority_clock(&mut checks);
     job_control(&mut checks);
     core_dumps(&mut checks);
+    splicing(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
