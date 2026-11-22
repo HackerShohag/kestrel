@@ -874,6 +874,24 @@ impl Process {
     /// The thread is consumed: what it holds is dropped before anyone
     /// hears it ended. As on Linux, a parent woken by `wait4` finds the
     /// child's memory freed and its descriptors closed.
+    /// [`run`](Process::run) on a task of its own, started by the
+    /// scheduling policy as every other thread is (so that its nice value
+    /// and CPU affinity apply), and wait for it: for the first program,
+    /// which the kernel starts from a task of its own.
+    pub fn run_as_task(self) -> Exit {
+        let exit = Arc::new(SpinLock::new(None));
+        let result = exit.clone();
+        let Some(task) = kestrel_sched::spawn("linux process", move || {
+            let ended = self.run();
+            *result.lock() = Some(ended);
+        }) else {
+            return Exit::Signal(signal::SIGKILL);
+        };
+        task.join();
+        let ended = exit.lock().take();
+        ended.unwrap_or(Exit::Signal(signal::SIGKILL))
+    }
+
     pub fn run(mut self) -> Exit {
         let exit = self.run_thread();
         // How large it was, for its parent's RUSAGE_CHILDREN.
@@ -1299,6 +1317,8 @@ impl Process {
             (group, shared, vm)
         };
         let child_thread = shared.new_thread_with_id(self.thread.blocked(), id);
+        // As nice as the thread that made it.
+        child_thread.set_nice(self.thread.nice());
         let id = u64::from(child_thread.tid);
         let child = Process {
             vfs: self.vfs,
@@ -1328,12 +1348,14 @@ impl Process {
                 .memory()
                 .write(child_tid, &(id as u32).to_le_bytes())?;
         }
-        let spawned = kestrel_sched::spawn(
+        let spawned = kestrel_sched::spawn_like(
             if thread {
                 "linux thread"
             } else {
                 "linux process"
             },
+            // It runs where its parent may, weighed as its parent is.
+            &kestrel_core::task::Task::current(),
             move || {
                 child.run();
             },
@@ -2662,38 +2684,46 @@ impl Process {
                 }
                 Ok(found.len() as u64)
             }
-            // Every CPU: placement is the scheduler's, and what a
-            // program asks for is checked and kept, not applied yet.
+            // A thread's CPUs, as the scheduler keeps them.
             Call::SchedGetaffinity => {
-                let cpus = kestrel_core::cpu::present_count().min(64);
+                let cpus = kestrel_core::cpu::online_count().min(64);
                 // Room for every CPU, in whole longs, as Linux wants.
                 if (a[1] as usize) * 8 < cpus || !a[1].is_multiple_of(8) {
                     return Err(Errno::EINVAL);
                 }
-                self.affinity_target(a[0])?;
-                let mut mask = alloc::vec![0u8; 8];
-                for index in 0..cpus {
-                    mask[index / 8] |= 1 << (index % 8);
-                }
-                self.memory().write(a[2], &mask)?;
+                let (_, task) = self.affinity_thread(a[0])?;
+                let every = u64::MAX >> (64 - cpus.max(1));
+                let set = task.map_or(0, |task| kestrel_sched::affinity(&task));
+                let set = if set == 0 { every } else { set & every };
+                self.memory().write(a[2], &set.to_le_bytes())?;
                 Ok(8)
             }
             Call::SchedSetaffinity => {
-                let cpus = kestrel_core::cpu::present_count().min(64);
+                let cpus = kestrel_core::cpu::online_count().min(64);
                 let mut mask = alloc::vec![0u8; (a[1] as usize).min(128)];
                 self.memory().read(a[2], &mut mask)?;
-                let target = self.affinity_target(a[0])?;
-                let allowed = (0..cpus).any(|cpu| {
-                    mask.get(cpu / 8)
+                let (target, task) = self.affinity_thread(a[0])?;
+                let mut set = 0u64;
+                for cpu in 0..cpus {
+                    if mask
+                        .get(cpu / 8)
                         .is_some_and(|byte| byte >> (cpu % 8) & 1 != 0)
-                });
-                if !allowed {
+                    {
+                        set |= 1 << cpu;
+                    }
+                }
+                // None of the CPUs that are online.
+                if set == 0 {
                     return Err(Errno::EINVAL);
                 }
                 // Another user's process takes privilege (CAP_SYS_NICE).
                 let (mine, theirs) = (self.shared.ids(), target.ids());
                 if mine.euid != 0 && mine.euid != theirs.euid && mine.euid != theirs.ruid {
                     return Err(Errno::EPERM);
+                }
+                let every = u64::MAX >> (64 - cpus.max(1));
+                if let Some(task) = task {
+                    kestrel_sched::set_affinity(&task, if set == every { 0 } else { set });
                 }
                 Ok(0)
             }
@@ -3280,6 +3310,26 @@ impl Process {
                 set_wall_clock(Duration::new(seconds as u64, nanos as u32));
                 Ok(0)
             }
+            // A process's priority is its thread's: nice is per thread.
+            Call::Getpriority if a[0] == 0 => {
+                let thread = self.priority_thread(a[1] as u32)?;
+                Ok((20 - thread.nice()) as u64)
+            }
+            Call::Setpriority if a[0] == 0 => {
+                let thread = self.priority_thread(a[1] as u32)?;
+                let target = thread.process().ok_or(Errno::ESRCH)?;
+                let nice = (a[2] as i32).clamp(-20, 19);
+                let (ids, theirs) = (self.shared.ids(), target.ids());
+                if ids.euid != 0 && ids.euid != theirs.euid && ids.euid != theirs.ruid {
+                    return Err(Errno::EPERM);
+                }
+                // Raising priority is a privilege (`CAP_SYS_NICE`).
+                if ids.euid != 0 && nice < thread.nice() {
+                    return Err(Errno::EACCES);
+                }
+                thread.set_nice(nice);
+                Ok(0)
+            }
             Call::Getpriority => {
                 let targets = self.priority_targets(a[0], a[1] as u32)?;
                 // The highest priority, as 20 minus the nice value: the
@@ -3304,7 +3354,7 @@ impl Process {
                     if ids.euid != 0 && nice < target.nice.load(Ordering::Relaxed) {
                         return Err(Errno::EACCES);
                     }
-                    target.nice.store(nice, Ordering::Relaxed);
+                    target.set_nice(nice);
                 }
                 Ok(0)
             }
@@ -5562,7 +5612,7 @@ impl Process {
         let target = self.affinity_target(pid)?;
         self.set_scheduling(&target, scheduling)?;
         if matches!(scheduling.policy, SCHED_OTHER | SCHED_BATCH) {
-            target.nice.store(nice.clamp(-20, 19), Ordering::Relaxed);
+            target.set_nice(nice);
         }
         Ok(0)
     }
@@ -5707,6 +5757,23 @@ impl Process {
 
     /// The process `sched_setaffinity` and `sched_getaffinity` mean: a
     /// thread or process by id, 0 for the caller.
+    /// The thread `id` names for the affinity calls (0: the caller): its
+    /// process, and the task that runs it, if one does.
+    fn affinity_thread(
+        &self,
+        id: u64,
+    ) -> Result<(Arc<Shared>, Option<Arc<kestrel_core::task::Task>>)> {
+        if id as u32 == 0 {
+            return Ok((
+                self.shared.clone(),
+                Some(kestrel_core::task::Task::current()),
+            ));
+        }
+        let thread = family::find_thread(id as u32).ok_or(Errno::ESRCH)?;
+        let process = thread.process().ok_or(Errno::ESRCH)?;
+        Ok((process, thread.task()))
+    }
+
     fn affinity_target(&self, id: u64) -> Result<Arc<Shared>> {
         match id as u32 {
             0 => Ok(self.shared.clone()),
@@ -5985,6 +6052,14 @@ impl Process {
 
     /// The processes `getpriority` and `setpriority` mean: `which` is a
     /// process, a process group or a user, and `who` 0 is the caller's.
+    /// The thread `PRIO_PROCESS` names: the caller for 0.
+    fn priority_thread(&self, who: u32) -> Result<Arc<family::Thread>> {
+        if who == 0 {
+            return Ok(self.thread.clone());
+        }
+        family::find_thread(who).ok_or(Errno::ESRCH)
+    }
+
     fn priority_targets(&self, which: u64, who: u32) -> Result<Vec<Arc<Shared>>> {
         let targets: Vec<Arc<Shared>> = match which {
             0 if who == 0 => alloc::vec![self.shared.clone()],

@@ -202,7 +202,7 @@ fn run_init(path: &'static str) -> ExitCode {
     // The console is its controlling terminal: what is typed there
     // signals its group until it hands the terminal to another.
     kestrel_linux::console::console().set_foreground(process.pid());
-    let exit = process.run();
+    let exit = process.run_as_task();
     info!("{path} ended: {exit:?}");
     if exit == Exit::Code(0) {
         ExitCode::Success

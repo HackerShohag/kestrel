@@ -350,6 +350,8 @@ pub struct Thread {
     /// Time it spent running its program, in nanoseconds; the rest of
     /// its task's CPU time was in the kernel.
     user_time: AtomicU64,
+    /// Its nice value: per thread, as on Linux.
+    nice: core::sync::atomic::AtomicI32,
 }
 
 /// CPU time: in user mode, and in all (user plus system).
@@ -393,12 +395,53 @@ pub fn new_tid() -> u32 {
     PIDS.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The scheduling weight of a nice value: an ordinary task's at 0, a
+/// quarter more for each step down and a fifth less for each step up, so
+/// that one step apart is about a tenth of the CPU, as on Linux.
+pub fn weight(nice: i32) -> u32 {
+    let mut weight = u64::from(kestrel_sched::DEFAULT_WEIGHT);
+    for _ in 0..nice.clamp(-20, 19).unsigned_abs() {
+        weight = if nice < 0 {
+            weight * 5 / 4
+        } else {
+            weight * 4 / 5
+        };
+    }
+    weight as u32
+}
+
 impl Thread {
     /// The calling task runs this thread from now on.
     pub fn attach(self: &Arc<Self>) {
         let task = Task::current();
         RUNNING.lock().insert(task.id(), Arc::downgrade(self));
+        kestrel_sched::set_weight(&task, weight(self.nice()));
         *self.task.lock() = Some(task);
+    }
+
+    /// Its nice value.
+    pub fn nice(&self) -> i32 {
+        self.nice.load(Ordering::Relaxed)
+    }
+
+    /// Set its nice value, which weighs its task. The process's first
+    /// thread's is the process's, as `/proc` and `sched_getattr` show it.
+    pub fn set_nice(&self, nice: i32) {
+        let nice = nice.clamp(-20, 19);
+        self.nice.store(nice, Ordering::Relaxed);
+        if let Some(process) = self.process()
+            && process.pid == self.tid
+        {
+            process.nice.store(nice, Ordering::Relaxed);
+        }
+        if let Some(task) = self.task() {
+            kestrel_sched::set_weight(&task, weight(nice));
+        }
+    }
+
+    /// The task that runs the thread, while one does.
+    pub fn task(&self) -> Option<Arc<Task>> {
+        self.task.lock().clone()
     }
 
     fn detach(&self) {
@@ -670,6 +713,15 @@ impl Shared {
     }
 
     /// Bring every thread running its program back into the kernel.
+    /// Set the nice value of every thread of the process.
+    pub fn set_nice(&self, nice: i32) {
+        self.nice.store(nice.clamp(-20, 19), Ordering::Relaxed);
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            thread.set_nice(nice);
+        }
+    }
+
     pub fn kick_threads(&self) {
         let threads = self.threads.lock().clone();
         for thread in threads {
@@ -769,6 +821,7 @@ impl Shared {
             in_call: AtomicU64::new(0),
             task: SpinLock::new(None),
             user_time: AtomicU64::new(0),
+            nice: core::sync::atomic::AtomicI32::new(self.nice.load(Ordering::Relaxed)),
         });
         threads.push(thread.clone());
         THREADS.lock().insert(tid, Arc::downgrade(&thread));

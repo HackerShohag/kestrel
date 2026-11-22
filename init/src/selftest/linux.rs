@@ -43,7 +43,7 @@ fn run(arguments: &[&[u8]]) -> Result<Option<(Exit, Vec<u8>)>, String> {
     };
     let process = Process::start(vfs, vfs.root(), program)
         .map_err(|error| alloc::format!("starting {PATH}: {error:?}"))?;
-    let exit = process.run();
+    let exit = process.run_as_task();
     Ok(Some((exit, output.contents())))
 }
 

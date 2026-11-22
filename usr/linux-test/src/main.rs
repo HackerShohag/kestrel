@@ -26,6 +26,9 @@ mod nr {
     pub const MMAP: u64 = 9;
     pub const MPROTECT: u64 = 10;
     pub const MUNMAP: u64 = 11;
+    pub const SCHED_SETAFFINITY: u64 = 203;
+    pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const GETCPU: u64 = 309;
     pub const BRK: u64 = 12;
     pub const IOCTL: u64 = 16;
     pub const DUP3: u64 = 292;
@@ -138,6 +141,9 @@ mod nr {
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MUNMAP: u64 = 215;
+    pub const SCHED_SETAFFINITY: u64 = 122;
+    pub const SCHED_GETAFFINITY: u64 = 123;
+    pub const GETCPU: u64 = 168;
     pub const BRK: u64 = 214;
     pub const IOCTL: u64 = 29;
     pub const DUP3: u64 = 24;
@@ -2358,6 +2364,64 @@ fn unix_sockets(checks: &mut Checks) {
     );
 }
 
+/// `sched_setaffinity` moves the caller to the CPUs it names, and a child
+/// starts with them too.
+fn affinity(checks: &mut Checks) {
+    let cpu = || {
+        let mut cpu = 0u32;
+        syscall(nr::GETCPU, [&mut cpu as *mut u32 as u64, 0, 0, 0, 0, 0]);
+        cpu
+    };
+    let mut all = 0u64;
+    let got = syscall(
+        nr::SCHED_GETAFFINITY,
+        [0, 8, &mut all as *mut u64 as u64, 0, 0, 0],
+    ) == 8;
+    let count = all.count_ones();
+    let mut moved = true;
+    for target in 0..count.min(4) {
+        let only = 1u64 << target;
+        moved &= syscall(
+            nr::SCHED_SETAFFINITY,
+            [0, 8, &only as *const u64 as u64, 0, 0, 0],
+        ) == 0
+            && cpu() == target;
+    }
+    let last = 1u64 << (count - 1);
+    let set = syscall(
+        nr::SCHED_SETAFFINITY,
+        [0, 8, &last as *const u64 as u64, 0, 0, 0],
+    ) == 0;
+    let child = fork();
+    if child == 0 {
+        let mut mine = 0u64;
+        syscall(
+            nr::SCHED_GETAFFINITY,
+            [0, 8, &mut mine as *mut u64 as u64, 0, 0, 0],
+        );
+        exit(if mine == last && cpu() == count - 1 {
+            0
+        } else {
+            1
+        });
+    }
+    let inherited = wait(child) == Some(0);
+    let none = 0u64;
+    let refused = syscall(
+        nr::SCHED_SETAFFINITY,
+        [0, 8, &none as *const u64 as u64, 0, 0, 0],
+    ) == -22;
+    let back = syscall(
+        nr::SCHED_SETAFFINITY,
+        [0, 8, &all as *const u64 as u64, 0, 0, 0],
+    ) == 0;
+    checks.check(
+        "cpu affinity",
+        got && count > 0 && moved && set && inherited && refused && back,
+        "sched_setaffinity did not move the caller, or a child did not inherit it",
+    );
+}
+
 /// `fork` shares private pages copy-on-write: whoever writes one gets
 /// it for itself, whether the program writes it, the kernel does (a
 /// `read` into it), or it was read-only and made writable after the fork.
@@ -2787,6 +2851,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     event_files(&mut checks);
     unix_sockets(&mut checks);
     copy_on_write(&mut checks);
+    affinity(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);
