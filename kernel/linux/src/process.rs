@@ -146,6 +146,18 @@ pub struct Group {
     personality: AtomicU32,
     /// `getrlimit` and the rest.
     limits: SpinLock<Limits>,
+    /// System V shared memory attached: where, how long, which segment.
+    shm: SpinLock<Vec<(u64, u64, i32)>>,
+}
+
+impl Drop for Group {
+    /// The process's memory goes, and with it its attachments.
+    fn drop(&mut self) {
+        let now = wall_clock().as_secs();
+        for &(_, _, id) in self.shm.get_mut().iter() {
+            crate::ipc::detach(id, 0, now);
+        }
+    }
 }
 
 impl Group {
@@ -166,6 +178,7 @@ impl Group {
             umask: AtomicU32::new(umask),
             personality: AtomicU32::new(0),
             limits: SpinLock::new(Limits::new(STACK_SIZE, crate::file::MAX_FILES as u64)),
+            shm: SpinLock::new(Vec::new()),
         })
     }
 
@@ -886,6 +899,12 @@ impl Process {
             // Bound first: both locks are of one class.
             let limits = self.group.limits.lock().clone();
             *group.limits.lock() = limits;
+            // The child has the parent's shared memory attached too.
+            let shm = self.group.shm.lock().clone();
+            for &(_, _, id) in &shm {
+                crate::ipc::attached_again(id);
+            }
+            *group.shm.lock() = shm;
             let shared = Shared::new_child(&self.shared);
             shared.set_ignored(signal::ignored(&actions));
             let inspect: Arc<dyn family::Inspect> = group.clone();
@@ -984,6 +1003,12 @@ impl Process {
         self.actions_changed();
         self.saved.clear();
         self.alt_stack = None;
+        // The old program's memory is gone, its attachments with it.
+        let attached = core::mem::take(&mut *self.group.shm.lock());
+        let now = wall_clock().as_secs();
+        for (_, _, id) in attached {
+            crate::ipc::detach(id, self.shared.pid, now);
+        }
         self.clear_tid = 0;
         Ok(0)
     }
@@ -1543,6 +1568,31 @@ impl Process {
                 Ok(0)
             }
             Call::Mount => self.mount(a[0], a[1], a[2], a[3], a[4]),
+            Call::Shmget => crate::ipc::shmget(
+                a[0] as i32,
+                a[1],
+                a[2],
+                &self.shared.ids(),
+                self.shared.pid,
+                wall_clock().as_secs(),
+            )
+            .map(|id| id as u64),
+            Call::Shmat => self.shmat(a[0] as i32, a[1], a[2]),
+            Call::Shmdt => {
+                let attachment = {
+                    let mut shm = self.group.shm.lock();
+                    let index = shm
+                        .iter()
+                        .position(|&(at, _, _)| at == a[0])
+                        .ok_or(Errno::EINVAL)?;
+                    shm.remove(index)
+                };
+                let (at, len, id) = attachment;
+                self.memory().unmap(at, len)?;
+                crate::ipc::detach(id, self.shared.pid, wall_clock().as_secs());
+                Ok(0)
+            }
+            Call::Shmctl => self.shmctl(a[0] as i32, a[1], a[2]),
             Call::Umount2 => {
                 // MNT_FORCE, MNT_DETACH, MNT_EXPIRE, UMOUNT_NOFOLLOW.
                 if a[1] & !0xF != 0 {
@@ -3463,6 +3513,97 @@ impl Process {
         self.vfs
             .mount_with(&cwd, &target, root, flags & MS_RDONLY != 0)
             .map(|()| 0)
+    }
+
+    /// `shmat`: attach segment `id` at `address` (rounded down with
+    /// `SHM_RND`; replacing what is there only with `SHM_REMAP`), or
+    /// wherever there is room.
+    fn shmat(&mut self, id: i32, address: u64, flags: u64) -> Result<u64> {
+        const PAGE: u64 = 4096;
+        const SHM_RDONLY: u64 = 0o10000;
+        const SHM_RND: u64 = 0o20000;
+        const SHM_REMAP: u64 = 0o40000;
+        let address = if flags & SHM_RND != 0 {
+            address & !(PAGE - 1)
+        } else if !address.is_multiple_of(PAGE) {
+            return Err(Errno::EINVAL);
+        } else {
+            address
+        };
+        let read_only = flags & SHM_RDONLY != 0;
+        let now = wall_clock().as_secs();
+        let (frames, _) =
+            crate::ipc::attach(id, read_only, &self.shared.ids(), self.shared.pid, now)?;
+        let len = frames.len() as u64 * PAGE;
+        let attached = (|| {
+            if address != 0 {
+                let end = address.checked_add(len).ok_or(Errno::EINVAL)?;
+                if flags & SHM_REMAP == 0 && self.memory().is_used(address, end) {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            self.memory()
+                .attach_frames((address != 0).then_some(address), &frames, read_only)
+        })();
+        match attached {
+            Ok(at) => {
+                self.group.shm.lock().push((at, len, id));
+                Ok(at)
+            }
+            Err(error) => {
+                crate::ipc::detach(id, self.shared.pid, now);
+                Err(error)
+            }
+        }
+    }
+
+    /// `shmctl`.
+    fn shmctl(&mut self, id: i32, command: u64, buffer: u64) -> Result<u64> {
+        use crate::ipc::{self, Control};
+        let ids = self.shared.ids();
+        let now = wall_clock().as_secs();
+        match command & !ipc::IPC_64 {
+            ipc::IPC_STAT | ipc::SHM_STAT | ipc::SHM_STAT_ANY => {
+                let bytes = ipc::shmctl(id, Control::Stat, &ids, now)?.expect("stat answers");
+                self.memory().write(buffer, &bytes)?;
+                // SHM_STAT names the segment by index, and answers its ID.
+                Ok(if command & !ipc::IPC_64 == ipc::IPC_STAT {
+                    0
+                } else {
+                    id as u64
+                })
+            }
+            ipc::IPC_SET => {
+                let mut bytes = [0u8; 48];
+                self.memory().read(buffer, &mut bytes)?;
+                let word =
+                    |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+                ipc::shmctl(
+                    id,
+                    Control::Set {
+                        uid: word(4),
+                        gid: word(8),
+                        mode: word(20) as u16,
+                    },
+                    &ids,
+                    now,
+                )
+                .map(|_| 0)
+            }
+            ipc::IPC_RMID => ipc::shmctl(id, Control::Remove, &ids, now).map(|_| 0),
+            ipc::SHM_LOCK | ipc::SHM_UNLOCK => ipc::shmctl(id, Control::Lock, &ids, now).map(|_| 0),
+            ipc::IPC_INFO => {
+                let (bytes, highest) = ipc::shm_info_limits();
+                self.memory().write(buffer, &bytes)?;
+                Ok(highest as u64)
+            }
+            ipc::SHM_INFO => {
+                let (bytes, highest) = ipc::shm_info_usage();
+                self.memory().write(buffer, &bytes)?;
+                Ok(highest as u64)
+            }
+            _ => Err(Errno::EINVAL),
+        }
     }
 
     /// `mknod`: a regular file, FIFO, device node or socket node at

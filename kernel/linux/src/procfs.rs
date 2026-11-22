@@ -50,7 +50,7 @@ const PER_PROCESS: [(&str, FileType); 9] = [
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
 /// has them. Read-only.
 const SYS_DIRECTORIES: [&str; 3] = ["fs", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 13] = [
+const SYS: [(&str, &str, &str); 20] = [
     ("fs", "file-max", "1048576\n"),
     ("fs", "nr_open", "1024\n"),
     ("fs", "pipe-max-size", "65536\n"),
@@ -60,7 +60,14 @@ const SYS: [(&str, &str, &str); 13] = [
     ("kernel", "hostname", "kestrel\n"),
     ("kernel", "osrelease", "6.6.0-kestrel\n"),
     ("kernel", "ostype", "Linux\n"),
+    ("kernel", "msgmax", "8192\n"),
+    ("kernel", "msgmnb", "16384\n"),
+    ("kernel", "msgmni", "32000\n"),
     ("kernel", "pid_max", "4194304\n"),
+    ("kernel", "sem", "32000\t1024000000\t500\t32000\n"),
+    ("kernel", "shmall", "18446744073692774399\n"),
+    ("kernel", "shmmax", "18446744073692774399\n"),
+    ("kernel", "shmmni", "4096\n"),
     ("kernel", "tainted", "0\n"),
     ("kernel", "threads-max", "65536\n"),
     ("vm", "max_map_count", "65530\n"),

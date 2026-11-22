@@ -158,6 +158,48 @@ impl Memory {
             .collect()
     }
 
+    /// System V shared memory (`shmat`): `frames` as a shared region at
+    /// `start` (or wherever there is room), readable and writable unless
+    /// `read_only`. Returns where it went. A shared region, so `fork` shares
+    /// the frames.
+    pub fn attach_frames(
+        &mut self,
+        start: Option<u64>,
+        frames: &[UFrame],
+        read_only: bool,
+    ) -> Result<u64> {
+        let len = frames.len() as u64 * PAGE;
+        let start = match start {
+            Some(start) => start,
+            None => self.find_space(len).ok_or(Errno::ENOMEM)?,
+        };
+        let perms = if read_only {
+            VmPerms::READ
+        } else {
+            VmPerms::READ_WRITE
+        };
+        self.add(start, start + len, Protection(Some(perms)))?;
+        for (index, frame) in frames.iter().enumerate() {
+            self.vm
+                .map((start + index as u64 * PAGE) as usize, frame.clone(), perms)
+                .map_err(vm_error)?;
+        }
+        let region = self.regions.get_mut(&start).expect("just added");
+        region.shared = Some(Shared {
+            file: None,
+            base: start,
+        });
+        Ok(start)
+    }
+
+    /// Whether any region lies in `start..end`.
+    pub fn is_used(&self, start: u64, end: u64) -> bool {
+        self.regions
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, region)| region.end > start)
+    }
+
     /// `mmap` with `MAP_SHARED`: a region whose pages are put in place now,
     /// zeroed or read from `file` at `offset`, so that `fork` shares them.
     pub fn add_shared(

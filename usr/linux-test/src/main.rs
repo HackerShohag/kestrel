@@ -43,6 +43,10 @@ mod nr {
     pub const MKNODAT: u64 = 259;
     pub const PRLIMIT64: u64 = 302;
     pub const SETUID: u64 = 105;
+    pub const SHMGET: u64 = 29;
+    pub const SHMAT: u64 = 30;
+    pub const SHMCTL: u64 = 31;
+    pub const SHMDT: u64 = 67;
     pub const GETUID: u64 = 102;
     pub const GETEUID: u64 = 107;
     pub const FACCESSAT: u64 = 269;
@@ -130,6 +134,10 @@ mod nr {
     pub const MKNODAT: u64 = 33;
     pub const PRLIMIT64: u64 = 261;
     pub const SETUID: u64 = 146;
+    pub const SHMGET: u64 = 194;
+    pub const SHMAT: u64 = 196;
+    pub const SHMCTL: u64 = 195;
+    pub const SHMDT: u64 = 197;
     pub const GETUID: u64 = 174;
     pub const GETEUID: u64 = 175;
     pub const FACCESSAT: u64 = 48;
@@ -699,6 +707,37 @@ fn rings(checks: &mut Checks) {
 
 /// A file on `/data`, Kestrel's log-structured file system: written,
 /// made durable, read back. Skipped where there is no `/data` (Linux).
+/// System V shared memory between a process and its child.
+fn system_v_memory(checks: &mut Checks) {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const IPC_STAT: u64 = 2;
+    let id = call(nr::SHMGET, 0, 8192, IPC_CREAT | 0o600);
+    let at = call(nr::SHMAT, id as u64, 0, 0);
+    let made = id >= 0 && at > 0;
+    let child = fork();
+    if child == 0 {
+        // The child has it attached too, and writes through it.
+        // SAFETY: the segment is 8192 bytes at `at`.
+        unsafe { (at as *mut u64).add(1000).write_volatile(0x5EED) };
+        exit(0);
+    }
+    let waited = wait(child) == Some(0);
+    // SAFETY: as above, in this process.
+    let seen = made && unsafe { (at as *const u64).add(1000).read_volatile() } == 0x5EED;
+    let mut stat = [0u8; 112];
+    let counted = call(nr::SHMCTL, id as u64, IPC_STAT, stat.as_mut_ptr() as u64) == 0
+        && u64::from_le_bytes(stat[48..56].try_into().unwrap()) == 8192
+        && u64::from_le_bytes(stat[88..96].try_into().unwrap()) == 1;
+    let detached = call(nr::SHMDT, at as u64, 0, 0) == 0;
+    let removed = call(nr::SHMCTL, id as u64, IPC_RMID, 0) == 0;
+    checks.check(
+        "System V shared memory",
+        made && waited && seen && counted && detached && removed,
+        "a segment was not shared with a child, or did not report and go",
+    );
+}
+
 /// A process that gave up root: its IDs, and root's file closed to it.
 /// Run in a child, which cannot become root again.
 fn credentials(checks: &mut Checks) {
@@ -2076,6 +2115,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     fifos(&mut checks);
     limits(&mut checks);
     credentials(&mut checks);
+    system_v_memory(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
