@@ -8,13 +8,17 @@
 //! LTP is C and is not part of Kestrel. One pinned release is downloaded,
 //! checked against its published SHA-256, and built statically under
 //! `target/ltp/<arch>/` (musl on x86-64, glibc on AArch64), for every
-//! test directory of the system calls but those in [`EXCLUDED`]. The tests go into the initramfs under
-//! `/ltp/bin`, and a script run as `rdinit` runs each and prints its exit
-//! status. LTP's statuses: 0 passed, 32 not applicable here (`TCONF`);
-//! anything else failed. The tests are run in batches, a boot each, so
-//! that the machine needs little memory however many there are.
+//! test directory of the system calls but those in [`EXCLUDED`]. What runs
+//! is LTP's own list, `runtest/syscalls`: each entry a name and a command
+//! (a program with its arguments), for the programs that were built; the
+//! other programs are helpers that tests start. The programs go into the
+//! initramfs under `/ltp/bin`, the list into `/ltp/tests`, and a script run
+//! as `rdinit` runs each entry and prints its exit status. LTP's statuses:
+//! 0 passed, 32 not applicable here (`TCONF`); anything else failed. The
+//! tests are run in batches, a boot each, so that the machine needs
+//! little memory however many there are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -92,22 +96,75 @@ const QUIET: Duration = Duration::from_secs(300);
 
 const FIRMWARE_STALL: &str = "the firmware did not start the kernel";
 
-/// The tests of the current boot, by name, or `None` for all of them.
-static BATCH: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// The entries of the current boot, or `None` for all of them.
+static BATCH: Mutex<Option<Vec<Entry>>> = Mutex::new(None);
+/// The programs that some entry runs: every other program is a helper.
+static PROGRAMS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// One entry of `runtest/syscalls`: its name, and the command it runs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    pub name: String,
+    pub command: String,
+}
+
+impl Entry {
+    /// The program the command starts (after a `ulimit ...;` and the like,
+    /// the last program of the line).
+    fn program(&self) -> &str {
+        let last = self.command.rsplit(';').next().unwrap_or(&self.command);
+        last.split_whitespace().next().unwrap_or("")
+    }
+}
+
+/// The entries of LTP's list whose program was built, in its order.
+pub fn entries(root: &Path, arch: Arch, built: &[Test]) -> Result<Vec<Entry>> {
+    let path = dir(root, arch).join("runtest");
+    let text = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "reading {}: {e} (cargo xtask ltp-build copies it there)",
+            path.display()
+        )
+    })?;
+    let names: BTreeSet<&str> = built.iter().map(|(name, _)| name.as_str()).collect();
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .map(|(name, command)| Entry {
+            name: name.to_string(),
+            command: command.trim().to_string(),
+        })
+        .filter(|entry| names.contains(entry.program()))
+        .collect())
+}
+
+/// The list the runner reads: one entry a line, name then command.
+pub fn tests_file() -> Option<Vec<u8>> {
+    let batch = BATCH.lock().unwrap();
+    let entries = batch.as_ref()?;
+    let mut text = String::new();
+    for entry in entries {
+        text.push_str(&format!("{} {}\n", entry.name, entry.command));
+    }
+    Some(text.into_bytes())
+}
 
 /// About this much of tests goes into one boot.
 const BATCH_BYTES: usize = 96 << 20;
 
-/// Programs that tests start; they go into every batch.
+/// Programs that tests start: those no entry runs. They go into every
+/// batch.
 fn is_helper(name: &str) -> bool {
-    name.contains("_child") || name.contains("helper")
+    !PROGRAMS.lock().unwrap().contains(name)
 }
 
-/// Whether the initramfs of this boot carries test `name`.
+/// Whether the initramfs of this boot carries program `name`.
 pub fn in_batch(name: &str) -> bool {
     match &*BATCH.lock().unwrap() {
         None => true,
-        Some(names) => is_helper(name) || names.binary_search_by(|n| n.as_str().cmp(name)).is_ok(),
+        Some(entries) => is_helper(name) || entries.iter().any(|entry| entry.program() == name),
     }
 }
 
@@ -157,8 +214,8 @@ pub fn only() -> Option<String> {
         .filter(|pattern| !pattern.is_empty())
 }
 
-/// The script `rdinit` runs: every test, its status, and the end of its
-/// output when it failed.
+/// The script `rdinit` runs: every entry of `/ltp/tests`, its status, and
+/// the end of its output when it failed.
 pub const RUNNER: &[u8] = b"#!/bin/sh
 export TMPDIR=/tmp LTPROOT=/ltp PATH=/ltp/bin:/bin:/sbin:/usr/bin:/usr/sbin
 # Tests that want a device of their own get the spare RAM disk, with tmpfs
@@ -170,21 +227,33 @@ pattern='*'
 # After a boot that hung, the next one goes on after the test that hung.
 after=''
 [ -f /ltp/after ] && read after < /ltp/after
-for test in $(for one in $pattern; do echo /ltp/bin/$one; done); do
-    [ -e \"$test\" ] || continue
-    name=${test##*/}
+# The patterns are names to match, not files to look for.
+set -f
+exec 3< /ltp/tests
+while IFS= read -r line <&3; do
+    name=${line%% *}
+    command=${line#* }
     if [ -n \"$after\" ]; then
         [ \"$name\" = \"$after\" ] && after=''
         continue
     fi
-    # Helpers that other tests start are not tests.
-    case $name in *_child* | *helper*) continue ;; esac
+    wanted=''
+    for one in $pattern; do
+        case $name in $one) wanted=1 ;; esac
+    done
+    [ -n \"$wanted\" ] || continue
     echo \"LTP-START $name\"
     # KESTREL_LTP_DEBUG: 40 s in, show where every thread is.
     if [ -f /ltp/debug ]; then
         ( sleep 40; for status in /proc/[0-9]*/status; do grep -E '^(Name|Pid|Kestrel)' $status | sed 's/^/LTP-DEBUG /'; done ) &
     fi
-    timeout 60 $test >/tmp/ltp.out 2>&1
+    # A plain command runs as it is; one with shell syntax (abort01's
+    # ulimit -c 1024;abort01) through a shell, which leaves SIGQUIT and
+    # SIGINT ignored in what it starts, so only then.
+    case $command in
+        *[\\;\\|\\&\\<\\>\\$]*) timeout 60 sh -c \"$command\" </dev/null >/tmp/ltp.out 2>&1 ;;
+        *) timeout 60 $command </dev/null >/tmp/ltp.out 2>&1 ;;
+    esac
     code=$?
     if [ $code -ne 0 ] && [ $code -ne 32 ]; then
         tail -n 12 /tmp/ltp.out | sed \"s/^/LTP-LOG $name: /\"
@@ -323,7 +392,9 @@ pub fn build(root: &Path, arch: Arch) -> Result<()> {
             count += 1;
         }
     }
-    println!("xtask: ltp: {count} tests built in {}", bin.display());
+    // LTP's list of what to run, with the programs.
+    fs::copy(source.join("runtest/syscalls"), out.join("runtest")).map_err(|e| e.to_string())?;
+    println!("xtask: ltp: {count} programs built in {}", bin.display());
     Ok(())
 }
 
@@ -347,25 +418,39 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     }
     options.ltp = true;
     let tests = built(root, options.arch)?.unwrap_or_default();
+    let entries = entries(root, options.arch, &tests)?;
+    *PROGRAMS.lock().unwrap() = entries
+        .iter()
+        .map(|entry| entry.program().to_string())
+        .collect();
+    let sizes: BTreeMap<&str, usize> = tests
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.len()))
+        .collect();
     let helpers: usize = tests
         .iter()
         .filter(|(name, _)| is_helper(name))
         .map(|(_, data)| data.len())
         .sum();
-    // Batches of about BATCH_BYTES; a pattern (KESTREL_LTP_ONLY) picks
-    // its tests in the machine, so then there is one batch of all.
-    let mut batches: Vec<(Vec<String>, usize)> = Vec::new();
+    // Batches of about BATCH_BYTES of programs; a pattern
+    // (KESTREL_LTP_ONLY) picks its entries in the machine, so then there
+    // is one batch of all.
+    let mut batches: Vec<(Vec<Entry>, usize)> = Vec::new();
     if only().is_some() {
         let size = tests.iter().map(|(_, data)| data.len()).sum();
-        batches.push((tests.iter().map(|(name, _)| name.clone()).collect(), size));
+        batches.push((entries.clone(), size));
     } else {
-        for (name, data) in tests.iter().filter(|(name, _)| !is_helper(name)) {
+        for entry in &entries {
+            let size = sizes.get(entry.program()).copied().unwrap_or(0);
             match batches.last_mut() {
-                Some((names, size)) if *size + data.len() <= BATCH_BYTES => {
-                    names.push(name.clone());
-                    *size += data.len();
+                Some((batch, total)) if *total + size <= BATCH_BYTES => {
+                    // A program that two entries run is there once.
+                    if !batch.iter().any(|other| other.program() == entry.program()) {
+                        *total += size;
+                    }
+                    batch.push(entry.clone());
                 }
-                _ => batches.push((vec![name.clone()], helpers + data.len())),
+                _ => batches.push((vec![entry.clone()], helpers + size)),
             }
         }
     }
@@ -390,12 +475,11 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     // What every boot printed, one after the other.
     let mut console = String::new();
     let count = batches.len();
-    for (index, (mut names, _)) in batches.into_iter().enumerate() {
+    for (index, (batch, _)) in batches.into_iter().enumerate() {
         if count > 1 {
             println!("xtask: ltp: batch {} of {count}", index + 1);
         }
-        names.sort();
-        *BATCH.lock().unwrap() = (count > 1).then_some(names);
+        *BATCH.lock().unwrap() = Some(batch);
         run_batch(root, options, &mut console, started)?;
     }
     *BATCH.lock().unwrap() = None;

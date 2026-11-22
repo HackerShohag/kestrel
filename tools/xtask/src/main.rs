@@ -559,6 +559,8 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
         archive.add("ltp", cpio::Kind::Directory, 0o755);
         archive.add("ltp/bin", cpio::Kind::Directory, 0o755);
         archive.add("ltp/run", cpio::Kind::File(ltp::RUNNER), 0o755);
+        let list = ltp::tests_file().unwrap_or_default();
+        archive.add("ltp/tests", cpio::Kind::File(&list), 0o644);
         let only = ltp::only().map(|pattern| format!("{pattern}\n").into_bytes());
         if let Some(only) = &only {
             archive.add("ltp/only", cpio::Kind::File(only), 0o644);
