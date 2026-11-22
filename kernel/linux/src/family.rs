@@ -544,7 +544,10 @@ impl Thread {
 
 impl Shared {
     fn make(parent: Option<&Arc<Shared>>) -> Arc<Shared> {
-        let pid = PIDS.fetch_add(1, Ordering::Relaxed);
+        Self::make_with_id(parent, PIDS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn make_with_id(parent: Option<&Arc<Shared>>, pid: u32) -> Arc<Shared> {
         let (group, session) = match parent {
             Some(parent) => {
                 let state = parent.state.lock();
@@ -733,14 +736,29 @@ impl Shared {
         Self::make(Some(parent))
     }
 
+    /// A child of `parent` with the identifier `pid` (from [`new_tid`]).
+    pub fn new_child_with_id(parent: &Arc<Shared>, pid: u32) -> Arc<Shared> {
+        Self::make_with_id(Some(parent), pid)
+    }
+
+    /// A new thread with the identifier `tid` (from [`new_tid`]); the
+    /// first has the process's.
+    pub fn new_thread_with_id(self: &Arc<Self>, blocked: u64, tid: u32) -> Arc<Thread> {
+        self.add_thread(blocked, Some(tid))
+    }
+
     /// A new thread of this process; the first has the process's
     /// identifier.
     pub fn new_thread(self: &Arc<Self>, blocked: u64) -> Arc<Thread> {
+        self.add_thread(blocked, None)
+    }
+
+    fn add_thread(self: &Arc<Self>, blocked: u64, tid: Option<u32>) -> Arc<Thread> {
         let mut threads = self.threads.lock();
         let tid = if threads.is_empty() {
             self.pid
         } else {
-            new_tid()
+            tid.unwrap_or_else(new_tid)
         };
         let thread = Arc::new(Thread {
             tid,

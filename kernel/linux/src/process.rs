@@ -1177,6 +1177,7 @@ impl Process {
         const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
         const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+        const CLONE_PARENT: u64 = 0x0000_8000;
         let thread = flags & CLONE_THREAD != 0;
         // A thread shares memory and signal actions, as Linux requires.
         if thread && flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND {
@@ -1196,6 +1197,14 @@ impl Process {
             {
                 context.tpidr = tls;
             }
+        }
+        // The new thread's or process's id goes to the caller's memory
+        // first (CLONE_PARENT_SETTID), so that a child with the memory
+        // as it is now sees it too.
+        let id = family::new_tid();
+        if flags & CLONE_PARENT_SETTID != 0 {
+            self.memory()
+                .write(parent_tid, &(id as u32).to_le_bytes())?;
         }
         // Without CLONE_THREAD (fork, vfork, posix_spawn's CLONE_VM |
         // CLONE_VFORK): a new process with a copy of everything.
@@ -1223,14 +1232,20 @@ impl Process {
                 crate::ipc::attached_again(id);
             }
             *group.shm.lock() = shm;
-            let shared = Shared::new_child(&self.shared);
+            // CLONE_PARENT: a sibling, the caller's parent's child.
+            let parent = if flags & CLONE_PARENT != 0 {
+                family::find(self.shared.parent_pid()).unwrap_or_else(|| self.shared.clone())
+            } else {
+                self.shared.clone()
+            };
+            let shared = Shared::new_child_with_id(&parent, id);
             shared.set_ignored(signal::ignored(&actions));
             let inspect: Arc<dyn family::Inspect> = group.clone();
             shared.set_inspect(Arc::downgrade(&inspect));
             shared.set_command(self.shared.command());
             (group, shared, vm)
         };
-        let child_thread = shared.new_thread(self.thread.blocked());
+        let child_thread = shared.new_thread_with_id(self.thread.blocked(), id);
         let id = u64::from(child_thread.tid);
         let child = Process {
             vfs: self.vfs,
@@ -1259,10 +1274,6 @@ impl Process {
             child
                 .memory()
                 .write(child_tid, &(id as u32).to_le_bytes())?;
-        }
-        if flags & CLONE_PARENT_SETTID != 0 {
-            self.memory()
-                .write(parent_tid, &(id as u32).to_le_bytes())?;
         }
         let spawned = kestrel_sched::spawn(
             if thread {
@@ -1937,6 +1948,59 @@ impl Process {
             Call::NameToHandleAt => self.name_to_handle(a[0], a[1], a[2], a[3], a[4]),
             Call::OpenByHandleAt => self.open_by_handle(a[0], a[1], a[2]),
             Call::Ptrace => self.ptrace(a[0], a[1], a[2], a[3]),
+            Call::Unshare => {
+                const CLONE_NEWTIME: u64 = 0x80;
+                const CLONE_VM: u64 = 0x100;
+                const CLONE_FS: u64 = 0x200;
+                const CLONE_FILES: u64 = 0x400;
+                const CLONE_SIGHAND: u64 = 0x800;
+                const CLONE_THREAD: u64 = 0x1_0000;
+                const CLONE_NEWNS: u64 = 0x2_0000;
+                const CLONE_SYSVSEM: u64 = 0x4_0000;
+                const CLONE_NEWCGROUP: u64 = 0x200_0000;
+                const CLONE_NEWUTS: u64 = 0x400_0000;
+                const CLONE_NEWIPC: u64 = 0x800_0000;
+                const CLONE_NEWUSER: u64 = 0x1000_0000;
+                const CLONE_NEWPID: u64 = 0x2000_0000;
+                const CLONE_NEWNET: u64 = 0x4000_0000;
+                let namespaces = CLONE_NEWTIME
+                    | CLONE_NEWNS
+                    | CLONE_NEWCGROUP
+                    | CLONE_NEWUTS
+                    | CLONE_NEWIPC
+                    | CLONE_NEWUSER
+                    | CLONE_NEWPID
+                    | CLONE_NEWNET;
+                let known = namespaces
+                    | CLONE_VM
+                    | CLONE_FS
+                    | CLONE_FILES
+                    | CLONE_SIGHAND
+                    | CLONE_THREAD
+                    | CLONE_SYSVSEM;
+                let flags = a[0];
+                if flags & !known != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                // Namespaces take privilege (CAP_SYS_ADMIN), and Kestrel
+                // has none to give a process of its own (EINVAL).
+                if flags & namespaces != 0 {
+                    if self.shared.ids().euid != 0 && flags & !CLONE_NEWUSER & namespaces != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    return Err(Errno::EINVAL);
+                }
+                // What a process alone shares with nobody: memory, signal
+                // actions, threads, files and the file-system context.
+                // Another thread would have to be split off, which is not
+                // done (EINVAL).
+                if flags & (CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES | CLONE_FS) != 0
+                    && self.shared.thread_count() > 1
+                {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(0)
+            }
             Call::Chroot => {
                 // Found and searchable (ENOENT, ENOTDIR, EACCES), then root's
                 // (CAP_SYS_CHROOT: EPERM), in Linux's order.
