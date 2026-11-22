@@ -36,7 +36,7 @@ use crate::io::{self, Mode};
 use crate::kq::{self, Op};
 use crate::limits::{self, Limit, Limits};
 use crate::locks;
-use crate::memory::{Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
+use crate::memory::{Fork, Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
 use crate::poll::{self, PollFd};
 use crate::ring::Kq;
 
@@ -246,6 +246,15 @@ impl family::Inspect for Group {
     fn cwd(&self) -> String {
         let cwd = self.cwd.lock().clone();
         self.vfs.path_of(&cwd).unwrap_or_else(|_| String::from("/"))
+    }
+
+    fn region_use(&self) -> alloc::collections::BTreeMap<u64, (u64, bool)> {
+        self.memory.lock().usage()
+    }
+
+    fn memory_use(&self) -> (u64, u64) {
+        let memory = self.memory.lock();
+        (memory.mapped(), memory.locked())
     }
 
     fn maps(&self) -> Vec<(u64, u64, [u8; 4])> {
@@ -1777,7 +1786,28 @@ impl Process {
                 .memory()
                 .protect(a[0], a[1], Protection::from_bits(a[2]))
                 .map(|()| 0),
-            Call::Madvise => Ok(0),
+            Call::Madvise => self.madvise(a[0], a[1], a[2]),
+            Call::Mlock => self.mlock(a[0], a[1], 0, true),
+            Call::Mlock2 => self.mlock(a[0], a[1], a[2], true),
+            Call::Munlock => self.mlock(a[0], a[1], 0, false),
+            Call::Mlockall => self.mlockall(a[0]),
+            Call::Munlockall => {
+                self.memory().unlock_all();
+                Ok(0)
+            }
+            Call::Mincore => self.mincore(a[0], a[1], a[2]),
+            Call::Fadvise64 => {
+                let file = self.files().get(a[0])?;
+                if file.metadata().kind == FileType::Fifo {
+                    return Err(Errno::ESPIPE);
+                }
+                // The advice is taken and changes nothing: there is no
+                // page cache to read ahead into or to drop from.
+                if file.vfs().is_none() || (a[2] as i64) < 0 || a[3] > 5 {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(0)
+            }
             Call::Uname => {
                 let mut name = [0u8; 6 * 65];
                 // UNAME26: programs that cannot parse a version above 2.6
@@ -3481,6 +3511,140 @@ impl Process {
         Ok(targets)
     }
 
+    /// `mlock`, `mlock2` (with `flags`) and `munlock` (`lock` false).
+    fn mlock(&mut self, start: u64, len: u64, flags: u64, lock: bool) -> Result<u64> {
+        const MLOCK_ONFAULT: u64 = 1;
+        if flags & !MLOCK_ONFAULT != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let end = start
+            .checked_add(len)
+            .and_then(page_up)
+            .ok_or(Errno::ENOMEM)?;
+        let start = page_down(start);
+        if start == end {
+            return Ok(0);
+        }
+        if lock {
+            self.may_lock(end - start)?;
+        }
+        self.memory()
+            .set_locked(start, end, lock, flags & MLOCK_ONFAULT != 0)
+            .map(|()| 0)
+    }
+
+    /// `mlockall`.
+    fn mlockall(&mut self, flags: u64) -> Result<u64> {
+        const MCL_CURRENT: u64 = 1;
+        const MCL_FUTURE: u64 = 2;
+        const MCL_ONFAULT: u64 = 4;
+        if flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0
+            || flags & (MCL_CURRENT | MCL_FUTURE) == 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        let current = flags & MCL_CURRENT != 0;
+        let mapped = if current { self.memory().mapped() } else { 0 };
+        self.may_lock(mapped)?;
+        self.memory()
+            .lock_all(current, flags & MCL_FUTURE != 0, flags & MCL_ONFAULT != 0);
+        Ok(0)
+    }
+
+    /// Whether `more` bytes may be locked: root may lock anything; others
+    /// up to `RLIMIT_MEMLOCK` (`ENOMEM` past it), and nothing if it is 0
+    /// (`EPERM`), as on Linux.
+    fn may_lock(&mut self, more: u64) -> Result<()> {
+        if self.shared.ids().euid == 0 {
+            return Ok(());
+        }
+        let limit = self.group.limits.lock().get(limits::RLIMIT_MEMLOCK)?.soft;
+        if limit == 0 {
+            return Err(Errno::EPERM);
+        }
+        if limit != limits::INFINITY && self.memory().locked().saturating_add(more) > limit {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// `mincore`: one byte per page of `start..start + len` to `vector`, 1
+    /// where the page is in memory.
+    fn mincore(&mut self, start: u64, len: u64, vector: u64) -> Result<u64> {
+        if !start.is_multiple_of(kestrel_core::mm::PAGE_SIZE as u64) {
+            return Err(Errno::EINVAL);
+        }
+        let end = start
+            .checked_add(len)
+            .and_then(page_up)
+            .filter(|&end| end <= vm::USER_END as u64)
+            .ok_or(Errno::ENOMEM)?;
+        let resident: Vec<u8> = {
+            let memory = self.memory();
+            if !memory.covers(start, end) {
+                return Err(Errno::ENOMEM);
+            }
+            (start..end)
+                .step_by(kestrel_core::mm::PAGE_SIZE)
+                .map(|page| u8::from(memory.resident(page)))
+                .collect()
+        };
+        self.memory().write(vector, &resident)?;
+        Ok(0)
+    }
+
+    /// `madvise`: what a program expects of its memory. Only
+    /// `MADV_DONTNEED` and `MADV_FREE` change anything (the pages go);
+    /// the rest are taken, as hints Kestrel has no use for.
+    fn madvise(&mut self, start: u64, len: u64, advice: u64) -> Result<u64> {
+        const MADV_DONTNEED: u64 = 4;
+        const MADV_FREE: u64 = 8;
+        const MADV_REMOVE: u64 = 9;
+        const MADV_DONTFORK: u64 = 10;
+        const MADV_DOFORK: u64 = 11;
+        const MADV_WIPEONFORK: u64 = 18;
+        const MADV_KEEPONFORK: u64 = 19;
+        if !start.is_multiple_of(kestrel_core::mm::PAGE_SIZE as u64) {
+            return Err(Errno::EINVAL);
+        }
+        // What Linux has without huge pages, KSM or memory-failure
+        // handling (those give EINVAL there too, when not configured).
+        if !matches!(advice, 0..=4 | 8..=11 | 16..=23) {
+            return Err(Errno::EINVAL);
+        }
+        let end = start
+            .checked_add(len)
+            .and_then(page_up)
+            .ok_or(Errno::EINVAL)?;
+        if start == end {
+            return Ok(0);
+        }
+        let mut memory = self.memory();
+        if !memory.covers(start, end) {
+            return Err(Errno::ENOMEM);
+        }
+        // Advice that does not fit the kind of mapping, as Linux checks
+        // it: freeing and wiping only private anonymous memory, removing
+        // only from writable shared memory, discarding nothing locked.
+        let refused = memory.kinds(start, end).iter().any(|kind| match advice {
+            MADV_FREE | MADV_WIPEONFORK => kind.shared || kind.file,
+            MADV_REMOVE => !kind.shared || !kind.writable,
+            MADV_DONTNEED => kind.locked,
+            _ => false,
+        });
+        if refused {
+            return Err(Errno::EINVAL);
+        }
+        match advice {
+            MADV_DONTNEED | MADV_FREE => memory.discard(start, end)?,
+            MADV_DONTFORK => memory.set_fork(start, end, Fork::Skip),
+            MADV_WIPEONFORK => memory.set_fork(start, end, Fork::Wipe),
+            MADV_DOFORK | MADV_KEEPONFORK => memory.set_fork(start, end, Fork::Copy),
+            _ => {}
+        }
+        Ok(0)
+    }
+
     /// `sendfile`: copy from one descriptor to another in the kernel. From
     /// the file's position, or from `*offset` (which moves instead).
     fn sendfile(&mut self, out_fd: u64, in_fd: u64, offset: u64, count: u64) -> Result<u64> {
@@ -4515,6 +4679,7 @@ impl Process {
         }
         self.memory().add(start, end, protection_bits)?;
         if let Some(file) = file {
+            self.memory().set_from_file(start);
             // A private copy of the file's contents, a page at a time: the
             // mapping's size is the program's to choose, and the kernel
             // takes no buffer of that size for it.

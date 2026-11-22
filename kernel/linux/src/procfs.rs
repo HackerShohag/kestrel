@@ -36,13 +36,14 @@ const GLOBALS: [&str; 8] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 9] = [
+const PER_PROCESS: [(&str, FileType); 10] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
     ("exe", FileType::Symlink),
     ("fd", FileType::Directory),
     ("maps", FileType::Regular),
+    ("smaps", FileType::Regular),
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
     ("task", FileType::Directory),
@@ -258,6 +259,15 @@ impl ProcInode {
                             ids.fsgid,
                             shared.thread_count()
                         );
+                        if let Some(inspect) = shared.inspect() {
+                            let (size, locked) = inspect.memory_use();
+                            let _ = write!(
+                                out,
+                                "VmSize:\t{} kB\nVmLck:\t{} kB\n",
+                                size / 1024,
+                                locked / 1024
+                            );
+                        }
                         // Not in Linux's status: where each thread is, by system
                         // call number, to see what waits.
                         for (tid, call) in shared.thread_calls() {
@@ -275,17 +285,31 @@ impl ProcInode {
                         }
                     }
                     "stat" => out = stat_line(&shared, pid, process_state(&shared)),
-                    "maps" => {
-                        for (start, end, perms) in shared
-                            .inspect()
-                            .map(|inspect| inspect.maps())
-                            .unwrap_or_default()
+                    name @ ("maps" | "smaps") => {
+                        let inspect = shared.inspect();
+                        let usage = match (&inspect, name) {
+                            (Some(inspect), "smaps") => inspect.region_use(),
+                            _ => Default::default(),
+                        };
+                        for (start, end, perms) in
+                            inspect.map(|inspect| inspect.maps()).unwrap_or_default()
                         {
                             let _ = writeln!(
                                 out,
                                 "{start:08x}-{end:08x} {} 00000000 00:00 0",
                                 core::str::from_utf8(&perms).unwrap_or("----")
                             );
+                            if name == "smaps" {
+                                let (resident, locked) =
+                                    usage.get(&start).copied().unwrap_or_default();
+                                let size = (end - start) / 1024;
+                                let resident = resident / 1024;
+                                let locked = if locked { resident } else { 0 };
+                                let _ = write!(
+                                    out,
+                                    "Size:\t{size} kB\nRss:\t{resident} kB\nPss:\t{resident} kB\nLocked:\t{locked} kB\n"
+                                );
+                            }
                         }
                     }
                     _ => return Err(Errno::EINVAL),

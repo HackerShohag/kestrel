@@ -64,6 +64,11 @@ pub trait Inspect: Send + Sync {
     fn limit(&self, resource: usize) -> kestrel_vfs::Result<crate::limits::Limit>;
     /// Change it, as everybody may (all run as root so far).
     fn set_limit(&self, resource: usize, new: crate::limits::Limit) -> kestrel_vfs::Result<()>;
+    /// The bytes its memory regions cover, and those of them locked.
+    fn memory_use(&self) -> (u64, u64);
+    /// For each region, by start: its bytes in memory, and whether it is
+    /// locked.
+    fn region_use(&self) -> alloc::collections::BTreeMap<u64, (u64, bool)>;
 }
 
 /// What a process runs: the program's path and its arguments.

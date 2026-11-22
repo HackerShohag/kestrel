@@ -63,6 +63,34 @@ struct Region {
     end: u64,
     protection: Protection,
     shared: Option<Shared>,
+    /// A private copy of a file (`mmap` without `MAP_SHARED`), which
+    /// Kestrel fills in when it is made.
+    from_file: bool,
+    /// What `fork` does with it (`madvise`).
+    fork: Fork,
+    /// `mlock`ed: its pages stay in memory. There is no swap, so that
+    /// holds for every page anyway; what it changes is what `VmLck` says.
+    locked: bool,
+}
+
+/// What `fork` gives the child of a region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fork {
+    /// Its pages: copies, or the same frames if shared.
+    Copy,
+    /// The region, with no pages: zeros (`MADV_WIPEONFORK`).
+    Wipe,
+    /// Nothing: the child has no region there (`MADV_DONTFORK`).
+    Skip,
+}
+
+/// What kind of mapping a region is, for `madvise`.
+#[derive(Clone, Copy, Debug)]
+pub struct Kind {
+    pub shared: bool,
+    pub file: bool,
+    pub writable: bool,
+    pub locked: bool,
 }
 
 /// A process's address space.
@@ -71,6 +99,8 @@ pub struct Memory {
     regions: BTreeMap<u64, Region>,
     brk_start: u64,
     brk: u64,
+    /// `mlockall(MCL_FUTURE)`: regions made from now on are locked.
+    lock_future: bool,
 }
 
 pub fn page_down(address: u64) -> u64 {
@@ -95,24 +125,35 @@ impl Memory {
             regions: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
+            lock_future: false,
         })
     }
 
     /// A copy of this address space, page by page: the child's for
     /// `fork`. Writes by either side are not seen by the other.
     pub fn duplicate(&self) -> Result<Memory> {
+        // Locks are not inherited, as on Linux.
+        let mut regions = self.regions.clone();
+        regions.retain(|_, region| region.fork != Fork::Skip);
+        for region in regions.values_mut() {
+            region.locked = false;
+        }
         let copy = Memory {
             vm: VmSpace::new().ok_or(Errno::ENOMEM)?,
-            regions: self.regions.clone(),
+            regions,
             brk_start: self.brk_start,
             brk: self.brk,
+            lock_future: false,
         };
         for (address, frame, perms) in self.vm.pages() {
+            let Some((_, region)) = self.region(address as u64) else {
+                continue;
+            };
+            if region.fork != Fork::Copy {
+                continue;
+            }
             // A shared mapping's page is the same frame in the child.
-            let shared = self
-                .region(address as u64)
-                .is_some_and(|(_, region)| region.shared.is_some());
-            let page = if shared {
+            let page = if region.shared.is_some() {
                 frame
             } else {
                 frame.duplicate().ok_or(Errno::ENOMEM)?
@@ -190,6 +231,173 @@ impl Memory {
             base: start,
         });
         Ok(start)
+    }
+
+    /// Whether regions cover every page of `start..end`.
+    pub fn covers(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        while at < end {
+            match self.region(at) {
+                Some((_, region)) => at = region.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether the page at `address` has a frame now (`mincore`).
+    pub fn resident(&self, address: u64) -> bool {
+        self.vm.query(address as usize).is_some()
+    }
+
+    /// The bytes all regions cover.
+    pub fn mapped(&self) -> u64 {
+        self.regions
+            .iter()
+            .map(|(&start, region)| region.end - start)
+            .sum()
+    }
+
+    /// `MADV_DONTNEED`: the private pages of `start..end` go; touching them
+    /// again finds zeros. (Linux reads a private file mapping's pages from
+    /// the file again; Kestrel copies the file in at `mmap`, so those come
+    /// back as zeros too.) Shared pages stay, as on Linux.
+    pub fn discard(&mut self, start: u64, end: u64) -> Result<()> {
+        if !self.covers(start, end) {
+            return Err(Errno::ENOMEM);
+        }
+        // Locked pages may not go (`EINVAL`, as on Linux).
+        let mut at = start;
+        while let Some((_, region)) = self.region(at).filter(|_| at < end) {
+            if region.locked {
+                return Err(Errno::EINVAL);
+            }
+            at = region.end;
+        }
+        let mut page = start;
+        while page < end {
+            let shared = self
+                .region(page)
+                .is_some_and(|(_, region)| region.shared.is_some());
+            if !shared && self.vm.query(page as usize).is_some() {
+                self.vm.unmap(page as usize).map_err(vm_error)?;
+            }
+            page += PAGE;
+        }
+        Ok(())
+    }
+
+    /// `mlock` (`locked`) or `munlock` the regions in `start..end`, which
+    /// they have to cover (`ENOMEM`). Locking puts a page behind every
+    /// page it may, unless `on_fault` (`MLOCK_ONFAULT`).
+    pub fn set_locked(&mut self, start: u64, end: u64, locked: bool, on_fault: bool) -> Result<()> {
+        if !self.covers(start, end) {
+            return Err(Errno::ENOMEM);
+        }
+        self.split(start);
+        self.split(end);
+        for (_, region) in self.regions.range_mut(start..end) {
+            region.locked = locked;
+        }
+        if locked && !on_fault {
+            let mut page = start;
+            while page < end {
+                // A page that may not be read (PROT_NONE) stays absent.
+                self.fault(page, Access::Read);
+                page += PAGE;
+            }
+        }
+        Ok(())
+    }
+
+    /// `mlockall`: every region now (`current`), and every region made
+    /// from now on (`future`).
+    pub fn lock_all(&mut self, current: bool, future: bool, on_fault: bool) {
+        self.lock_future = future;
+        if current {
+            let ranges: Vec<(u64, u64)> = self
+                .regions
+                .iter()
+                .map(|(&start, region)| (start, region.end))
+                .collect();
+            for (start, end) in ranges {
+                let _ = self.set_locked(start, end, true, on_fault);
+            }
+        }
+    }
+
+    /// `munlockall`.
+    pub fn unlock_all(&mut self) {
+        self.lock_future = false;
+        for region in self.regions.values_mut() {
+            region.locked = false;
+        }
+    }
+
+    /// For each region, by start: the bytes of it in memory, and whether
+    /// it is locked (`/proc/<pid>/smaps`).
+    pub fn usage(&self) -> BTreeMap<u64, (u64, bool)> {
+        let mut resident: Vec<u64> = self
+            .vm
+            .pages()
+            .into_iter()
+            .map(|(address, _, _)| address as u64)
+            .collect();
+        resident.sort_unstable();
+        self.regions
+            .iter()
+            .map(|(&start, region)| {
+                let from = resident.partition_point(|&page| page < start);
+                let to = resident.partition_point(|&page| page < region.end);
+                (start, ((to - from) as u64 * PAGE, region.locked))
+            })
+            .collect()
+    }
+
+    /// The bytes of locked regions (`VmLck`).
+    pub fn locked(&self) -> u64 {
+        self.regions
+            .iter()
+            .filter(|(_, region)| region.locked)
+            .map(|(&start, region)| region.end - start)
+            .sum()
+    }
+
+    /// What `fork` does with `start..end`, which regions cover.
+    pub fn set_fork(&mut self, start: u64, end: u64, fork: Fork) {
+        self.split(start);
+        self.split(end);
+        for (_, region) in self.regions.range_mut(start..end) {
+            region.fork = fork;
+        }
+    }
+
+    /// Mark the region at `start` as a private copy of a file.
+    pub fn set_from_file(&mut self, start: u64) {
+        if let Some(region) = self.regions.get_mut(&start) {
+            region.from_file = true;
+        }
+    }
+
+    /// What `madvise` needs to know of each region in `start..end`:
+    /// whether it is shared, backed by a file, writable and locked.
+    pub fn kinds(&self, start: u64, end: u64) -> Vec<Kind> {
+        let mut kinds = Vec::new();
+        let mut at = start;
+        while let Some((_, region)) = self.region(at).filter(|_| at < end) {
+            kinds.push(Kind {
+                shared: region.shared.is_some(),
+                file: region.from_file
+                    || region
+                        .shared
+                        .as_ref()
+                        .is_some_and(|shared| shared.file.is_some()),
+                writable: region.protection.0.is_some_and(|perms| perms.write),
+                locked: region.locked,
+            });
+            at = region.end;
+        }
+        kinds
     }
 
     /// Whether any region lies in `start..end`.
@@ -344,6 +552,9 @@ impl Memory {
                 end,
                 protection,
                 shared: None,
+                from_file: false,
+                fork: Fork::Copy,
+                locked: self.lock_future,
             },
         );
         Ok(())
@@ -496,6 +707,9 @@ impl Memory {
                     end: new_end,
                     protection: heap,
                     shared: None,
+                    from_file: false,
+                    fork: Fork::Copy,
+                    locked: self.lock_future,
                 },
             );
         } else if new_end < old_end {
@@ -508,6 +722,9 @@ impl Memory {
                         end: new_end,
                         protection: heap,
                         shared: None,
+                        from_file: false,
+                        fork: Fork::Copy,
+                        locked: self.lock_future,
                     },
                 );
             }
