@@ -242,7 +242,7 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | Module | Role |
 | --- | --- |
 | `boot` | `rust_entry`, access to `BootInfo`, memory map, command line, device tree |
-| `cpu` | Per-CPU areas (`CpuLocal`), CPU counts |
+| `cpu` | Per-CPU areas (`CpuLocal`), CPU counts; interrupts taken per CPU (`interrupts_taken`) and `request_report`, a non-maskable interrupt (x86-64) that makes a stuck CPU print where it is |
 | `acpi` | Table discovery and the MADT, MCFG and DMAR parsers (host-testable; used on x86-64) |
 | `fdt` | Flattened device tree parser, and the boot memory map built from a tree (host-testable; used on AArch64) |
 | `irq` | Interrupt classification and dispatch; `IrqLine`, a device interrupt delivered to a task |
@@ -309,6 +309,7 @@ The scheduling policy, in safe Rust. It implements the core's `task::Scheduler` 
 - Core groups: `create_group(guaranteed, limit)` and `spawn_in(&group, ..)` give a set of tasks CPUs of their own. `start_core_allocator(interval)` runs the control task that moves CPUs between groups as their load changes; it sleeps between rounds and shares CPU 0. `start_dedicated_core_allocator(cpu, interval)` gives it a CPU of its own on which it polls, for intervals down to microseconds.
 - `sleep`, `sleep_until`, `park_timeout`: a timer heap per CPU.
 - `runtime(task)`: CPU time used.
+- `watchdog::start(interval, rounds)`: the lockup detector. Every round it interrupts every other CPU and compares their interrupt counts; a CPU whose count stood still for `rounds` rounds runs with interrupts masked and is reported (`lockups_found`), with the CPU's own report of where it is on x86-64. `CONFIG_LOCKUP_DETECTOR` starts it (500 ms, 4 rounds) when the kernel runs a program.
 - Time slice: 3 ms, only enforced when a task of the same class waits. When a fair task's slice ends it competes with the waiting ones and carries on if it is still the one EEVDF would pick.
 - A task's policy state (`SchedAttr`: class, pinning, lag, run time, last CPU) is stored as the task's `data`. Tasks not started through this crate (the main task) are treated as ordinary fair tasks.
 - Per-CPU state is behind one spin lock per CPU. The policy never holds two of them at once.
@@ -997,6 +998,8 @@ Writing host tests for code that edits page tables: use page-aligned stand-ins f
 - `llvm-objdump -d target/x86_64-unknown-none/debug/kestrel` to read the code at a faulting `rip`.
 - For AArch64 the same applies with `qemu-system-aarch64` (see `qemu_aarch64()`) and `target/aarch64-unknown-none-softfloat/debug/kestrel`. To look at what the framebuffer console draws without a phone: dump the `virt` machine's device tree (`-machine virt,gic-version=3,dumpdtb=virt.dtb`), add a reserved-memory node and a `simple-framebuffer` node over a piece of RAM, boot with `-dtb`, and save that memory from the QEMU monitor with `pmemsave`.
 
+A CPU that hangs with interrupts masked is reported by the lockup detector (`CONFIG_LOCKUP_DETECTOR`): `lockup detector: CPU 3 has taken no interrupt for 2s`, and on x86-64 the CPU itself then prints `CPU 3 answers no interrupts; it is at ADDRESS` with its registers. `addr2line -e target/x86_64-unknown-none/debug/kestrel ADDRESS` gives the line.
+
 ## 11. License
 
 Kestrel is licensed under the GNU General Public License, version 2 only (`GPL-2.0-only`). `COPYING` says so; the full text is in `LICENSES/preferred/GPL-2.0`. The architecture spec recommends this for the whole kernel because drivers translated from Linux are derivative works of GPLv2 code, and the project owner has confirmed it.
@@ -1035,7 +1038,7 @@ What is known to be missing, and what it waits for. Each item is done when its p
 - Network: IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect; `MSG_MORE` does not cork.
 - Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
 - LTP (91.2% of the system call tests pass on x86-64, 90.4% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
-- Kernel: a lockup detector (a hang is found today with QEMU's monitor, `info registers -a` and `addr2line`), `sysretq`, FSGSBASE, PCID and gathering TLB flushes across `munmap` calls.
+- Kernel: `sysretq`, FSGSBASE, PCID and gathering TLB flushes across `munmap` calls; on AArch64 the lockup detector can say which CPU is stuck but not where (no NMI).
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: roll-forward after a crash (what was written since the last checkpoint is lost), an on-disk segment usage table (mounting reads every inode), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
 - Hardware: an RTC, real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
