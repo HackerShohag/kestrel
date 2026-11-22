@@ -36,7 +36,7 @@ const GLOBALS: [&str; 8] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 10] = [
+const PER_PROCESS: [(&str, FileType); 11] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
@@ -47,6 +47,7 @@ const PER_PROCESS: [(&str, FileType); 10] = [
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
     ("task", FileType::Directory),
+    ("timerslack_ns", FileType::Regular),
 ];
 
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
@@ -91,6 +92,8 @@ enum Node {
     /// `/proc/<pid>/task/<tid>` and its `stat`.
     Thread(u32, u32),
     ThreadStat(u32, u32),
+    /// `/proc/<pid>/task/<tid>/comm`.
+    ThreadComm(u32, u32),
 }
 
 /// A thread's state as `stat` shows it: running in user mode, or in a
@@ -166,7 +169,12 @@ fn process(pid: u32) -> Result<Arc<Shared>> {
 }
 
 /// What `comm` shows: the program's name, at most 15 bytes.
-fn comm(shared: &Shared) -> String {
+/// A process's name (`comm`): what `PR_SET_NAME` set, else its
+/// program's, 15 bytes at most.
+pub fn comm(shared: &Shared) -> String {
+    if let Some(name) = shared.controls().name {
+        return name;
+    }
     let command = shared.command();
     let name = command.path.rsplit('/').next().unwrap_or("");
     let mut name = String::from(name);
@@ -187,7 +195,7 @@ impl ProcInode {
             Node::Root | Node::Process(_) | Node::Sys | Node::SysDirectory(_) => {
                 FileType::Directory
             }
-            Node::SysFile(_) | Node::ThreadStat(..) => FileType::Regular,
+            Node::SysFile(_) | Node::ThreadStat(..) | Node::ThreadComm(..) => FileType::Regular,
             Node::Thread(..) => FileType::Directory,
             Node::SelfLink | Node::Fd(..) => FileType::Symlink,
             Node::Global(_) => FileType::Regular,
@@ -206,8 +214,9 @@ impl ProcInode {
             Node::Process(pid) => u64::from(pid) << 16,
             Node::Entry(pid, index) => u64::from(pid) << 16 | (1 + index as u64),
             Node::Fd(pid, fd) => u64::from(pid) << 16 | 0x8000 | fd as u64,
-            Node::Thread(_, tid) => 1 << 62 | u64::from(tid) << 1,
-            Node::ThreadStat(_, tid) => 1 << 62 | u64::from(tid) << 1 | 1,
+            Node::Thread(_, tid) => 1 << 62 | u64::from(tid) << 2,
+            Node::ThreadStat(_, tid) => 1 << 62 | u64::from(tid) << 2 | 1,
+            Node::ThreadComm(_, tid) => 1 << 62 | u64::from(tid) << 2 | 2,
         }
     }
 
@@ -226,6 +235,10 @@ impl ProcInode {
                     .ok_or(Errno::ENOENT)?;
                 out = stat_line(&shared, tid, thread_state(call));
             }
+            // Threads share the process's name.
+            Node::ThreadComm(pid, _) => {
+                let _ = writeln!(out, "{}", comm(&*process(pid)?));
+            }
             Node::Entry(pid, index) => {
                 let shared = process(pid)?;
                 match PER_PROCESS[index].0 {
@@ -237,6 +250,9 @@ impl ProcInode {
                     }
                     "comm" => {
                         let _ = writeln!(out, "{}", comm(&shared));
+                    }
+                    "timerslack_ns" => {
+                        let _ = writeln!(out, "{}", shared.controls().timer_slack);
                     }
                     "status" => {
                         let state = match process_state(&shared) {
@@ -261,6 +277,11 @@ impl ProcInode {
                             ids.sgid,
                             ids.fsgid,
                             shared.thread_count()
+                        );
+                        let _ = writeln!(
+                            out,
+                            "NoNewPrivs:\t{}",
+                            u8::from(shared.controls().no_new_privileges)
                         );
                         if let Some(inspect) = shared.inspect() {
                             let (size, locked) = inspect.memory_use();
@@ -478,6 +499,7 @@ impl Inode for ProcInode {
                 Ok(self.at(Node::Thread(pid, tid)))
             }
             Node::Thread(pid, tid) if name == "stat" => Ok(self.at(Node::ThreadStat(pid, tid))),
+            Node::Thread(pid, tid) if name == "comm" => Ok(self.at(Node::ThreadComm(pid, tid))),
             Node::Thread(..) => Err(Errno::ENOENT),
             _ => Err(Errno::ENOTDIR),
         }
@@ -549,7 +571,12 @@ impl Inode for ProcInode {
             Node::Thread(_, tid) => {
                 entries.push((
                     String::from("stat"),
-                    1 << 62 | u64::from(tid) << 1 | 1,
+                    1 << 62 | u64::from(tid) << 2 | 1,
+                    FileType::Regular,
+                ));
+                entries.push((
+                    String::from("comm"),
+                    1 << 62 | u64::from(tid) << 2 | 2,
                     FileType::Regular,
                 ));
             }

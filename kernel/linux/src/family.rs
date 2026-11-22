@@ -123,6 +123,55 @@ pub trait Inspect: Send + Sync {
     fn region_use(&self) -> alloc::collections::BTreeMap<u64, (u64, bool)>;
 }
 
+/// What `prctl` sets on a process.
+#[derive(Clone, Debug)]
+pub struct Controls {
+    /// `PR_SET_NAME`: its name (`comm`), instead of its program's.
+    pub name: Option<String>,
+    /// `PR_SET_PDEATHSIG`: the signal it gets when its parent ends.
+    pub death_signal: u8,
+    /// `PR_SET_DUMPABLE`.
+    pub dumpable: bool,
+    /// `PR_SET_KEEPCAPS`.
+    pub keep_capabilities: bool,
+    /// `PR_SET_NO_NEW_PRIVS`: `execve` grants no privilege (set-ID bits
+    /// are ignored). Once set, for good, and inherited.
+    pub no_new_privileges: bool,
+    /// `PR_SET_CHILD_SUBREAPER`: orphaned descendants become its children.
+    pub subreaper: bool,
+    /// `PR_SET_TIMERSLACK`, in nanoseconds, and what 0 resets it to.
+    pub timer_slack: u64,
+    pub default_timer_slack: u64,
+}
+
+impl Default for Controls {
+    fn default() -> Controls {
+        Controls {
+            name: None,
+            death_signal: 0,
+            dumpable: true,
+            keep_capabilities: false,
+            no_new_privileges: false,
+            subreaper: false,
+            timer_slack: 50_000,
+            default_timer_slack: 50_000,
+        }
+    }
+}
+
+impl Controls {
+    /// What a child of a process with these gets, as on Linux: no death
+    /// signal, not a subreaper, the parent's slack as its default.
+    fn inherited(&self) -> Controls {
+        Controls {
+            death_signal: 0,
+            subreaper: false,
+            default_timer_slack: self.timer_slack,
+            ..self.clone()
+        }
+    }
+}
+
 /// What a process runs: the program's path and its arguments.
 #[derive(Clone, Default)]
 pub struct Command {
@@ -159,6 +208,8 @@ pub struct Shared {
     /// What its `SIGCHLD` action asks: `NO_STOP_REPORTS`,
     /// `REAP_CHILDREN`.
     child_flags: AtomicU32,
+    /// What `prctl` set.
+    controls: SpinLock<Controls>,
 }
 
 /// Signals waiting in one pool, a thread's or a process's: which ones (the
@@ -405,12 +456,25 @@ impl Shared {
             child_flags: AtomicU32::new(
                 parent.map_or(0, |parent| parent.child_flags.load(Ordering::Relaxed)),
             ),
+            controls: SpinLock::new(
+                parent.map_or_else(Controls::default, |parent| parent.controls().inherited()),
+            ),
         });
         if let Some(parent) = parent {
             parent.state.lock().children.push(shared.clone());
         }
         TABLE.lock().insert(pid, Arc::downgrade(&shared));
         shared
+    }
+
+    /// What `prctl` set.
+    pub fn controls(&self) -> Controls {
+        self.controls.lock().clone()
+    }
+
+    /// Change what `prctl` sets.
+    pub fn with_controls<R>(&self, change: impl FnOnce(&mut Controls) -> R) -> R {
+        change(&mut self.controls.lock())
     }
 
     /// Its user and group IDs.
@@ -741,14 +805,38 @@ impl Shared {
                 core::mem::take(&mut state.children),
             )
         };
+        // Orphans go to the nearest living subreaper above, if any.
+        let mut reaper = None;
+        let mut above = parent.clone();
+        while let Some(process) = above {
+            if process.controls().subreaper && !process.is_zombie() {
+                reaper = Some(process);
+                break;
+            }
+            above = process.state.lock().parent.as_ref().and_then(Weak::upgrade);
+        }
         for child in children {
+            let death_signal = child.controls().death_signal;
+            if death_signal != 0 {
+                child.send(death_signal);
+            }
             let zombie = {
                 let mut state = child.state.lock();
-                state.parent = None;
+                state.parent = reaper.as_ref().map(Arc::downgrade);
                 state.exit.is_some()
             };
-            if zombie {
-                TABLE.lock().remove(&child.pid);
+            match &reaper {
+                Some(reaper) => {
+                    reaper.state.lock().children.push(child.clone());
+                    if zombie {
+                        reaper.send(signal::SIGCHLD);
+                    }
+                    reaper.children_changed.wake_all();
+                }
+                None if zombie => {
+                    TABLE.lock().remove(&child.pid);
+                }
+                None => {}
             }
         }
         match parent {

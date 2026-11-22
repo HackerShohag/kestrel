@@ -78,6 +78,10 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 /// `personality`'s flag for programs that want a 2.6 version number.
 const UNAME26: u32 = 0x0020000;
+/// The host and domain names (`uname`, `sethostname`, `setdomainname`).
+/// `None`: not set, "kestrel" and "(none)".
+static NAMES: SpinLock<(Option<String>, Option<String>)> = SpinLock::new((None, None));
+
 /// `/dev/zero`'s device number: mapping it gives anonymous memory.
 const ZERO_DEVICE: (u32, u32) = (1, 5);
 /// `wait4`'s and `waitid`'s options about threads (`__WNOTHREAD`,
@@ -1054,7 +1058,14 @@ impl Process {
             &environment,
             0,
         )?;
-        let (uid, gid) = loaded.set_ids;
+        // With PR_SET_NO_NEW_PRIVS, set-ID bits grant nothing.
+        let (uid, gid) = if self.shared.controls().no_new_privileges {
+            (None, None)
+        } else {
+            loaded.set_ids
+        };
+        // The new program's name is its own.
+        self.shared.with_controls(|controls| controls.name = None);
         self.shared.with_ids(|ids| ids.exec(uid, gid));
         // The other threads end first, as on Linux; this one becomes the
         // process's only thread.
@@ -1886,13 +1897,16 @@ impl Process {
                 } else {
                     "6.6.0-kestrel"
                 };
+                let (host, domain) = NAMES.lock().clone();
+                let host = host.unwrap_or_else(|| String::from("kestrel"));
+                let domain = domain.unwrap_or_else(|| String::from("(none)"));
                 let fields = [
                     "Linux",
-                    "kestrel",
+                    host.as_str(),
                     release,
                     "#1 SMP",
                     abi::MACHINE_NAME,
-                    "(none)",
+                    domain.as_str(),
                 ];
                 for (index, field) in fields.iter().enumerate() {
                     name[65 * index..65 * index + field.len()].copy_from_slice(field.as_bytes());
@@ -2241,6 +2255,51 @@ impl Process {
                 }
             }
             Call::Waitid => self.waitid(a[0], a[1], a[2], a[3] as u32, a[4]),
+            Call::Prctl => self.prctl(a),
+            Call::Sethostname | Call::Setdomainname => {
+                const NAME_MAX: u64 = 64;
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                if a[1] as i64 > NAME_MAX as i64 || (a[1] as i64) < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut name = alloc::vec![0u8; a[1] as usize];
+                self.memory().read(a[0], &mut name)?;
+                let name = String::from_utf8_lossy(&name).into_owned();
+                let mut names = NAMES.lock();
+                if call == Call::Sethostname {
+                    names.0 = Some(name);
+                } else {
+                    names.1 = Some(name);
+                }
+                Ok(0)
+            }
+            Call::Flock => {
+                const LOCK_SH: u64 = 1;
+                const LOCK_EX: u64 = 2;
+                const LOCK_NB: u64 = 4;
+                const LOCK_UN: u64 = 8;
+                let file = self.files().get(a[0])?;
+                let write = match a[1] & !LOCK_NB {
+                    LOCK_SH => Some(false),
+                    LOCK_EX => Some(true),
+                    LOCK_UN => None,
+                    _ => return Err(Errno::EINVAL),
+                };
+                // Whole-file locks of the open file description, apart
+                // from fcntl's (Linux keeps the two kinds apart): a key of
+                // their own. They go when the description does.
+                if file.vfs().is_none() {
+                    // Only files of the VFS let their locks go when they
+                    // close; others are taken as locked, alone.
+                    return Ok(0);
+                }
+                let metadata = file.metadata();
+                let key = (metadata.device | 1 << 63, metadata.inode);
+                let owner = locks::Owner::Description(Arc::as_ptr(&file) as *const u8 as usize);
+                locks::set(key, owner, 0, u64::MAX, write, a[1] & LOCK_NB == 0).map(|()| 0)
+            }
             Call::Kill => {
                 family::kill(&self.shared, i64::from(a[0] as i32), a[1] as u8).map(|()| 0)
             }
@@ -3494,6 +3553,138 @@ impl Process {
         }
         self.memory().write(address, &bytes)?;
         Ok(ready as u64)
+    }
+
+    /// `prctl`: what a process sets about itself.
+    fn prctl(&mut self, a: [u64; 6]) -> Result<u64> {
+        const LAST_CAPABILITY: u64 = 40;
+        let unused = |from: usize| a[from..5].iter().any(|&argument| argument != 0);
+        let privileged = self.shared.ids().euid == 0;
+        let shared = self.shared.clone();
+        let flag = |value: u64| match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Errno::EINVAL),
+        };
+        match a[0] {
+            // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG
+            1 => {
+                if a[1] > u64::from(signal::NSIG) {
+                    return Err(Errno::EINVAL);
+                }
+                shared.with_controls(|controls| controls.death_signal = a[1] as u8);
+                Ok(0)
+            }
+            2 => {
+                let number = i32::from(shared.controls().death_signal);
+                self.memory().write(a[1], &number.to_le_bytes())?;
+                Ok(0)
+            }
+            // PR_GET_DUMPABLE, PR_SET_DUMPABLE
+            3 => Ok(u64::from(shared.controls().dumpable)),
+            4 => {
+                let dumpable = flag(a[1])?;
+                shared.with_controls(|controls| controls.dumpable = dumpable);
+                Ok(0)
+            }
+            // PR_GET_KEEPCAPS, PR_SET_KEEPCAPS
+            7 => Ok(u64::from(shared.controls().keep_capabilities)),
+            8 => {
+                let keep = flag(a[1])?;
+                shared.with_controls(|controls| controls.keep_capabilities = keep);
+                Ok(0)
+            }
+            // PR_GET_TIMING, PR_SET_TIMING: statistical only.
+            13 => Ok(0),
+            14 if a[1] == 0 => Ok(0),
+            // PR_SET_NAME, PR_GET_NAME: 16 bytes with the NUL.
+            15 => {
+                // At most 15 bytes are taken; a longer name is cut.
+                let mut name = Vec::new();
+                for at in 0..15 {
+                    let mut byte = [0u8];
+                    self.memory().read(a[1] + at, &mut byte)?;
+                    if byte[0] == 0 {
+                        break;
+                    }
+                    name.push(byte[0]);
+                }
+                let name = String::from_utf8_lossy(&name).into_owned();
+                shared.with_controls(|controls| controls.name = Some(name));
+                Ok(0)
+            }
+            16 => {
+                let mut out = [0u8; 16];
+                let name = crate::procfs::comm(&shared);
+                let len = name.len().min(15);
+                out[..len].copy_from_slice(&name.as_bytes()[..len]);
+                self.memory().write(a[1], &out)?;
+                Ok(0)
+            }
+            // PR_GET_SECCOMP: no filters, ever.
+            21 => Ok(0),
+            // PR_CAPBSET_READ: root has every capability; PR_CAPBSET_DROP.
+            23 if a[1] <= LAST_CAPABILITY => Ok(1),
+            24 if !privileged => Err(Errno::EPERM),
+            24 if a[1] <= LAST_CAPABILITY => Ok(0),
+            // PR_GET_SECUREBITS, PR_SET_SECUREBITS
+            27 => Ok(0),
+            28 if !privileged => Err(Errno::EPERM),
+            28 => Ok(0),
+            // PR_GET_TSC, PR_SET_TSC: the counter may always be read.
+            #[cfg(not(target_arch = "aarch64"))]
+            25 => {
+                self.memory().write(a[1], &1i32.to_le_bytes())?;
+                Ok(0)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            26 if a[1] == 1 => Ok(0),
+            // PR_SET_TIMERSLACK (0 restores the default), PR_GET_TIMERSLACK
+            29 => {
+                shared.with_controls(|controls| {
+                    controls.timer_slack = if a[1] == 0 {
+                        controls.default_timer_slack
+                    } else {
+                        a[1]
+                    };
+                });
+                Ok(0)
+            }
+            30 => Ok(shared.controls().timer_slack),
+            // PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER
+            36 => {
+                shared.with_controls(|controls| controls.subreaper = a[1] != 0);
+                Ok(0)
+            }
+            37 => {
+                let value = i32::from(shared.controls().subreaper);
+                self.memory().write(a[1], &value.to_le_bytes())?;
+                Ok(0)
+            }
+            // PR_SET_NO_NEW_PRIVS (only to 1), PR_GET_NO_NEW_PRIVS
+            38 if a[1] == 1 && !unused(2) => {
+                shared.with_controls(|controls| controls.no_new_privileges = true);
+                Ok(0)
+            }
+            39 if !unused(1) => Ok(u64::from(shared.controls().no_new_privileges)),
+            // PR_SET_THP_DISABLE, PR_GET_THP_DISABLE: no huge pages.
+            41 if !unused(2) => Ok(0),
+            42 if !unused(1) => Ok(0),
+            // PR_CAP_AMBIENT: no capability is ever ambient.
+            47 => match a[1] {
+                // IS_SET, RAISE, LOWER
+                1..=3 if unused(3) || a[2] > LAST_CAPABILITY => Err(Errno::EINVAL),
+                1 | 3 => Ok(0),
+                2 => Err(Errno::EPERM),
+                // CLEAR_ALL
+                4 if !unused(2) => Ok(0),
+                _ => Err(Errno::EINVAL),
+            },
+            // PR_GET_SPECULATION_CTRL: not affected.
+            52 if !unused(2) && a[1] <= 2 => Ok(0),
+            52 if !unused(2) => Err(Errno::ENODEV),
+            _ => Err(Errno::EINVAL),
+        }
     }
 
     /// `waitid`: like `wait4`, chosen by `kind` (all, a pid, a process
