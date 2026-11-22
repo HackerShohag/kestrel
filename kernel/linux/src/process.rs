@@ -47,6 +47,7 @@ const EPOLL_EVENT: usize = 12;
 const EPOLL_EVENT: usize = 16;
 use crate::signal::{
     self, Action, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
+    SIGPROF, SIGVTALRM,
 };
 use crate::socket::SocketFile;
 use crate::stack::{self, Start};
@@ -281,6 +282,43 @@ pub struct Group {
     shm: SpinLock<Vec<(u64, u64, i32)>>,
     /// System V semaphore changes to take back at exit (`SEM_UNDO`).
     sem_undo: SpinLock<Vec<(i32, u16, i32)>>,
+    /// `ITIMER_VIRTUAL`, `ITIMER_PROF` and where `RLIMIT_CPU` stands.
+    cpu_timers: SpinLock<CpuTimers>,
+}
+
+/// The process's CPU-time timers: `ITIMER_VIRTUAL` (user time) and
+/// `ITIMER_PROF` (all), each when (in that CPU time) and then how often;
+/// and the CPU time at which `RLIMIT_CPU`'s next `SIGXCPU` goes.
+#[derive(Clone, Copy, Default)]
+struct CpuTimers {
+    user: Option<(Duration, Duration)>,
+    all: Option<(Duration, Duration)>,
+    next_xcpu: Option<Duration>,
+}
+
+impl CpuTimers {
+    fn armed(&self) -> bool {
+        self.user.is_some() || self.all.is_some()
+    }
+}
+
+/// A timer of CPU time `now` has reached: it goes off, and comes again
+/// after its interval (past `now`), or is done.
+fn fire(timer: &mut Option<(Duration, Duration)>, now: Duration) -> bool {
+    let Some((at, every)) = *timer else {
+        return false;
+    };
+    if now < at {
+        return false;
+    }
+    *timer = (!every.is_zero()).then(|| {
+        let mut next = at + every;
+        if next <= now {
+            next = now + every;
+        }
+        (next, every)
+    });
+    true
 }
 
 impl Drop for Group {
@@ -314,6 +352,7 @@ impl Group {
             limits: SpinLock::new(Limits::new(STACK_SIZE, crate::file::MAX_FILES as u64)),
             shm: SpinLock::new(Vec::new()),
             sem_undo: SpinLock::new(Vec::new()),
+            cpu_timers: SpinLock::new(CpuTimers::default()),
         })
     }
 
@@ -734,6 +773,9 @@ impl Process {
     /// child's memory freed and its descriptors closed.
     pub fn run(mut self) -> Exit {
         let exit = self.run_thread();
+        // How large it was, for its parent's RUSAGE_CHILDREN.
+        let resident = self.memory().present_pages().len() as u64 * 4096;
+        self.shared.note_resident(resident);
         let shared = self.shared.clone();
         let thread = self.thread.clone();
         let group = Arc::downgrade(&self.group);
@@ -756,7 +798,14 @@ impl Process {
             if let Some(exit) = self.deliver_signals() {
                 break exit;
             }
-            match self.context.execute(&self.vm) {
+            let before = kestrel_core::task::Task::current().cpu_time();
+            let reason = self.context.execute(&self.vm);
+            let ran = kestrel_core::task::Task::current()
+                .cpu_time()
+                .saturating_sub(before);
+            self.thread.add_user_time(ran);
+            self.cpu_time_passed();
+            match reason {
                 ReturnReason::Syscall => {
                     if let Some(exit) = self.system_call() {
                         break exit;
@@ -1560,16 +1609,16 @@ impl Process {
                 }))
             }
             Call::Getitimer => {
-                if a[0] != 0 {
-                    return Err(Errno::EINVAL);
-                }
-                let now = alarm::get(self.shared.pid);
+                let now = match a[0] {
+                    0 => alarm::get(self.shared.pid),
+                    1 | 2 => self.cpu_itimer(a[0], None),
+                    _ => return Err(Errno::EINVAL),
+                };
                 self.write_itimer(a[1], now)
             }
             Call::Setitimer => {
-                // Only ITIMER_REAL; the CPU-time timers need CPU-time
-                // accounting.
-                if a[0] != 0 {
+                // ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF.
+                if a[0] > 2 {
                     return Err(Errno::EINVAL);
                 }
                 let mut value = [0u8; 32];
@@ -1585,8 +1634,12 @@ impl Process {
                     Ok(Duration::new(seconds as u64, micros as u32 * 1000))
                 };
                 let (interval, after) = (field(0)?, field(16)?);
-                let timer = (!after.is_zero()).then_some((after, interval));
-                let old = alarm::set(self.shared.pid, timer);
+                let old = if a[0] == 0 {
+                    let timer = (!after.is_zero()).then_some((after, interval));
+                    alarm::set(self.shared.pid, timer)
+                } else {
+                    self.cpu_itimer(a[0], Some((interval, after)))
+                };
                 if a[2] != 0 {
                     self.write_itimer(a[2], old)?;
                 }
@@ -3000,15 +3053,47 @@ impl Process {
             }
             Call::Getrusage => {
                 // RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD.
-                if !matches!(a[0] as i32, 0 | -1 | 1) {
-                    return Err(Errno::EINVAL);
+                let (times, resident) = match a[0] as i32 {
+                    // RUSAGE_SELF, RUSAGE_THREAD: the largest size seen,
+                    // now included.
+                    0 | 1 => {
+                        let now = self.memory().present_pages().len() as u64 * 4096;
+                        self.shared.note_resident(now);
+                        let times = if a[0] == 0 {
+                            self.shared.times()
+                        } else {
+                            self.thread.times()
+                        };
+                        (times, self.shared.max_resident().0)
+                    }
+                    -1 => (self.shared.children_times(), self.shared.max_resident().1),
+                    _ => return Err(Errno::EINVAL),
+                };
+                // struct rusage: ru_utime, ru_stime (timevals), ru_maxrss
+                // (KiB), then counters Kestrel does not keep.
+                let mut out = [0u8; 144];
+                for (at, time) in [(0, times.user), (16, times.system())] {
+                    out[at..at + 8].copy_from_slice(&time.as_secs().to_le_bytes());
+                    out[at + 8..at + 16]
+                        .copy_from_slice(&u64::from(time.subsec_micros()).to_le_bytes());
                 }
-                self.memory().write(a[1], &[0; 144])?;
+                out[32..40].copy_from_slice(&(resident / 1024).to_le_bytes());
+                self.memory().write(a[1], &out)?;
                 Ok(0)
             }
             Call::Times => {
                 if a[0] != 0 {
-                    self.memory().write(a[0], &[0; 32])?;
+                    // In clock ticks (AT_CLKTCK: 100 a second).
+                    let ticks = |time: Duration| (time.as_millis() / 10) as u64;
+                    let (own, children) = (self.shared.times(), self.shared.children_times());
+                    let mut out = [0u8; 32];
+                    for (index, time) in [own.user, own.system(), children.user, children.system()]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        out[index * 8..index * 8 + 8].copy_from_slice(&ticks(time).to_le_bytes());
+                    }
+                    self.memory().write(a[0], &out)?;
                 }
                 Ok(time::now().as_millis() as u64 / 10)
             }
@@ -3166,8 +3251,8 @@ impl Process {
             Call::ClockGettime => {
                 let now = match a[0] {
                     0 | 5 | 8 | 11 => wall_clock(),
-                    1 | 2 | 3 | 4 | 6 | 7 | 9 => time::now(),
-                    _ => return Err(Errno::EINVAL),
+                    1 | 4 | 6 | 7 | 9 => time::now(),
+                    id => self.cpu_clock(id).unwrap_or(Err(Errno::EINVAL))?,
                 };
                 let mut out = [0u8; 16];
                 out[..8].copy_from_slice(&now.as_secs().to_le_bytes());
@@ -3177,7 +3262,8 @@ impl Process {
             }
             Call::ClockGetres => {
                 if !matches!(a[0], 0..=9 | 11) {
-                    return Err(Errno::EINVAL);
+                    // A CPU-time clock of another process or thread.
+                    self.cpu_clock(a[0]).unwrap_or(Err(Errno::EINVAL))?;
                 }
                 // Every clock reads the core's clock to the nanosecond.
                 if a[1] != 0 {
@@ -4624,6 +4710,117 @@ impl Process {
         Ok(0)
     }
 
+    /// After the program ran: the CPU-time timers that are due go off
+    /// (`SIGVTALRM`, `SIGPROF`), and `RLIMIT_CPU` is held: `SIGXCPU` at
+    /// the soft limit and every second after, `SIGKILL` at the hard one.
+    fn cpu_time_passed(&mut self) {
+        let limit = self
+            .group
+            .limits
+            .lock()
+            .get(limits::RLIMIT_CPU)
+            .unwrap_or(Limit::new(limits::INFINITY, limits::INFINITY));
+        let watched = self.group.cpu_timers.lock().armed();
+        if !watched && limit.soft == limits::INFINITY && limit.hard == limits::INFINITY {
+            return;
+        }
+        let times = self.shared.times();
+        let mut signals = Vec::new();
+        {
+            let mut timers = self.group.cpu_timers.lock();
+            if fire(&mut timers.user, times.user) {
+                signals.push(SIGVTALRM);
+            }
+            if fire(&mut timers.all, times.total) {
+                signals.push(SIGPROF);
+            }
+            let seconds = |limit: u64| Duration::from_secs(limit);
+            if limit.hard != limits::INFINITY && times.total >= seconds(limit.hard) {
+                signals.push(signal::SIGKILL);
+            } else if limit.soft != limits::INFINITY && times.total >= seconds(limit.soft) {
+                let next = timers.next_xcpu.unwrap_or(seconds(limit.soft));
+                if times.total >= next {
+                    signals.push(signal::SIGXCPU);
+                    timers.next_xcpu = Some(next + Duration::from_secs(1));
+                }
+            }
+        }
+        for number in signals {
+            self.shared.send(number);
+        }
+    }
+
+    /// `getitimer` and `setitimer`'s CPU-time timers: `ITIMER_VIRTUAL`
+    /// (1) counts user time, `ITIMER_PROF` (2) all. Sets `new` (an
+    /// interval and a value; a zero value disarms), and gives the old one
+    /// as what is left and its interval.
+    fn cpu_itimer(
+        &mut self,
+        which: u64,
+        new: Option<(Duration, Duration)>,
+    ) -> Option<(Duration, Duration)> {
+        let times = self.shared.times();
+        let now = if which == 1 { times.user } else { times.total };
+        let mut timers = self.group.cpu_timers.lock();
+        let slot = if which == 1 {
+            &mut timers.user
+        } else {
+            &mut timers.all
+        };
+        let old =
+            slot.map(|(at, every)| (at.saturating_sub(now).max(Duration::from_micros(1)), every));
+        if let Some((interval, value)) = new {
+            *slot = (!value.is_zero()).then(|| (now + value, interval));
+            self.shared
+                .cpu_timers_armed
+                .store(timers.armed(), Ordering::Relaxed);
+            crate::cpuwatch::watch();
+        }
+        old
+    }
+
+    /// The time of a CPU-time clock: `CLOCK_PROCESS_CPUTIME_ID` (2),
+    /// `CLOCK_THREAD_CPUTIME_ID` (3), or one of another process or
+    /// thread (a negative id: `~pid << 3`, 4 for a thread, then what to
+    /// count: 0 all, 1 user, 2 all). `None` for another kind of clock.
+    fn cpu_clock(&self, id: u64) -> Option<Result<Duration>> {
+        let id = id as i32;
+        let times = match id {
+            2 => self.shared.times(),
+            3 => self.thread.times(),
+            id if id < 0 => {
+                if id & 3 == 3 {
+                    return Some(Err(Errno::EINVAL));
+                }
+                let pid = !(id >> 3) as u32;
+                let times = if id & 4 != 0 {
+                    // A thread of the caller's own process.
+                    let thread = if pid == 0 {
+                        Some(self.thread.clone())
+                    } else {
+                        family::find_thread(pid).filter(|thread| {
+                            thread.process().is_some_and(|p| p.pid == self.shared.pid)
+                        })
+                    };
+                    thread.map(|thread| thread.times())
+                } else if pid == 0 {
+                    Some(self.shared.times())
+                } else {
+                    family::find(pid).map(|process| process.times())
+                };
+                match times {
+                    Some(times) if id & 3 == 1 => {
+                        return Some(Ok(times.user));
+                    }
+                    Some(times) => times,
+                    None => return Some(Err(Errno::EINVAL)),
+                }
+            }
+            _ => return None,
+        };
+        Some(Ok(times.total))
+    }
+
     /// The process `sched_setaffinity` and `sched_getaffinity` mean: a
     /// thread or process by id, 0 for the caller.
     fn affinity_target(&self, id: u64) -> Result<Arc<Shared>> {
@@ -5138,6 +5335,9 @@ impl Process {
         }
         if let Some(wanted) = wanted {
             target.set_limit(resource, wanted)?;
+            if resource == limits::RLIMIT_CPU {
+                crate::cpuwatch::watch();
+            }
         }
         Ok(0)
     }

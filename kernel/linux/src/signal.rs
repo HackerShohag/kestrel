@@ -30,6 +30,8 @@ pub const SIGTTOU: u8 = 22;
 pub const SIGURG: u8 = 23;
 pub const SIGXCPU: u8 = 24;
 pub const SIGXFSZ: u8 = 25;
+pub const SIGVTALRM: u8 = 26;
+pub const SIGPROF: u8 = 27;
 pub const SIGWINCH: u8 = 28;
 pub const SIGSYS: u8 = 31;
 

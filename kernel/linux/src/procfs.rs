@@ -165,14 +165,24 @@ fn stat_line(shared: &Shared, id: u32, state: char) -> String {
             .map(|(start, end, _)| end - start)
             .sum()
     });
+    // CPU times in clock ticks (100 a second): the process's own, then
+    // its reaped children's.
+    let ticks = |time: core::time::Duration| time.as_millis() / 10;
+    let (own, children) = (shared.times(), shared.children_times());
+    let nice = shared.nice.load(core::sync::atomic::Ordering::Relaxed);
     let mut out = String::new();
     let _ = write!(
         out,
-        "{id} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 0 {size} 0",
+        "{id} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {nice} {} 0 0 {size} 0",
         comm(shared),
         shared.parent_pid(),
         shared.group(),
         shared.session(),
+        ticks(own.user),
+        ticks(own.system()),
+        ticks(children.user),
+        ticks(children.system()),
+        20 + nice,
         shared.thread_count()
     );
     out.push_str(&" 0".repeat(52 - 23));

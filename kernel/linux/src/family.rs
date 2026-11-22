@@ -245,6 +245,10 @@ pub struct Shared {
     /// It called `execve` (its parent may no longer move it to another
     /// process group: `EACCES`).
     pub executed: AtomicBool,
+    /// It has CPU-time timers armed: the watcher brings its threads into
+    /// the kernel now and then, so that the timers go off on time.
+    pub cpu_timers_armed: AtomicBool,
+    accounts: SpinLock<Accounts>,
 }
 
 /// Signals waiting in one pool, a thread's or a process's: which ones (the
@@ -329,6 +333,37 @@ pub struct Thread {
     pub in_call: AtomicU64,
     /// The task that runs it, to wake for a signal.
     task: SpinLock<Option<Arc<Task>>>,
+    /// Time it spent running its program, in nanoseconds; the rest of
+    /// its task's CPU time was in the kernel.
+    user_time: AtomicU64,
+}
+
+/// CPU time: in user mode, and in all (user plus system).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub user: core::time::Duration,
+    pub total: core::time::Duration,
+}
+
+impl CpuTimes {
+    pub fn system(&self) -> core::time::Duration {
+        self.total.saturating_sub(self.user)
+    }
+
+    fn add(&mut self, other: CpuTimes) {
+        self.user += other.user;
+        self.total += other.total;
+    }
+}
+
+/// A process's CPU-time accounts: its ended threads', and its reaped
+/// children's (with theirs), and the largest resident size of each.
+#[derive(Clone, Copy, Debug, Default)]
+struct Accounts {
+    ended: CpuTimes,
+    children: CpuTimes,
+    max_resident: u64,
+    children_max_resident: u64,
 }
 
 /// Process and thread identifiers come from one counter, as on Linux: a
@@ -362,9 +397,20 @@ impl Thread {
         self.process.upgrade()
     }
 
+    /// Wake it for a signal: out of a wait, and, if it runs a program on
+    /// another CPU, back into the kernel, as Linux's signal wake-up does.
     fn wake(&self) {
         if let Some(task) = self.task.lock().as_ref() {
             task.unpark();
+            task.kick();
+        }
+    }
+
+    /// Bring it back into the kernel if it runs its program, so that its
+    /// CPU time is looked at.
+    pub fn kick(&self) {
+        if let Some(task) = self.task.lock().as_ref() {
+            task.kick();
         }
     }
 
@@ -402,6 +448,27 @@ impl Thread {
         // A signalfd may be waiting for it.
         crate::poll::notify();
         queued
+    }
+
+    /// Time spent in its program: what the caller measured around a
+    /// return to it.
+    pub fn add_user_time(&self, ran: core::time::Duration) {
+        self.user_time
+            .fetch_add(ran.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Its CPU time so far.
+    pub fn times(&self) -> CpuTimes {
+        let total = self
+            .task
+            .lock()
+            .as_ref()
+            .map_or(core::time::Duration::ZERO, |task| task.cpu_time());
+        let user = core::time::Duration::from_nanos(self.user_time.load(Ordering::Relaxed));
+        CpuTimes {
+            user: user.min(total),
+            total,
+        }
     }
 
     /// The signals this thread blocks.
@@ -495,12 +562,51 @@ impl Shared {
                 parent.map_or_else(Controls::default, |parent| parent.controls().inherited()),
             ),
             executed: AtomicBool::new(false),
+            cpu_timers_armed: AtomicBool::new(false),
+            accounts: SpinLock::new(Accounts::default()),
         });
         if let Some(parent) = parent {
             parent.state.lock().children.push(shared.clone());
         }
         TABLE.lock().insert(pid, Arc::downgrade(&shared));
         shared
+    }
+
+    /// Bring every thread running its program back into the kernel.
+    pub fn kick_threads(&self) {
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            thread.kick();
+        }
+    }
+
+    /// The process's CPU time: its threads', those that ended included.
+    pub fn times(&self) -> CpuTimes {
+        let mut times = self.accounts.lock().ended;
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            times.add(thread.times());
+        }
+        times
+    }
+
+    /// Its reaped children's CPU time, theirs included
+    /// (`RUSAGE_CHILDREN`, `times`' `cutime` and `cstime`).
+    pub fn children_times(&self) -> CpuTimes {
+        self.accounts.lock().children
+    }
+
+    /// The largest resident size seen, of the process and of its reaped
+    /// children (`ru_maxrss`), in bytes.
+    pub fn max_resident(&self) -> (u64, u64) {
+        let accounts = self.accounts.lock();
+        (accounts.max_resident, accounts.children_max_resident)
+    }
+
+    /// The process is this large now (in memory): kept if the largest.
+    pub fn note_resident(&self, bytes: u64) {
+        let mut accounts = self.accounts.lock();
+        accounts.max_resident = accounts.max_resident.max(bytes);
     }
 
     /// What `prctl` set.
@@ -550,6 +656,7 @@ impl Shared {
             doomed: AtomicBool::new(false),
             in_call: AtomicU64::new(0),
             task: SpinLock::new(None),
+            user_time: AtomicU64::new(0),
         });
         threads.push(thread.clone());
         THREADS.lock().insert(tid, Arc::downgrade(&thread));
@@ -558,6 +665,9 @@ impl Shared {
 
     /// `thread` ended. Returns how many threads are left.
     pub fn thread_exited(&self, thread: &Arc<Thread>) -> usize {
+        // Its time stays with the process.
+        let times = thread.times();
+        self.accounts.lock().ended.add(times);
         thread.detach();
         THREADS.lock().remove(&thread.tid);
         let mut threads = self.threads.lock();
@@ -953,6 +1063,19 @@ impl Shared {
                 };
                 if removed {
                     TABLE.lock().remove(&child.pid);
+                    // The child's time, and its children's, become this
+                    // process's children's.
+                    let (times, children) = (child.times(), child.children_times());
+                    let (resident, children_resident) = child.max_resident();
+                    {
+                        let mut accounts = self.accounts.lock();
+                        accounts.children.add(times);
+                        accounts.children.add(children);
+                        accounts.children_max_resident = accounts
+                            .children_max_resident
+                            .max(resident)
+                            .max(children_resident);
+                    }
                     return Some(Ok(Some((child.pid, uid, Event::Exited(exit)))));
                 }
             }
