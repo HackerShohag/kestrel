@@ -452,15 +452,18 @@ fn switch(irq: &IrqGuard, after: After) {
     let next = match pick(cpu.index(), continues) {
         Some(next) => next,
         None => match after {
-            After::Yield | After::Idle => return,
-            After::Preempt
+            After::Idle => return,
+            // A task that may carry on does, unless the policy no longer
+            // lets it run on this CPU: then it leaves even with nothing
+            // else to run here, and is queued where it may run.
+            After::Yield | After::Preempt
                 if !SCHEDULER.get().is_some_and(|scheduler| {
                     scheduler.must_leave(cpu.index(), &current_of(cpu))
                 }) =>
             {
                 return;
             }
-            After::Preempt | After::Park | After::Exit => {
+            After::Yield | After::Preempt | After::Park | After::Exit => {
                 let idle = cpu.idle.get();
                 // SAFETY: the idle slot holds a strong reference that is
                 // never released, so the pointer is valid and a second
