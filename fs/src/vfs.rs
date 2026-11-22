@@ -766,10 +766,19 @@ impl OpenFile {
         if !self.options.read {
             return Err(Errno::EBADF);
         }
-        let mut offset = self.offset.lock();
-        let read = self.location.inode.read_at(*offset, buffer)?;
-        *offset += read as u64;
+        let at = *self.offset.lock();
+        let read = self.location.inode.read_at(at, buffer)?;
+        self.advance(at, read as u64);
         Ok(read)
+    }
+
+    /// Move the offset past what was read or written at `at`. The lock is
+    /// not held across the file system's work (which may wait for a disk,
+    /// or take locks of its own, as `/proc` does): two calls at once on one
+    /// description can see the same offset, and the offset ends past both.
+    fn advance(&self, at: u64, len: u64) {
+        let mut offset = self.offset.lock();
+        *offset = (*offset).max(at + len);
     }
 
     /// Write at the offset (at the end, when opened for appending) and
@@ -778,12 +787,17 @@ impl OpenFile {
         if !self.options.write {
             return Err(Errno::EBADF);
         }
-        let mut offset = self.offset.lock();
+        let at = if self.options.append {
+            self.location.inode.metadata().size
+        } else {
+            *self.offset.lock()
+        };
+        let written = self.location.inode.write_at(at, data)?;
         if self.options.append {
-            *offset = self.location.inode.metadata().size;
+            *self.offset.lock() = at + written as u64;
+        } else {
+            self.advance(at, written as u64);
         }
-        let written = self.location.inode.write_at(*offset, data)?;
-        *offset += written as u64;
         Ok(written)
     }
 
@@ -834,15 +848,17 @@ impl OpenFile {
     /// entries. `fits` says whether one more entry fits the caller's
     /// buffer; reading stops at the first that does not.
     pub fn read_dir(&self, mut fits: impl FnMut(&DirEntry) -> bool) -> Result<Vec<DirEntry>> {
-        let mut offset = self.offset.lock();
+        let start = *self.offset.lock();
+        let mut at = start;
         let mut entries = Vec::new();
-        while let Some(entry) = self.location.inode.read_dir(*offset as usize)? {
+        while let Some(entry) = self.location.inode.read_dir(at as usize)? {
             if !fits(&entry) {
                 break;
             }
             entries.push(entry);
-            *offset += 1;
+            at += 1;
         }
+        self.advance(start, at - start);
         Ok(entries)
     }
 }

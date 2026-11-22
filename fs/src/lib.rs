@@ -79,6 +79,37 @@ mod tests {
     }
 
     #[test]
+    fn tmpfs_stops_at_its_size() {
+        let vfs = Vfs::new(ramfs::tmpfs(3 * 4096));
+        let root = vfs.root();
+        write(&vfs, &root, "/a", &[1; 8192]);
+        let stats = root.inode().statfs().unwrap();
+        assert_eq!(
+            (stats.kind, stats.blocks, stats.free_blocks),
+            (ramfs::TMPFS_MAGIC, 3, 1)
+        );
+        let create = OpenOptions {
+            write: true,
+            create: true,
+            permissions: 0o644,
+            ..OpenOptions::default()
+        };
+        let file = vfs.open(&root, "/b", create).unwrap();
+        assert_eq!(file.write(&[2; 4096]), Ok(4096));
+        assert_eq!(file.write(&[2; 1]), Err(Errno::ENOSPC));
+        // Truncating and removing give the room back.
+        file.inode().truncate(0).unwrap();
+        assert_eq!(root.inode().statfs().unwrap().free_blocks, 1);
+        drop(file);
+        vfs.unlink(&root, "/a", false).unwrap();
+        assert_eq!(root.inode().statfs().unwrap().free_blocks, 3);
+        assert_eq!(ramfs::size_option("mode=755,size=32M", 0), Some(32 << 20));
+        assert_eq!(ramfs::size_option("size=1000", 0), Some(1000));
+        assert_eq!(ramfs::size_option("size=50%", 1 << 30), Some(536_870_900));
+        assert_eq!(ramfs::size_option("mode=700", 0), None);
+    }
+
+    #[test]
     fn credentials_are_checked() {
         use crate::inode::Change;
         let (vfs, root) = tree();

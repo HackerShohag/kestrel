@@ -24,7 +24,18 @@ static DEVICES: AtomicU64 = AtomicU64::new(1);
 struct Shared {
     device: u64,
     next_inode: AtomicU64,
+    /// The most bytes of file data it holds (`tmpfs`'s `size=`), and how
+    /// many it holds. Past the limit writes are `ENOSPC`, so that files
+    /// cannot take the memory the kernel itself needs.
+    limit: u64,
+    used: AtomicU64,
+    /// What `statfs` says it is: Linux's ramfs or tmpfs.
+    magic: u64,
 }
+
+/// `statfs` magic numbers.
+pub const RAMFS_MAGIC: u64 = 0x8584_58f6;
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
 
 enum Content {
     /// Sparse: a file far larger than memory takes only what it holds.
@@ -61,11 +72,45 @@ pub struct RamInode {
 
 /// Make a new RAM file system and return its root directory.
 pub fn new() -> Arc<dyn Inode> {
+    make_root(u64::MAX, RAMFS_MAGIC)
+}
+
+/// A `tmpfs`: a RAM file system holding at most `limit` bytes of file
+/// data.
+pub fn tmpfs(limit: u64) -> Arc<dyn Inode> {
+    make_root(limit, TMPFS_MAGIC)
+}
+
+fn make_root(limit: u64, magic: u64) -> Arc<dyn Inode> {
     let shared = Arc::new(Shared {
         device: DEVICES.fetch_add(1, Ordering::Relaxed),
         next_inode: AtomicU64::new(1),
+        limit,
+        used: AtomicU64::new(0),
+        magic,
     });
     RamInode::make(&shared, FileType::Directory, 0o755, (0, 0), Weak::new())
+}
+
+/// The bytes a `tmpfs` `size=` option (`k`, `m`, `g` suffixes, or `%` of
+/// `memory`) in mount data `options` asks for, if it has one.
+pub fn size_option(options: &str, memory: u64) -> Option<u64> {
+    let value = options
+        .split(',')
+        .find_map(|option| option.strip_prefix("size="))?;
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (digits, unit) = value.split_at(split);
+    let number: u64 = digits.parse().ok()?;
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "" => number,
+        "k" => number << 10,
+        "m" => number << 20,
+        "g" => number << 30,
+        "%" => memory / 100 * number,
+        _ => return None,
+    })
 }
 
 impl RamInode {
@@ -190,7 +235,20 @@ impl Inode for RamInode {
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
         };
-        let written = data.write_at(offset, bytes)?;
+        // Pages a write adds count against the file system's limit.
+        let growth = data.growth(offset, bytes.len());
+        if growth > 0 {
+            let used = self.shared.used.load(Ordering::Acquire);
+            if used.saturating_add(growth) > self.shared.limit {
+                return Err(Errno::ENOSPC);
+            }
+        }
+        let before = data.allocated();
+        let written = data.write_at(offset, bytes);
+        self.shared
+            .used
+            .fetch_add(data.allocated() - before, Ordering::AcqRel);
+        let written = written?;
         state.times.touch();
         Ok(written)
     }
@@ -200,7 +258,11 @@ impl Inode for RamInode {
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
         };
+        let before = data.allocated();
         data.truncate(len)?;
+        self.shared
+            .used
+            .fetch_sub(before - data.allocated(), Ordering::AcqRel);
         state.times.touch();
         Ok(())
     }
@@ -318,11 +380,23 @@ impl Inode for RamInode {
     }
 
     fn statfs(&self) -> Result<FsStats> {
-        // Memory, not blocks: like Linux's ramfs, it reports no size.
+        // Without a limit it reports no size, like Linux's ramfs; with one,
+        // what it may hold and what is left, like tmpfs.
+        let (blocks, free) = if self.shared.limit == u64::MAX {
+            (0, 0)
+        } else {
+            let used = self.shared.used.load(Ordering::Acquire);
+            (
+                self.shared.limit / 4096,
+                self.shared.limit.saturating_sub(used) / 4096,
+            )
+        };
         Ok(FsStats {
-            kind: 0x8584_58f6,
+            kind: self.shared.magic,
             block_size: 4096,
             name_max: NAME_MAX as u64,
+            blocks,
+            free_blocks: free,
             ..FsStats::default()
         })
     }
@@ -418,5 +492,16 @@ impl Inode for RamInode {
 
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+impl Drop for RamInode {
+    /// A file's pages go with it, and leave the file system's count.
+    fn drop(&mut self) {
+        if let Content::File(data) = &self.state.get_mut().content {
+            self.shared
+                .used
+                .fetch_sub(data.allocated(), Ordering::AcqRel);
+        }
     }
 }

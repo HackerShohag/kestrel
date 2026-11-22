@@ -113,6 +113,20 @@ impl Sparse {
         Ok(())
     }
 
+    /// How many bytes of pages a write of `len` bytes at `offset` would
+    /// add (pages it reaches that do not exist yet).
+    pub fn growth(&self, offset: u64, len: usize) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let Some(end) = offset.checked_add(len as u64) else {
+            return u64::MAX;
+        };
+        let (first, last) = (offset / PAGE as u64, (end - 1) / PAGE as u64);
+        let present = self.pages.range(first..=last).count() as u64;
+        (last - first + 1 - present) * PAGE as u64
+    }
+
     /// The bytes of memory the file takes.
     pub fn allocated(&self) -> u64 {
         (self.pages.len() * PAGE) as u64
@@ -142,6 +156,9 @@ mod tests {
         file.read_at(4090, &mut across);
         assert_eq!(across, [7; 12]);
         assert_eq!(file.allocated(), 3 * 4096);
+        assert_eq!(file.growth(4090, 12), 0);
+        assert_eq!(file.growth(4090, 8192), 4096);
+        assert_eq!(file.growth(1 << 20, 1), 4096);
     }
 
     #[test]
