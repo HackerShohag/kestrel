@@ -48,11 +48,24 @@ pub enum Style {
     Datagram,
 }
 
-/// The bytes in a channel, and for a packet channel the length of each
-/// message in them.
+/// Open files passed with a message (`SCM_RIGHTS`).
+pub type Rights = Vec<Arc<dyn File>>;
+
+/// What a read got: bytes copied, the message's length, the sender's
+/// name, the files passed.
+pub type Received = (usize, usize, Name, Option<Rights>);
+
+/// The bytes in a channel, for a packet channel the length of each
+/// message in them, and the files passed with them.
 struct Queued {
     bytes: VecDeque<u8>,
     messages: Option<VecDeque<usize>>,
+    /// Where in the stream the first byte of `bytes` is.
+    start: u64,
+    /// Files passed, by where in the stream the message they came with
+    /// starts. A read never goes past the start of such a message, so
+    /// they reach the reader with the bytes they were sent with.
+    rights: VecDeque<(u64, Rights)>,
 }
 
 /// Bytes one way.
@@ -68,6 +81,8 @@ impl Channel {
             data: SpinLock::new(Queued {
                 bytes: VecDeque::new(),
                 messages: packets.then(VecDeque::new),
+                start: 0,
+                rights: VecDeque::new(),
             }),
             reader_gone: AtomicBool::new(false),
             writer_gone: AtomicBool::new(false),
@@ -75,20 +90,36 @@ impl Channel {
     }
 
     /// Read what came: for a packet channel one message, the part that
-    /// does not fit dropped. Also how long that message was.
-    fn take(&self, buffer: &mut [u8]) -> Result<(usize, usize)> {
+    /// does not fit dropped. Also how long that message was, and the files
+    /// passed with it.
+    fn take(&self, buffer: &mut [u8]) -> Result<(usize, usize, Option<Rights>)> {
         let mut queued = self.data.lock();
-        let Queued { bytes, messages } = &mut *queued;
+        let Queued {
+            bytes,
+            messages,
+            start,
+            rights,
+        } = &mut *queued;
+        let passed = rights
+            .front()
+            .filter(|(at, _)| at == start)
+            .is_some()
+            .then(|| rights.pop_front().map(|(_, files)| files))
+            .flatten();
+        // Up to the next message that brings files.
+        let until = rights
+            .front()
+            .map_or(usize::MAX, |(at, _)| (at - *start) as usize);
         let waiting = match messages {
             Some(messages) => messages.front().copied(),
-            None => (!bytes.is_empty()).then_some(bytes.len()),
+            None => (!bytes.is_empty()).then_some(bytes.len().min(until)),
         };
         let Some(waiting) = waiting else {
             // The writer is gone, or the reader shut its side: the end.
             return if self.writer_gone.load(Ordering::Acquire)
                 || self.reader_gone.load(Ordering::Acquire)
             {
-                Ok((0, 0))
+                Ok((0, 0, None))
             } else {
                 Err(Errno::EAGAIN)
             };
@@ -97,16 +128,21 @@ impl Channel {
         for (slot, byte) in buffer.iter_mut().zip(bytes.drain(..len)) {
             *slot = byte;
         }
+        let mut taken = len;
         if let Some(messages) = messages {
             bytes.drain(..waiting - len);
             messages.pop_front();
+            taken = waiting;
         }
+        *start += taken as u64;
         drop(queued);
         poll::notify();
-        Ok((len, waiting))
+        Ok((len, waiting, passed))
     }
 
-    fn put(&self, bytes: &[u8]) -> Result<usize> {
+    /// Queue `bytes` (some of them, for a stream), with the files in
+    /// `rights`, which are taken if anything is queued.
+    fn put(&self, bytes: &[u8], rights: &mut Option<Rights>) -> Result<usize> {
         // The reader went, or this side shut its writing.
         if self.reader_gone.load(Ordering::Acquire) || self.writer_gone.load(Ordering::Acquire) {
             return Err(Errno::EPIPE);
@@ -124,6 +160,10 @@ impl Channel {
             None if room == 0 => return Err(Errno::EAGAIN),
             None => room.min(bytes.len()),
         };
+        if let Some(files) = rights.take() {
+            let at = queued.start + queued.bytes.len() as u64;
+            queued.rights.push_back((at, files));
+        }
         queued.bytes.extend(&bytes[..len]);
         drop(queued);
         poll::notify();
@@ -262,7 +302,7 @@ pub struct UnixSocket {
 
 /// Where a datagram socket's datagrams wait: each with its sender's name.
 struct Mailbox {
-    queue: SpinLock<VecDeque<(Vec<u8>, Name)>>,
+    queue: SpinLock<VecDeque<(Vec<u8>, Name, Option<Rights>)>>,
     /// `SHUT_RD`: reads find the end once the queue is empty.
     read_shut: AtomicBool,
     /// The socket is closed: sends to it are refused.
@@ -281,19 +321,19 @@ impl Mailbox {
     fn has_room(&self) -> bool {
         let queue = self.queue.lock();
         queue.len() < MAILBOX_COUNT
-            && queue.iter().map(|(data, _)| data.len()).sum::<usize>() < MAILBOX_BYTES
+            && queue.iter().map(|(data, _, _)| data.len()).sum::<usize>() < MAILBOX_BYTES
     }
 
-    fn put(&self, data: &[u8], sender: &Name) -> Result<usize> {
+    fn put(&self, data: &[u8], sender: &Name, rights: &mut Option<Rights>) -> Result<usize> {
         if self.gone.load(Ordering::Acquire) {
             return Err(Errno::ECONNREFUSED);
         }
         let mut queue = self.queue.lock();
-        let held = queue.iter().map(|(data, _)| data.len()).sum::<usize>();
+        let held = queue.iter().map(|(data, _, _)| data.len()).sum::<usize>();
         if queue.len() >= MAILBOX_COUNT || held + data.len() > MAILBOX_BYTES {
             return Err(Errno::EAGAIN);
         }
-        queue.push_back((data.to_vec(), sender.clone()));
+        queue.push_back((data.to_vec(), sender.clone(), rights.take()));
         drop(queue);
         poll::notify();
         Ok(data.len())
@@ -384,7 +424,13 @@ impl Datagram {
         Ok(())
     }
 
-    fn send(&self, to: Option<Arc<Mailbox>>, data: &[u8], nonblocking: bool) -> Result<usize> {
+    fn send(
+        &self,
+        to: Option<Arc<Mailbox>>,
+        data: &[u8],
+        mut rights: Option<Rights>,
+        nonblocking: bool,
+    ) -> Result<usize> {
         if data.len() > LARGEST_DATAGRAM {
             return Err(Errno::EMSGSIZE);
         }
@@ -416,21 +462,22 @@ impl Datagram {
         wait(
             !nonblocking,
             || mailbox.has_room() || mailbox.gone.load(Ordering::Acquire),
-            || mailbox.put(data, &sender),
+            || mailbox.put(data, &sender, &mut rights),
         )
     }
 
-    /// One datagram: how much was copied, how long it was, and who sent it.
-    fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<(usize, usize, Name)> {
+    /// One datagram: how much was copied, how long it was, who sent it,
+    /// and the files that came with it.
+    fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<Received> {
         let mailbox = &self.mailbox;
         wait(
             !nonblocking,
             || mailbox.readable(),
             || {
                 let mut queue = mailbox.queue.lock();
-                let Some((data, sender)) = queue.pop_front() else {
+                let Some((data, sender, rights)) = queue.pop_front() else {
                     return if mailbox.read_shut.load(Ordering::Acquire) {
-                        Ok((0, 0, Vec::new()))
+                        Ok((0, 0, Vec::new(), None))
                     } else {
                         Err(Errno::EAGAIN)
                     };
@@ -439,7 +486,7 @@ impl Datagram {
                 poll::notify();
                 let len = buffer.len().min(data.len());
                 buffer[..len].copy_from_slice(&data[..len]);
-                Ok((len, data.len(), sender))
+                Ok((len, data.len(), sender, rights))
             },
         )
     }
@@ -806,39 +853,33 @@ impl UnixSocket {
     /// Send all of `data` (some of it, without waiting) to the peer;
     /// `EPIPE` raises `SIGPIPE` unless `quiet`.
     pub fn send(&self, data: &[u8], nonblocking: bool, quiet: bool) -> Result<usize> {
-        self.send_to(None, data, nonblocking, quiet)
+        self.send_message(None, data, None, nonblocking, quiet)
     }
 
-    /// `sendto` with a name: a datagram goes to that socket. A connection
-    /// takes no name.
-    pub fn send_to_name(
+    /// `sendmsg`: `data` with the files in `rights`, to the peer or, for a
+    /// datagram socket, to the socket named `to` (found from `cwd` with
+    /// `creds`). A connection takes no name.
+    pub fn send_message(
         &self,
-        (vfs, creds, cwd): (&Vfs, &Credentials, &Arc<Location>),
-        name: Name,
+        to: Option<((&Vfs, &Credentials, &Arc<Location>), Name)>,
         data: &[u8],
+        rights: Option<Rights>,
         nonblocking: bool,
         quiet: bool,
     ) -> Result<usize> {
-        if self.datagram.is_none() {
-            return Err(match &*self.state.lock() {
-                State::Connected(_) => Errno::EISCONN,
-                _ => Errno::EOPNOTSUPP,
-            });
-        }
-        let mailbox = find_mailbox(vfs, creds, cwd, &name)?;
-        self.send_to(Some(mailbox), data, nonblocking, quiet)
-    }
-
-    fn send_to(
-        &self,
-        to: Option<Arc<Mailbox>>,
-        data: &[u8],
-        nonblocking: bool,
-        quiet: bool,
-    ) -> Result<usize> {
+        let mailbox = match to {
+            Some(_) if self.datagram.is_none() => {
+                return Err(match &*self.state.lock() {
+                    State::Connected(_) => Errno::EISCONN,
+                    _ => Errno::EOPNOTSUPP,
+                });
+            }
+            Some(((vfs, creds, cwd), name)) => Some(find_mailbox(vfs, creds, cwd, &name)?),
+            None => None,
+        };
         let result = match &self.datagram {
-            Some(datagram) => datagram.send(to, data, nonblocking),
-            None => self.send_on_stream(data, nonblocking),
+            Some(datagram) => datagram.send(mailbox, data, rights, nonblocking),
+            None => self.send_on_stream(data, rights, nonblocking),
         };
         if result == Err(Errno::EPIPE)
             && !quiet
@@ -849,7 +890,16 @@ impl UnixSocket {
         result
     }
 
-    fn send_on_stream(&self, data: &[u8], nonblocking: bool) -> Result<usize> {
+    fn send_on_stream(
+        &self,
+        data: &[u8],
+        mut rights: Option<Rights>,
+        nonblocking: bool,
+    ) -> Result<usize> {
+        // Nothing to send sends no files either, as on Linux.
+        if data.is_empty() {
+            return self.with_stream(|_| Ok(0));
+        }
         let mut sent = 0;
         loop {
             let step = wait(
@@ -858,7 +908,7 @@ impl UnixSocket {
                     self.with_stream(|stream| Ok(stream.outbound.fits(data.len() - sent)))
                         .unwrap_or(true)
                 },
-                || self.with_stream(|stream| stream.outbound.put(&data[sent..])),
+                || self.with_stream(|stream| stream.outbound.put(&data[sent..], &mut rights)),
             );
             match step {
                 Ok(len) => {
@@ -873,13 +923,17 @@ impl UnixSocket {
         }
     }
 
+    /// Read; files passed with what is read are closed, as on Linux when
+    /// nobody asks for them.
     pub fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<usize> {
-        self.recv_from(buffer, nonblocking).map(|(len, _, _)| len)
+        self.recv_message(buffer, nonblocking)
+            .map(|(len, _, _, _)| len)
     }
 
     /// Read: how much was copied, how long the message was (for a stream
-    /// the same), and who sent it (for a connection, nobody named).
-    pub fn recv_from(&self, buffer: &mut [u8], nonblocking: bool) -> Result<(usize, usize, Name)> {
+    /// the same), who sent it (for a connection, nobody named), and the
+    /// files passed with it.
+    pub fn recv_message(&self, buffer: &mut [u8], nonblocking: bool) -> Result<Received> {
         if let Some(datagram) = &self.datagram {
             return datagram.recv(buffer, nonblocking);
         }
@@ -891,7 +945,7 @@ impl UnixSocket {
             },
             || self.with_stream(|stream| stream.inbound.take(buffer)),
         )
-        .map(|(len, whole)| (len, whole, Vec::new()))
+        .map(|(len, whole, rights)| (len, whole, Vec::new(), rights))
     }
 }
 

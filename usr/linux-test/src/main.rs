@@ -28,6 +28,7 @@ mod nr {
     pub const MUNMAP: u64 = 11;
     pub const SCHED_SETAFFINITY: u64 = 203;
     pub const SET_ROBUST_LIST: u64 = 273;
+    pub const SENDMSG: u64 = 46;
     pub const GET_ROBUST_LIST: u64 = 274;
     pub const SCHED_GETAFFINITY: u64 = 204;
     pub const GETCPU: u64 = 309;
@@ -145,6 +146,7 @@ mod nr {
     pub const MUNMAP: u64 = 215;
     pub const SCHED_SETAFFINITY: u64 = 122;
     pub const SET_ROBUST_LIST: u64 = 99;
+    pub const SENDMSG: u64 = 211;
     pub const GET_ROBUST_LIST: u64 = 100;
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const GETCPU: u64 = 168;
@@ -2417,6 +2419,94 @@ fn signal_return(checks: &mut Checks) {
     );
 }
 
+/// `SCM_RIGHTS`: a pipe's read end passed over a Unix socket pair is the
+/// same pipe at the other end, after the sender closed its own; without
+/// room for it the receiver gets `MSG_CTRUNC` and no descriptor.
+fn passing_files(checks: &mut Checks) {
+    const AF_UNIX: u64 = 1;
+    const MSG_CTRUNC: u32 = 8;
+    let mut kept = true;
+    for kind in [SOCK_STREAM, 2] {
+        let mut pair = [0i32; 2];
+        let mut pipe = [0i32; 2];
+        let made = syscall(
+            nr::SOCKETPAIR,
+            [AF_UNIX, kind, 0, pair.as_mut_ptr() as u64, 0, 0],
+        ) == 0
+            && syscall(nr::PIPE2, [pipe.as_mut_ptr() as u64, 0, 0, 0, 0, 0]) == 0;
+        // One control message: length, SOL_SOCKET, SCM_RIGHTS, the fd.
+        let mut control = [0u8; 24];
+        control[..8].copy_from_slice(&20u64.to_le_bytes());
+        control[8..12].copy_from_slice(&1u32.to_le_bytes());
+        control[12..16].copy_from_slice(&1u32.to_le_bytes());
+        control[16..20].copy_from_slice(&pipe[0].to_le_bytes());
+        let byte = *b"x";
+        let iov = [byte.as_ptr() as u64, 1];
+        // struct msghdr: name, namelen, iov, iovlen, control, controllen,
+        // flags.
+        let mut header = [0u64; 7];
+        header[2] = iov.as_ptr() as u64;
+        header[3] = 1;
+        header[4] = control.as_ptr() as u64;
+        header[5] = 20;
+        let sent = syscall(
+            nr::SENDMSG,
+            [pair[0] as u64, header.as_ptr() as u64, 0, 0, 0, 0],
+        ) == 1;
+        call(nr::CLOSE, pipe[0] as u64, 0, 0);
+        let mut got = [0u8; 4];
+        let mut room = [0u8; 32];
+        let in_iov = [got.as_mut_ptr() as u64, 4];
+        let mut received = [0u64; 7];
+        received[2] = in_iov.as_ptr() as u64;
+        received[3] = 1;
+        received[4] = room.as_mut_ptr() as u64;
+        received[5] = 32;
+        let read = syscall(
+            nr::RECVMSG,
+            [pair[1] as u64, received.as_mut_ptr() as u64, 0, 0, 0, 0],
+        ) == 1;
+        let fd = i32::from_le_bytes(room[16..20].try_into().unwrap());
+        let shaped = received[5] == 20 && room[8] == 1 && room[12] == 1 && fd >= 0;
+        let through = write(pipe[1] as u64, b"q") == 1
+            && call(nr::READ, fd as u64, got.as_mut_ptr() as u64, 4) == 1
+            && got[0] == b'q';
+        // A descriptor that is not open is refused.
+        control[16..20].copy_from_slice(&999i32.to_le_bytes());
+        let resent = syscall(
+            nr::SENDMSG,
+            [pair[0] as u64, header.as_ptr() as u64, 0, 0, 0, 0],
+        ) == -9;
+        // Again, with no room for the descriptor.
+        let mut control = [0u8; 24];
+        control[..8].copy_from_slice(&20u64.to_le_bytes());
+        control[8..12].copy_from_slice(&1u32.to_le_bytes());
+        control[12..16].copy_from_slice(&1u32.to_le_bytes());
+        control[16..20].copy_from_slice(&fd.to_le_bytes());
+        header[4] = control.as_ptr() as u64;
+        let again = syscall(
+            nr::SENDMSG,
+            [pair[0] as u64, header.as_ptr() as u64, 0, 0, 0, 0],
+        ) == 1;
+        received[5] = 8;
+        let cut = syscall(
+            nr::RECVMSG,
+            [pair[1] as u64, received.as_mut_ptr() as u64, 0, 0, 0, 0],
+        ) == 1
+            && received[5] == 0
+            && (received[6] as u32) & MSG_CTRUNC != 0;
+        for fd in [pair[0], pair[1], pipe[1], fd] {
+            call(nr::CLOSE, fd as u64, 0, 0);
+        }
+        kept &= made && sent && read && shaped && through && resent && again && cut;
+    }
+    checks.check(
+        "passing files over unix sockets",
+        kept,
+        "SCM_RIGHTS did not pass a working descriptor, or did not report a cut",
+    );
+}
+
 /// A thread that ends holding a robust futex leaves it marked: the lock
 /// word gets `FUTEX_OWNER_DIED` in place of its identifier.
 fn robust_futexes(checks: &mut Checks) {
@@ -2956,6 +3046,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     copy_on_write(&mut checks);
     affinity(&mut checks);
     robust_futexes(&mut checks);
+    passing_files(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);

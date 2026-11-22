@@ -4301,8 +4301,108 @@ impl Process {
             .write(len_at, &(bytes.len() as u32).to_le_bytes())
     }
 
+    /// The files a `sendmsg` passes: its `SCM_RIGHTS` control messages
+    /// (`struct cmsghdr`: length, level, type, then the descriptors; each
+    /// message 8-byte aligned). Other control messages are skipped.
+    fn rights_to_send(&mut self, message: u64) -> Result<Option<unix::Rights>> {
+        const SOL_SOCKET: u32 = 1;
+        const SCM_RIGHTS: u32 = 1;
+        /// Linux's `SCM_MAX_FD`.
+        const MOST: usize = 253;
+        let mut header = [0u8; 16];
+        self.memory()
+            .read(user_address(message, 32)?, &mut header)?;
+        let control = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+        let control_len = u64::from_le_bytes(header[8..].try_into().expect("8 bytes")) as usize;
+        if control == 0 || control_len < 16 {
+            return Ok(None);
+        }
+        if control_len > 64 * 1024 {
+            return Err(Errno::ENOBUFS);
+        }
+        let mut bytes = alloc::vec![0u8; control_len];
+        self.memory().read(control, &mut bytes)?;
+        let mut rights = Vec::new();
+        let mut at = 0;
+        while at + 16 <= bytes.len() {
+            let len = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes")) as usize;
+            let level = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().expect("4 bytes"));
+            let kind = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("4 bytes"));
+            if len < 16 || at + len > bytes.len() {
+                return Err(Errno::EINVAL);
+            }
+            if (level, kind) == (SOL_SOCKET, SCM_RIGHTS) {
+                for fd in bytes[at + 16..at + len].chunks_exact(4) {
+                    let fd = i32::from_le_bytes(fd.try_into().expect("4 bytes"));
+                    if fd < 0 {
+                        return Err(Errno::EBADF);
+                    }
+                    rights.push(self.files().get(fd as u64)?);
+                }
+                if rights.len() > MOST {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            at += (len + 7) & !7;
+        }
+        Ok((!rights.is_empty()).then_some(rights))
+    }
+
+    /// Give the receiver the files a message passed: new descriptors (with
+    /// close-on-exec for `MSG_CMSG_CLOEXEC`) in one `SCM_RIGHTS` control
+    /// message, as many as `msg_controllen` has room for; the rest are
+    /// closed. Writes `msg_controllen` and says whether anything was cut.
+    fn receive_rights(
+        &mut self,
+        message: u64,
+        rights: Option<unix::Rights>,
+        flags: u64,
+    ) -> Result<bool> {
+        const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+        let mut header = [0u8; 16];
+        self.memory()
+            .read(user_address(message, 32)?, &mut header)?;
+        let control = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+        let room = u64::from_le_bytes(header[8..].try_into().expect("8 bytes")) as usize;
+        let rights = rights.unwrap_or_default();
+        let passed = rights.len();
+        let fits = if control == 0 {
+            0
+        } else {
+            room.saturating_sub(16) / 4
+        }
+        .min(rights.len());
+        let mut descriptors = Vec::new();
+        for file in rights.into_iter().take(fits) {
+            let fd = self
+                .files()
+                .add(file, flags & MSG_CMSG_CLOEXEC != 0)
+                .map_err(|_| Errno::EMFILE)?;
+            descriptors.push(fd as i32);
+        }
+        let cut = descriptors.len() < passed;
+        let used = if descriptors.is_empty() {
+            0
+        } else {
+            let len = 16 + 4 * descriptors.len();
+            let mut bytes = alloc::vec![0u8; len];
+            bytes[..8].copy_from_slice(&(len as u64).to_le_bytes());
+            bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+            for (index, fd) in descriptors.iter().enumerate() {
+                bytes[16 + index * 4..20 + index * 4].copy_from_slice(&fd.to_le_bytes());
+            }
+            self.memory().write(control, &bytes)?;
+            len
+        };
+        self.memory()
+            .write(user_address(message, 40)?, &(used as u64).to_le_bytes())?;
+        Ok(cut)
+    }
+
     /// The socket calls on a Unix domain socket.
     fn unix_call(&mut self, call: Call, a: [u64; 6]) -> Result<u64> {
+        const MSG_CTRUNC: u32 = 0x8;
         const MSG_TRUNC: u64 = 0x20;
         const MSG_DONTWAIT: u64 = 0x40;
         const MSG_NOSIGNAL: u64 = 0x4000;
@@ -4371,27 +4471,23 @@ impl Process {
                     }
                     (data, a[2])
                 };
+                let rights = if call == Call::Sendmsg {
+                    self.rights_to_send(a[1])?
+                } else {
+                    None
+                };
                 let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
                 let quiet = flags & MSG_NOSIGNAL != 0;
-                match to {
-                    Some(name) => {
-                        let (creds, cwd) = (self.creds(), self.cwd());
-                        socket.send_to_name(
-                            (self.vfs, &creds, &cwd),
-                            name,
-                            &data,
-                            nonblocking,
-                            quiet,
-                        )
-                    }
-                    None => socket.send(&data, nonblocking, quiet),
-                }
-                .map(|len| len as u64)
+                let (creds, cwd) = (self.creds(), self.cwd());
+                let to = to.map(|name| ((self.vfs, &creds, &cwd), name));
+                socket
+                    .send_message(to, &data, rights, nonblocking, quiet)
+                    .map(|len| len as u64)
             }
             Call::Recvfrom => {
                 let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
                 let nonblocking = nonblocking || a[3] & MSG_DONTWAIT != 0;
-                let (len, whole, sender) = socket.recv_from(&mut data, nonblocking)?;
+                let (len, whole, sender, _) = socket.recv_message(&mut data, nonblocking)?;
                 self.memory().write(a[1], &data[..len])?;
                 if a[4] != 0 {
                     self.write_sockaddr_un(a[4], a[5], &sender)?;
@@ -4407,7 +4503,7 @@ impl Process {
                     .min(io::MAX_TRANSFER);
                 let mut data = alloc::vec![0; total];
                 let nonblocking = nonblocking || a[2] & MSG_DONTWAIT != 0;
-                let (len, whole, sender) = socket.recv_from(&mut data, nonblocking)?;
+                let (len, whole, sender, rights) = socket.recv_message(&mut data, nonblocking)?;
                 let mut done = 0;
                 for (base, room) in iovecs {
                     let chunk = room.min(len - done);
@@ -4417,8 +4513,8 @@ impl Process {
                         break;
                     }
                 }
-                // The sender of a datagram; no control messages; whether
-                // the message was cut.
+                // The sender of a datagram; the files passed; whether the
+                // message or the control data was cut.
                 let mut name = [0u8; 8];
                 self.memory().read(a[1], &mut name)?;
                 let name = u64::from_le_bytes(name);
@@ -4428,9 +4524,11 @@ impl Process {
                     self.memory()
                         .write(user_address(a[1], 8)?, &0u32.to_le_bytes())?;
                 }
-                self.memory()
-                    .write(user_address(a[1], 40)?, &0u64.to_le_bytes())?;
-                let cut = if whole > len { MSG_TRUNC as u32 } else { 0 };
+                let control_cut = self.receive_rights(a[1], rights, a[2])?;
+                let mut cut = if whole > len { MSG_TRUNC as u32 } else { 0 };
+                if control_cut {
+                    cut |= MSG_CTRUNC;
+                }
                 self.memory()
                     .write(user_address(a[1], 48)?, &cut.to_le_bytes())?;
                 Ok(if a[2] & MSG_TRUNC != 0 { whole } else { len } as u64)
