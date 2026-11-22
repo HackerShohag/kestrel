@@ -112,6 +112,7 @@ mod nr {
     pub const WAITID: u64 = 247;
     pub const SPLICE: u64 = 275;
     pub const CHROOT: u64 = 161;
+    pub const PTRACE: u64 = 101;
     pub const MQ_OPEN: u64 = 240;
     pub const MQ_UNLINK: u64 = 241;
     pub const MQ_TIMEDSEND: u64 = 242;
@@ -223,6 +224,7 @@ mod nr {
     pub const WAITID: u64 = 95;
     pub const SPLICE: u64 = 76;
     pub const CHROOT: u64 = 51;
+    pub const PTRACE: u64 = 117;
     pub const MQ_OPEN: u64 = 180;
     pub const MQ_UNLINK: u64 = 181;
     pub const MQ_TIMEDSEND: u64 = 182;
@@ -1093,6 +1095,52 @@ fn change_root(checks: &mut Checks) {
         "chroot",
         good,
         "absolute paths or .. did not stay inside the new root",
+    );
+}
+
+/// A word the tracer reads in its tracee.
+static mut TRACED_WORD: u64 = 0x7EA5_ED00_0000_0001;
+
+/// `ptrace`: a child asks to be traced and sends itself a signal; it
+/// stops, its parent sees the stop, reads a word of its memory and lets
+/// it go on without the signal, and the child exits normally.
+fn tracing(checks: &mut Checks) {
+    const TRACEME: u64 = 0;
+    const PEEKDATA: u64 = 2;
+    const CONT: u64 = 7;
+    const SIGUSR1: u64 = 10;
+    let child = fork();
+    if child == 0 {
+        call(nr::PTRACE, TRACEME, 0, 0);
+        call(nr::KILL, call(nr::GETPID, 0, 0, 0) as u64, SIGUSR1, 0);
+        // Only if the tracer swallowed SIGUSR1.
+        exit(5);
+    }
+    let mut status = 0u32;
+    let stopped = syscall(
+        nr::WAIT4,
+        [child as u64, &raw mut status as u64, 0, 0, 0, 0],
+    ) == child
+        && status == (SIGUSR1 as u32) << 8 | 0x7F;
+    let mut word = 0u64;
+    let peeked = syscall(
+        nr::PTRACE,
+        [
+            PEEKDATA,
+            child as u64,
+            (&raw const TRACED_WORD) as u64,
+            &mut word as *mut u64 as u64,
+            0,
+            0,
+        ],
+    ) == 0
+        && word == 0x7EA5_ED00_0000_0001;
+    let resumed = syscall(nr::PTRACE, [CONT, child as u64, 0, 0, 0, 0]) == 0;
+    let exited = wait(child) == Some(5 << 8);
+    checks.check(
+        "ptrace",
+        stopped && peeked && resumed && exited,
+        "a traced child did not stop for its tracer, or its memory or resumption went wrong",
     );
 }
 
@@ -2585,6 +2633,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     message_queues(&mut checks);
     cpu_time(&mut checks);
     change_root(&mut checks);
+    tracing(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]

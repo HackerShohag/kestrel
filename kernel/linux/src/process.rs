@@ -419,6 +419,17 @@ impl family::Inspect for Group {
             .collect()
     }
 
+    fn peek(&self, address: u64) -> Result<u64> {
+        let mut word = [0u8; 8];
+        self.memory.lock().read(address, &mut word)?;
+        Ok(u64::from_le_bytes(word))
+    }
+
+    fn poke(&self, address: u64, value: u64) -> Result<()> {
+        // As a debugger writes code: what the program may only read too.
+        self.memory.lock().fill(address, &value.to_le_bytes())
+    }
+
     fn fd_info(&self, fd: usize) -> Option<String> {
         let (file, close_on_exec, nonblocking) = {
             let files = self.files.lock();
@@ -928,7 +939,19 @@ impl Process {
             }
         }
         let mut restart = self.restart.take();
-        while let Some(info) = self.thread.take_signal() {
+        while let Some(mut info) = self.thread.take_signal() {
+            // A traced process stops for its tracer first, which says what
+            // is delivered then: this signal, another, or none.
+            if info.number != signal::SIGKILL && self.shared.tracer().is_some() {
+                match self.shared.ptrace_stop(&self.thread, info) {
+                    _ if self.shared.group_exit().is_some() => {
+                        return self.shared.group_exit();
+                    }
+                    None => continue,
+                    Some(number) if number == info.number => {}
+                    Some(number) => info = signal::SigInfo::kernel(number),
+                }
+            }
             let number = info.number;
             let action = self.group.actions.lock()[usize::from(number - 1)];
             match action.handler {
@@ -1292,6 +1315,10 @@ impl Process {
         self.shared.executed.store(true, Ordering::Relaxed);
         // Timers are the old program's.
         crate::posixtimer::delete_all(self.shared.pid);
+        // A traced process stops after execve, with SIGTRAP, as on Linux.
+        if self.shared.tracer().is_some() {
+            self.thread.send(signal::SIGTRAP);
+        }
         self.shared.with_ids(|ids| ids.exec(uid, gid));
         // The other threads end first, as on Linux; this one becomes the
         // process's only thread.
@@ -1909,6 +1936,7 @@ impl Process {
             Call::Adjtimex => self.adjtimex(a[0]),
             Call::NameToHandleAt => self.name_to_handle(a[0], a[1], a[2], a[3], a[4]),
             Call::OpenByHandleAt => self.open_by_handle(a[0], a[1], a[2]),
+            Call::Ptrace => self.ptrace(a[0], a[1], a[2], a[3]),
             Call::Chroot => {
                 // Found and searchable (ENOENT, ENOTDIR, EACCES), then root's
                 // (CAP_SYS_CHROOT: EPERM), in Linux's order.
@@ -5034,6 +5062,121 @@ impl Process {
             Arc::new(VfsFile::new(file)?)
         };
         self.add_file(file, flags)
+    }
+
+    /// `ptrace`: being traced by the parent, attaching to a process,
+    /// letting a stopped tracee go on (with a signal, or killed, or
+    /// detached), its memory and its stop signal. Registers and stepping
+    /// are not had yet (EIO).
+    fn ptrace(&mut self, request: u64, pid: u64, address: u64, data: u64) -> Result<u64> {
+        const TRACEME: u64 = 0;
+        const PEEKTEXT: u64 = 1;
+        const PEEKDATA: u64 = 2;
+        const PEEKUSER: u64 = 3;
+        const POKETEXT: u64 = 4;
+        const POKEDATA: u64 = 5;
+        const POKEUSER: u64 = 6;
+        const CONT: u64 = 7;
+        const KILL: u64 = 8;
+        const SINGLESTEP: u64 = 9;
+        const ATTACH: u64 = 16;
+        const DETACH: u64 = 17;
+        const SYSCALL: u64 = 24;
+        const SETOPTIONS: u64 = 0x4200;
+        const GETSIGINFO: u64 = 0x4202;
+        const SETSIGINFO: u64 = 0x4203;
+        const SEIZE: u64 = 0x4206;
+        /// The end of `struct user` and where its debug registers are.
+        #[cfg(not(target_arch = "aarch64"))]
+        const USER_SIZE: u64 = 928;
+        #[cfg(target_arch = "aarch64")]
+        const USER_SIZE: u64 = 0;
+        if request == TRACEME {
+            if self.shared.tracer().is_some() {
+                return Err(Errno::EPERM);
+            }
+            let parent = self.shared.parent_pid();
+            self.shared.set_tracer((parent != 0).then_some(parent));
+            return Ok(0);
+        }
+        let target = family::find(pid as u32).ok_or(Errno::ESRCH)?;
+        if matches!(request, ATTACH | SEIZE) {
+            if target.pid == self.shared.pid || target.tracer().is_some() {
+                return Err(Errno::EPERM);
+            }
+            // Privilege, or the same user (the target's real, effective
+            // and saved IDs all the caller's).
+            let (mine, theirs) = (self.shared.ids(), target.ids());
+            let same = [theirs.ruid, theirs.euid, theirs.suid]
+                .iter()
+                .all(|&id| id == mine.ruid);
+            if mine.euid != 0 && !same {
+                return Err(Errno::EPERM);
+            }
+            target.set_tracer(Some(self.shared.pid));
+            if request == ATTACH {
+                target.send(signal::SIGSTOP);
+            }
+            return Ok(0);
+        }
+        // Everything else is for the tracer, of a tracee stopped for it
+        // (but PTRACE_KILL).
+        if target.tracer() != Some(self.shared.pid) {
+            return Err(Errno::ESRCH);
+        }
+        let stopped = target.trace_stopped().is_some();
+        if !stopped && request != KILL {
+            return Err(Errno::ESRCH);
+        }
+        let signal_of = |data: u64| -> Result<Option<u8>> {
+            match data {
+                0 => Ok(None),
+                number if number <= u64::from(signal::NSIG) => Ok(Some(number as u8)),
+                _ => Err(Errno::EIO),
+            }
+        };
+        let inspect = || target.inspect().ok_or(Errno::ESRCH);
+        match request {
+            PEEKTEXT | PEEKDATA => {
+                let word = inspect()?.peek(address).map_err(|_| Errno::EIO)?;
+                // The C library passes where the word goes.
+                self.memory().write(data, &word.to_le_bytes())?;
+                Ok(0)
+            }
+            POKETEXT | POKEDATA => inspect()?
+                .poke(address, data)
+                .map(|()| 0)
+                .map_err(|_| Errno::EIO),
+            // struct user: aligned offsets within it; nothing is kept in it.
+            PEEKUSER | POKEUSER => {
+                if address >= USER_SIZE || address % 8 != 0 {
+                    return Err(Errno::EIO);
+                }
+                if request == PEEKUSER {
+                    self.memory().write(data, &0u64.to_le_bytes())?;
+                }
+                Ok(0)
+            }
+            CONT | SYSCALL => target.ptrace_resume(signal_of(data)?).map(|()| 0),
+            SINGLESTEP => Err(Errno::EIO),
+            KILL => {
+                target.send(signal::SIGKILL);
+                let _ = target.ptrace_resume(None);
+                Ok(0)
+            }
+            DETACH => {
+                let signal = signal_of(data)?;
+                target.set_tracer(None);
+                target.ptrace_resume(signal).map(|()| 0)
+            }
+            GETSIGINFO => {
+                let info = target.trace_stopped().ok_or(Errno::ESRCH)?;
+                self.memory().write(data, &info.to_bytes())?;
+                Ok(0)
+            }
+            SETSIGINFO | SETOPTIONS => Ok(0),
+            _ => Err(Errno::EIO),
+        }
     }
 
     /// `timer_create`: a POSIX timer on `clock`, telling as the

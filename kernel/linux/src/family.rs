@@ -61,6 +61,9 @@ pub enum Event {
     Exited(Exit),
     /// Stopped by this signal.
     Stopped(u8),
+    /// Stopped for its tracer as this signal came (`ptrace`): reported
+    /// to the tracer's wait without `WUNTRACED`.
+    Traced(u8),
     Continued,
 }
 
@@ -69,7 +72,7 @@ impl Event {
     pub fn status(self) -> u32 {
         match self {
             Event::Exited(exit) => exit.status(),
-            Event::Stopped(number) => u32::from(number) << 8 | 0x7F,
+            Event::Stopped(number) | Event::Traced(number) => u32::from(number) << 8 | 0x7F,
             Event::Continued => 0xFFFF,
         }
     }
@@ -79,6 +82,7 @@ impl Event {
         match self {
             Event::Exited(exit) => exit.code_and_status(),
             Event::Stopped(number) => (signal::CLD_STOPPED, i32::from(number)),
+            Event::Traced(number) => (signal::CLD_TRAPPED, i32::from(number)),
             Event::Continued => (signal::CLD_CONTINUED, i32::from(signal::SIGCONT)),
         }
     }
@@ -115,6 +119,10 @@ pub trait Inspect: Send + Sync {
     fn files(&self) -> Vec<(usize, String)>;
     /// `/proc/<pid>/fdinfo/<fd>`: its position, flags, mount and inode.
     fn fd_info(&self, fd: usize) -> Option<String>;
+    /// A word of its memory, for its tracer (`PTRACE_PEEKDATA`), or one
+    /// put there (`PTRACE_POKEDATA`).
+    fn peek(&self, address: u64) -> kestrel_vfs::Result<u64>;
+    fn poke(&self, address: u64, value: u64) -> kestrel_vfs::Result<()>;
     fn cwd(&self) -> String;
     /// Its memory regions: start, end, and `rwxp` permissions.
     fn maps(&self) -> Vec<(u64, u64, [u8; 4])>;
@@ -245,6 +253,12 @@ pub struct Shared {
     /// It called `execve` (its parent may no longer move it to another
     /// process group: `EACCES`).
     pub executed: AtomicBool,
+    /// The process that traces it (`ptrace`), and, while it is stopped
+    /// for it, the signal it stopped on (`PTRACE_GETSIGINFO`) and how its
+    /// tracer let it go on: `Some(signal)` to deliver, `Some(None)` none.
+    tracer: SpinLock<Option<u32>>,
+    trace_stop: SpinLock<Option<SigInfo>>,
+    trace_resume: SpinLock<Option<Option<u8>>>,
     /// It has CPU-time timers armed: the watcher brings its threads into
     /// the kernel now and then, so that the timers go off on time.
     pub cpu_timers_armed: AtomicBool,
@@ -434,7 +448,10 @@ impl Thread {
         let ignored = self
             .process()
             .is_some_and(|process| process.ignored.load(Ordering::Acquire) & bit != 0);
-        if ignored && self.blocked() & bit == 0 {
+        let traced = self
+            .process()
+            .is_some_and(|process| process.tracer().is_some());
+        if ignored && self.blocked() & bit == 0 && !traced {
             return true;
         }
         if self
@@ -569,6 +586,9 @@ impl Shared {
             ),
             executed: AtomicBool::new(false),
             cpu_timers_armed: AtomicBool::new(false),
+            tracer: SpinLock::new(None),
+            trace_stop: SpinLock::new(None),
+            trace_resume: SpinLock::new(None),
             accounts: SpinLock::new(Accounts::default()),
         });
         if let Some(parent) = parent {
@@ -576,6 +596,74 @@ impl Shared {
         }
         TABLE.lock().insert(pid, Arc::downgrade(&shared));
         shared
+    }
+
+    /// Who traces it.
+    pub fn tracer(&self) -> Option<u32> {
+        *self.tracer.lock()
+    }
+
+    pub fn set_tracer(&self, tracer: Option<u32>) {
+        *self.tracer.lock() = tracer;
+    }
+
+    /// The signal it stopped on for its tracer, while it is stopped so.
+    pub fn trace_stopped(&self) -> Option<SigInfo> {
+        *self.trace_stop.lock()
+    }
+
+    /// Signal-delivery stop: `info` came to a traced process. It stops,
+    /// its tracer hears of it (wait, SIGCHLD with CLD_TRAPPED), and it
+    /// waits until the tracer lets it go on: with the signal to deliver
+    /// then (`Some`), or none. `None` too if it has to end meanwhile.
+    pub fn ptrace_stop(&self, thread: &Thread, info: SigInfo) -> Option<u8> {
+        *self.trace_resume.lock() = None;
+        *self.trace_stop.lock() = Some(info);
+        {
+            let mut state = self.state.lock();
+            state.stopped = true;
+            state.report = Some(Event::Traced(info.number));
+        }
+        self.tell_parent(signal::CLD_TRAPPED, i32::from(info.number));
+        // A tracer that is not the parent hears of it too.
+        let tracer = self.tracer().filter(|&tracer| tracer != self.parent_pid());
+        if let Some(tracer) = tracer.and_then(find) {
+            tracer.send_info(SigInfo::child(
+                signal::CLD_TRAPPED,
+                self.pid,
+                self.ids().ruid,
+                i32::from(info.number),
+            ));
+            tracer.children_changed.wake_all();
+        }
+        let kill = signal::bit(signal::SIGKILL);
+        let resumed = self.resumed.wait_until(|| {
+            if let Some(resume) = self.trace_resume.lock().take() {
+                return Some(resume);
+            }
+            let ending = self.group_exit.lock().is_some()
+                || thread.doomed()
+                || (thread.pending.load() | self.pending.load()) & kill != 0;
+            ending.then_some(None)
+        });
+        *self.trace_stop.lock() = None;
+        let mut state = self.state.lock();
+        state.stopped = false;
+        if state.report == Some(Event::Traced(info.number)) {
+            state.report = None;
+        }
+        resumed
+    }
+
+    /// The tracer lets a process stopped for it go on, delivering
+    /// `signal` (or none). `ESRCH` if it is not stopped for it.
+    pub fn ptrace_resume(&self, signal: Option<u8>) -> Result<()> {
+        if self.trace_stop.lock().is_none() {
+            return Err(Errno::ESRCH);
+        }
+        *self.trace_resume.lock() = Some(signal);
+        self.resumed.wake_all();
+        Ok(())
     }
 
     /// Bring every thread running its program back into the kernel.
@@ -790,7 +878,9 @@ impl Shared {
         }
         self.job_control(info.number);
         let bit = signal::bit(info.number);
+        // A traced process's tracer sees even the signals it ignores.
         if self.ignored.load(Ordering::Acquire) & bit != 0
+            && self.tracer().is_none()
             && !self
                 .threads
                 .lock()
@@ -968,6 +1058,11 @@ impl Shared {
             above = process.state.lock().parent.as_ref().and_then(Weak::upgrade);
         }
         for child in children {
+            // A tracer that ends lets its tracees go, as they were.
+            if child.tracer() == Some(self.pid) {
+                child.set_tracer(None);
+                let _ = child.ptrace_resume(None);
+            }
             let death_signal = child.controls().death_signal;
             if death_signal != 0 {
                 child.send(death_signal);
@@ -1032,7 +1127,27 @@ impl Shared {
             };
             let candidates: Vec<&Arc<Shared>> =
                 children.iter().filter(|child| matches(child)).collect();
-            if candidates.is_empty() {
+            // Processes this one traces and is not the parent of: their
+            // ptrace stops are its to see, nothing else.
+            let tracees: Vec<Arc<Shared>> = all()
+                .into_iter()
+                .filter(|process| {
+                    process.tracer() == Some(self.pid)
+                        && !children.iter().any(|child| Arc::ptr_eq(child, process))
+                        && matches(process)
+                })
+                .collect();
+            for tracee in &tracees {
+                let report = tracee.state.lock().report;
+                if let Some(Event::Traced(number)) = report {
+                    if options & WNOWAIT == 0 {
+                        tracee.state.lock().report = None;
+                    }
+                    let uid = tracee.ids().ruid;
+                    return Some(Ok(Some((tracee.pid, uid, Event::Traced(number)))));
+                }
+            }
+            if candidates.is_empty() && tracees.is_empty() {
                 return Some(Err(Errno::ECHILD));
             }
             for child in candidates {
@@ -1042,6 +1157,7 @@ impl Shared {
                 };
                 let Some(exit) = exit else {
                     let wanted = match report {
+                        Some(Event::Traced(_)) => true,
                         Some(Event::Stopped(_)) => options & WSTOPPED != 0,
                         Some(Event::Continued) => options & WCONTINUED != 0,
                         _ => false,
