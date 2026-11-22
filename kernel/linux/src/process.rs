@@ -4143,9 +4143,12 @@ impl Process {
             match nanoseconds {
                 UTIME_NOW => Ok(Some(now)),
                 UTIME_OMIT => Ok(None),
-                0..1_000_000_000 if seconds >= 0 => {
-                    Ok(Some(Duration::new(seconds as u64, nanoseconds as u32)))
-                }
+                // A time before 1970 is valid on Linux; file times here
+                // start there, so it becomes 1970.
+                0..1_000_000_000 => Ok(Some(Duration::new(
+                    seconds.max(0) as u64,
+                    if seconds < 0 { 0 } else { nanoseconds as u32 },
+                ))),
                 _ => Err(Errno::EINVAL),
             }
         };
