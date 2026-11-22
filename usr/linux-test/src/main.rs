@@ -108,6 +108,8 @@ mod nr {
     pub const GETPRIORITY: u64 = 140;
     pub const SETPRIORITY: u64 = 141;
     pub const CLOCK_SETTIME: u64 = 227;
+    pub const WAITID: u64 = 247;
+    pub const SIGNALFD4: u64 = 289;
     pub const RT_SIGACTION: u64 = 13;
     pub const RT_SIGPROCMASK: u64 = 14;
     pub const RT_SIGSUSPEND: u64 = 130;
@@ -207,6 +209,8 @@ mod nr {
     pub const GETPRIORITY: u64 = 141;
     pub const SETPRIORITY: u64 = 140;
     pub const CLOCK_SETTIME: u64 = 112;
+    pub const WAITID: u64 = 95;
+    pub const SIGNALFD4: u64 = 74;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGSUSPEND: u64 = 133;
@@ -796,6 +800,83 @@ fn memory_advice(checks: &mut Checks) {
         "memory advice",
         counted && discarded && wiped && locked,
         "mincore, MADV_DONTNEED, MADV_WIPEONFORK or mlock did not do what it says",
+    );
+}
+
+/// Job control: a child stops itself, its parent sees it stopped,
+/// continues it and sees that, then kills it and reads how it ended with
+/// `waitid`. Then a signal read from a `signalfd`.
+fn job_control(checks: &mut Checks) {
+    const SIGKILL: u64 = 9;
+    const SIGUSR1: u64 = 10;
+    const SIGSTOP: u64 = 19;
+    const SIGCONT: u64 = 18;
+    const WNOHANG: u64 = 1;
+    const WUNTRACED: u64 = 2;
+    const WEXITED: u64 = 4;
+    const WCONTINUED: u64 = 8;
+    const P_PID: u64 = 1;
+    const CLD_KILLED: i32 = 2;
+    let child = fork();
+    if child == 0 {
+        call(nr::KILL, call(nr::GETPID, 0, 0, 0) as u64, SIGSTOP, 0);
+        loop {
+            call(nr::NANOSLEEP, [1u64, 0].as_ptr() as u64, 0, 0);
+        }
+    }
+    let mut status = 0u32;
+    let status_at = &mut status as *mut u32 as u64;
+    let stopped = syscall(nr::WAIT4, [child as u64, status_at, WUNTRACED, 0, 0, 0]) == child
+        && status == 19 << 8 | 0x7F;
+    call(nr::KILL, child as u64, SIGCONT, 0);
+    let continued = syscall(nr::WAIT4, [child as u64, status_at, WCONTINUED, 0, 0, 0]) == child
+        && status == 0xFFFF;
+    // Nothing more to report yet.
+    let quiet = syscall(
+        nr::WAIT4,
+        [child as u64, status_at, WNOHANG | WUNTRACED, 0, 0, 0],
+    ) == 0;
+    call(nr::KILL, child as u64, SIGKILL, 0);
+    let mut info = [0u8; 128];
+    let ended = syscall(
+        nr::WAITID,
+        [P_PID, child as u64, info.as_mut_ptr() as u64, WEXITED, 0, 0],
+    ) == 0
+        && i32::from_le_bytes(info[8..12].try_into().unwrap()) == CLD_KILLED
+        && i64::from(u32::from_le_bytes(info[16..20].try_into().unwrap())) == child
+        && i32::from_le_bytes(info[24..28].try_into().unwrap()) == SIGKILL as i32;
+    // SIGUSR1 blocked, sent, and read from a signalfd instead.
+    let mask = 1u64 << (SIGUSR1 - 1);
+    let mut old = 0u64;
+    syscall(
+        nr::RT_SIGPROCMASK,
+        [
+            0,
+            &mask as *const u64 as u64,
+            &mut old as *mut u64 as u64,
+            8,
+            0,
+            0,
+        ],
+    );
+    let fd = syscall(
+        nr::SIGNALFD4,
+        [u64::MAX, &mask as *const u64 as u64, 8, 0, 0, 0],
+    );
+    call(nr::KILL, call(nr::GETPID, 0, 0, 0) as u64, SIGUSR1, 0);
+    let mut record = [0u8; 128];
+    let read = fd >= 0
+        && call(nr::READ, fd as u64, record.as_mut_ptr() as u64, 128) == 128
+        && u32::from_le_bytes(record[..4].try_into().unwrap()) == SIGUSR1 as u32;
+    call(nr::CLOSE, fd as u64, 0, 0);
+    syscall(
+        nr::RT_SIGPROCMASK,
+        [2, &old as *const u64 as u64, 0, 8, 0, 0],
+    );
+    checks.check(
+        "job control and signalfd",
+        stopped && continued && quiet && ended && read,
+        "a stop, continue or kill was not reported, or signalfd read nothing",
     );
 }
 
@@ -2237,6 +2318,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     system_v_memory(&mut checks);
     memory_advice(&mut checks);
     select_priority_clock(&mut checks);
+    job_control(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
