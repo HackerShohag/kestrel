@@ -355,6 +355,56 @@ impl VmSpace {
         Ok(removed)
     }
 
+    /// Change the permissions of the mapped pages among `pages` (page
+    /// addresses; unmapped ones are skipped) to what `perms` says for each,
+    /// keeping their frames, with one round of flush requests for all of
+    /// them. `perms` is told each page's permissions now and whether its
+    /// frame is held only by this mapping: no other address space maps it
+    /// and nobody else has a handle to it. That is what copy-on-write needs:
+    /// a page shared after `fork` is mapped read-only on both sides, and the
+    /// side that writes it may take it back writable once it is the sole
+    /// holder, or else has to copy it.
+    pub fn protect(
+        &self,
+        pages: &[usize],
+        mut perms: impl FnMut(VmPerms, bool) -> VmPerms,
+    ) -> Result<(), VmError> {
+        // All checked first: a page changed has to be flushed.
+        for &vaddr in pages {
+            Self::check_page(vaddr)?;
+        }
+        let mut changed = Vec::new();
+        {
+            let mut tables = self.inner.tables.lock();
+            let Tables { mapper, frames } = &mut *tables;
+            let mapper = mapper.as_mut().expect("the address space is alive");
+            for &vaddr in pages {
+                let Some((frame, now)) = frames.get_mut(&vaddr) else {
+                    continue;
+                };
+                // The tables' lock is held: no handle can be taken from
+                // this mapping meanwhile, so a count of one stays one.
+                let alone = Arc::strong_count(&frame.0) == 1;
+                let new = perms(*now, alone);
+                if new == *now {
+                    continue;
+                }
+                if new.execute && !now.execute {
+                    arch::sync_instruction_cache(phys_to_virt(frame.paddr()), PAGE_SIZE);
+                }
+                mapper
+                    .protect(vaddr, PageSize::Size4K, new.flags())
+                    .expect("every page with a frame is mapped");
+                *now = new;
+                changed.push(vaddr);
+            }
+        }
+        if !changed.is_empty() {
+            self.flush(&changed);
+        }
+        Ok(())
+    }
+
     /// Every mapped page: its address, frame and permissions, in address
     /// order. For copying an address space.
     pub fn pages(&self) -> Vec<(usize, UFrame, VmPerms)> {

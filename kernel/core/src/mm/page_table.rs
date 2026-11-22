@@ -594,6 +594,40 @@ impl<A: TableAccess, F: EntryFormat> RawMapper<A, F> {
         Ok(F::address(entry))
     }
 
+    /// Give the mapping of `size` at `vaddr` new `flags`, keeping the page
+    /// it points to. The entry is rewritten in one store, so a CPU walking
+    /// the tables sees the old entry or the new one, never none; only the
+    /// permissions change, which needs no break-before-make on AArch64.
+    /// Translation caches may hold the old entry until flushed.
+    pub fn protect(
+        &mut self,
+        vaddr: usize,
+        size: PageSize,
+        flags: PteFlags,
+    ) -> Result<(), MapError> {
+        if vaddr & (size.bytes() - 1) != 0 || !canonical(vaddr) {
+            return Err(MapError::BadAddress);
+        }
+        let mut table = self.root;
+        for level in (size.level() + 1..=4).rev() {
+            let entry = self.read(table, index(vaddr, level));
+            if !F::is_present(entry) {
+                return Err(MapError::NotMapped);
+            }
+            if F::is_leaf(entry, level) {
+                return Err(MapError::HugeConflict);
+            }
+            table = F::address(entry);
+        }
+        let slot = index(vaddr, size.level());
+        let entry = self.read(table, slot);
+        if !F::is_present(entry) || !F::is_leaf(entry, size.level()) {
+            return Err(MapError::NotMapped);
+        }
+        self.write(table, slot, F::leaf(F::address(entry), flags, size.level()));
+        Ok(())
+    }
+
     /// If the lowest-level table that covers `vaddr` exists and maps
     /// nothing, unlink it from its parent and return its physical address.
     ///
@@ -759,6 +793,32 @@ mod tests {
         assert_eq!(
             mapper.unmap(vaddr, PageSize::Size4K),
             Err(MapError::NotMapped)
+        );
+    }
+
+    #[test]
+    fn protect_keeps_the_page() {
+        let mut mapper = Mapper::new(HostTables::default()).unwrap();
+        let vaddr = 0x0000_4000_0001_0000;
+        let user_rw = PteFlags(RW.0 | PteFlags::USER.0);
+        mapper
+            .map(vaddr, 0x7000, PageSize::Size4K, user_rw)
+            .unwrap();
+        mapper
+            .protect(vaddr, PageSize::Size4K, PteFlags::USER)
+            .unwrap();
+        let hit = mapper.translate(vaddr).unwrap();
+        assert_eq!(hit.paddr, 0x7000);
+        assert!(!hit.flags.contains(PteFlags::WRITABLE));
+        assert!(!hit.flags.contains(PteFlags::NO_EXECUTE));
+        assert!(hit.flags.contains(PteFlags::USER));
+        assert_eq!(
+            mapper.protect(vaddr + 0x1000, PageSize::Size4K, user_rw),
+            Err(MapError::NotMapped)
+        );
+        assert_eq!(
+            mapper.protect(vaddr + 1, PageSize::Size4K, user_rw),
+            Err(MapError::BadAddress)
         );
     }
 
