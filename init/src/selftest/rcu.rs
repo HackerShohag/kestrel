@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use kestrel_core::sync::rcu::{Rcu, RcuGuard, synchronize};
+use kestrel_core::sync::rcu::{Rcu, RcuGuard, call_rcu, synchronize};
 use kestrel_core::task::{self, PreemptGuard};
 use kestrel_core::{cpu, time};
 
@@ -211,6 +211,66 @@ pub fn preemption_guard_holds_the_cpu() -> Result<(), String> {
     check!(
         !PreemptGuard::held(),
         "a guard is still counted after it was dropped"
+    );
+    Ok(())
+}
+
+pub fn callbacks_wait_for_readers() -> Result<(), String> {
+    // A reader on another CPU is inside a critical section. A callback
+    // queued now must not run until it has left; a value replaced without
+    // waiting is not freed before then either.
+    // The reader spins on a CPU of its own.
+    if cpu::online_count() < 2 {
+        return Ok(());
+    }
+    let target = cpu::online_count() - 1;
+    let inside = Arc::new(AtomicBool::new(false));
+    let leave = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(Rcu::new(Version::new(0, &drops)));
+    let reader = {
+        let (inside, leave, cell) = (inside.clone(), leave.clone(), cell.clone());
+        kestrel_sched::spawn_on(target, "reader", move || {
+            let guard = RcuGuard::new();
+            let value = cell.read(&guard);
+            inside.store(true, Ordering::Release);
+            while !leave.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // Still the value it read, intact.
+            assert_eq!(value.check, !value.generation);
+        })
+        .ok_or_else(oom)?
+    };
+    while !inside.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let ran = Arc::new(AtomicU64::new(0));
+    let counter = ran.clone();
+    check!(
+        call_rcu(move || {
+            counter.fetch_add(1, Ordering::Release);
+        }),
+        "call_rcu could not queue"
+    );
+    cell.replace_deferred(Version::new(1, &drops));
+    kestrel_sched::sleep(Duration::from_millis(30));
+    let early = ran.load(Ordering::Acquire) != 0 || drops.load(Ordering::Acquire) != 0;
+    leave.store(true, Ordering::Release);
+    reader.join();
+    let end = time::now() + Duration::from_secs(5);
+    while (ran.load(Ordering::Acquire) == 0 || drops.load(Ordering::Acquire) == 0)
+        && time::now() < end
+    {
+        kestrel_sched::sleep(Duration::from_millis(1));
+    }
+    check!(
+        !early,
+        "a callback ran, or a value was freed, while a reader could see it"
+    );
+    check!(
+        ran.load(Ordering::Acquire) == 1 && drops.load(Ordering::Acquire) == 1,
+        "the callback did not run, or the old value was not freed, after the reader left"
     );
     Ok(())
 }

@@ -78,6 +78,10 @@ const TESTS: &[(&str, Test)] = &[
         rcu::preemption_guard_holds_the_cpu,
     ),
     (
+        "RCU: callbacks wait for readers",
+        rcu::callbacks_wait_for_readers,
+    ),
+    (
         "heap: allocation storm across CPUs",
         memory::allocation_storm,
     ),
