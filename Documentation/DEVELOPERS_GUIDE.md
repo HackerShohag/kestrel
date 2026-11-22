@@ -498,6 +498,7 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 | `pidfd` | Process file descriptors |
 | `mountapi` | The mount API's descriptors: file system contexts and mounts not attached yet |
 | `blockdev` | Block device files over `kestrel-blk` disks |
+| `loopdev` | Loop devices: `/dev/loop-control`, `/dev/loopN` reading and writing a file, their `ioctl`s and `/sys/block/loopN` |
 | `kconfig` | `/proc/config.gz`: which Linux options Kestrel's ABI has (host tests) |
 | `io` | `io::execute`: carrying out an operation, for a queue (`Mode::Try`) or a POSIX call (`Mode::Wait`) |
 | `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
@@ -1034,7 +1035,7 @@ Credit goes to whoever did the work:
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
 - Processes: `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the memory itself (clone05; glibc's `posix_spawn` cannot report a failed `exec`); namespaces (`setns`, `CLONE_NEW*`, `pivot_root`); PI futexes; `SIGTTIN`/`SIGTTOU` from the terminal; `restart_block` for interrupted sleeps.
-- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), loop devices, `mkfs` and an ext2 or ext4 file system, `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, AIO.
+- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), `mkfs` and an ext2 or ext4 file system (loop devices exist, but nothing mounts what is on one), partition scanning, `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, AIO.
 - Network: IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect; `MSG_MORE` does not cork.
 - Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
 - LTP (91.2% of the system call tests pass on x86-64, 90.4% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
