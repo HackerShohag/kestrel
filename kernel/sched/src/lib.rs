@@ -486,6 +486,43 @@ impl PerCpu {
         })
     }
 
+    /// A fair task whose slice ran out competes with the waiting ones, as
+    /// if it had been queued again: it carries on, with a new slice, if it
+    /// has not had more than its share (it is eligible) and its next
+    /// deadline comes before every eligible waiting task's. Without this,
+    /// two fair tasks would take strict turns whatever their weights.
+    /// Returns whether it carries on.
+    fn renew_running(&mut self, now: Duration) -> bool {
+        if !self.realtime.is_empty() {
+            return false;
+        }
+        let clock = self.virtual_time(now);
+        let Some(running) = self.running.as_mut() else {
+            return false;
+        };
+        let Class::Fair { .. } = running.class else {
+            return false;
+        };
+        let vruntime = running.vruntime_at(now);
+        let deadline = vruntime + virtual_slice(running.class.weight());
+        let rival = self
+            .fair
+            .iter()
+            .filter(|entry| entry.vruntime <= clock)
+            .map(|entry| entry.deadline)
+            .min();
+        if vruntime > clock || rival.is_some_and(|rival| rival < deadline) {
+            return false;
+        }
+        if let Some(attr) = attr(&running.task) {
+            attr.runtime
+                .fetch_add(running.ran(now) as u64, Ordering::Relaxed);
+        }
+        running.vruntime = vruntime;
+        running.started = now;
+        true
+    }
+
     /// Whether a task that could carry on should hand the CPU to a waiting
     /// one: only to its own class or a higher one. A real-time task that
     /// yields does not make room for lower priorities, and a fair task
@@ -743,6 +780,17 @@ impl Scheduler for Policy {
         let slot = self.cpus.get(index)?;
         {
             let mut cpu = slot.lock();
+            if current_continues
+                && cpu
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| allowed(&running.task, index))
+                && cpu.renew_running(now)
+            {
+                // Its new slice ends later than the timer was set for.
+                time::arm(cpu.next_deadline(now, false));
+                return None;
+            }
             if current_continues && !cpu.worth_switching() {
                 // The running task carries on, unless its core group has
                 // lost this CPU: then it is charged now and the core is
