@@ -16,7 +16,9 @@
 //! long is too long) is here; what it needs from the core is the
 //! interrupt counts and the report.
 //!
-//! The CPU the task runs on watches the others, not itself.
+//! The task stays on CPU 0 and watches the others, not CPU 0 itself: a
+//! task free to move could be on the CPU that hangs, and then nobody
+//! would watch.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,7 +44,7 @@ pub fn start(interval: Duration, rounds: u32) -> bool {
         return false;
     }
     let rounds = rounds.max(2);
-    let started = crate::spawn("lockup detector", move || watch(interval, rounds)).is_some();
+    let started = crate::spawn_on(0, "lockup detector", move || watch(interval, rounds)).is_some();
     if !started {
         STARTED.store(false, Ordering::Release);
     }
