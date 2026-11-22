@@ -674,7 +674,7 @@ impl Process {
                         }
                     }
                     // Say where, as Linux logs segfaults.
-                    let exit = Exit::Signal(number);
+                    let exit = self.killed_by(number);
                     kestrel_core::warn!(
                         "linux: thread {} of process {} killed by signal {} at {:#x}: {:?}",
                         self.thread.tid,
@@ -726,6 +726,11 @@ impl Process {
                 SIG_DFL => match signal::default_action(number) {
                     signal::Default::Terminate => {
                         let exit = Exit::Signal(number);
+                        self.shared.exit_group(exit);
+                        return Some(exit);
+                    }
+                    signal::Default::Core => {
+                        let exit = self.killed_by(number);
                         self.shared.exit_group(exit);
                         return Some(exit);
                     }
@@ -3553,6 +3558,106 @@ impl Process {
         }
         self.memory().write(address, &bytes)?;
         Ok(ready as u64)
+    }
+
+    /// How a process ends that signal `number` kills: with a core file,
+    /// if the signal leaves one (`SIGSEGV`, `SIGABRT`...), the process
+    /// is dumpable, `RLIMIT_CORE` allows and the file could be written.
+    fn killed_by(&mut self, number: u8) -> Exit {
+        let dumps = signal::default_action(number) == signal::Default::Core
+            && self.shared.controls().dumpable
+            && self.shared.group_exit().is_none();
+        let limit = self
+            .group
+            .limits
+            .lock()
+            .get(limits::RLIMIT_CORE)
+            .map_or(0, |limit| limit.soft);
+        if dumps && limit > 0 && self.dump_core(limit).is_ok() {
+            Exit::Core(number)
+        } else {
+            Exit::Signal(number)
+        }
+    }
+
+    /// Write `core` in the working directory (`core_pattern`): an ELF core
+    /// file with a segment for each mapping, its pages that are in memory
+    /// written, the rest left as holes, up to `limit` bytes.
+    fn dump_core(&mut self, limit: u64) -> Result<()> {
+        const HEADER: u64 = 64;
+        const SEGMENT: u64 = 56;
+        let regions = self.memory().regions();
+        let file = self.vfs.open_as(
+            &self.creds(),
+            &self.cwd(),
+            "core",
+            abi::open_options(0o1 | abi::O_CREAT | abi::O_TRUNC, 0o600),
+        )?;
+        let file = VfsFile::new(file)?;
+        // The header, then a program header a mapping, then the pages,
+        // each segment at a page boundary.
+        let count = regions.len() as u64;
+        let mut data_at = (HEADER + SEGMENT * count).next_multiple_of(4096);
+        let mut header = alloc::vec![0u8; HEADER as usize];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2; // 64-bit
+        header[5] = 1; // little-endian
+        header[6] = 1; // version
+        header[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+        header[18..20].copy_from_slice(&elf::MACHINE.to_le_bytes());
+        header[20..24].copy_from_slice(&1u32.to_le_bytes());
+        header[32..40].copy_from_slice(&HEADER.to_le_bytes()); // e_phoff
+        header[52..54].copy_from_slice(&(HEADER as u16).to_le_bytes());
+        header[54..56].copy_from_slice(&(SEGMENT as u16).to_le_bytes());
+        header[56..58].copy_from_slice(&(count as u16).to_le_bytes());
+        let mut segments = Vec::new();
+        for &(start, end, protection, _) in &regions {
+            let mut segment = [0u8; SEGMENT as usize];
+            let flags = match protection.0 {
+                None => 0u32,
+                Some(perms) => {
+                    u32::from(protection.1) << 2
+                        | u32::from(perms.write) << 1
+                        | u32::from(perms.execute)
+                }
+            };
+            let size = if protection.0.is_some() {
+                end - start
+            } else {
+                0
+            };
+            segment[..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            segment[4..8].copy_from_slice(&flags.to_le_bytes());
+            segment[8..16].copy_from_slice(&data_at.to_le_bytes());
+            segment[16..24].copy_from_slice(&start.to_le_bytes());
+            segment[32..40].copy_from_slice(&size.to_le_bytes());
+            segment[40..48].copy_from_slice(&(end - start).to_le_bytes());
+            segment[48..56].copy_from_slice(&4096u64.to_le_bytes());
+            segments.push((start, end, data_at, size));
+            header.extend_from_slice(&segment);
+            data_at += size;
+        }
+        file.write_at(0, &header[..(HEADER + SEGMENT * count).min(limit) as usize])?;
+        let present = self.memory().present_pages();
+        for (start, end, at, size) in segments {
+            if size == 0 {
+                continue;
+            }
+            let from = present.partition_point(|&page| page < start);
+            for &page in present[from..].iter().take_while(|&&page| page < end) {
+                let offset = at + (page - start);
+                if offset + 4096 > limit {
+                    return Ok(());
+                }
+                let bytes = self.memory().page_if_present(page);
+                if let Some(bytes) = bytes {
+                    file.write_at(offset, &bytes)?;
+                }
+            }
+        }
+        // The file is as long as its last segment, holes and all.
+        file.0.inode().truncate(data_at.min(limit))?;
+        Ok(())
     }
 
     /// `prctl`: what a process sets about itself.

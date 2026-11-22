@@ -31,6 +31,7 @@ pub const SIGURG: u8 = 23;
 pub const SIGXCPU: u8 = 24;
 pub const SIGXFSZ: u8 = 25;
 pub const SIGWINCH: u8 = 28;
+pub const SIGSYS: u8 = 31;
 
 /// The highest signal number.
 pub const NSIG: u8 = 64;
@@ -59,6 +60,7 @@ pub const SI_TKILL: i32 = -6;
 /// `SIGCHLD`'s codes: what happened to the child.
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
 pub const CLD_STOPPED: i32 = 5;
 pub const CLD_CONTINUED: i32 = 6;
 /// `sigaction` flags for `SIGCHLD`: no reports of stops and continues, and
@@ -165,6 +167,8 @@ pub const UNBLOCKABLE: u64 = 1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Default {
     Terminate,
+    /// Terminate, leaving a core file if the process may.
+    Core,
     Ignore,
     /// Stop the process until `SIGCONT`.
     Stop,
@@ -176,6 +180,8 @@ pub fn default_action(signal: u8) -> Default {
         SIGCHLD | SIGURG | SIGWINCH => Default::Ignore,
         SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Default::Stop,
         SIGCONT => Default::Continue,
+        SIGQUIT | SIGILL | SIGTRAP | SIGABRT | SIGBUS | SIGFPE | SIGSEGV | SIGXCPU | SIGXFSZ
+        | SIGSYS => Default::Core,
         _ => Default::Terminate,
     }
 }

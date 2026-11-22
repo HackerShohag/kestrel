@@ -394,6 +394,27 @@ impl Memory {
             .collect()
     }
 
+    /// The pages that are in memory, by address (for a core file, which
+    /// leaves the others as holes).
+    pub fn present_pages(&self) -> Vec<u64> {
+        let mut pages: Vec<u64> = self
+            .vm
+            .pages()
+            .into_iter()
+            .map(|(address, _, _)| address as u64)
+            .collect();
+        pages.sort_unstable();
+        pages
+    }
+
+    /// The page at `address` as it is, if it is in memory.
+    pub fn page_if_present(&self, address: u64) -> Option<alloc::vec::Vec<u8>> {
+        let (frame, _) = self.vm.query(page_down(address) as usize)?;
+        let mut page = alloc::vec![0u8; PAGE as usize];
+        frame.read_bytes(0, &mut page).ok()?;
+        Some(page)
+    }
+
     /// The bytes of locked regions (`VmLck`).
     pub fn locked(&self) -> u64 {
         self.regions

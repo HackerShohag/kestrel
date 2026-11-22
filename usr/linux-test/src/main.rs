@@ -880,6 +880,41 @@ fn job_control(checks: &mut Checks) {
     );
 }
 
+/// A signal that dumps core: without `RLIMIT_CORE` the child is just
+/// killed; with it, the status says it dumped core and `core` is there.
+fn core_dumps(checks: &mut Checks) {
+    const SIGQUIT: u64 = 3;
+    const RLIMIT_CORE: u64 = 4;
+    let mut results = [false; 2];
+    for (dump, result) in results.iter_mut().enumerate() {
+        let child = fork();
+        if child == 0 {
+            let limit = [dump as u64 * (1 << 20); 2];
+            syscall(
+                nr::PRLIMIT64,
+                [0, RLIMIT_CORE, limit.as_ptr() as u64, 0, 0, 0],
+            );
+            // Until the parent's signal ends it.
+            loop {
+                call(nr::NANOSLEEP, [1u64, 0].as_ptr() as u64, 0, 0);
+            }
+        }
+        // Give the child time to set its limit.
+        call(nr::NANOSLEEP, [0u64, 100_000_000].as_ptr() as u64, 0, 0);
+        call(nr::KILL, child as u64, SIGQUIT, 0);
+        let expected = SIGQUIT as u32 | if dump == 1 { 0x80 } else { 0 };
+        *result = wait(child) == Some(expected);
+    }
+    let mut meta = [0u8; 160];
+    let file = stat("core", &mut meta) == 0;
+    call(nr::UNLINKAT, AT_FDCWD, b"core\0".as_ptr() as u64, 0);
+    checks.check(
+        "core dumps",
+        results == [true, true] && file,
+        "SIGQUIT did not end the child, or not with a core file when allowed",
+    );
+}
+
 /// `pselect6` on a pipe, the nice value, and setting the wall clock.
 fn select_priority_clock(checks: &mut Checks) {
     let mut ends = [0i32; 2];
@@ -2329,6 +2364,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     memory_advice(&mut checks);
     select_priority_clock(&mut checks);
     job_control(&mut checks);
+    core_dumps(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]

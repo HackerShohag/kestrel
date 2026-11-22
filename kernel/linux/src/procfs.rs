@@ -53,13 +53,15 @@ const PER_PROCESS: [(&str, FileType); 11] = [
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
 /// has them. Read-only.
 const SYS_DIRECTORIES: [&str; 3] = ["fs", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 20] = [
+const SYS: [(&str, &str, &str); 22] = [
     ("fs", "file-max", "1048576\n"),
     ("fs", "nr_open", "1024\n"),
     ("fs", "pipe-max-size", "65536\n"),
     // Pages of pipe buffers per user: 0 is "no limit", which is so here.
     ("fs", "pipe-user-pages-hard", "0\n"),
     ("fs", "pipe-user-pages-soft", "0\n"),
+    ("kernel", "core_pattern", "core\n"),
+    ("kernel", "core_uses_pid", "0\n"),
     ("kernel", "hostname", "kestrel\n"),
     ("kernel", "osrelease", "6.6.0-kestrel\n"),
     ("kernel", "ostype", "Linux\n"),

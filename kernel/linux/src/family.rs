@@ -31,6 +31,8 @@ pub enum Exit {
     Code(u8),
     /// Killed by this signal.
     Signal(u8),
+    /// Killed by this signal, leaving a core file.
+    Core(u8),
 }
 
 impl Exit {
@@ -39,6 +41,7 @@ impl Exit {
         match self {
             Exit::Code(code) => signal::wait_status(Some(code), None),
             Exit::Signal(number) => signal::wait_status(None, Some(number)),
+            Exit::Core(number) => signal::wait_status(None, Some(number)) | 0x80,
         }
     }
 
@@ -47,6 +50,7 @@ impl Exit {
         match self {
             Exit::Code(code) => (signal::CLD_EXITED, i32::from(code)),
             Exit::Signal(number) => (signal::CLD_KILLED, i32::from(number)),
+            Exit::Core(number) => (signal::CLD_DUMPED, i32::from(number)),
         }
     }
 }
