@@ -28,6 +28,7 @@ use core::mem::{self, ManuallyDrop};
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+use core::time::Duration;
 
 use crate::arch;
 use crate::arch::context::{context_switch, initial_stack_pointer};
@@ -38,6 +39,7 @@ use crate::mm::domain_heap::Inner as DomainHeapInner;
 use crate::mm::kspace::KStack;
 use crate::recover::Gate;
 use crate::sync::{IrqGuard, Once, SpinLock, irq};
+use crate::time;
 
 /// In a run queue (or about to be put into one), context saved.
 const RUNNABLE: u8 = 0;
@@ -74,6 +76,13 @@ pub struct Task {
     /// Whether the CPU's floating-point registers hold this task's state.
     /// Only touched by the CPU the task is running on.
     fpu_loaded: AtomicBool,
+    /// Time the task has spent on a CPU, in nanoseconds, up to when it last
+    /// left one; and when (in `time::now`'s nanoseconds) it was last put on
+    /// one, 0 while it is not running. Written by the CPU that runs it.
+    cpu_time: AtomicU64,
+    on_cpu_since: AtomicU64,
+    /// The CPU it runs on, plus one; 0 while it is not running.
+    running_on: AtomicUsize,
     /// Number of live [`PreemptGuard`]s. While it is not zero the task is
     /// neither preempted nor allowed to block, so it stays on its CPU.
     /// Written by the task itself, read by interrupt handlers on its CPU.
@@ -270,6 +279,9 @@ impl Task {
             idle,
             fpu: Once::new(),
             fpu_loaded: AtomicBool::new(false),
+            cpu_time: AtomicU64::new(0),
+            on_cpu_since: AtomicU64::new(0),
+            running_on: AtomicUsize::new(0),
             no_preempt: AtomicUsize::new(0),
             gate: AtomicPtr::new(core::ptr::null_mut()),
             heap: AtomicPtr::new(core::ptr::null_mut()),
@@ -310,6 +322,30 @@ impl Task {
     /// Unique identifier of the task.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Interrupt the CPU the task runs on, if it runs on another one: a
+    /// task in a user program then comes back to the kernel (its
+    /// `execute` returns), to take a signal or have its time looked at.
+    /// A stale answer only interrupts a CPU for nothing.
+    pub fn kick(&self) {
+        let on = self.running_on.load(Ordering::Acquire);
+        if on != 0 {
+            cpu::kick(on - 1);
+        }
+    }
+
+    /// How long the task has run on a CPU, for CPU-time clocks and
+    /// accounting. Read while the task runs elsewhere, the part since it
+    /// was last put on a CPU is added; a switch at that moment may make
+    /// one reading a little off, never decreasing the next.
+    pub fn cpu_time(&self) -> Duration {
+        let since = self.on_cpu_since.load(Ordering::Acquire);
+        let mut total = self.cpu_time.load(Ordering::Acquire);
+        if since != 0 {
+            total += (time::now().as_nanos() as u64).saturating_sub(since);
+        }
+        Duration::from_nanos(total)
     }
 
     /// Name given at creation.
@@ -437,6 +473,17 @@ fn switch(irq: &IrqGuard, after: After) {
         },
     };
 
+    // SAFETY: `current` is alive (see above). The task leaves the CPU: the
+    // time since it came on counts towards its CPU time.
+    unsafe {
+        (*current).running_on.store(0, Ordering::Release);
+        let since = (*current).on_cpu_since.swap(0, Ordering::AcqRel);
+        if since != 0 {
+            let ran = (time::now().as_nanos() as u64).saturating_sub(since);
+            (*current).cpu_time.fetch_add(ran, Ordering::AcqRel);
+        }
+    }
+
     // SAFETY: `current` is alive (see above). Its floating-point state is
     // in this CPU's registers if the flag says so, and nothing else uses
     // its save area: the task is running here and nowhere else.
@@ -477,6 +524,16 @@ fn finish_switch(irq: &IrqGuard) {
     let current = cpu::local(irq).current.get();
     // SAFETY: the slot holds a strong reference to the running task.
     arch::set_key_rights(unsafe { (*current).keys.load(Ordering::Relaxed) });
+    // SAFETY: as above. Its CPU time runs from now; never 0, which means
+    // "not running".
+    unsafe {
+        (*current)
+            .on_cpu_since
+            .store((time::now().as_nanos() as u64).max(1), Ordering::Release);
+        (*current)
+            .running_on
+            .store(cpu::local(irq).index() + 1, Ordering::Release);
+    }
     let Some((previous, after)) = cpu::local(irq).switch_prev.take() else {
         return;
     };
