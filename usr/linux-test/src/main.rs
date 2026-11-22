@@ -111,6 +111,7 @@ mod nr {
     pub const CLOCK_SETTIME: u64 = 227;
     pub const WAITID: u64 = 247;
     pub const SPLICE: u64 = 275;
+    pub const CHROOT: u64 = 161;
     pub const MQ_OPEN: u64 = 240;
     pub const MQ_UNLINK: u64 = 241;
     pub const MQ_TIMEDSEND: u64 = 242;
@@ -221,6 +222,7 @@ mod nr {
     pub const CLOCK_SETTIME: u64 = 112;
     pub const WAITID: u64 = 95;
     pub const SPLICE: u64 = 76;
+    pub const CHROOT: u64 = 51;
     pub const MQ_OPEN: u64 = 180;
     pub const MQ_UNLINK: u64 = 181;
     pub const MQ_TIMEDSEND: u64 = 182;
@@ -1050,6 +1052,47 @@ fn cpu_time(checks: &mut Checks) {
         "CPU time",
         caught_one && armed && fired && ran >= 20_000_000 && user >= 10_000,
         "ITIMER_PROF did not go off in a busy loop, or the CPU time did not count",
+    );
+}
+
+/// `chroot`, in a child: absolute paths start at the new root and `..`
+/// does not leave it.
+fn change_root(checks: &mut Checks) {
+    let mut buffer = [0u8; 128];
+    call(
+        nr::MKDIRAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-root", &mut buffer),
+        0o755,
+    );
+    let marker = open("/tmp/linux-test-root/inside", 0o102, 0o600);
+    call(nr::CLOSE, marker as u64, 0, 0);
+    let child = fork();
+    if child == 0 {
+        let mut buffer = [0u8; 128];
+        let rooted = call(nr::CHROOT, path("/tmp/linux-test-root", &mut buffer), 0, 0) == 0;
+        let mut meta = [0u8; 160];
+        let inside = stat("/inside", &mut meta) == 0 && stat("/../../inside", &mut meta) == 0;
+        let outside = stat("/tmp", &mut meta) != 0;
+        exit(u64::from(!(rooted && inside && outside)));
+    }
+    let good = wait(child) == Some(0);
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-root/inside", &mut buffer),
+        0,
+    );
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-root", &mut buffer),
+        0x200,
+    );
+    checks.check(
+        "chroot",
+        good,
+        "absolute paths or .. did not stay inside the new root",
     );
 }
 
@@ -2541,6 +2584,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     splicing(&mut checks);
     message_queues(&mut checks);
     cpu_time(&mut checks);
+    change_root(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]

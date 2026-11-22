@@ -296,6 +296,8 @@ pub struct Group {
     memory: SpinLock<Memory>,
     files: SpinLock<Files>,
     cwd: SpinLock<Arc<Location>>,
+    /// Its root directory (`chroot`), `None` for the file system's.
+    root: SpinLock<Option<kestrel_vfs::Root>>,
     /// What each signal does.
     actions: SpinLock<[Action; signal::NSIG as usize]>,
     umask: AtomicU32,
@@ -371,6 +373,7 @@ impl Group {
             memory: SpinLock::new(memory),
             files: SpinLock::new(files),
             cwd: SpinLock::new(cwd),
+            root: SpinLock::new(None),
             actions: SpinLock::new(actions),
             umask: AtomicU32::new(umask),
             personality: AtomicU32::new(0),
@@ -1170,6 +1173,9 @@ impl Process {
             let files = self.files().clone();
             let actions = *self.group.actions.lock();
             let group = Group::new(self.vfs, memory, files, self.cwd(), actions, self.umask());
+            // The child has the same root.
+            let root = self.group.root.lock().clone();
+            *group.root.lock() = root;
             group.personality.store(
                 self.group.personality.load(Ordering::Relaxed),
                 Ordering::Relaxed,
@@ -1417,7 +1423,10 @@ impl Process {
 
     /// The credentials file systems see this process with.
     fn creds(&self) -> Credentials {
-        self.shared.ids().fs()
+        Credentials {
+            root: self.group.root.lock().clone(),
+            ..self.shared.ids().fs()
+        }
     }
 
     /// Where `path` starts for an `*at` call with descriptor `directory`.
@@ -1885,6 +1894,26 @@ impl Process {
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
             Call::TimerCreate => self.timer_create(a[0], a[1], a[2]),
             Call::Adjtimex => self.adjtimex(a[0]),
+            Call::Chroot => {
+                // Found and searchable (ENOENT, ENOTDIR, EACCES), then root's
+                // (CAP_SYS_CHROOT: EPERM), in Linux's order.
+                let path = self.path(a[0])?;
+                let location = self
+                    .vfs
+                    .resolve_as(&self.creds(), &self.cwd(), &path, true)?;
+                if location.inode().kind() != FileType::Directory {
+                    return Err(Errno::ENOTDIR);
+                }
+                self.creds().check(
+                    &location.inode().metadata(),
+                    kestrel_vfs::permission::EXECUTE,
+                )?;
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                *self.group.root.lock() = Some(kestrel_vfs::Root(location));
+                Ok(0)
+            }
             Call::Sendmmsg | Call::Recvmmsg => self.messages(call == Call::Recvmmsg, a),
             Call::ClockAdjtime => match a[0] {
                 0 => self.adjtimex(a[1]),
@@ -1943,7 +1972,11 @@ impl Process {
             }
             Call::Getdents64 => self.getdents(a[0], a[1], a[2]),
             Call::Getcwd => {
-                let mut path = self.vfs.path_of(&self.cwd())?.into_bytes();
+                let root = self.group.root.lock().clone();
+                let mut path = self
+                    .vfs
+                    .path_within(&self.cwd(), root.as_ref())?
+                    .into_bytes();
                 path.push(0);
                 if path.len() as u64 > a[1] {
                     return Err(Errno::ERANGE);
@@ -6422,10 +6455,13 @@ impl Process {
         }
         let path = self.path(path)?;
         let ids = self.shared.ids();
-        let creds = if flags & AT_EACCESS != 0 {
-            ids.fs()
-        } else {
-            ids.real()
+        let creds = Credentials {
+            root: self.group.root.lock().clone(),
+            ..if flags & AT_EACCESS != 0 {
+                ids.fs()
+            } else {
+                ids.real()
+            }
         };
         let base = self.base(directory, &path)?;
         let location =
