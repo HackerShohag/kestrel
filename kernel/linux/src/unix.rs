@@ -45,7 +45,10 @@ impl Channel {
     fn take(&self, buffer: &mut [u8]) -> Result<usize> {
         let mut data = self.data.lock();
         if data.is_empty() {
-            return if self.writer_gone.load(Ordering::Acquire) {
+            // The writer is gone, or the reader shut its side: the end.
+            return if self.writer_gone.load(Ordering::Acquire)
+                || self.reader_gone.load(Ordering::Acquire)
+            {
                 Ok(0)
             } else {
                 Err(Errno::EAGAIN)
@@ -61,7 +64,8 @@ impl Channel {
     }
 
     fn put(&self, bytes: &[u8]) -> Result<usize> {
-        if self.reader_gone.load(Ordering::Acquire) {
+        // The reader went, or this side shut its writing.
+        if self.reader_gone.load(Ordering::Acquire) || self.writer_gone.load(Ordering::Acquire) {
             return Err(Errno::EPIPE);
         }
         let mut data = self.data.lock();
@@ -77,7 +81,9 @@ impl Channel {
     }
 
     fn readable(&self) -> bool {
-        !self.data.lock().is_empty() || self.writer_gone.load(Ordering::Acquire)
+        !self.data.lock().is_empty()
+            || self.writer_gone.load(Ordering::Acquire)
+            || self.reader_gone.load(Ordering::Acquire)
     }
 
     fn writable(&self) -> bool {
@@ -112,6 +118,13 @@ impl Stream {
 
     fn shut_writing(&self) {
         self.outbound.writer_gone.store(true, Ordering::Release);
+        poll::notify();
+    }
+
+    /// `SHUT_RD`: reads find the end once what came is read, and the
+    /// other end's writes fail (`EPIPE`), as on Linux.
+    fn shut_reading(&self) {
+        self.inbound.reader_gone.store(true, Ordering::Release);
         poll::notify();
     }
 }
@@ -347,10 +360,15 @@ impl UnixSocket {
         }
     }
 
-    pub fn shutdown(&self, write: bool) -> Result<()> {
+    /// `shutdown`: `how` is `SHUT_RD` (0), `SHUT_WR` (1) or `SHUT_RDWR`
+    /// (2).
+    pub fn shutdown(&self, how: u64) -> Result<()> {
         self.with_stream(|stream| {
-            if write {
+            if how != 0 {
                 stream.shut_writing();
+            }
+            if how != 1 {
+                stream.shut_reading();
             }
             Ok(())
         })

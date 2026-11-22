@@ -3161,7 +3161,7 @@ impl Process {
                 if a[1] > 2 {
                     return Err(Errno::EINVAL);
                 }
-                socket.shutdown(a[1] != 0).map(|()| 0)
+                socket.shutdown(a[1]).map(|()| 0)
             }
             Call::Setsockopt => Ok(0),
             Call::Getsockopt => {

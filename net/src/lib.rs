@@ -66,6 +66,18 @@ pub fn is_local(address: Address) -> bool {
     address[0] == 127
 }
 
+/// A destination of 0.0.0.0 is this host, as Linux has it.
+fn to_this_host(peer: Endpoint) -> Endpoint {
+    if peer.address == ANY {
+        Endpoint {
+            address: LOOPBACK,
+            ..peer
+        }
+    } else {
+        peer
+    }
+}
+
 /// What the stack needs from the kernel.
 #[derive(Clone, Copy)]
 pub struct Hooks {
@@ -497,6 +509,9 @@ impl Socket {
 
     /// A connection that has arrived, and where from: `accept`.
     pub fn accept(&self) -> Result<(Socket, Endpoint)> {
+        if self.kind == Kind::Datagram {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let state = self.state.lock();
         let SocketState::Listening(listener) = &*state else {
             return Err(Errno::EINVAL);
@@ -513,6 +528,7 @@ impl Socket {
     /// called again, `EALREADY` until the handshake ends, then `Ok` (or
     /// how it failed). A datagram socket only remembers the peer.
     pub fn connect(&self, peer: Endpoint) -> Result<()> {
+        let peer = to_this_host(peer);
         if !is_local(peer.address) {
             return Err(Errno::ENETUNREACH);
         }
@@ -656,7 +672,7 @@ impl Socket {
         else {
             return Err(Errno::EINVAL);
         };
-        let peer = peer.or(*connected).ok_or(Errno::EDESTADDRREQ)?;
+        let peer = to_this_host(peer.or(*connected).ok_or(Errno::EDESTADDRREQ)?);
         if !is_local(peer.address) {
             return Err(Errno::ENETUNREACH);
         }
