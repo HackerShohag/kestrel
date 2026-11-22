@@ -56,7 +56,7 @@ use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering as CmpOrdering;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 use core::time::Duration;
 
@@ -122,6 +122,10 @@ pub struct SchedAttr {
     runtime: AtomicU64,
     /// CPU the task last ran on, or `usize::MAX`.
     last_cpu: AtomicUsize,
+    /// The CPUs the task may run on, one bit per CPU index; 0 for all.
+    affinity: AtomicU64,
+    /// The weight of a fair task, which can change ([`set_weight`]).
+    weight: AtomicU32,
 }
 
 impl SchedAttr {
@@ -133,6 +137,11 @@ impl SchedAttr {
             lag: AtomicI64::new(0),
             runtime: AtomicU64::new(0),
             last_cpu: AtomicUsize::new(usize::MAX),
+            affinity: AtomicU64::new(0),
+            weight: AtomicU32::new(match class {
+                Class::Fair { weight } => weight,
+                _ => DEFAULT_WEIGHT,
+            }),
         }
     }
 }
@@ -160,6 +169,10 @@ static RESERVED: AtomicU64 = AtomicU64::new(0);
 fn allowed(task: &Task, index: usize) -> bool {
     if attr(task).is_some_and(|attr| attr.pinned.is_some()) {
         return true;
+    }
+    let affinity = attr(task).map_or(0, |attr| attr.affinity.load(Ordering::Relaxed));
+    if affinity != 0 && affinity & (1 << index) == 0 {
+        return false;
     }
     if RESERVED.load(Ordering::Relaxed) & (1 << index) != 0 {
         return false;
@@ -204,7 +217,12 @@ impl CoreGroup {
 /// Class of `task`; tasks that were not started through this crate are
 /// ordinary fair tasks.
 fn class_of(task: &Task) -> Class {
-    attr(task).map_or(Class::NORMAL, |attr| attr.class)
+    attr(task).map_or(Class::NORMAL, |attr| match attr.class {
+        Class::Fair { .. } => Class::Fair {
+            weight: attr.weight.load(Ordering::Relaxed),
+        },
+        class => class,
+    })
 }
 
 /// Real nanoseconds as virtual nanoseconds of a task with `weight`: heavier
@@ -584,7 +602,10 @@ impl Policy {
                 .min_by_key(|&index| self.load[index].load(Ordering::Relaxed))
         };
         let reserved = RESERVED.load(Ordering::Relaxed);
+        let affinity = attr.map_or(0, |attr| attr.affinity.load(Ordering::Relaxed));
+        let within = |index: usize| affinity == 0 || affinity & (1 << index) != 0;
         least_loaded(&|index| allowed(task, index))
+            .or_else(|| least_loaded(&|index| within(index) && reserved & (1 << index) == 0))
             .or_else(|| least_loaded(&|index| reserved & (1 << index) == 0))
             .unwrap_or(0)
     }
@@ -834,6 +855,65 @@ static POLICY: Policy = Policy::new();
 /// Returns `false` if another policy was registered first.
 pub fn init() -> bool {
     task::set_scheduler(&POLICY) && time::set_timer_handler(&POLICY)
+}
+
+/// Let `task` run only on the CPUs in `cpus`, one bit per CPU index (0:
+/// on any). If it is on a CPU outside them it moves: at once if it is the
+/// calling task, otherwise at the interrupt this sends to its CPU. False
+/// for a task this policy did not start, which is left alone.
+pub fn set_affinity(task: &Arc<Task>, cpus: u64) -> bool {
+    let Some(attr) = attr(task) else {
+        return false;
+    };
+    attr.affinity.store(cpus, Ordering::Relaxed);
+    if Arc::ptr_eq(&Task::current(), task) {
+        if !allowed(task, cpu::current_id()) {
+            task::yield_now();
+        }
+    } else {
+        // Running: its CPU's interrupt has the policy look at it. Waiting
+        // in a queue it may no longer use: taken out and queued again.
+        task.kick();
+        for index in 0..cpu::online_count() {
+            if !allowed(task, index) {
+                POLICY.move_away(index, &|queued| core::ptr::eq(queued, &**task));
+            }
+        }
+    }
+    true
+}
+
+/// Start an ordinary task with the scheduling of `parent` (its class,
+/// weight and CPU affinity, not its pinning or core group), as a new
+/// thread or process of a program starts with its parent's. Returns
+/// `None` if out of memory.
+pub fn spawn_like(
+    name: &str,
+    parent: &Task,
+    entry: impl FnOnce() + Send + 'static,
+) -> Option<Arc<Task>> {
+    let attr = SchedAttr::new(class_of(parent), None, None);
+    attr.affinity.store(affinity(parent), Ordering::Relaxed);
+    Task::spawn(name, Box::new(attr), entry)
+}
+
+/// The CPUs `task` may run on, as [`set_affinity`] set them (0: any).
+pub fn affinity(task: &Task) -> u64 {
+    attr(task).map_or(0, |attr| attr.affinity.load(Ordering::Relaxed))
+}
+
+/// Give a fair task a new weight ([`DEFAULT_WEIGHT`] is an ordinary
+/// task's), which counts from its next turn on a CPU. False for a task of
+/// another class or one this policy did not start.
+pub fn set_weight(task: &Task, weight: u32) -> bool {
+    match attr(task) {
+        Some(attr) if matches!(attr.class, Class::Fair { .. }) => {
+            attr.weight
+                .store(weight.clamp(MIN_WEIGHT, MAX_WEIGHT), Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Start a task of `class`, pinned to `cpu` or free to run anywhere.
