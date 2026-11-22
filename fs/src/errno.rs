@@ -86,6 +86,7 @@ errnos! {
     ECONNREFUSED = 111: "Connection refused",
     EALREADY = 114: "Operation already in progress",
     EINPROGRESS = 115: "Operation now in progress",
+    ESTALE = 116: "Stale file handle",
 }
 
 impl fmt::Debug for Errno {

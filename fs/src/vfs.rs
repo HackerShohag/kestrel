@@ -441,6 +441,27 @@ impl Vfs {
             }
             Err(error) => return Err(error),
         };
+        self.open_found(creds, location, made, options)
+    }
+
+    /// Open `location`, found already (`open_by_handle_at`), as `open_as`
+    /// would: the same permission and kind checks.
+    pub fn open_location(
+        &self,
+        creds: &Credentials,
+        location: Arc<Location>,
+        options: OpenOptions,
+    ) -> Result<OpenFile> {
+        self.open_found(creds, location, false, options)
+    }
+
+    fn open_found(
+        &self,
+        creds: &Credentials,
+        location: Arc<Location>,
+        made: bool,
+        options: OpenOptions,
+    ) -> Result<OpenFile> {
         if !made && !options.path {
             let metadata = location.inode.metadata();
             let writes = options.write || options.truncate;
