@@ -64,6 +64,8 @@ errnos! {
     ENOSYS = 38: "Function not implemented",
     ENOTEMPTY = 39: "Directory not empty",
     ELOOP = 40: "Too many levels of symbolic links",
+    ENOMSG = 42: "No message of desired type",
+    EIDRM = 43: "Identifier removed",
     ETIME = 62: "Timer expired",
     EOVERFLOW = 75: "Value too large for defined data type",
     ENOTSOCK = 88: "Socket operation on non-socket",
