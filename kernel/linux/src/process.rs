@@ -340,6 +340,32 @@ impl family::Inspect for Group {
             .collect()
     }
 
+    fn fd_info(&self, fd: usize) -> Option<String> {
+        let (file, close_on_exec, nonblocking) = {
+            let files = self.files.lock();
+            let file = files.get(fd as u64).ok()?;
+            (
+                file,
+                files.close_on_exec(fd as u64).unwrap_or(false),
+                files.nonblocking(fd as u64),
+            )
+        };
+        let metadata = file.metadata();
+        let position = file.vfs().map_or(0, |open| open.position());
+        let mut flags = file.access_mode();
+        if close_on_exec {
+            flags |= abi::O_CLOEXEC;
+        }
+        if nonblocking {
+            flags |= abi::O_NONBLOCK;
+        }
+        Some(alloc::format!(
+            "pos:\t{position}\nflags:\t0{flags:o}\nmnt_id:\t{}\nino:\t{}\n",
+            metadata.device,
+            metadata.inode
+        ))
+    }
+
     fn cwd(&self) -> String {
         let cwd = self.cwd.lock().clone();
         self.vfs.path_of(&cwd).unwrap_or_else(|_| String::from("/"))
@@ -1755,6 +1781,23 @@ impl Process {
                 },
             ),
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
+            Call::Statx => {
+                const AT_NO_AUTOMOUNT: u64 = 0x800;
+                const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+                const STATX_RESERVED: u64 = 0x8000_0000;
+                let (flags, mask) = (a[2], a[3]);
+                if flags
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                    || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+                    || mask & STATX_RESERVED != 0
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let metadata = self.metadata_at(a[0], a[1], flags)?;
+                self.memory().write(a[4], &abi::statx(&metadata))?;
+                Ok(0)
+            }
             Call::Getdents64 => self.getdents(a[0], a[1], a[2]),
             Call::Getcwd => {
                 let mut path = self.vfs.path_of(&self.cwd())?.into_bytes();
@@ -5049,21 +5092,32 @@ impl Process {
     }
 
     fn stat(&mut self, directory: u64, path: u64, out: u64, flags: u64) -> Result<u64> {
-        let path = self.path(path)?;
-        let metadata = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            let file = self.files().get(directory)?;
-            file.metadata()
-        } else {
-            let base = self.base(directory, &path)?;
-            self.vfs.stat_as(
-                &self.creds(),
-                &base,
-                &path,
-                flags & AT_SYMLINK_NOFOLLOW == 0,
-            )?
-        };
+        let metadata = self.metadata_at(directory, path, flags)?;
         self.memory().write(out, &abi::stat(&metadata))?;
         Ok(0)
+    }
+
+    /// What `fstatat` and `statx` describe: the file at `path` from
+    /// `directory`, or the descriptor itself with an empty path and
+    /// `AT_EMPTY_PATH`.
+    fn metadata_at(
+        &mut self,
+        directory: u64,
+        path: u64,
+        flags: u64,
+    ) -> Result<kestrel_vfs::Metadata> {
+        let path = self.path(path)?;
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            let file = self.files().get(directory)?;
+            return Ok(file.metadata());
+        }
+        let base = self.base(directory, &path)?;
+        self.vfs.stat_as(
+            &self.creds(),
+            &base,
+            &path,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+        )
     }
 
     fn getdents(&mut self, fd: u64, out: u64, size: u64) -> Result<u64> {

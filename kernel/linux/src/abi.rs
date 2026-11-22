@@ -226,6 +226,7 @@ pub enum Call {
     Fallocate,
     Futex,
     SchedGetaffinity,
+    Statx,
     SchedSetaffinity,
     Alarm,
     Getitimer,
@@ -282,6 +283,7 @@ pub fn call(number: u64) -> Option<Call> {
         281 => EpollPwait,
         203 => SchedSetaffinity,
         204 => SchedGetaffinity,
+        332 => Statx,
         36 => Getitimer,
         37 => Alarm,
         38 => Setitimer,
@@ -671,6 +673,7 @@ pub fn call(number: u64) -> Option<Call> {
         22 => EpollPwait,
         122 => SchedSetaffinity,
         123 => SchedGetaffinity,
+        291 => Statx,
         102 => Getitimer,
         103 => Setitimer,
         198 => Socket,
@@ -746,6 +749,43 @@ pub fn open_options(flags: u64, mode: u64) -> OpenOptions {
 }
 
 /// A device number as user space sees it (glibc's 64-bit `dev_t`).
+/// `struct statx` for `metadata`: the basic fields (`STATX_BASIC_STATS`)
+/// and the mount, as `mask` says they are there.
+pub fn statx(metadata: &Metadata) -> [u8; 256] {
+    const STATX_BASIC_STATS: u32 = 0x7FF;
+    const STATX_MNT_ID: u32 = 0x1000;
+    let mut out = [0u8; 256];
+    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    let mode = metadata.kind.mode_bits() as u16 | metadata.permissions;
+    put(0, &(STATX_BASIC_STATS | STATX_MNT_ID).to_le_bytes());
+    put(4, &4096u32.to_le_bytes());
+    put(16, &metadata.links.to_le_bytes());
+    put(20, &metadata.uid.to_le_bytes());
+    put(24, &metadata.gid.to_le_bytes());
+    put(28, &mode.to_le_bytes());
+    put(32, &metadata.inode.to_le_bytes());
+    put(40, &metadata.size.to_le_bytes());
+    put(48, &metadata.size.div_ceil(512).to_le_bytes());
+    for (at, time) in [
+        (64, metadata.times.accessed),
+        (96, metadata.times.changed),
+        (112, metadata.times.modified),
+    ] {
+        put(at, &time.as_secs().to_le_bytes());
+        put(at + 8, &time.subsec_nanos().to_le_bytes());
+    }
+    put(128, &metadata.rdev.0.to_le_bytes());
+    put(132, &metadata.rdev.1.to_le_bytes());
+    // The file system's device, as major and minor of its number.
+    let device = metadata.device;
+    let major = ((device >> 8) & 0xFFF | (device >> 32) & !0xFFF) as u32;
+    let minor = (device & 0xFF | (device >> 12) & !0xFF) as u32;
+    put(136, &major.to_le_bytes());
+    put(140, &minor.to_le_bytes());
+    put(144, &device.to_le_bytes());
+    out
+}
+
 pub fn device_number(major: u32, minor: u32) -> u64 {
     let (major, minor) = (u64::from(major), u64::from(minor));
     (major & 0xFFFF_F000) << 32

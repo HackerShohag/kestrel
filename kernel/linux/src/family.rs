@@ -113,6 +113,8 @@ struct State {
 pub trait Inspect: Send + Sync {
     /// Each descriptor and what it refers to (a path, `pipe:[N]`...).
     fn files(&self) -> Vec<(usize, String)>;
+    /// `/proc/<pid>/fdinfo/<fd>`: its position, flags, mount and inode.
+    fn fd_info(&self, fd: usize) -> Option<String>;
     fn cwd(&self) -> String;
     /// Its memory regions: start, end, and `rwxp` permissions.
     fn maps(&self) -> Vec<(u64, u64, [u8; 4])>;

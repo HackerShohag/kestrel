@@ -38,13 +38,16 @@ const GLOBALS: [&str; 8] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 11] = [
+const PER_PROCESS: [(&str, FileType); 14] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
     ("exe", FileType::Symlink),
     ("fd", FileType::Directory),
+    ("fdinfo", FileType::Directory),
     ("maps", FileType::Regular),
+    ("mountinfo", FileType::Regular),
+    ("mounts", FileType::Regular),
     ("smaps", FileType::Regular),
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
@@ -124,6 +127,8 @@ enum Node {
     /// One of `PER_PROCESS`.
     Entry(u32, usize),
     Fd(u32, usize),
+    /// `/proc/<pid>/fdinfo/<fd>`.
+    FdInfo(u32, usize),
     /// `/proc/<pid>/task/<tid>` and its `stat`.
     Thread(u32, u32),
     ThreadStat(u32, u32),
@@ -204,6 +209,29 @@ fn process(pid: u32) -> Result<Arc<Shared>> {
 }
 
 /// What `comm` shows: the program's name, at most 15 bytes.
+/// `/proc/mounts` (`info` false), or `/proc/<pid>/mountinfo`: a line a
+/// mount. A mount's ID is its file system's device number, which is
+/// what `statx` reports as `stx_mnt_id`.
+fn mounts(vfs: &Vfs, info: bool, out: &mut String) {
+    let list = vfs.mounts();
+    let root_device = list.first().map_or(0, |(_, root)| root.metadata().device);
+    for (at, root) in list {
+        let kind = fs_name(root.statfs().map_or(0, |stats| stats.kind));
+        if !info {
+            let _ = writeln!(out, "{kind} {at} {kind} rw 0 0");
+            continue;
+        }
+        let device = root.metadata().device;
+        let major = (device >> 8) & 0xFFF | (device >> 32) & !0xFFF;
+        let minor = device & 0xFF | (device >> 12) & !0xFF;
+        let parent = if at == "/" { device } else { root_device };
+        let _ = writeln!(
+            out,
+            "{device} {parent} {major}:{minor} / {at} rw - {kind} {kind} rw"
+        );
+    }
+}
+
 /// A process's name (`comm`): what `PR_SET_NAME` set, else its
 /// program's, 15 bytes at most.
 pub fn comm(shared: &Shared) -> String {
@@ -236,6 +264,7 @@ impl ProcInode {
             | Node::ThreadComm(..) => FileType::Regular,
             Node::Thread(..) => FileType::Directory,
             Node::SelfLink | Node::Fd(..) => FileType::Symlink,
+            Node::FdInfo(..) => FileType::Regular,
             Node::Global(_) => FileType::Regular,
             Node::Entry(_, index) => PER_PROCESS[index].1,
         }
@@ -254,6 +283,7 @@ impl ProcInode {
             Node::Process(pid) => u64::from(pid) << 16,
             Node::Entry(pid, index) => u64::from(pid) << 16 | (1 + index as u64),
             Node::Fd(pid, fd) => u64::from(pid) << 16 | 0x8000 | fd as u64,
+            Node::FdInfo(pid, fd) => u64::from(pid) << 16 | 0x4000 | fd as u64,
             Node::Thread(_, tid) => 1 << 62 | u64::from(tid) << 2,
             Node::ThreadStat(_, tid) => 1 << 62 | u64::from(tid) << 2 | 1,
             Node::ThreadComm(_, tid) => 1 << 62 | u64::from(tid) << 2 | 2,
@@ -286,6 +316,12 @@ impl ProcInode {
                 out = stat_line(&shared, tid, thread_state(call));
             }
             // Threads share the process's name.
+            Node::FdInfo(pid, fd) => {
+                out = process(pid)?
+                    .inspect()
+                    .and_then(|inspect| inspect.fd_info(fd))
+                    .ok_or(Errno::ENOENT)?;
+            }
             Node::ThreadComm(pid, _) => {
                 let _ = writeln!(out, "{}", comm(&*process(pid)?));
             }
@@ -301,6 +337,8 @@ impl ProcInode {
                     "comm" => {
                         let _ = writeln!(out, "{}", comm(&shared));
                     }
+                    "mounts" => mounts(self.vfs, false, &mut out),
+                    "mountinfo" => mounts(self.vfs, true, &mut out),
                     "timerslack_ns" => {
                         let _ = writeln!(out, "{}", shared.controls().timer_slack);
                     }
@@ -396,12 +434,7 @@ impl ProcInode {
 
     fn global(&self, name: &str, out: &mut String) {
         match name {
-            "mounts" => {
-                for (at, root) in self.vfs.mounts() {
-                    let kind = fs_name(root.statfs().map_or(0, |stats| stats.kind));
-                    let _ = writeln!(out, "{kind} {at} {kind} rw 0 0");
-                }
-            }
+            "mounts" => mounts(self.vfs, false, out),
             "meminfo" => {
                 let frames = mm::frame::stats();
                 let total = frames.total * 4;
@@ -585,6 +618,14 @@ impl Inode for ProcInode {
                     .ok_or(Errno::ENOENT)?;
                 Ok(self.at(Node::Entry(pid, index)))
             }
+            Node::Entry(pid, index) if PER_PROCESS[index].0 == "fdinfo" => {
+                let fd: usize = name.parse().map_err(|_| Errno::ENOENT)?;
+                process(pid)?
+                    .inspect()
+                    .and_then(|inspect| inspect.fd_info(fd))
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::FdInfo(pid, fd)))
+            }
             Node::Entry(pid, index) if PER_PROCESS[index].0 == "fd" => {
                 let fd: usize = name.parse().map_err(|_| Errno::ENOENT)?;
                 let files = process(pid)?
@@ -670,7 +711,8 @@ impl Inode for ProcInode {
                     ));
                 }
             }
-            Node::Entry(pid, slot) if PER_PROCESS[slot].0 == "fd" => {
+            Node::Entry(pid, slot) if matches!(PER_PROCESS[slot].0, "fd" | "fdinfo") => {
+                let info = PER_PROCESS[slot].0 == "fdinfo";
                 for (fd, _) in process(pid)?
                     .inspect()
                     .map(|inspect| inspect.files())
@@ -678,8 +720,12 @@ impl Inode for ProcInode {
                 {
                     entries.push((
                         alloc::format!("{fd}"),
-                        u64::from(pid) << 16 | 0x8000 | fd as u64,
-                        FileType::Symlink,
+                        u64::from(pid) << 16 | if info { 0x4000 } else { 0x8000 } | fd as u64,
+                        if info {
+                            FileType::Regular
+                        } else {
+                            FileType::Symlink
+                        },
                     ));
                 }
             }
@@ -687,7 +733,7 @@ impl Inode for ProcInode {
                 for (tid, _) in process(pid)?.thread_calls() {
                     entries.push((
                         alloc::format!("{tid}"),
-                        1 << 62 | u64::from(tid) << 1,
+                        1 << 62 | u64::from(tid) << 2,
                         FileType::Directory,
                     ));
                 }
