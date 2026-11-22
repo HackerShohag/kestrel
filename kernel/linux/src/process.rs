@@ -134,6 +134,10 @@ const SCHED_BATCH: u32 = 3;
 const SCHED_IDLE: u32 = 5;
 const SCHED_DEADLINE: u32 = 6;
 
+/// The files `name_to_handle_at` gave handles for, by file system and
+/// inode, for `open_by_handle_at`.
+static HANDLES: SpinLock<BTreeMap<(u64, u64), Arc<Location>>> = SpinLock::new(BTreeMap::new());
+
 /// What `adjtimex` keeps: the NTP discipline's values.
 #[derive(Clone, Copy)]
 struct Timex {
@@ -1894,6 +1898,8 @@ impl Process {
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
             Call::TimerCreate => self.timer_create(a[0], a[1], a[2]),
             Call::Adjtimex => self.adjtimex(a[0]),
+            Call::NameToHandleAt => self.name_to_handle(a[0], a[1], a[2], a[3], a[4]),
+            Call::OpenByHandleAt => self.open_by_handle(a[0], a[1], a[2]),
             Call::Chroot => {
                 // Found and searchable (ENOENT, ENOTDIR, EACCES), then root's
                 // (CAP_SYS_CHROOT: EPERM), in Linux's order.
@@ -4871,6 +4877,116 @@ impl Process {
         } else {
             TIME_OK
         })
+    }
+
+    /// `name_to_handle_at`: a handle for the file at `path` (its file
+    /// system and inode, 16 bytes), into the `struct file_handle` at
+    /// `handle`, and its mount's ID. The file is remembered so that
+    /// `open_by_handle_at` finds it.
+    fn name_to_handle(
+        &mut self,
+        directory: u64,
+        path: u64,
+        handle: u64,
+        mount_at: u64,
+        flags: u64,
+    ) -> Result<u64> {
+        const AT_HANDLE_FID: u64 = 0x200;
+        const AT_SYMLINK_FOLLOW: u64 = 0x400;
+        const MAX_HANDLE_SZ: u32 = 128;
+        const SIZE: u32 = 16;
+        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | AT_HANDLE_FID) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let path = self.path(path)?;
+        let location = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            if directory == AT_FDCWD {
+                self.cwd()
+            } else {
+                let file = self.files().get(directory)?;
+                file.vfs().ok_or(Errno::EBADF)?.location().clone()
+            }
+        } else {
+            let base = self.base(directory, &path)?;
+            self.vfs
+                .resolve_as(&self.creds(), &base, &path, flags & AT_SYMLINK_FOLLOW != 0)?
+        };
+        let mut size = [0u8; 4];
+        self.memory().read(handle, &mut size)?;
+        let room = u32::from_le_bytes(size);
+        if room > MAX_HANDLE_SZ {
+            return Err(Errno::EINVAL);
+        }
+        let metadata = location.inode().metadata();
+        // In Linux's order: the mount ID, then the handle (or only how
+        // much room it takes), then EOVERFLOW if there was too little.
+        self.memory()
+            .write(mount_at, &(metadata.device as i32).to_le_bytes())?;
+        if room < SIZE {
+            self.memory().write(handle, &SIZE.to_le_bytes())?;
+            return Err(Errno::EOVERFLOW);
+        }
+        let mut out = [0u8; 8 + SIZE as usize];
+        out[..4].copy_from_slice(&SIZE.to_le_bytes());
+        out[4..8].copy_from_slice(&1i32.to_le_bytes());
+        out[8..16].copy_from_slice(&metadata.device.to_le_bytes());
+        out[16..24].copy_from_slice(&metadata.inode.to_le_bytes());
+        self.memory().write(handle, &out)?;
+        HANDLES
+            .lock()
+            .insert((metadata.device, metadata.inode), location);
+        Ok(0)
+    }
+
+    /// `open_by_handle_at`: open the file a handle names (root's:
+    /// CAP_DAC_READ_SEARCH), with `flags` as `open` takes them.
+    fn open_by_handle(&mut self, mount_fd: u64, handle: u64, flags: u64) -> Result<u64> {
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        // The file system the handle is on: that of the descriptor, or
+        // of the working directory.
+        let mount = if mount_fd as i32 == AT_FDCWD as i32 {
+            self.cwd().inode().metadata().device
+        } else {
+            self.files().get(mount_fd)?.metadata().device
+        };
+        let mut header = [0u8; 8];
+        self.memory().read(handle, &mut header)?;
+        let size = u32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
+        if size == 0 || size > 128 {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = alloc::vec![0u8; size as usize];
+        self.memory().read(user_address(handle, 8)?, &mut bytes)?;
+        if size != 16 {
+            return Err(Errno::ESTALE);
+        }
+        let device = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let inode = u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes"));
+        if device != mount {
+            return Err(Errno::ESTALE);
+        }
+        let location = HANDLES
+            .lock()
+            .get(&(device, inode))
+            .cloned()
+            .ok_or(Errno::ESTALE)?;
+        // A file removed since is gone.
+        if location.inode().metadata().links == 0 {
+            return Err(Errno::ESTALE);
+        }
+        let file = self.vfs.open_location(
+            &self.creds(),
+            location,
+            abi::open_options(flags & !(abi::O_CREAT | 0o200), 0),
+        )?;
+        let file: Arc<dyn File> = if flags & abi::O_PATH != 0 {
+            Arc::new(VfsFile::path_only(file))
+        } else {
+            Arc::new(VfsFile::new(file)?)
+        };
+        self.add_file(file, flags)
     }
 
     /// `timer_create`: a POSIX timer on `clock`, telling as the
