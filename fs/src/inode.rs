@@ -266,6 +266,15 @@ pub trait Inode: Send + Sync {
         Err(Errno::EXDEV)
     }
 
+    /// Swap entry `name` of this directory and entry `other` of
+    /// `directory`, a directory of the same file system (`renameat2`'s
+    /// `RENAME_EXCHANGE`). Both have to exist. The VFS has checked that
+    /// neither is moved into itself. A file system that cannot says
+    /// `EINVAL`, as on Linux.
+    fn exchange(&self, _name: &str, _directory: &Arc<dyn Inode>, _other: &str) -> Result<()> {
+        Err(Errno::EINVAL)
+    }
+
     /// Make what was written to this file system durable: `fsync`, `sync`.
     /// File systems in memory have nothing to do.
     fn sync(&self) -> Result<()> {

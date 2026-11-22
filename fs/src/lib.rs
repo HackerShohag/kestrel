@@ -594,6 +594,42 @@ mod tests {
     }
 
     #[test]
+    fn exchange_swaps_two_names() {
+        let (vfs, root) = tree();
+        let creds = crate::permission::ROOT;
+        mkdir(&vfs, &root, "/a");
+        mkdir(&vfs, &root, "/b");
+        write(&vfs, &root, "/a/f", b"one");
+        write(&vfs, &root, "/b/g", b"two");
+        // Two files in two directories.
+        vfs.exchange_as(&creds, &root, "/a/f", &root, "/b/g")
+            .unwrap();
+        assert_eq!(read(&vfs, &root, "/a/f"), b"two");
+        assert_eq!(read(&vfs, &root, "/b/g"), b"one");
+        // A directory and a file: the directory's `..` and both parents'
+        // link counts follow.
+        mkdir(&vfs, &root, "/a/sub");
+        write(&vfs, &root, "/a/sub/x", b"x");
+        vfs.exchange_as(&creds, &root, "/a/sub", &root, "/b/g")
+            .unwrap();
+        assert_eq!(read(&vfs, &root, "/b/g/x"), b"x");
+        assert_eq!(read(&vfs, &root, "/a/sub"), b"one");
+        let parent = vfs.stat(&root, "/b/g/..", true).unwrap();
+        assert_eq!(parent.inode, vfs.stat(&root, "/b", true).unwrap().inode);
+        assert_eq!(vfs.stat(&root, "/a", true).unwrap().links, 2);
+        assert_eq!(vfs.stat(&root, "/b", true).unwrap().links, 3);
+        // Both names have to exist; a directory not into itself.
+        assert_eq!(
+            vfs.exchange_as(&creds, &root, "/a/f", &root, "/a/none"),
+            Err(Errno::ENOENT)
+        );
+        assert_eq!(
+            vfs.exchange_as(&creds, &root, "/b", &root, "/b/g/x"),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
     fn rename_moves_and_replaces() {
         let (vfs, root) = tree();
         mkdir(&vfs, &root, "/a");

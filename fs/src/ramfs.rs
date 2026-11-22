@@ -455,6 +455,65 @@ impl Inode for RamInode {
         Ok(())
     }
 
+    fn exchange(&self, name: &str, directory: &Arc<dyn Inode>, other: &str) -> Result<()> {
+        let target = RamInode::own(directory)
+            .filter(|target| Arc::ptr_eq(&target.shared, &self.shared))
+            .ok_or(Errno::EXDEV)?;
+        let (first, second) = (self.lookup_own(name)?, target.lookup_own(other)?);
+        if Arc::ptr_eq(&first, &second) {
+            return Ok(());
+        }
+        let same = target.inode == self.inode;
+        let (first_directory, second_directory) = (
+            first.kind == FileType::Directory,
+            second.kind == FileType::Directory,
+        );
+        // Each directory's entry changes under its own lock, one after the
+        // other: never two inodes' locks at once.
+        let swap = |at: &RamInode, entry: &str, was: &Arc<RamInode>, now: &Arc<RamInode>| {
+            let mut state = at.state.lock();
+            let Content::Directory { entries, .. } = &mut state.content else {
+                return Err(Errno::ENOTDIR);
+            };
+            match entries.get_mut(entry) {
+                Some(found) if Arc::ptr_eq(found, was) => *found = now.clone(),
+                _ => return Err(Errno::ENOENT),
+            }
+            // A directory that comes or goes changes the `..` links.
+            if !same {
+                let (came, went) = (
+                    now.kind == FileType::Directory,
+                    was.kind == FileType::Directory,
+                );
+                if came && !went {
+                    state.links += 1;
+                } else if went && !came {
+                    state.links -= 1;
+                }
+            }
+            state.times.touch();
+            Ok(())
+        };
+        swap(self, name, &first, &second)?;
+        if let Err(error) = swap(&target, other, &second, &first) {
+            let _ = swap(self, name, &second, &first);
+            return Err(error);
+        }
+        if !same {
+            for (moved, now_in, is_directory) in [
+                (&first, &target.this, first_directory),
+                (&second, &self.this, second_directory),
+            ] {
+                let mut state = moved.state.lock();
+                if is_directory && let Content::Directory { parent, .. } = &mut state.content {
+                    *parent = now_in.clone();
+                }
+                state.times.changed = clock();
+            }
+        }
+        Ok(())
+    }
+
     fn read_dir(&self, index: usize) -> Result<Option<DirEntry>> {
         let state = self.state.lock();
         let Content::Directory { entries, parent } = &state.content else {

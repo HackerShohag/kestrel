@@ -4236,8 +4236,9 @@ impl Process {
         }
     }
 
-    /// `renameat2`. `RENAME_NOREPLACE` is honoured; `RENAME_EXCHANGE` and
-    /// `RENAME_WHITEOUT` are refused, as by file systems that lack them.
+    /// `renameat2`: `RENAME_NOREPLACE` keeps what is at the new name,
+    /// `RENAME_EXCHANGE` swaps the two (where the file system can);
+    /// `RENAME_WHITEOUT` is refused, as by file systems that lack it.
     fn rename(
         &mut self,
         old_directory: u64,
@@ -4247,7 +4248,10 @@ impl Process {
         flags: u64,
     ) -> Result<u64> {
         const RENAME_NOREPLACE: u64 = 1;
-        if flags & !RENAME_NOREPLACE != 0 {
+        const RENAME_EXCHANGE: u64 = 2;
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0
+            || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
+        {
             return Err(Errno::EINVAL);
         }
         let (old, new) = (self.path(old)?, self.path(new)?);
@@ -4255,6 +4259,12 @@ impl Process {
             self.base(old_directory, &old)?,
             self.base(new_directory, &new)?,
         );
+        if flags & RENAME_EXCHANGE != 0 {
+            return self
+                .vfs
+                .exchange_as(&self.creds(), &from, &old, &to, &new)
+                .map(|()| 0);
+        }
         if flags & RENAME_NOREPLACE != 0
             && self.vfs.stat_as(&self.creds(), &to, &new, false).is_ok()
         {

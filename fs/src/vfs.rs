@@ -786,6 +786,53 @@ impl Vfs {
         from.inode.rename(name, &to.inode, new_name)
     }
 
+    /// Swap what `old` and `new` name (`renameat2`'s `RENAME_EXCHANGE`),
+    /// as `creds`: both names have to exist, both be removable, both on
+    /// one file system; a directory may not end up inside itself.
+    pub fn exchange_as(
+        &self,
+        creds: &Credentials,
+        old_start: &Arc<Location>,
+        old: &str,
+        new_start: &Arc<Location>,
+        new: &str,
+    ) -> Result<()> {
+        let (from, name) = self.resolve_parent_as(creds, old_start, old)?;
+        let (to, other) = self.resolve_parent_as(creds, new_start, new)?;
+        let first = from.inode.lookup(name)?.metadata();
+        let second = to.inode.lookup(other)?.metadata();
+        self.writable(first.device)?;
+        creds.may_remove(&from.inode.metadata(), &first)?;
+        creds.may_remove(&to.inode.metadata(), &second)?;
+        if from.inode.metadata().device != to.inode.metadata().device {
+            return Err(Errno::EXDEV);
+        }
+        let busy = |identity: (u64, u64)| {
+            self.mounts
+                .lock()
+                .iter()
+                .any(|(at, _, _, _)| *at == identity)
+        };
+        if busy((first.device, first.inode)) || busy((second.device, second.inode)) {
+            return Err(Errno::EBUSY);
+        }
+        // Neither directory into itself: the other's new place is not
+        // below it.
+        for (moving, into) in [(&first, &to), (&second, &from)] {
+            if moving.kind != FileType::Directory {
+                continue;
+            }
+            let mut here = Some((*into).clone());
+            while let Some(location) = here {
+                if location.identity() == (moving.device, moving.inode) {
+                    return Err(Errno::EINVAL);
+                }
+                here = location.parent.clone();
+            }
+        }
+        from.inode.exchange(name, &to.inode, other)
+    }
+
     /// Remove the name `path`; with `directory`, an empty directory.
     pub fn unlink(&self, start: &Arc<Location>, path: &str, directory: bool) -> Result<()> {
         self.unlink_as(&ROOT, start, path, directory)
