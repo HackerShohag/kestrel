@@ -90,6 +90,7 @@ mod nr {
     pub const UTIMENSAT: u64 = 280;
     pub const STATFS: u64 = 137;
     pub const SETITIMER: u64 = 38;
+    pub const GETRUSAGE: u64 = 98;
     pub const ALARM: u64 = 37;
     pub const PREAD64: u64 = 17;
     pub const SYNC: u64 = 162;
@@ -199,6 +200,7 @@ mod nr {
     pub const UTIMENSAT: u64 = 88;
     pub const STATFS: u64 = 43;
     pub const SETITIMER: u64 = 103;
+    pub const GETRUSAGE: u64 = 165;
     pub const ALARM: u64 = u64::MAX;
     pub const PREAD64: u64 = 67;
     pub const SYNC: u64 = 81;
@@ -1005,6 +1007,49 @@ fn message_queues(checks: &mut Checks) {
         "POSIX message queues",
         sent && counted && first && unlinked,
         "a queue did not keep its messages in priority order, or did not go",
+    );
+}
+
+/// CPU time: a busy loop moves the process's CPU-time clock, an
+/// `ITIMER_PROF` goes off while the program only computes, and
+/// `getrusage` counts the time as user time.
+fn cpu_time(checks: &mut Checks) {
+    const SIGPROF: u64 = 27;
+    const ITIMER_PROF: u64 = 2;
+    const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+    let mut start = [0u64; 2];
+    call(
+        nr::CLOCK_GETTIME,
+        CLOCK_PROCESS_CPUTIME_ID,
+        start.as_mut_ptr() as u64,
+        0,
+    );
+    let caught_one = catch(SIGPROF, true);
+    // 20 ms of CPU time, once.
+    let timer = [0u64, 0, 0, 20_000];
+    let armed = call(nr::SETITIMER, ITIMER_PROF, timer.as_ptr() as u64, 0) == 0;
+    // Compute, never entering the kernel, until the signal comes (or for
+    // long past when it should have).
+    let mut spins = 0u64;
+    while caught() != SIGPROF && spins < 4_000_000_000 {
+        spins = core::hint::black_box(spins + 1);
+    }
+    let fired = caught() == SIGPROF;
+    let mut end = [0u64; 2];
+    call(
+        nr::CLOCK_GETTIME,
+        CLOCK_PROCESS_CPUTIME_ID,
+        end.as_mut_ptr() as u64,
+        0,
+    );
+    let ran = (end[0] * 1_000_000_000 + end[1]) - (start[0] * 1_000_000_000 + start[1]);
+    let mut usage = [0u64; 18];
+    call(nr::GETRUSAGE, 0, usage.as_mut_ptr() as u64, 0);
+    let user = usage[0] * 1_000_000 + usage[1];
+    checks.check(
+        "CPU time",
+        caught_one && armed && fired && ran >= 20_000_000 && user >= 10_000,
+        "ITIMER_PROF did not go off in a busy loop, or the CPU time did not count",
     );
 }
 
@@ -2495,6 +2540,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     core_dumps(&mut checks);
     splicing(&mut checks);
     message_queues(&mut checks);
+    cpu_time(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
