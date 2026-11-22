@@ -27,6 +27,19 @@ use crate::signal::SIGPIPE;
 
 /// How much a pipe holds, as on Linux.
 pub const CAPACITY: usize = 64 * 1024;
+const PAGE: usize = 4096;
+
+/// What a new pipe holds: 64 KiB, or less for those who are not root if
+/// `/proc/sys/fs/pipe-max-size` says less, as on Linux.
+fn initial_capacity() -> usize {
+    let root = family::current().is_none_or(|process| process.ids().euid == 0);
+    let max = crate::procfs::sys_number("fs", "pipe-max-size").unwrap_or(1 << 20) as usize;
+    if root || max >= CAPACITY {
+        CAPACITY
+    } else {
+        (max / PAGE).max(1) * PAGE
+    }
+}
 
 pub struct Pipe {
     data: SpinLock<VecDeque<u8>>,
@@ -37,6 +50,8 @@ pub struct Pipe {
     reader_opens: AtomicU64,
     writer_opens: AtomicU64,
     changed: WaitQueue,
+    /// How many bytes it holds (`F_SETPIPE_SZ`).
+    capacity: AtomicUsize,
     /// The file system node of a FIFO, which its ends report.
     node: Option<Arc<dyn Inode>>,
 }
@@ -53,6 +68,7 @@ pub fn pipe() -> (Arc<dyn File>, Arc<dyn File>) {
         reader_opens: AtomicU64::new(1),
         writer_opens: AtomicU64::new(1),
         changed: WaitQueue::new(),
+        capacity: AtomicUsize::new(initial_capacity()),
         node: None,
     });
     (Arc::new(ReadEnd(pipe.clone())), Arc::new(WriteEnd(pipe)))
@@ -87,6 +103,7 @@ pub fn open_fifo(
                     reader_opens: AtomicU64::new(0),
                     writer_opens: AtomicU64::new(0),
                     changed: WaitQueue::new(),
+                    capacity: AtomicUsize::new(initial_capacity()),
                     node: Some(node),
                 });
                 fifos.insert(key, Arc::downgrade(&pipe));
@@ -151,6 +168,27 @@ impl Pipe {
         len
     }
 
+    /// How many bytes it holds.
+    pub fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// `F_SETPIPE_SZ`: hold `size` bytes, rounded up to a power of two
+    /// pages (at least one); `EBUSY` if what is in it would not fit.
+    /// Returns the new size.
+    pub fn resize(&self, size: usize) -> Result<usize> {
+        let pages = size.div_ceil(PAGE).max(1).next_power_of_two();
+        let size = pages * PAGE;
+        let data = self.data.lock();
+        if data.len() > size {
+            return Err(Errno::EBUSY);
+        }
+        self.capacity.store(size, Ordering::Relaxed);
+        drop(data);
+        self.notify();
+        Ok(size)
+    }
+
     /// How many bytes are in it.
     pub fn len(&self) -> usize {
         self.data.lock().len()
@@ -158,7 +196,7 @@ impl Pipe {
 
     /// How many more bytes fit.
     pub fn room(&self) -> usize {
-        CAPACITY - self.len()
+        self.capacity().saturating_sub(self.len())
     }
 
     /// Whether every writer is gone: what is in it is the last.
@@ -194,7 +232,7 @@ impl Pipe {
             return Some(Err(Errno::EPIPE));
         }
         let mut data = self.data.lock();
-        let room = CAPACITY - data.len();
+        let room = self.capacity().saturating_sub(data.len());
         if room == 0 {
             return None;
         }
@@ -285,6 +323,11 @@ impl File for WriteEnd {
         Some(&self.0)
     }
 
+    /// `FIONREAD` answers on either end, as on Linux.
+    fn readable_bytes(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+
     fn write(&self, bytes: &[u8]) -> Result<usize> {
         let pipe = &self.0;
         let mut done = 0;
@@ -328,7 +371,7 @@ impl File for WriteEnd {
         let readers = self.0.readers.load(Ordering::Acquire);
         Readiness {
             readable: false,
-            writable: self.0.data.lock().len() < CAPACITY || readers == 0,
+            writable: self.0.data.lock().len() < self.0.capacity() || readers == 0,
             hangup: false,
         }
     }

@@ -72,12 +72,14 @@ fn find_conflict(
     end: u64,
     write: bool,
 ) -> Option<Lock> {
+    // The one that starts first, as Linux's sorted lists give it.
     table
         .files
         .get(&file)?
         .iter()
         .copied()
-        .find(|lock| lock.owner != owner && lock.overlaps(start, end) && (write || lock.write))
+        .filter(|lock| lock.owner != owner && lock.overlaps(start, end) && (write || lock.write))
+        .min_by_key(|lock| lock.start)
 }
 
 /// `F_GETLK`: what stands in the way, if anything.

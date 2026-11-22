@@ -9,8 +9,9 @@
 //! task of its own. One thread per process for now. Signals are delivered
 //! on the way back to user mode, through a frame on the user stack.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
@@ -122,6 +123,50 @@ fn readable(file: &Arc<dyn File>) -> bool {
 /// Whether `file` was opened for writing.
 fn writable(file: &Arc<dyn File>) -> bool {
     file.access_mode() != 0 && !file.vfs().is_some_and(|open| open.options().path)
+}
+
+/// `F_SETOWN_EX`'s kinds of owner.
+const F_OWNER_TID: i32 = 0;
+const F_OWNER_PID: i32 = 1;
+const F_OWNER_PGRP: i32 = 2;
+/// `F_GETLEASE` without a lease.
+const F_UNLCK: u64 = 2;
+
+/// What `fcntl` sets on an open file description: who gets its `SIGIO`
+/// (kind and id) and which signal, and its lease (write or read).
+#[derive(Clone, Copy, Default)]
+struct DescriptionState {
+    owner: Option<(i32, i32)>,
+    signal: u8,
+    lease: Option<bool>,
+}
+
+/// By the description's address, with a weak reference to know it is
+/// still the same description.
+static DESCRIPTIONS: SpinLock<BTreeMap<usize, (Weak<dyn File>, DescriptionState)>> =
+    SpinLock::new(BTreeMap::new());
+
+fn description_key(file: &Arc<dyn File>) -> usize {
+    Arc::as_ptr(file) as *const u8 as usize
+}
+
+fn owner_of(file: &Arc<dyn File>) -> DescriptionState {
+    DESCRIPTIONS
+        .lock()
+        .get(&description_key(file))
+        .filter(|(weak, _)| weak.strong_count() > 0)
+        .map(|(_, state)| *state)
+        .unwrap_or_default()
+}
+
+fn change_owner(file: &Arc<dyn File>, change: impl FnOnce(&mut DescriptionState)) {
+    let mut table = DESCRIPTIONS.lock();
+    // Descriptions that went leave their entries: drop those first.
+    table.retain(|_, (weak, _)| weak.strong_count() > 0);
+    let entry = table
+        .entry(description_key(file))
+        .or_insert_with(|| (Arc::downgrade(file), DescriptionState::default()));
+    change(&mut entry.1);
 }
 
 /// `/dev/zero`'s device number: mapping it gives anonymous memory.
@@ -5514,19 +5559,134 @@ impl Process {
                 .set_nonblocking(fd, argument & abi::O_NONBLOCK != 0)
                 .map(|()| 0),
             5..=7 | 36..=38 => self.record_lock(fd, command, argument),
-            // Pipes are one size: 64 KiB.
+            // F_SETPIPE_SZ, F_GETPIPE_SZ
             1031 | 1032 => {
                 let file = self.files().get(fd)?;
-                if file.metadata().kind != FileType::Fifo {
-                    return Err(Errno::EBADF);
+                let pipe = file.pipe().cloned().ok_or(Errno::EBADF)?;
+                if command == 1032 {
+                    return Ok(pipe.capacity() as u64);
                 }
-                if command == 1031 && argument > 1 << 20 {
+                if argument > i32::MAX as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                // Past pipe-max-size only for root (CAP_SYS_RESOURCE).
+                let max = crate::procfs::sys_number("fs", "pipe-max-size").unwrap_or(1 << 20);
+                if argument > max && self.shared.ids().euid != 0 {
                     return Err(Errno::EPERM);
                 }
-                Ok(crate::pipe::CAPACITY as u64)
+                pipe.resize(argument as usize).map(|size| size as u64)
+            }
+            // F_SETOWN, F_GETOWN, F_SETSIG, F_GETSIG, F_SETOWN_EX,
+            // F_GETOWN_EX: who gets SIGIO for the description, and which
+            // signal.
+            8 => {
+                let id = argument as i32;
+                let owner = match id {
+                    0 => None,
+                    id if id < 0 => Some((F_OWNER_PGRP, -id)),
+                    id => Some((F_OWNER_PID, id)),
+                };
+                self.set_owner(fd, owner)
+            }
+            9 => {
+                let file = self.files().get(fd)?;
+                Ok(match owner_of(&file).owner {
+                    Some((F_OWNER_PGRP, id)) => (-id) as i64 as u64,
+                    Some((_, id)) => id as u64,
+                    None => 0,
+                })
+            }
+            10 => {
+                if argument > u64::from(signal::NSIG) {
+                    return Err(Errno::EINVAL);
+                }
+                let file = self.files().get(fd)?;
+                change_owner(&file, |owner| owner.signal = argument as u8);
+                Ok(0)
+            }
+            11 => {
+                let file = self.files().get(fd)?;
+                Ok(u64::from(owner_of(&file).signal))
+            }
+            15 => {
+                let mut raw = [0u8; 8];
+                self.memory().read(argument, &mut raw)?;
+                let kind = i32::from_le_bytes(raw[..4].try_into().expect("4 bytes"));
+                let id = i32::from_le_bytes(raw[4..].try_into().expect("4 bytes"));
+                if !matches!(kind, F_OWNER_TID | F_OWNER_PID | F_OWNER_PGRP) {
+                    return Err(Errno::EINVAL);
+                }
+                self.set_owner(fd, (id != 0).then_some((kind, id)))
+            }
+            16 => {
+                let file = self.files().get(fd)?;
+                let (kind, id) = owner_of(&file).owner.unwrap_or((F_OWNER_PID, 0));
+                let mut raw = [0u8; 8];
+                raw[..4].copy_from_slice(&kind.to_le_bytes());
+                raw[4..].copy_from_slice(&id.to_le_bytes());
+                self.memory().write(argument, &raw)?;
+                Ok(0)
+            }
+            // F_SETLEASE, F_GETLEASE
+            1024 => self.set_lease(fd, argument),
+            1025 => {
+                let file = self.files().get(fd)?;
+                Ok(owner_of(&file)
+                    .lease
+                    .map_or(F_UNLCK, |write| u64::from(write)))
             }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// `F_SETOWN` and `F_SETOWN_EX`: the process or group must exist.
+    fn set_owner(&mut self, fd: u64, owner: Option<(i32, i32)>) -> Result<u64> {
+        let file = self.files().get(fd)?;
+        if let Some((kind, id)) = owner {
+            let exists = match kind {
+                F_OWNER_TID => family::find_thread(id as u32).is_some(),
+                F_OWNER_PGRP => family::all()
+                    .iter()
+                    .any(|process| process.group() == id as u32),
+                _ => family::find(id as u32).is_some(),
+            };
+            if !exists {
+                return Err(Errno::ESRCH);
+            }
+        }
+        change_owner(&file, |current| current.owner = owner);
+        Ok(0)
+    }
+
+    /// `F_SETLEASE`: a read lease (0) on a file opened only for reading
+    /// that nobody writes to, a write lease (1) on one nobody else has
+    /// open for writing, or none (2); the file's owner's (or root's).
+    /// Leases are kept and reported; opening the file does not break
+    /// them yet.
+    fn set_lease(&mut self, fd: u64, kind: u64) -> Result<u64> {
+        let file = self.files().get(fd)?;
+        let Some(open) = file.vfs() else {
+            return Err(Errno::EINVAL);
+        };
+        let metadata = open.inode().metadata();
+        if metadata.kind != FileType::Regular || kind > 2 {
+            return Err(Errno::EINVAL);
+        }
+        let ids = self.shared.ids();
+        if ids.fsuid != 0 && ids.fsuid != metadata.uid {
+            return Err(Errno::EACCES);
+        }
+        let writers = crate::file::text::writers(open.inode());
+        let own = u32::from(file.access_mode() != 0);
+        let lease = match kind {
+            0 if file.access_mode() != 0 || writers > 0 => return Err(Errno::EAGAIN),
+            0 => Some(false),
+            1 if writers > own => return Err(Errno::EAGAIN),
+            1 => Some(true),
+            _ => None,
+        };
+        change_owner(&file, |owner| owner.lease = lease);
+        Ok(0)
     }
 
     /// `F_GETLK`, `F_SETLK`, `F_SETLKW` (5 to 7) and their `F_OFD_*`

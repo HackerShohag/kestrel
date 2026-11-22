@@ -232,6 +232,11 @@ pub mod text {
         release(key(inode), |entry| entry.0 = entry.0.saturating_sub(1));
     }
 
+    /// How many open file descriptions write to `inode` (for leases).
+    pub fn writers(inode: &Arc<dyn Inode>) -> u32 {
+        USES.lock().get(&key(inode)).map_or(0, |entry| entry.0)
+    }
+
     /// Whether `inode` runs as a program now.
     pub fn is_running(inode: &Arc<dyn Inode>) -> bool {
         USES.lock()

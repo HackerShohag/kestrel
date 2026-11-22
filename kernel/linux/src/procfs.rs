@@ -56,8 +56,9 @@ const PER_PROCESS: [(&str, FileType); 11] = [
 /// has them. Read-only.
 /// Paths below `/proc/sys`, a subdirectory after its parent.
 const SYS_DIRECTORIES: [&str; 4] = ["fs", "fs/mqueue", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 27] = [
+const SYS: [(&str, &str, &str); 28] = [
     ("fs", "file-max", "1048576\n"),
+    ("fs", "lease-break-time", "45\n"),
     ("fs/mqueue", "msg_default", "10\n"),
     ("fs/mqueue", "msg_max", "10\n"),
     ("fs/mqueue", "msgsize_default", "8192\n"),
