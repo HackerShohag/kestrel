@@ -128,6 +128,18 @@ pub fn is_privilege_fault(reason: ReturnReason) -> bool {
     )
 }
 
+/// Run `context` until it stops for something other than an interrupt:
+/// one that was pending as the program was entered is taken before its
+/// first instruction, and says nothing about the context.
+fn execute_past_interrupts(context: &mut UserContext, vm: &VmSpace) -> ReturnReason {
+    loop {
+        let reason = context.execute(vm);
+        if !matches!(reason, ReturnReason::Interrupted) {
+            return reason;
+        }
+    }
+}
+
 /// Contexts that would be dangerous if the kernel took them at face
 /// value, and privileged state a program must not get.
 pub fn hostile_contexts(vm: &VmSpace) -> Result<(), String> {
@@ -135,7 +147,7 @@ pub fn hostile_contexts(vm: &VmSpace) -> Result<(), String> {
     // exception of the program, not a jump.
     let mut kernel_pc = context(0);
     kernel_pc.pc = hostile_contexts as *const () as u64;
-    let reason = kernel_pc.execute(vm);
+    let reason = execute_past_interrupts(&mut kernel_pc, vm);
     check!(
         matches!(
             reason,
@@ -149,7 +161,7 @@ pub fn hostile_contexts(vm: &VmSpace) -> Result<(), String> {
     );
     let mut odd_pc = context(0);
     odd_pc.pc = CODE + 2;
-    let reason = odd_pc.execute(vm);
+    let reason = execute_past_interrupts(&mut odd_pc, vm);
     check!(
         matches!(
             reason,

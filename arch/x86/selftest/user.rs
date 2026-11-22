@@ -118,10 +118,23 @@ pub fn is_privilege_fault(reason: ReturnReason) -> bool {
     )
 }
 
+/// Run `context` until it stops for something other than an interrupt:
+/// one that was pending as the program was entered is taken before its
+/// first instruction, and says nothing about the context.
+fn execute_past_interrupts(context: &mut UserContext, vm: &VmSpace) -> ReturnReason {
+    loop {
+        let reason = context.execute(vm);
+        if !matches!(reason, ReturnReason::Interrupted) {
+            return reason;
+        }
+    }
+}
+
 /// Contexts the CPU must never be asked to enter, and privileged state a
 /// program must not get.
 pub fn hostile_contexts(vm: &VmSpace) -> Result<(), String> {
-    let refused = |context: &mut UserContext| is_privilege_fault(context.execute(vm));
+    let refused =
+        |context: &mut UserContext| is_privilege_fault(execute_past_interrupts(context, vm));
 
     let mut kernel_rip = context(0);
     kernel_rip.rip = hostile_contexts as *const () as u64;
