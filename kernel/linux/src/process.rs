@@ -586,8 +586,13 @@ fn load(
     depth: usize,
 ) -> Result<Loaded> {
     let location = vfs.resolve_as(creds, cwd, path, true)?;
-    let image = read_file(&location, creds)?;
     let metadata = location.inode().metadata();
+    // Nothing runs from a noexec mount.
+    let mount = vfs.flags_of(metadata.device);
+    if mount & kestrel_vfs::vfs::MOUNT_NO_EXEC != 0 {
+        return Err(Errno::EACCES);
+    }
+    let image = read_file(&location, creds)?;
     if image.starts_with(b"#!") {
         if depth >= MAX_INTERPRETERS {
             return Err(Errno::ELOOP);
@@ -706,11 +711,13 @@ fn load(
     context.set_pc(parsed.entry);
     context.set_stack_pointer(pointer);
     use kestrel_vfs::permission::{SET_GID, SET_UID};
+    // Set-ID bits mean nothing on a nosuid mount.
+    let honoured = mount & kestrel_vfs::vfs::MOUNT_NO_SUID == 0;
     let set_ids = (
-        (metadata.permissions & SET_UID != 0).then_some(metadata.uid),
+        (honoured && metadata.permissions & SET_UID != 0).then_some(metadata.uid),
         // Set-group-ID without group execute is mandatory locking, not
         // an identity, as on Linux.
-        (metadata.permissions & SET_GID != 0 && metadata.permissions & 0o010 != 0)
+        (honoured && metadata.permissions & SET_GID != 0 && metadata.permissions & 0o010 != 0)
             .then_some(metadata.gid),
     );
     Ok(Loaded {
@@ -1621,7 +1628,8 @@ impl Process {
                     .vfs
                     .resolve_as(&self.creds(), &self.cwd(), &path, true)?;
                 let stats = location.inode().statfs()?;
-                self.write_statfs(a[1], &stats)
+                let flags = self.vfs.flags_of(location.inode().metadata().device);
+                self.write_statfs(a[1], &stats, flags)
             }
             Call::Fstatfs => {
                 let file = self.files().get(a[0])?;
@@ -1644,7 +1652,8 @@ impl Process {
                         name_max: 255,
                     },
                 };
-                self.write_statfs(a[1], &stats)
+                let flags = self.vfs.flags_of(file.metadata().device);
+                self.write_statfs(a[1], &stats, flags)
             }
             Call::Alarm => {
                 let after = (a[0] != 0).then(|| (Duration::from_secs(a[0]), Duration::ZERO));
@@ -2117,12 +2126,27 @@ impl Process {
                 if a[1] & !0xF != 0 {
                     return Err(Errno::EINVAL);
                 }
+                const MNT_FORCE: u64 = 1;
+                const MNT_DETACH: u64 = 2;
+                const MNT_EXPIRE: u64 = 4;
+                const UMOUNT_NOFOLLOW: u64 = 8;
+                // Expiring is not forcing or detaching.
+                if a[1] & MNT_EXPIRE != 0 && a[1] & (MNT_FORCE | MNT_DETACH) != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 if self.shared.ids().euid != 0 {
                     return Err(Errno::EPERM);
                 }
                 let path = self.path(a[0])?;
                 let cwd = self.cwd();
-                self.vfs.unmount_as(&self.creds(), &cwd, &path).map(|()| 0)
+                let how = kestrel_vfs::vfs::Unmount {
+                    detach: a[1] & MNT_DETACH != 0,
+                    expire: a[1] & MNT_EXPIRE != 0,
+                    no_follow: a[1] & UMOUNT_NOFOLLOW != 0,
+                };
+                self.vfs
+                    .unmount_with(&self.creds(), &cwd, &path, how)
+                    .map(|()| 0)
             }
             Call::Mknod => self.mknod(AT_FDCWD, a[0], a[1], a[2]),
             Call::Mknodat => self.mknod(a[0], a[1], a[2], a[3]),
@@ -3653,8 +3677,31 @@ impl Process {
     }
 
     /// A `struct statfs`, the same on both architectures.
-    fn write_statfs(&mut self, address: u64, stats: &kestrel_vfs::FsStats) -> Result<u64> {
+    /// `struct statfs` for `stats`, with the mount's `flags` (`f_flags`:
+    /// the `ST_*` bits, which are the mount flags' own values).
+    fn write_statfs(
+        &mut self,
+        address: u64,
+        stats: &kestrel_vfs::FsStats,
+        flags: u32,
+    ) -> Result<u64> {
+        const MS_NOSYMFOLLOW: u32 = 0x100;
+        const MS_NOATIME: u32 = 0x400;
+        const MS_STRICTATIME: u32 = 1 << 24;
+        const ST_NOSYMFOLLOW: u32 = 0x2000;
+        const ST_RELATIME: u32 = 0x1000;
+        // ST_RDONLY, NOSUID, NODEV, NOEXEC, NOATIME and NODIRATIME are the
+        // MS_ bits; nosymfollow has a number of its own, and relatime is
+        // what a mount has unless it says noatime or strictatime.
+        let mut st = flags & (1 | 2 | 4 | 8 | 0x400 | 0x800);
+        if flags & MS_NOSYMFOLLOW != 0 {
+            st |= ST_NOSYMFOLLOW;
+        }
+        if flags & (MS_NOATIME | MS_STRICTATIME) == 0 {
+            st |= ST_RELATIME;
+        }
         let mut out = [0u8; 120];
+        out[80..88].copy_from_slice(&u64::from(st).to_le_bytes());
         let fields = [
             stats.kind,
             stats.block_size,
@@ -6065,6 +6112,13 @@ impl Process {
             abi::open_options(flags, mode & !u64::from(self.umask())),
         )?;
         let metadata = file.inode().metadata();
+        // A device node on a nodev mount opens nothing.
+        if matches!(metadata.kind, FileType::CharDevice | FileType::BlockDevice)
+            && flags & abi::O_PATH == 0
+            && self.vfs.flags_of(metadata.device) & kestrel_vfs::vfs::MOUNT_NO_DEV != 0
+        {
+            return Err(Errno::EACCES);
+        }
         if flags & abi::O_TRUNC != 0 && metadata.kind == FileType::Regular {
             crate::pagecache::truncated(file.inode(), 0);
         }
@@ -6178,11 +6232,12 @@ impl Process {
         let cwd = self.cwd();
         const MS_RDONLY: u64 = 1;
         let point = self.vfs.resolve_as(&self.creds(), &cwd, &target, true)?;
+        // The flags a mount keeps: read-only, nosuid, nodev, noexec,
+        // nosymfollow.
+        // ... and how access times go (noatime, nodiratime, strictatime).
+        let kept = (flags & (MS_RDONLY | 2 | 4 | 8 | 0x100 | 0x400 | 0x800 | 1 << 24)) as u32;
         if flags & MS_REMOUNT != 0 {
-            return self
-                .vfs
-                .set_read_only(&cwd, &target, flags & MS_RDONLY != 0)
-                .map(|()| 0);
+            return self.vfs.set_flags(&cwd, &target, kept).map(|()| 0);
         }
         if flags & PROPAGATION != 0 {
             return Ok(0);
@@ -6219,9 +6274,7 @@ impl Process {
                 _ => return Err(Errno::ENODEV),
             }
         };
-        self.vfs
-            .mount_with(&cwd, &target, root, flags & MS_RDONLY != 0)
-            .map(|()| 0)
+        self.vfs.mount_flags(&cwd, &target, root, kept).map(|()| 0)
     }
 
     /// `shmat`: attach segment `id` at `address` (rounded down with
@@ -7017,6 +7070,13 @@ impl Process {
             let mode = file.access_mode();
             if mode == 1 || (shared && protection & PROT_WRITE != 0 && mode == 0) {
                 return Err(Errno::EACCES);
+            }
+            // Code from a noexec mount does not run (EPERM, as on Linux).
+            const PROT_EXEC: u64 = 4;
+            if protection & PROT_EXEC != 0
+                && self.vfs.flags_of(metadata.device) & kestrel_vfs::vfs::MOUNT_NO_EXEC != 0
+            {
+                return Err(Errno::EPERM);
             }
         }
         let protection_bits = Protection::from_bits(protection);
