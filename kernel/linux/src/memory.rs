@@ -75,6 +75,14 @@ struct Shared {
     read_only: bool,
 }
 
+impl Region {
+    /// Whether its pages may be shared read-only after `fork` and copied
+    /// when written: private and not held by the kernel.
+    fn copies_on_write(&self) -> bool {
+        self.shared.is_none() && !self.pinned
+    }
+}
+
 impl Shared {
     /// The page of `pages` behind address `page`. Wrapping: a mapping
     /// moved by `mremap` keeps its pages with a base that may lie below
@@ -98,6 +106,10 @@ struct Region {
     /// `mlock`ed: its pages stay in memory. There is no swap, so that
     /// holds for every page anyway; what it changes is what `VmLck` says.
     locked: bool,
+    /// The kernel holds its frames too (`kq` queues): `fork` copies its
+    /// pages at once instead of sharing them copy-on-write, so the
+    /// kernel's frames stay the parent's.
+    pinned: bool,
 }
 
 /// What `fork` gives the child of a region.
@@ -159,8 +171,10 @@ impl Memory {
         })
     }
 
-    /// A copy of this address space, page by page: the child's for
-    /// `fork`. Writes by either side are not seen by the other.
+    /// A copy of this address space: the child's for `fork`. Writes by
+    /// either side are not seen by the other: private pages are shared
+    /// read-only by both, and the first to write one gets it for itself
+    /// (copy-on-write, in `fault`).
     pub fn duplicate(&self) -> Result<Memory> {
         // Locks are not inherited, as on Linux.
         let mut regions = self.regions.clone();
@@ -176,6 +190,8 @@ impl Memory {
             lock_future: false,
             program: self.program.clone(),
         };
+        let mut pages = Vec::new();
+        let mut protect = Vec::new();
         for (address, frame, perms) in self.vm.pages() {
             let Some((_, region)) = self.region(address as u64) else {
                 continue;
@@ -185,11 +201,31 @@ impl Memory {
             }
             // A shared mapping's page is the same frame in the child.
             let page = if region.shared.is_some() {
-                frame
+                (frame, perms)
+            } else if region.pinned {
+                (frame.duplicate().ok_or(Errno::ENOMEM)?, perms)
             } else {
-                frame.duplicate().ok_or(Errno::ENOMEM)?
+                if perms.write {
+                    protect.push(address);
+                }
+                let read_only = VmPerms {
+                    write: false,
+                    ..perms
+                };
+                (frame, read_only)
             };
-            copy.vm.map(address, page, perms).map_err(vm_error)?;
+            pages.push((address, page));
+        }
+        // The parent's side first: once the child has a page, neither may
+        // write it in place.
+        self.vm
+            .protect(&protect, |perms, _| VmPerms {
+                write: false,
+                ..perms
+            })
+            .map_err(vm_error)?;
+        for (address, (frame, perms)) in pages {
+            copy.vm.map(address, frame, perms).map_err(vm_error)?;
         }
         Ok(copy)
     }
@@ -202,6 +238,7 @@ impl Memory {
         let len = frames.len() as u64 * PAGE;
         let start = self.find_space(len).ok_or(Errno::ENOMEM)?;
         self.add(start, start + len, Protection::of(VmPerms::READ_WRITE))?;
+        self.regions.get_mut(&start).expect("just added").pinned = true;
         for (index, frame) in frames.iter().enumerate() {
             self.vm
                 .map(
@@ -607,6 +644,7 @@ impl Memory {
                 from_file: false,
                 fork: Fork::Copy,
                 locked: self.lock_future,
+                pinned: false,
             },
         );
         Ok(())
@@ -624,10 +662,14 @@ impl Memory {
             return false;
         };
         let page = page_down(address);
-        if let Some((_, mapped)) = self.vm.query(page as usize) {
+        // The frame handle `query` gives is dropped at once: `own` needs
+        // to see whether anyone else holds the frame.
+        if let Some(mapped) = self.vm.query(page as usize).map(|(_, perms)| perms) {
             return match access {
                 Access::Read => true,
-                Access::Write => mapped.write,
+                Access::Write if mapped.write => true,
+                // Shared copy-on-write after `fork`.
+                Access::Write => perms.write && region.copies_on_write() && self.own(page, perms),
                 Access::Execute => mapped.execute,
             };
         }
@@ -642,13 +684,49 @@ impl Memory {
         self.vm.map(page as usize, frame, perms).is_ok()
     }
 
+    /// Give the private page at `page` a frame of its own, mapped with
+    /// `perms`: the one it has if nothing else holds it, a copy otherwise.
+    /// Whether it worked.
+    fn own(&self, page: u64, perms: VmPerms) -> bool {
+        let page = page as usize;
+        let mut alone = false;
+        let taken = self.vm.protect(&[page], |now, sole| {
+            alone = sole;
+            if sole { perms } else { now }
+        });
+        if taken.is_err() {
+            return false;
+        }
+        if alone {
+            return true;
+        }
+        let Some(copy) = self.vm.query(page).and_then(|(frame, _)| frame.duplicate()) else {
+            return false;
+        };
+        // Other threads that touch the page meanwhile fault, and wait for
+        // the memory lock this runs under.
+        self.vm.unmap(page).is_ok() && self.vm.map(page, copy, perms).is_ok()
+    }
+
     /// The frame behind the page at `address`, mapping one if the region
     /// allows; for the kernel's own copies, which may write to a page the
-    /// program may only read (the loader filling a code segment).
+    /// program may only read (the loader filling a code segment, a
+    /// debugger's `PTRACE_POKETEXT`). A private page shared copy-on-write
+    /// is made the process's own first.
     pub fn frame(&mut self, address: u64) -> Result<UFrame> {
         let page = page_down(address) as usize;
-        if let Some((frame, _)) = self.vm.query(page) {
-            return Ok(frame);
+        let private = self
+            .region(address)
+            .is_some_and(|(_, region)| region.copies_on_write());
+        if let Some(perms) = self.vm.query(page).map(|(_, perms)| perms) {
+            if private && !self.own(page as u64, perms) {
+                return Err(Errno::ENOMEM);
+            }
+            return self
+                .vm
+                .query(page)
+                .map(|(frame, _)| frame)
+                .ok_or(Errno::EFAULT);
         }
         if !self.fault(address, Access::Read) {
             return Err(Errno::EFAULT);
@@ -684,6 +762,7 @@ impl Memory {
             match self.vm.write_bytes(at as usize, &data[done..done + len]) {
                 Ok(()) => done += len,
                 Err(VmError::NotMapped) if self.fault(at, Access::Read) => {}
+                Err(VmError::NotWritable) if self.fault(at, Access::Write) => {}
                 Err(_) => return Err(Errno::EFAULT),
             }
         }
@@ -763,6 +842,7 @@ impl Memory {
             from_file: false,
             fork: Fork::Copy,
             locked: self.lock_future,
+            pinned: false,
         };
         if new_end > old_end {
             if !self.is_free(old_end, new_end) {
@@ -941,16 +1021,41 @@ impl Memory {
                 region.protection = protection;
             }
         }
-        // Pages already there change too: map the same frames again.
-        let mut page = start;
-        while page < end {
-            if let Some((frame, _)) = self.vm.query(page as usize) {
-                self.vm.unmap(page as usize).map_err(vm_error)?;
-                if let Some(perms) = protection.0 {
-                    self.vm.map(page as usize, frame, perms).map_err(vm_error)?;
-                }
-            }
-            page += PAGE;
+        // Pages already there change too.
+        let Some(perms) = protection.0 else {
+            self.vm
+                .unmap_range(start as usize, (end - start) as usize)
+                .map_err(vm_error)?;
+            return Ok(());
+        };
+        let mapped: Vec<usize> = self
+            .vm
+            .pages()
+            .into_iter()
+            .map(|(address, _, _)| address)
+            .filter(|&address| (start..end).contains(&(address as u64)))
+            .collect();
+        for (&at, region) in self.regions.range(start..end) {
+            let pages: Vec<usize> = mapped
+                .iter()
+                .copied()
+                .filter(|&address| (at..region.end).contains(&(address as u64)))
+                .collect();
+            // A page still shared copy-on-write stays read-only until
+            // written.
+            let copies = region.copies_on_write();
+            self.vm
+                .protect(&pages, |_, alone| {
+                    if perms.write && copies && !alone {
+                        VmPerms {
+                            write: false,
+                            ..perms
+                        }
+                    } else {
+                        perms
+                    }
+                })
+                .map_err(vm_error)?;
         }
         Ok(())
     }

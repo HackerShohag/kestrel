@@ -2336,6 +2336,66 @@ fn unix_sockets(checks: &mut Checks) {
     );
 }
 
+/// `fork` shares private pages copy-on-write: whoever writes one gets
+/// it for itself, whether the program writes it, the kernel does (a
+/// `read` into it), or it was read-only and made writable after the fork.
+fn copy_on_write(checks: &mut Checks) {
+    const PRIVATE_ANONYMOUS: u64 = 0x02 | 0x20;
+    let page = syscall(nr::MMAP, [0, 3 * 4096, 3, PRIVATE_ANONYMOUS, u64::MAX, 0]);
+    if page <= 0 {
+        checks.check("copy-on-write fork", false, "mmap failed");
+        return;
+    }
+    let page = page as u64;
+    let word = |index: u64| (page + index * 4096) as *mut u64;
+    for index in 0..3 {
+        // SAFETY: the three pages were mapped readable and writable above.
+        unsafe { word(index).write_volatile(index + 1) };
+    }
+    // The third page is read-only at the fork.
+    let protected = call(nr::MPROTECT, page + 2 * 4096, 4096, 1) == 0;
+    let mut pipe = [0i32; 2];
+    let piped = syscall(nr::PIPE2, [pipe.as_mut_ptr() as u64, 0, 0, 0, 0, 0]) == 0;
+    let child = fork();
+    if child == 0 {
+        // SAFETY: as above; the mapping was inherited.
+        let saw = unsafe { word(0).read_volatile() == 1 && word(1).read_volatile() == 2 };
+        // SAFETY: as above.
+        unsafe { word(0).write_volatile(100) };
+        // The kernel writes the second page.
+        let read = call(nr::READ, pipe[0] as u64, word(1) as u64, 8) == 8;
+        let writable = call(nr::MPROTECT, page + 2 * 4096, 4096, 3) == 0;
+        // SAFETY: the page was made writable just now.
+        unsafe { word(2).write_volatile(300) };
+        // SAFETY: as above.
+        let own = unsafe {
+            word(0).read_volatile() == 100
+                && word(1).read_volatile() == 200
+                && word(2).read_volatile() == 300
+        };
+        exit(if saw && read && writable && own { 0 } else { 1 });
+    }
+    let fed = write(pipe[1] as u64, &200u64.to_le_bytes()) == 8;
+    let child_ok = wait(child) == Some(0);
+    // SAFETY: as above.
+    let kept = unsafe {
+        word(0).read_volatile() == 1 && word(1).read_volatile() == 2 && word(2).read_volatile() == 3
+    };
+    // The parent's pages are its own again: writing them works.
+    // SAFETY: the first two pages are still readable and writable here.
+    unsafe { word(0).write_volatile(7) };
+    // SAFETY: as above.
+    let wrote = unsafe { word(0).read_volatile() } == 7;
+    call(nr::CLOSE, pipe[0] as u64, 0, 0);
+    call(nr::CLOSE, pipe[1] as u64, 0, 0);
+    call(nr::MUNMAP, page, 3 * 4096, 0);
+    checks.check(
+        "copy-on-write fork",
+        protected && piped && fed && child_ok && kept && wrote,
+        "a page written after fork was seen by the other process, or lost",
+    );
+}
+
 /// `MAP_SHARED`: a page a child writes and its parent reads, and a file
 /// mapping that writes back.
 fn shared_memory(checks: &mut Checks) {
@@ -2704,6 +2764,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     system_files(&mut checks);
     event_files(&mut checks);
     unix_sockets(&mut checks);
+    copy_on_write(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);
