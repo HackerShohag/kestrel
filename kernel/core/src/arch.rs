@@ -22,7 +22,7 @@
 //! - **Console**: `serial::Serial`, and `serial::device` with
 //!   `serial::relocate` for a console whose registers are memory mapped.
 //! - **Interrupt controller** (`intc`): `classify`, `end_of_interrupt`,
-//!   `send_ipi`, `stop_other_cpus`, `route`, `set_line_masked`,
+//!   `send_ipi`, `send_nmi`, `stop_other_cpus`, `route`, `set_line_masked`,
 //!   `msi_compose` and `msi_release` with `MsiMessage`, `owns_memory`, the
 //!   identifiers `RESCHEDULE` and `TLB_FLUSH`, and `DEVICE_LINES`.
 //! - **Clock and timer** (`timer`): `init`, `counter`, `start_periodic`,

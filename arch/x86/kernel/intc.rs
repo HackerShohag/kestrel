@@ -59,6 +59,12 @@ pub(crate) fn send_ipi(hardware_id: u64, id: u32) {
     apic::send_ipi(hardware_id as u32, id as u8);
 }
 
+/// Send a non-maskable interrupt to the CPU with this local APIC ID.
+pub(crate) fn send_nmi(hardware_id: u64) -> bool {
+    apic::send_nmi(hardware_id as u32);
+    true
+}
+
 /// Stop every other CPU for good. Used on panic.
 pub(crate) fn stop_other_cpus() {
     apic::halt_other_cpus();

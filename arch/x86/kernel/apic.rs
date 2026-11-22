@@ -178,6 +178,13 @@ pub(crate) fn send_ipi(apic_id: u32, vector: u8) {
     send(apic_id, vector as u32);
 }
 
+/// Send a non-maskable interrupt to the CPU with local APIC `apic_id`
+/// (delivery mode NMI; the vector is ignored).
+pub(crate) fn send_nmi(apic_id: u32) {
+    const DELIVERY_NMI: u32 = 0b100 << 8;
+    send(apic_id, DELIVERY_NMI);
+}
+
 /// Send interrupt `vector` to every CPU except the caller.
 pub(crate) fn send_ipi_all_but_self(vector: u8) {
     send(0, ICR_ALL_BUT_SELF | vector as u32);

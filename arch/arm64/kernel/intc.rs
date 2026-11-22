@@ -318,6 +318,12 @@ pub(crate) fn end_of_interrupt(id: u32) {
 }
 
 /// Send software interrupt `id` to the CPU with `hardware_id`.
+/// A non-maskable interrupt: the GIC has none (pseudo-NMIs through
+/// interrupt priorities are not used), so none is sent.
+pub(crate) fn send_nmi(_hardware_id: u64) -> bool {
+    false
+}
+
 pub(crate) fn send_ipi(hardware_id: u64, id: u32) {
     let target = hardware_id & 0xFF;
     // The register addresses a group of sixteen CPUs that differ in the

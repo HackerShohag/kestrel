@@ -235,12 +235,30 @@ pub(crate) const STRAY: [u64; 4] = [17, 21, 29, 30];
 
 /// The interrupt flag in a saved `RFLAGS`.
 const RFLAGS_INTERRUPTS: u64 = 1 << 9;
+const NMI: u64 = 2;
 const BREAKPOINT: u64 = 3;
 const PAGE_FAULT: u64 = 14;
 
 /// Called by the entry assembly with the saved state of the interrupted code.
 extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
     match frame.vector {
+        // Another CPU asked where this one is: it answers no maskable
+        // interrupt, so it may hold a spin lock, the console's too. Print
+        // without the lock, and go on.
+        NMI => {
+            let cpu = crate::cpu::current_id();
+            if crate::cpu::take_report_request() {
+                crate::console::emergency_print(format_args!(
+                    "CPU {cpu} answers no interrupts; it is at {:#x}\n{:#x?}\n",
+                    frame.rip, frame
+                ));
+            } else {
+                crate::console::emergency_print(format_args!(
+                    "CPU {cpu}: non-maskable interrupt at {:#x}\n",
+                    frame.rip
+                ));
+            }
+        }
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }

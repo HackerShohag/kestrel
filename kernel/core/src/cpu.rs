@@ -55,6 +55,11 @@ pub(crate) struct CpuLocal {
     /// critical section that forbids preemption: context switches, idle
     /// passes, and interrupts that found the running task outside one.
     pub(crate) quiescent: AtomicU64,
+    /// Interrupts this CPU has taken: a count other CPUs watch to see that
+    /// it still answers (a lockup detector).
+    pub(crate) interrupts: AtomicU64,
+    /// Another CPU asked this one to say where it is (`request_report`).
+    pub(crate) report_requested: AtomicBool,
     /// The user address space loaded on this CPU, kept alive while it is.
     pub(crate) active_vm: Cell<Option<Arc<VmInner>>>,
     /// An address space taken off this CPU while it waited for a spin lock,
@@ -102,6 +107,8 @@ impl CpuLocal {
             switch_prev: Cell::new(None),
             need_resched: Cell::new(false),
             quiescent: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
+            report_requested: AtomicBool::new(false),
             active_vm: Cell::new(None),
             released_vm: Cell::new(None),
             flush_requested: AtomicU64::new(0),
@@ -196,6 +203,54 @@ pub fn current_id() -> usize {
     // reading the pointer and reading the index, the answer names the CPU
     // it was on a moment ago, which is all a hint promises.
     unsafe { (*arch::cpu::local_ptr()).index }
+}
+
+/// How many interrupts CPU `index` has taken, if it is online. A CPU
+/// that is sent interrupts ([`kick`]) and whose count does not move has
+/// them masked: it is stuck where it cannot be preempted.
+pub fn interrupts_taken(index: usize) -> Option<u64> {
+    let cpu = get(index)?;
+    cpu.online
+        .load(Ordering::Acquire)
+        .then(|| cpu.interrupts.load(Ordering::Acquire))
+}
+
+/// Ask CPU `index` to print where it is, with an interrupt it cannot
+/// mask (a non-maskable interrupt on x86-64), for a CPU that answers no
+/// other. False where the architecture has no such interrupt (AArch64:
+/// the GIC's pseudo-NMIs are not used) or the CPU is not online.
+pub fn request_report(index: usize) -> bool {
+    let Some(cpu) = get(index) else {
+        return false;
+    };
+    if !cpu.online.load(Ordering::Acquire) || index == current_id() {
+        return false;
+    }
+    cpu.report_requested.store(true, Ordering::Release);
+    intc::send_nmi(cpu.hw_id.load(Ordering::Acquire))
+}
+
+/// Non-maskable interrupts that came for a report, since boot.
+static REPORTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many CPUs have printed where they were when asked.
+pub fn reports_made() -> u64 {
+    REPORTS.load(Ordering::Acquire)
+}
+
+/// A non-maskable interrupt arrived: whether it was a report another CPU
+/// asked for (`request_report`), in which case the caller prints where
+/// the CPU was. Counted as an interrupt taken.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub(crate) fn take_report_request() -> bool {
+    let irq = IrqGuard::new();
+    let cpu = local(&irq);
+    cpu.interrupts.fetch_add(1, Ordering::Release);
+    let asked = cpu.report_requested.swap(false, Ordering::AcqRel);
+    if asked {
+        REPORTS.fetch_add(1, Ordering::Release);
+    }
+    asked
 }
 
 /// Interrupt CPU `index` so that it looks for runnable tasks. Scheduling

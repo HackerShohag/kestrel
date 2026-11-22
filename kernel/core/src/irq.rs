@@ -47,6 +47,10 @@ pub fn unexpected_count() -> u64 {
 }
 
 fn dispatch(id: u32) {
+    {
+        let irq = crate::sync::IrqGuard::new();
+        cpu::local(&irq).interrupts.fetch_add(1, Ordering::Release);
+    }
     match intc::classify(id) {
         Interrupt::Timer => {
             intc::end_of_interrupt(id);
