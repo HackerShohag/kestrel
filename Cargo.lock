@@ -98,6 +98,7 @@ dependencies = [
 name = "kestrel-linux"
 version = "0.1.0"
 dependencies = [
+ "kestrel-blk",
  "kestrel-core",
  "kestrel-net",
  "kestrel-sched",
