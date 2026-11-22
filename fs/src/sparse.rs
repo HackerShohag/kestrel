@@ -8,6 +8,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::Entry;
 use alloc::vec::Vec;
 
 use crate::errno::{Errno, Result};
@@ -76,15 +77,14 @@ impl Sparse {
             let at = offset + done as u64;
             let (page, within) = (at / PAGE as u64, (at % PAGE as u64) as usize);
             let chunk = (PAGE - within).min(bytes.len() - done);
-            if !self.pages.contains_key(&page) {
-                let fresh = match zeroed_page() {
-                    Ok(fresh) => fresh,
+            let target = match self.pages.entry(page) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => match zeroed_page() {
+                    Ok(fresh) => entry.insert(fresh),
                     Err(error) if done == 0 => return Err(error),
                     Err(_) => break,
-                };
-                self.pages.insert(page, fresh);
-            }
-            let target = self.pages.get_mut(&page).expect("just made");
+                },
+            };
             target[within..within + chunk].copy_from_slice(&bytes[done..done + chunk]);
             done += chunk;
         }

@@ -54,9 +54,9 @@ impl Location {
     }
 }
 
-/// A mount: the (device, inode) of the directory it covers, and the root
-/// of what is mounted there.
-type Mount = ((u64, u64), Arc<dyn Inode>, String);
+/// A mount: the (device, inode) of the directory it covers, the root of
+/// what is mounted there, where, and whether it is read-only.
+type Mount = ((u64, u64), Arc<dyn Inode>, String, bool);
 
 /// The file system tree: a root and what is mounted where.
 pub struct Vfs {
@@ -103,6 +103,18 @@ impl Vfs {
     /// Mount the file system whose root directory is `root` on the
     /// directory at `path`.
     pub fn mount(&self, start: &Arc<Location>, path: &str, root: Arc<dyn Inode>) -> Result<()> {
+        self.mount_with(start, path, root, false)
+    }
+
+    /// [`mount`](Vfs::mount), read-only if `read_only`: then nothing on it
+    /// may change (`EROFS`).
+    pub fn mount_with(
+        &self,
+        start: &Arc<Location>,
+        path: &str,
+        root: Arc<dyn Inode>,
+        read_only: bool,
+    ) -> Result<()> {
         let point = self.resolve_as(&ROOT, start, path, true)?;
         if point.inode.kind() != FileType::Directory || root.kind() != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -110,8 +122,70 @@ impl Vfs {
         // `point` is what is visible there, so a second mount stacks on
         // the first, as in Linux.
         let at = self.path_of(&point)?;
-        self.mounts.lock().push((point.identity(), root, at));
+        self.mounts
+            .lock()
+            .push((point.identity(), root, at, read_only));
         Ok(())
+    }
+
+    /// Take away the mount whose root `path` shows (the last of mounts
+    /// stacked there). `EINVAL` if it shows no mounted root, `EBUSY` while
+    /// something is mounted inside it.
+    pub fn unmount_as(&self, creds: &Credentials, start: &Arc<Location>, path: &str) -> Result<()> {
+        let location = self.resolve_as(creds, start, path, true)?;
+        let identity = location.identity();
+        let mut mounts = self.mounts.lock();
+        let index = mounts
+            .iter()
+            .rposition(|(_, root, _, _)| {
+                let metadata = root.metadata();
+                (metadata.device, metadata.inode) == identity
+            })
+            .ok_or(Errno::EINVAL)?;
+        let device = identity.0;
+        if mounts
+            .iter()
+            .enumerate()
+            .any(|(other, ((at, _), _, _, _))| other != index && *at == device)
+        {
+            return Err(Errno::EBUSY);
+        }
+        mounts.remove(index);
+        Ok(())
+    }
+
+    /// Make the mount whose root `path` shows read-only or writable
+    /// (`mount` with `MS_REMOUNT`). `EINVAL` if it shows no mounted root.
+    pub fn set_read_only(&self, start: &Arc<Location>, path: &str, read_only: bool) -> Result<()> {
+        let identity = self.resolve(start, path, true)?.identity();
+        let mut mounts = self.mounts.lock();
+        let mount = mounts
+            .iter_mut()
+            .rev()
+            .find(|(_, root, _, _)| {
+                let metadata = root.metadata();
+                (metadata.device, metadata.inode) == identity
+            })
+            .ok_or(Errno::EINVAL)?;
+        mount.3 = read_only;
+        Ok(())
+    }
+
+    /// Whether the file system with `device` is mounted read-only.
+    pub fn is_read_only(&self, device: u64) -> bool {
+        self.mounts
+            .lock()
+            .iter()
+            .any(|(_, root, _, read_only)| *read_only && root.metadata().device == device)
+    }
+
+    /// `EROFS` if what is on `device` may not change.
+    fn writable(&self, device: u64) -> Result<()> {
+        if self.is_read_only(device) {
+            Err(Errno::EROFS)
+        } else {
+            Ok(())
+        }
     }
 
     /// Every mount: where, and the root of what is mounted there. The root
@@ -122,7 +196,7 @@ impl Vfs {
             self.mounts
                 .lock()
                 .iter()
-                .map(|(_, root, at)| (at.clone(), root.clone())),
+                .map(|(_, root, at, _)| (at.clone(), root.clone())),
         );
         list
     }
@@ -131,7 +205,12 @@ impl Vfs {
     /// first error is returned.
     pub fn sync_all(&self) -> Result<()> {
         let mut roots: Vec<Arc<dyn Inode>> = alloc::vec![self.root.inode.clone()];
-        roots.extend(self.mounts.lock().iter().map(|(_, root, _)| root.clone()));
+        roots.extend(
+            self.mounts
+                .lock()
+                .iter()
+                .map(|(_, root, _, _)| root.clone()),
+        );
         let mut result = Ok(());
         for root in &roots {
             // Every file system is synced, even after one has failed.
@@ -150,8 +229,8 @@ impl Vfs {
         while inode.kind() == FileType::Directory {
             let metadata = inode.metadata();
             let identity = (metadata.device, metadata.inode);
-            match mounts.iter().rev().find(|(at, _, _)| *at == identity) {
-                Some((_, root, _)) => inode = root.clone(),
+            match mounts.iter().rev().find(|(at, _, _, _)| *at == identity) {
+                Some((_, root, _, _)) => inode = root.clone(),
                 None => break,
             }
         }
@@ -339,13 +418,17 @@ impl Vfs {
             Err(error) => return Err(error),
         };
         if !made && !options.path {
-            let want = if options.read { READ } else { 0 }
-                | if options.write || options.truncate {
-                    WRITE
-                } else {
-                    0
-                };
-            creds.check(&location.inode.metadata(), want)?;
+            let metadata = location.inode.metadata();
+            let writes = options.write || options.truncate;
+            // A read-only file system answers before permissions do.
+            if writes
+                && metadata.kind != FileType::CharDevice
+                && metadata.kind != FileType::BlockDevice
+            {
+                self.writable(metadata.device)?;
+            }
+            let want = if options.read { READ } else { 0 } | if writes { WRITE } else { 0 };
+            creds.check(&metadata, want)?;
         }
         let kind = location.inode.kind();
         if options.no_follow && kind == FileType::Symlink && !options.path {
@@ -413,6 +496,7 @@ impl Vfs {
         rdev: (u32, u32),
     ) -> Result<Arc<dyn Inode>> {
         let parent = directory.inode.metadata();
+        self.writable(parent.device)?;
         creds.check(&parent, WRITE | EXECUTE)?;
         let (uid, gid, set_gid) = creds.new_owner(&parent);
         let permissions = if set_gid && kind == FileType::Directory {
@@ -453,6 +537,7 @@ impl Vfs {
     ) -> Result<()> {
         let (directory, name) = self.resolve_parent_as(creds, start, path)?;
         let parent = directory.inode.metadata();
+        self.writable(parent.device)?;
         creds.check(&parent, WRITE | EXECUTE)?;
         let inode = directory.inode.symlink(name, target)?;
         let (uid, gid, _) = creds.new_owner(&parent);
@@ -477,7 +562,9 @@ impl Vfs {
     ) -> Result<()> {
         let target = self.resolve_as(creds, from, existing, follow)?;
         let (directory, name) = self.resolve_parent_as(creds, to, path)?;
-        creds.check(&directory.inode.metadata(), WRITE | EXECUTE)?;
+        let parent = directory.inode.metadata();
+        self.writable(parent.device)?;
+        creds.check(&parent, WRITE | EXECUTE)?;
         directory.inode.link(name, &target.inode)
     }
 
@@ -508,6 +595,7 @@ impl Vfs {
         let (from, name) = self.resolve_parent_as(creds, old_start, old)?;
         let (to, new_name) = self.resolve_parent_as(creds, new_start, new)?;
         let source = from.inode.lookup(name)?.metadata();
+        self.writable(source.device)?;
         creds.may_remove(&from.inode.metadata(), &source)?;
         let target_directory = to.inode.metadata();
         match to.inode.lookup(new_name) {
@@ -521,7 +609,12 @@ impl Vfs {
             return Err(Errno::EXDEV);
         }
         let identity = (source.device, source.inode);
-        if self.mounts.lock().iter().any(|(at, _, _)| *at == identity) {
+        if self
+            .mounts
+            .lock()
+            .iter()
+            .any(|(at, _, _, _)| *at == identity)
+        {
             return Err(Errno::EBUSY);
         }
         if source.kind == FileType::Directory {
@@ -552,12 +645,18 @@ impl Vfs {
     ) -> Result<()> {
         let (parent, name) = self.resolve_parent_as(creds, start, path)?;
         let child = parent.inode.lookup(name)?.metadata();
+        self.writable(parent.inode.metadata().device)?;
         creds.may_remove(&parent.inode.metadata(), &child)?;
         if directory {
             // The directory itself, not what may be mounted on it.
             let metadata = parent.inode.lookup(name)?.metadata();
             let identity = (metadata.device, metadata.inode);
-            if self.mounts.lock().iter().any(|(at, _, _)| *at == identity) {
+            if self
+                .mounts
+                .lock()
+                .iter()
+                .any(|(at, _, _, _)| *at == identity)
+            {
                 return Err(Errno::EBUSY);
             }
         }

@@ -416,6 +416,62 @@ mod tests {
             Some(Errno::ENOENT)
         );
         assert_eq!(read(&vfs, &root, "/mnt/../outside"), b"out");
+        // Unmounting the top one shows the first again; not a mount point
+        // is EINVAL.
+        let rights = crate::permission::ROOT;
+        vfs.unmount_as(&rights, &root, "/mnt").unwrap();
+        assert_eq!(read(&vfs, &root, "/mnt/inside"), b"in");
+        assert_eq!(
+            vfs.unmount_as(&rights, &root, "/mnt/inside").err(),
+            Some(Errno::EINVAL)
+        );
+        // Busy while something is mounted inside it.
+        mkdir(&vfs, &root, "/mnt/sub");
+        vfs.mount(&root, "/mnt/sub", ramfs::new()).unwrap();
+        assert_eq!(
+            vfs.unmount_as(&rights, &root, "/mnt").err(),
+            Some(Errno::EBUSY)
+        );
+        vfs.unmount_as(&rights, &root, "/mnt/sub").unwrap();
+        vfs.unmount_as(&rights, &root, "/mnt").unwrap();
+        assert_eq!(
+            vfs.stat(&root, "/mnt/inside", true).err(),
+            Some(Errno::ENOENT)
+        );
+        assert_eq!(vfs.mounts().len(), 1);
+        // Read-only: reading goes, changing is EROFS, until remounted.
+        let frozen = ramfs::new();
+        vfs.mount_with(&root, "/mnt", frozen, true).unwrap();
+        let create = OpenOptions {
+            write: true,
+            create: true,
+            permissions: 0o644,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            vfs.open(&root, "/mnt/new", create).err(),
+            Some(Errno::EROFS)
+        );
+        assert_eq!(
+            vfs.make_node(&root, "/mnt/dir", FileType::Directory, 0o755, (0, 0))
+                .err(),
+            Some(Errno::EROFS)
+        );
+        vfs.set_read_only(&root, "/mnt", false).unwrap();
+        write(&vfs, &root, "/mnt/new", b"now");
+        vfs.set_read_only(&root, "/mnt", true).unwrap();
+        assert_eq!(read(&vfs, &root, "/mnt/new"), b"now");
+        let write_only = OpenOptions {
+            write: true,
+            ..OpenOptions::default()
+        };
+        assert_eq!(
+            vfs.open(&root, "/mnt/new", write_only).err(),
+            Some(Errno::EROFS)
+        );
+        assert_eq!(vfs.unlink(&root, "/mnt/new", false), Err(Errno::EROFS));
+        // The rest of the tree is not affected.
+        write(&vfs, &root, "/outside", b"still");
     }
 
     /// A newc member, as `cpio -o -H newc` writes it.
