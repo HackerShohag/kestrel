@@ -41,7 +41,55 @@ impl Exit {
             Exit::Signal(number) => signal::wait_status(None, Some(number)),
         }
     }
+
+    /// `SIGCHLD`'s and `waitid`'s code and status for it.
+    fn code_and_status(self) -> (i32, i32) {
+        match self {
+            Exit::Code(code) => (signal::CLD_EXITED, i32::from(code)),
+            Exit::Signal(number) => (signal::CLD_KILLED, i32::from(number)),
+        }
+    }
 }
+
+/// What `wait4` and `waitid` found a child to have done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    Exited(Exit),
+    /// Stopped by this signal.
+    Stopped(u8),
+    Continued,
+}
+
+impl Event {
+    /// `wait4`'s status word.
+    pub fn status(self) -> u32 {
+        match self {
+            Event::Exited(exit) => exit.status(),
+            Event::Stopped(number) => u32::from(number) << 8 | 0x7F,
+            Event::Continued => 0xFFFF,
+        }
+    }
+
+    /// `waitid`'s `si_code` and `si_status`.
+    pub fn code_and_status(self) -> (i32, i32) {
+        match self {
+            Event::Exited(exit) => exit.code_and_status(),
+            Event::Stopped(number) => (signal::CLD_STOPPED, i32::from(number)),
+            Event::Continued => (signal::CLD_CONTINUED, i32::from(signal::SIGCONT)),
+        }
+    }
+}
+
+/// `wait4`'s and `waitid`'s options.
+pub const WNOHANG: u32 = 1;
+pub const WSTOPPED: u32 = 2;
+pub const WEXITED: u32 = 4;
+pub const WCONTINUED: u32 = 8;
+pub const WNOWAIT: u32 = 0x0100_0000;
+
+/// What a parent's `SIGCHLD` action asks for (`Shared::child_flags`).
+const NO_STOP_REPORTS: u32 = 1;
+const REAP_CHILDREN: u32 = 2;
 
 struct State {
     parent: Option<Weak<Shared>>,
@@ -49,6 +97,10 @@ struct State {
     group: u32,
     session: u32,
     exit: Option<Exit>,
+    /// Stopped by a signal, until `SIGCONT`.
+    stopped: bool,
+    /// The last stop or continue, until the parent's `wait` hears of it.
+    report: Option<Event>,
 }
 
 /// What `/proc` shows of a process that the process table does not hold:
@@ -102,6 +154,11 @@ pub struct Shared {
     /// Its nice value (`setpriority`), -20 to 19. Kept and reported; the
     /// scheduling policy does not weigh it yet.
     pub nice: core::sync::atomic::AtomicI32,
+    /// Woken when a stopped process continues (or is killed).
+    resumed: WaitQueue,
+    /// What its `SIGCHLD` action asks: `NO_STOP_REPORTS`,
+    /// `REAP_CHILDREN`.
+    child_flags: AtomicU32,
 }
 
 /// Signals waiting in one pool, a thread's or a process's: which ones (the
@@ -237,6 +294,9 @@ impl Thread {
             return true;
         }
         let bit = signal::bit(info.number);
+        if let Some(process) = self.process() {
+            process.job_control(info.number);
+        }
         // Ignored signals are dropped, unless blocked: those wait, for
         // `sigtimedwait` or a later handler, as on Linux.
         let ignored = self
@@ -318,6 +378,8 @@ impl Shared {
                 group,
                 session,
                 exit: None,
+                stopped: false,
+                report: None,
             }),
             pending: Pending::new(),
             ignored: AtomicU64::new(signal::DEFAULT_IGNORED),
@@ -329,6 +391,11 @@ impl Shared {
             ids: SpinLock::new(ids),
             nice: core::sync::atomic::AtomicI32::new(
                 parent.map_or(0, |parent| parent.nice.load(Ordering::Relaxed)),
+            ),
+            resumed: WaitQueue::new(),
+            // The actions are inherited with the memory.
+            child_flags: AtomicU32::new(
+                parent.map_or(0, |parent| parent.child_flags.load(Ordering::Relaxed)),
             ),
         });
         if let Some(parent) = parent {
@@ -497,6 +564,7 @@ impl Shared {
         if info.number == 0 || info.number > signal::NSIG {
             return true;
         }
+        self.job_control(info.number);
         let bit = signal::bit(info.number);
         if self.ignored.load(Ordering::Acquire) & bit != 0
             && !self
@@ -516,6 +584,105 @@ impl Shared {
         queued
     }
 
+    /// What sending `number` does at once, whatever the process's actions
+    /// and masks, as on Linux: `SIGCONT` continues a stopped process and
+    /// cancels pending stops; a stop signal cancels a pending `SIGCONT`.
+    fn job_control(&self, number: u8) {
+        if number == signal::SIGCONT {
+            self.drop_pending(signal::STOPS);
+            self.resume();
+        } else if signal::bit(number) & signal::STOPS != 0 {
+            self.drop_pending(signal::bit(signal::SIGCONT));
+        }
+    }
+
+    /// Drop pending signals in `mask`, the process's and its threads'.
+    fn drop_pending(&self, mask: u64) {
+        self.pending.remove(mask);
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            thread.pending.remove(mask);
+        }
+    }
+
+    /// A stop signal's default action: the process stops, and its parent
+    /// hears of it. Each thread waits in [`wait_while_stopped`] the next
+    /// time it would run its program.
+    ///
+    /// [`wait_while_stopped`]: Shared::wait_while_stopped
+    pub fn stop(&self, number: u8) {
+        {
+            let mut state = self.state.lock();
+            if state.stopped || state.exit.is_some() {
+                return;
+            }
+            state.stopped = true;
+            state.report = Some(Event::Stopped(number));
+        }
+        self.tell_parent(signal::CLD_STOPPED, i32::from(number));
+        let threads = self.threads.lock().clone();
+        for thread in threads {
+            thread.wake();
+        }
+    }
+
+    /// `SIGCONT` was sent: a stopped process goes on.
+    fn resume(&self) {
+        let was_stopped = {
+            let mut state = self.state.lock();
+            let was = state.stopped;
+            if was {
+                state.stopped = false;
+                state.report = Some(Event::Continued);
+            }
+            was
+        };
+        if was_stopped {
+            self.tell_parent(signal::CLD_CONTINUED, i32::from(signal::SIGCONT));
+            self.resumed.wake_all();
+        }
+    }
+
+    /// Whether it is stopped.
+    pub fn is_stopped(&self) -> bool {
+        self.state.lock().stopped
+    }
+
+    /// Wait until the process is no longer stopped, or `thread` has to
+    /// end: `SIGKILL`, the process exiting, or `thread` doomed.
+    pub fn wait_while_stopped(&self, thread: &Thread) {
+        let kill = signal::bit(signal::SIGKILL);
+        self.resumed.wait_until(|| {
+            let go = !self.state.lock().stopped
+                || self.group_exit.lock().is_some()
+                || thread.doomed()
+                || (thread.pending.load() | self.pending.load()) & kill != 0;
+            go.then_some(())
+        });
+    }
+
+    /// Stopped or continued: `SIGCHLD` to the parent unless its action
+    /// says `SA_NOCLDSTOP`, and its `wait` looks again.
+    fn tell_parent(&self, code: i32, status: i32) {
+        let parent = self.state.lock().parent.as_ref().and_then(Weak::upgrade);
+        if let Some(parent) = parent {
+            if parent.child_flags.load(Ordering::Acquire) & NO_STOP_REPORTS == 0 {
+                parent.send_info(SigInfo::child(code, self.pid, self.ids().ruid, status));
+            }
+            parent.children_changed.wake_all();
+        }
+    }
+
+    /// What its `SIGCHLD` action says of children: whether stops and
+    /// continues are reported (not with `SA_NOCLDSTOP`), and whether
+    /// children that end are collected at once (with `SIG_IGN` or
+    /// `SA_NOCLDWAIT`).
+    pub fn set_child_action(&self, stop_reports: bool, reap: bool) {
+        let flags =
+            if stop_reports { 0 } else { NO_STOP_REPORTS } | if reap { REAP_CHILDREN } else { 0 };
+        self.child_flags.store(flags, Ordering::Release);
+    }
+
     /// The signals the process's actions ignore. Pending ones go.
     pub fn set_ignored(&self, mask: u64) {
         let mask = mask & !UNBLOCKABLE;
@@ -529,6 +696,8 @@ impl Shared {
         let (parent, children) = {
             let mut state = self.state.lock();
             state.exit = Some(exit);
+            state.stopped = false;
+            state.report = None;
             (
                 state.parent.as_ref().and_then(Weak::upgrade),
                 core::mem::take(&mut state.children),
@@ -546,7 +715,18 @@ impl Shared {
         }
         match parent {
             Some(parent) => {
-                parent.send(signal::SIGCHLD);
+                // A parent that ignores SIGCHLD (or asked with
+                // SA_NOCLDWAIT) has no zombies: the child goes now.
+                if parent.child_flags.load(Ordering::Acquire) & REAP_CHILDREN != 0 {
+                    parent
+                        .state
+                        .lock()
+                        .children
+                        .retain(|child| child.pid != self.pid);
+                    TABLE.lock().remove(&self.pid);
+                }
+                let (code, status) = exit.code_and_status();
+                parent.send_info(SigInfo::child(code, self.pid, self.ids().ruid, status));
                 parent.children_changed.wake_all();
             }
             None => {
@@ -555,10 +735,12 @@ impl Shared {
         }
     }
 
-    /// `wait4`: collect a child that has exited. `which` is a pid, -1 for
-    /// any child, 0 for any in the caller's group, below -1 for any in
-    /// group `-which`. `Ok(None)` with `no_hang` when none has exited yet.
-    pub fn wait(self: &Arc<Self>, which: i64, no_hang: bool) -> Result<Option<(u32, Exit)>> {
+    /// `wait4` and `waitid`: a child that has exited (collected, unless
+    /// `WNOWAIT`), or, as `options` ask, stopped or continued. `which` is
+    /// a pid, -1 for any child, 0 for any in the caller's group, below -1
+    /// for any in group `-which`. `Ok(None)` with `WNOHANG` when none has
+    /// anything to report yet. Gives the child's pid and real user ID.
+    pub fn wait(self: &Arc<Self>, which: i64, options: u32) -> Result<Option<(u32, u32, Event)>> {
         let own_group = self.group();
         // Never two process locks at once, and never the table after one:
         // the children are looked at one by one, unlocked.
@@ -576,9 +758,31 @@ impl Shared {
                 return Some(Err(Errno::ECHILD));
             }
             for child in candidates {
-                let Some(exit) = child.state.lock().exit else {
+                let (exit, report) = {
+                    let state = child.state.lock();
+                    (state.exit, state.report)
+                };
+                let Some(exit) = exit else {
+                    let wanted = match report {
+                        Some(Event::Stopped(_)) => options & WSTOPPED != 0,
+                        Some(Event::Continued) => options & WCONTINUED != 0,
+                        _ => false,
+                    };
+                    if let Some(event) = report.filter(|_| wanted) {
+                        if options & WNOWAIT == 0 {
+                            child.state.lock().report = None;
+                        }
+                        return Some(Ok(Some((child.pid, child.ids().ruid, event))));
+                    }
                     continue;
                 };
+                if options & WEXITED == 0 {
+                    continue;
+                }
+                let uid = child.ids().ruid;
+                if options & WNOWAIT != 0 {
+                    return Some(Ok(Some((child.pid, uid, Event::Exited(exit)))));
+                }
                 let removed = {
                     let mut state = self.state.lock();
                     let before = state.children.len();
@@ -587,10 +791,10 @@ impl Shared {
                 };
                 if removed {
                     TABLE.lock().remove(&child.pid);
-                    return Some(Ok(Some((child.pid, exit))));
+                    return Some(Ok(Some((child.pid, uid, Event::Exited(exit)))));
                 }
             }
-            if no_hang {
+            if options & WNOHANG != 0 {
                 return Some(Ok(None));
             }
             if interrupted() {

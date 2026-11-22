@@ -78,6 +78,10 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 /// `personality`'s flag for programs that want a 2.6 version number.
 const UNAME26: u32 = 0x0020000;
+/// `wait4`'s and `waitid`'s options about threads (`__WNOTHREAD`,
+/// `__WALL`, `__WCLONE`), taken and meaningless while every child is a
+/// process.
+const THREAD_OPTIONS: u32 = 0xE000_0000;
 /// `statfs`'s magic numbers for what is on none of the VFS's file systems.
 const PIPEFS_MAGIC: u64 = 0x5049_5045;
 const SOCKFS_MAGIC: u64 = 0x534F_434B;
@@ -576,8 +580,18 @@ impl Process {
 
     /// Update the signals the process ignores, after its actions changed.
     fn actions_changed(&self) {
-        let ignored = signal::ignored(&*self.group.actions.lock());
+        let (ignored, child) = {
+            let actions = self.group.actions.lock();
+            (
+                signal::ignored(&*actions),
+                actions[usize::from(signal::SIGCHLD - 1)],
+            )
+        };
         self.shared.set_ignored(ignored);
+        self.shared.set_child_action(
+            child.flags & signal::SA_NOCLDSTOP == 0,
+            child.handler == SIG_IGN || child.flags & signal::SA_NOCLDWAIT != 0,
+        );
     }
 
     /// The process identifier.
@@ -689,6 +703,13 @@ impl Process {
         if self.thread.doomed() {
             return Some(Exit::Code(0));
         }
+        // Another thread took a stop signal: this one stops too.
+        if self.shared.is_stopped() {
+            self.shared.wait_while_stopped(&self.thread);
+            if let Some(exit) = self.shared.group_exit() {
+                return Some(exit);
+            }
+        }
         let mut restart = self.restart.take();
         while let Some(info) = self.thread.take_signal() {
             let number = info.number;
@@ -700,6 +721,16 @@ impl Process {
                         let exit = Exit::Signal(number);
                         self.shared.exit_group(exit);
                         return Some(exit);
+                    }
+                    signal::Default::Stop => {
+                        // Until SIGCONT; then the signals that came
+                        // meanwhile (SIGKILL among them) are looked at.
+                        self.shared.stop(number);
+                        self.shared.wait_while_stopped(&self.thread);
+                        if let Some(exit) = self.shared.group_exit() {
+                            return Some(exit);
+                        }
+                        continue;
                     }
                     _ => continue,
                 },
@@ -2108,10 +2139,11 @@ impl Process {
             Call::Clone => self.fork(a[0], a[1], a[2], a[4], a[3]),
             Call::Execve => self.exec(a[0], a[1], a[2]),
             Call::Wait4 => {
-                const WNOHANG: u64 = 1;
+                use family::{WCONTINUED, WEXITED, WNOHANG, WSTOPPED};
                 // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL,
                 // __WCLONE.
-                if a[2] as u32 & !(1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
+                let options = a[2] as u32;
+                if options & !(WNOHANG | WSTOPPED | WCONTINUED | THREAD_OPTIONS) != 0 {
                     return Err(Errno::EINVAL);
                 }
                 // The lowest pid has no negation, as on Linux.
@@ -2119,11 +2151,11 @@ impl Process {
                     return Err(Errno::ESRCH);
                 }
                 let which = i64::from(a[0] as i32);
-                match self.shared.wait(which, a[2] & WNOHANG != 0)? {
+                match self.shared.wait(which, options | WEXITED)? {
                     None => Ok(0),
-                    Some((pid, exit)) => {
+                    Some((pid, _, event)) => {
                         if a[1] != 0 {
-                            self.memory().write(a[1], &exit.status().to_le_bytes())?;
+                            self.memory().write(a[1], &event.status().to_le_bytes())?;
                         }
                         if a[3] != 0 {
                             self.memory().write(a[3], &[0; 144])?;
@@ -2132,6 +2164,7 @@ impl Process {
                     }
                 }
             }
+            Call::Waitid => self.waitid(a[0], a[1], a[2], a[3] as u32, a[4]),
             Call::Kill => {
                 family::kill(&self.shared, i64::from(a[0] as i32), a[1] as u8).map(|()| 0)
             }
@@ -3380,6 +3413,43 @@ impl Process {
         }
         self.memory().write(address, &bytes)?;
         Ok(ready as u64)
+    }
+
+    /// `waitid`: like `wait4`, chosen by `kind` (all, a pid, a process
+    /// group) and `id`, reporting what happened in a `siginfo_t` at
+    /// `info`, and able to look without collecting (`WNOWAIT`).
+    fn waitid(&mut self, kind: u64, id: u64, info: u64, options: u32, usage: u64) -> Result<u64> {
+        use family::{WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
+        const P_ALL: u64 = 0;
+        const P_PID: u64 = 1;
+        const P_PGID: u64 = 2;
+        let events = WEXITED | WSTOPPED | WCONTINUED;
+        if options & !(events | WNOHANG | WNOWAIT | THREAD_OPTIONS) != 0 || options & events == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let id = id as u32 as i32;
+        let which = match kind {
+            P_ALL => -1,
+            P_PID if id > 0 => i64::from(id),
+            P_PGID if id == 0 => 0,
+            P_PGID if id > 0 => -i64::from(id),
+            // P_PIDFD: there are no pid file descriptors.
+            _ => return Err(Errno::EINVAL),
+        };
+        let found = self.shared.wait(which, options)?;
+        if info != 0 {
+            // Nothing yet (WNOHANG): a zeroed siginfo, si_pid 0.
+            let mut out = [0u8; 128];
+            if let Some((pid, uid, event)) = found {
+                let (code, status) = event.code_and_status();
+                out = signal::SigInfo::child(code, pid, uid, status).to_bytes();
+            }
+            self.memory().write(info, &out)?;
+        }
+        if usage != 0 {
+            self.memory().write(usage, &[0; 144])?;
+        }
+        Ok(0)
     }
 
     /// `select` and `pselect6` on the descriptor sets at `sets` (read,

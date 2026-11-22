@@ -103,6 +103,8 @@ fn thread_state(call: Option<u64>) -> char {
 fn process_state(shared: &Shared) -> char {
     if shared.is_zombie() {
         'Z'
+    } else if shared.is_stopped() {
+        'T'
     } else if shared.thread_calls().iter().any(|(_, call)| call.is_none()) {
         'R'
     } else {
@@ -239,6 +241,7 @@ impl ProcInode {
                     "status" => {
                         let state = match process_state(&shared) {
                             'Z' => "Z (zombie)",
+                            'T' => "T (stopped)",
                             'R' => "R (running)",
                             _ => "S (sleeping)",
                         };

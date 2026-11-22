@@ -56,6 +56,15 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TKILL: i32 = -6;
+/// `SIGCHLD`'s codes: what happened to the child.
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+/// `sigaction` flags for `SIGCHLD`: no reports of stops and continues, and
+/// no zombies.
+pub const SA_NOCLDSTOP: u64 = 0x1;
+pub const SA_NOCLDWAIT: u64 = 0x2;
 
 /// What comes with a signal: `siginfo_t`'s fields, as far as Kestrel
 /// fills them.
@@ -82,6 +91,19 @@ impl SigInfo {
             pid: 0,
             uid: 0,
             value: 0,
+            address: None,
+        }
+    }
+
+    /// `SIGCHLD`: child `pid` (of user `uid`) exited, was killed, stopped
+    /// or continued (`code`), with `status`.
+    pub fn child(code: i32, pid: u32, uid: u32, status: i32) -> SigInfo {
+        SigInfo {
+            number: SIGCHLD,
+            code,
+            pid,
+            uid,
+            value: status as u32 as u64,
             address: None,
         }
     }
@@ -144,7 +166,7 @@ pub const UNBLOCKABLE: u64 = 1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1);
 pub enum Default {
     Terminate,
     Ignore,
-    /// Stop the process. Without job control yet, the signal is ignored.
+    /// Stop the process until `SIGCONT`.
     Stop,
     Continue,
 }
@@ -159,16 +181,14 @@ pub fn default_action(signal: u8) -> Default {
 }
 
 /// The signals a process ignores with every action at its default: those
-/// whose default is to be ignored, and, without job control yet, to stop
-/// or continue.
-pub const DEFAULT_IGNORED: u64 = 1 << (SIGCHLD - 1)
-    | 1 << (SIGURG - 1)
-    | 1 << (SIGWINCH - 1)
-    | 1 << (SIGCONT - 1)
-    | 1 << (SIGSTOP - 1)
-    | 1 << (SIGTSTP - 1)
-    | 1 << (SIGTTIN - 1)
-    | 1 << (SIGTTOU - 1);
+/// whose default is to be ignored, and `SIGCONT`, whose work is done when
+/// it is sent.
+pub const DEFAULT_IGNORED: u64 =
+    1 << (SIGCHLD - 1) | 1 << (SIGURG - 1) | 1 << (SIGWINCH - 1) | 1 << (SIGCONT - 1);
+
+/// The signals that stop a process.
+pub const STOPS: u64 =
+    1 << (SIGSTOP - 1) | 1 << (SIGTSTP - 1) | 1 << (SIGTTIN - 1) | 1 << (SIGTTOU - 1);
 
 /// The signals `actions` (indexed by number - 1) ignore.
 pub fn ignored(actions: &[Action]) -> u64 {
