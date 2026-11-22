@@ -3,7 +3,8 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Event files: `eventfd` (a counter), `timerfd` (a timer that counts its
-//! expirations) and `epoll` (waiting on many files at once).
+//! expirations), `signalfd` (signals read as data) and `epoll` (waiting
+//! on many files at once).
 //!
 //! All three are built on what `poll` already uses: each file's
 //! `readiness`, `poll::notify` when it changes, and, for a timer, the
@@ -21,6 +22,7 @@ use kestrel_vfs::{Errno, FileType, Metadata, Result, Times};
 use crate::family;
 use crate::file::{File, Readiness};
 use crate::poll;
+use crate::signal;
 
 fn anonymous(file: *const u8) -> Metadata {
     Metadata {
@@ -146,6 +148,99 @@ impl File for EventFd {
 
     fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> alloc::string::String {
         alloc::string::String::from("anon_inode:[eventfd]")
+    }
+}
+
+/// `signalfd`: reading takes the reader's pending signals in a mask (its
+/// thread's and its process's), as `signalfd_siginfo` records. As on
+/// Linux, it is the reader's signals, whoever made the file.
+pub struct SignalFd {
+    mask: SpinLock<u64>,
+}
+
+/// One `struct signalfd_siginfo`.
+const SIGNALFD_INFO: usize = 128;
+
+impl SignalFd {
+    pub fn new(mask: u64) -> SignalFd {
+        SignalFd {
+            mask: SpinLock::new(mask & !signal::UNBLOCKABLE),
+        }
+    }
+
+    /// `signalfd` on this file again: a new mask.
+    pub fn set_mask(&self, mask: u64) {
+        *self.mask.lock() = mask & !signal::UNBLOCKABLE;
+        poll::notify();
+    }
+
+    fn wanted(&self) -> u64 {
+        *self.mask.lock()
+    }
+
+    /// Whether the calling thread has a signal for it.
+    fn ready(&self) -> bool {
+        family::current_thread().is_some_and(|thread| thread.pending() & self.wanted() != 0)
+    }
+
+    fn take(&self, buffer: &mut [u8]) -> Result<usize> {
+        if buffer.len() < SIGNALFD_INFO {
+            return Err(Errno::EINVAL);
+        }
+        let thread = family::current_thread().ok_or(Errno::EAGAIN)?;
+        let mut done = 0;
+        for record in buffer.as_chunks_mut::<SIGNALFD_INFO>().0 {
+            let Some(info) = thread.take_signal_in(self.wanted()) else {
+                break;
+            };
+            record.fill(0);
+            record[..4].copy_from_slice(&u32::from(info.number).to_le_bytes());
+            record[8..12].copy_from_slice(&info.code.to_le_bytes());
+            record[12..16].copy_from_slice(&info.pid.to_le_bytes());
+            record[16..20].copy_from_slice(&info.uid.to_le_bytes());
+            // ssi_status for SIGCHLD, ssi_int and ssi_ptr for sigqueue.
+            record[40..44].copy_from_slice(&(info.value as u32).to_le_bytes());
+            record[44..48].copy_from_slice(&(info.value as u32).to_le_bytes());
+            record[48..56].copy_from_slice(&info.value.to_le_bytes());
+            if let Some(address) = info.address {
+                record[72..80].copy_from_slice(&address.to_le_bytes());
+            }
+            done += SIGNALFD_INFO;
+        }
+        if done == 0 {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(done)
+    }
+}
+
+impl File for SignalFd {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        wait_for(|| None, || self.ready(), || self.take(buffer))
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.take(buffer)
+    }
+
+    fn readiness(&self) -> Readiness {
+        Readiness {
+            readable: self.ready(),
+            writable: false,
+            hangup: false,
+        }
+    }
+
+    fn metadata(&self) -> Metadata {
+        anonymous(self as *const SignalFd as *const u8)
+    }
+
+    fn describe(&self, _vfs: &kestrel_vfs::Vfs) -> alloc::string::String {
+        alloc::string::String::from("anon_inode:[signalfd]")
+    }
+
+    fn signalfd(&self) -> Option<&SignalFd> {
+        Some(self)
     }
 }
 

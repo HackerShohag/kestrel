@@ -307,6 +307,8 @@ impl Thread {
         }
         let queued = self.pending.add(info);
         self.wake();
+        // A signalfd may be waiting for it.
+        crate::poll::notify();
         queued
     }
 
@@ -581,6 +583,8 @@ impl Shared {
         for thread in threads {
             thread.wake();
         }
+        // A signalfd may be waiting for it.
+        crate::poll::notify();
         queued
     }
 

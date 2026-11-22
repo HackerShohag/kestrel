@@ -95,6 +95,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The `signalfd` this is, for `signalfd` on it again.
+    fn signalfd(&self) -> Option<&crate::events::SignalFd> {
+        None
+    }
+
     /// The `epoll` set this is, for `epoll_ctl` and `epoll_wait`.
     fn epoll(&self) -> Option<&crate::events::Epoll> {
         None

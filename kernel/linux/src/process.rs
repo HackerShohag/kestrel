@@ -28,7 +28,7 @@ use crate::alarm;
 /// command line option `linux.trace` (set by `init`).
 pub static TRACE: AtomicBool = AtomicBool::new(false);
 use crate::elf;
-use crate::events::{Epoll, EventFd, TimerFd};
+use crate::events::{self, Epoll, EventFd, TimerFd};
 use crate::family::{self, Shared, Thread};
 use crate::file::{File, Files, VfsFile, open_device};
 use crate::futex;
@@ -1958,6 +1958,24 @@ impl Process {
                 let flags = if call == Call::Eventfd2 { a[1] } else { 0 };
                 let file = Arc::new(EventFd::new(a[0] & 0xffff_ffff, flags & EFD_SEMAPHORE != 0));
                 self.add_file(file, flags)
+            }
+            Call::Signalfd | Call::Signalfd4 => {
+                const SFD_NONBLOCK: u64 = abi::O_NONBLOCK;
+                const SFD_CLOEXEC: u64 = abi::O_CLOEXEC;
+                let flags = if call == Call::Signalfd4 { a[3] } else { 0 };
+                if a[2] != 8 || flags & !(SFD_NONBLOCK | SFD_CLOEXEC) != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut mask = [0u8; 8];
+                self.memory().read(a[1], &mut mask)?;
+                let mask = u64::from_le_bytes(mask);
+                if a[0] as i32 == -1 {
+                    return self.add_file(Arc::new(events::SignalFd::new(mask)), flags);
+                }
+                // An existing one: a new mask.
+                let file = self.files().get(a[0])?;
+                file.signalfd().ok_or(Errno::EINVAL)?.set_mask(mask);
+                Ok(a[0])
             }
             Call::TimerfdCreate => {
                 // CLOCK_REALTIME and CLOCK_REALTIME_ALARM count from the
