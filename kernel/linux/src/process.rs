@@ -2327,6 +2327,49 @@ impl Process {
                 }
                 Ok(0)
             }
+            Call::Select => {
+                let timeout = if a[4] == 0 {
+                    None
+                } else {
+                    let mut raw = [0u8; 16];
+                    self.memory().read(a[4], &mut raw)?;
+                    let seconds = i64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+                    let micros = i64::from_le_bytes(raw[8..].try_into().expect("8 bytes"));
+                    if seconds < 0 || micros < 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let micros = micros as u64;
+                    Some(
+                        Duration::from_secs(seconds as u64)
+                            .saturating_add(Duration::from_micros(micros)),
+                    )
+                };
+                self.select(a[0], [a[1], a[2], a[3]], timeout, a[4], false)
+            }
+            Call::Pselect6 => {
+                let timeout = if a[4] == 0 {
+                    None
+                } else {
+                    Some(self.timespec(a[4])?)
+                };
+                if a[5] != 0 {
+                    // { const sigset_t *mask; size_t size; }
+                    let mut raw = [0u8; 16];
+                    self.memory().read(a[5], &mut raw)?;
+                    let mask_at = u64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+                    let size = u64::from_le_bytes(raw[8..].try_into().expect("8 bytes"));
+                    if mask_at != 0 {
+                        if size != 8 {
+                            return Err(Errno::EINVAL);
+                        }
+                        let mut mask = [0u8; 8];
+                        self.memory().read(mask_at, &mut mask)?;
+                        self.restore_mask = Some(self.thread.blocked());
+                        self.thread.set_blocked(u64::from_le_bytes(mask));
+                    }
+                }
+                self.select(a[0], [a[1], a[2], a[3]], timeout, a[4], true)
+            }
             Call::Getrusage => {
                 self.memory().write(a[1], &[0; 144])?;
                 Ok(0)
@@ -3285,6 +3328,103 @@ impl Process {
         }
         self.memory().write(address, &bytes)?;
         Ok(ready as u64)
+    }
+
+    /// `select` and `pselect6` on the descriptor sets at `sets` (read,
+    /// write, exceptional; 0 for none), for `count` descriptors. What is
+    /// left of `timeout` goes back to `timeout_at`, a `timespec` if
+    /// `nanoseconds`, else a `timeval`, as Linux does.
+    fn select(
+        &mut self,
+        count: u64,
+        sets: [u64; 3],
+        timeout: Option<Duration>,
+        timeout_at: u64,
+        nanoseconds: bool,
+    ) -> Result<u64> {
+        const FD_SETSIZE: u64 = 1024;
+        if count as i32 as i64 != count as i64 || (count as i32) < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let count = count.min(FD_SETSIZE) as usize;
+        let words = count.div_ceil(64);
+        let mut bits = [[0u64; FD_SETSIZE as usize / 64]; 3];
+        for (set, address) in bits.iter_mut().zip(sets) {
+            if address != 0 && words > 0 {
+                let mut raw = alloc::vec![0u8; words * 8];
+                self.memory().read(address, &mut raw)?;
+                for (word, chunk) in set.iter_mut().zip(raw.chunks(8)) {
+                    *word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                }
+            }
+        }
+        let wanted = |set: &[u64; 16], fd: usize| set[fd / 64] >> (fd % 64) & 1 != 0;
+        let mut fds = Vec::new();
+        for fd in 0..count {
+            let mut events = 0;
+            if wanted(&bits[0], fd) {
+                events |= poll::POLLIN;
+            }
+            if wanted(&bits[1], fd) {
+                events |= poll::POLLOUT;
+            }
+            if wanted(&bits[2], fd) {
+                events |= poll::POLLPRI;
+            }
+            if events != 0 {
+                fds.push(PollFd {
+                    fd: fd as i32,
+                    events,
+                    revents: 0,
+                });
+            }
+        }
+        let started = time::now();
+        let ready = poll::poll(&self.group.files, &mut fds, timeout);
+        if let Some(timeout) = timeout {
+            let left = timeout.saturating_sub(time::now().saturating_sub(started));
+            let small = if nanoseconds {
+                u64::from(left.subsec_nanos())
+            } else {
+                u64::from(left.subsec_micros())
+            };
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&left.as_secs().to_le_bytes());
+            raw[8..].copy_from_slice(&small.to_le_bytes());
+            // A timeout that cannot be written back is not an error.
+            let _ = self.memory().write(timeout_at, &raw);
+        }
+        ready?;
+        if fds.iter().any(|entry| entry.revents & poll::POLLNVAL != 0) {
+            return Err(Errno::EBADF);
+        }
+        let mut found = [[0u64; FD_SETSIZE as usize / 64]; 3];
+        let mut total = 0;
+        for entry in &fds {
+            let fd = entry.fd as usize;
+            let hit = [
+                poll::POLLIN | poll::POLLHUP | poll::POLLERR,
+                poll::POLLOUT | poll::POLLHUP | poll::POLLERR,
+                poll::POLLPRI,
+            ];
+            for (set, mask) in found.iter_mut().zip(hit) {
+                let asked = entry.events & (mask & (poll::POLLIN | poll::POLLOUT | poll::POLLPRI));
+                if asked != 0 && entry.revents & mask != 0 {
+                    set[fd / 64] |= 1 << (fd % 64);
+                    total += 1;
+                }
+            }
+        }
+        for (set, address) in found.iter().zip(sets) {
+            if address != 0 && words > 0 {
+                let raw: Vec<u8> = set[..words]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
+                self.memory().write(address, &raw)?;
+            }
+        }
+        Ok(total)
     }
 
     /// The processes `getpriority` and `setpriority` mean: `which` is a
