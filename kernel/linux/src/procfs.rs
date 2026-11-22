@@ -26,7 +26,8 @@ use crate::family::{self, Shared};
 pub const MAGIC: u64 = 0x9fa0;
 const DEVICE: u64 = 0x5052_4f43;
 
-const GLOBALS: [&str; 7] = [
+const GLOBALS: [&str; 8] = [
+    "config.gz",
     "cpuinfo",
     "filesystems",
     "loadavg",
@@ -375,8 +376,14 @@ impl Inode for ProcInode {
     }
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        let contents = self.contents()?;
-        let bytes = contents.as_bytes();
+        // The one file that is not text.
+        let binary = matches!(self.node, Node::Global(index) if GLOBALS[index] == "config.gz")
+            .then(|| crate::kconfig::gzip(&crate::kconfig::text()));
+        let contents = match &binary {
+            Some(_) => String::new(),
+            None => self.contents()?,
+        };
+        let bytes = binary.as_deref().unwrap_or(contents.as_bytes());
         let start = (offset as usize).min(bytes.len());
         let len = (bytes.len() - start).min(buffer.len());
         buffer[..len].copy_from_slice(&bytes[start..start + len]);
