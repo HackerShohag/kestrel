@@ -3,9 +3,10 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Reading ELF executables: what to map where, and where to start.
-//! Static executables only, fixed (`ET_EXEC`) or position-independent
-//! (`ET_DYN`, loaded at [`PIE_BASE`]); one that names an interpreter is
-//! refused for now.
+//! Fixed (`ET_EXEC`) or position-independent (`ET_DYN`, loaded at
+//! [`PIE_BASE`], or where the caller says for an interpreter). A
+//! dynamically linked program names its interpreter (`PT_INTERP`), which
+//! the loader maps too and starts instead.
 
 use alloc::vec::Vec;
 
@@ -50,6 +51,8 @@ pub struct Image {
     pub header_count: u16,
     /// What was added to every address (0 for a fixed executable).
     pub bias: u64,
+    /// The path of the program's interpreter (`PT_INTERP`), if it has one.
+    pub interpreter: Option<Vec<u8>>,
 }
 
 fn bytes<const N: usize>(image: &[u8], at: usize) -> Result<[u8; N]> {
@@ -73,6 +76,11 @@ fn u64_at(image: &[u8], at: usize) -> Result<u64> {
 
 /// Read the headers of `image`. Only addresses below `limit` may be used.
 pub fn parse(image: &[u8], machine: u16, limit: u64) -> Result<Image> {
+    parse_at(image, machine, limit, PIE_BASE)
+}
+
+/// [`parse`], with a position-independent image placed at `base`.
+pub fn parse_at(image: &[u8], machine: u16, limit: u64, base: u64) -> Result<Image> {
     if image.get(..7) != Some(b"\x7fELF\x02\x01\x01".as_slice()) {
         return Err(Errno::ENOEXEC);
     }
@@ -82,7 +90,7 @@ pub fn parse(image: &[u8], machine: u16, limit: u64) -> Result<Image> {
     }
     let bias = match kind {
         2 => 0,
-        3 => PIE_BASE,
+        3 => base,
         _ => return Err(Errno::ENOEXEC),
     };
     let entry = u64_at(image, 24)?.checked_add(bias).ok_or(Errno::ENOEXEC)?;
@@ -94,6 +102,7 @@ pub fn parse(image: &[u8], machine: u16, limit: u64) -> Result<Image> {
     }
     let mut segments = Vec::new();
     let mut headers = None;
+    let mut interpreter = None;
     for index in 0..usize::from(header_count) {
         let at = table + index * usize::from(header_size);
         let kind = u32_at(image, at)?;
@@ -103,8 +112,21 @@ pub fn parse(image: &[u8], machine: u16, limit: u64) -> Result<Image> {
         let file_size = u64_at(image, at + 32)?;
         let memory_size = u64_at(image, at + 40)?;
         match kind {
-            // PT_INTERP: a dynamically linked program.
-            3 => return Err(Errno::ENOEXEC),
+            // PT_INTERP: a dynamically linked program. The path ends with
+            // a NUL; one that is not a path is refused.
+            3 => {
+                let start = file_offset as usize;
+                let path = start
+                    .checked_add(file_size as usize)
+                    .filter(|_| (2..=4096).contains(&file_size) && interpreter.is_none())
+                    .and_then(|end| image.get(start..end))
+                    .ok_or(Errno::ENOEXEC)?;
+                let (last, path) = path.split_last().ok_or(Errno::ENOEXEC)?;
+                if *last != 0 || path.contains(&0) {
+                    return Err(Errno::ENOEXEC);
+                }
+                interpreter = Some(path.to_vec());
+            }
             // PT_PHDR.
             6 => headers = Some(address + bias),
             1 => {
@@ -168,5 +190,6 @@ pub fn parse(image: &[u8], machine: u16, limit: u64) -> Result<Image> {
         header_size,
         header_count,
         bias,
+        interpreter,
     })
 }

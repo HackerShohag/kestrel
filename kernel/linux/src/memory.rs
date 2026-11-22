@@ -28,7 +28,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 pub const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
 pub const STACK_SIZE: u64 = 8 << 20;
 /// `mmap` without an address picks from here downwards.
-const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
+pub const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
 /// How far `brk` may take the heap.
 const BRK_MAX: u64 = 1 << 32;
 

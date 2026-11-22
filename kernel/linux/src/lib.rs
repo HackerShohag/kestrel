@@ -134,9 +134,24 @@ mod tests {
         for cut in 0..image.len().min(200) {
             let _ = elf::parse(&image[..cut], 62, 1 << 47);
         }
+        // An interpreter: a second header that points at a path.
         let mut interpreted = image.clone();
-        interpreted[64..68].copy_from_slice(&3u32.to_le_bytes());
+        interpreted[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let (header, path) = (64 + 56, 0x100);
+        interpreted[header..header + 4].copy_from_slice(&3u32.to_le_bytes());
+        interpreted[header + 8..header + 16].copy_from_slice(&(path as u64).to_le_bytes());
+        interpreted[header + 32..header + 40].copy_from_slice(&8u64.to_le_bytes());
+        interpreted[path..path + 8].copy_from_slice(b"/lib/ld\0");
+        let parsed = elf::parse(&interpreted, 62, 1 << 47).unwrap();
+        assert_eq!(parsed.interpreter.as_deref(), Some(b"/lib/ld".as_slice()));
+        // Not ended by a NUL, or past the end of the file: refused.
+        interpreted[path + 7] = b'x';
         assert!(elf::parse(&interpreted, 62, 1 << 47).is_err());
+        interpreted[header + 32..header + 40].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert!(elf::parse(&interpreted, 62, 1 << 47).is_err());
+        // An interpreter goes where it is asked to.
+        let placed = elf::parse_at(&executable(3, 62), 62, 1 << 47, 0x7000_0000_0000).unwrap();
+        assert_eq!(placed.entry, 0x7000_0000_0000 + 0x40_1000);
     }
 
     #[test]

@@ -595,6 +595,48 @@ fn read_file(location: &Location, creds: &Credentials) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// Where an interpreter (a dynamic linker) is loaded: above where `mmap`
+/// looks for space, in the gap below the stack. A program has to fit
+/// below it.
+const INTERPRETER_BASE: u64 = crate::memory::MMAP_TOP;
+
+/// Map the segments of `parsed` (read from `image`) into `memory` and fill
+/// them; the end of the highest page, where a program's heap starts.
+fn map_segments(memory: &mut Memory, image: &[u8], parsed: &elf::Image) -> Result<u64> {
+    // Pages of the segments, with what they allow; a page two segments
+    // share allows what either does.
+    let mut pages: alloc::collections::BTreeMap<u64, VmPerms> = alloc::collections::BTreeMap::new();
+    for segment in &parsed.segments {
+        let perms = VmPerms {
+            write: segment.access.write,
+            execute: segment.access.execute,
+        };
+        let end = segment
+            .address
+            .checked_add(segment.memory_size)
+            .and_then(page_up)
+            .ok_or(Errno::ENOEXEC)?;
+        let mut page = page_down(segment.address);
+        while page < end {
+            let entry = pages.entry(page).or_insert(perms);
+            entry.write |= perms.write;
+            entry.execute |= perms.execute;
+            page += 4096;
+        }
+    }
+    let mut top = 0;
+    for (&page, &perms) in &pages {
+        memory.add(page, page + 4096, Protection::of(perms))?;
+        top = top.max(page + 4096);
+    }
+    for segment in &parsed.segments {
+        let start = segment.file_offset as usize;
+        let bytes = &image[start..start + segment.file_size as usize];
+        memory.fill(segment.address, bytes)?;
+    }
+    Ok(top)
+}
+
 /// Load the program at `path` into a new address space: an ELF executable,
 /// or a script whose `#!` line names its interpreter.
 fn load(
@@ -651,41 +693,35 @@ fn load(
             }
         });
     }
-    let parsed = elf::parse(&image, elf::MACHINE, STACK_TOP - STACK_SIZE)?;
+    let parsed = elf::parse(&image, elf::MACHINE, INTERPRETER_BASE)?;
 
     let mut memory = Memory::new()?;
     memory.program = Some(crate::file::text::Running::new(location.inode())?);
-    // Pages of the segments, with what they allow; a page two segments
-    // share allows what either does.
-    let mut pages: alloc::collections::BTreeMap<u64, VmPerms> = alloc::collections::BTreeMap::new();
-    for segment in &parsed.segments {
-        let perms = VmPerms {
-            write: segment.access.write,
-            execute: segment.access.execute,
-        };
-        let end = segment
-            .address
-            .checked_add(segment.memory_size)
-            .and_then(page_up)
-            .ok_or(Errno::ENOEXEC)?;
-        let mut page = page_down(segment.address);
-        while page < end {
-            let entry = pages.entry(page).or_insert(perms);
-            entry.write |= perms.write;
-            entry.execute |= perms.execute;
-            page += 4096;
+    let top = map_segments(&mut memory, &image, &parsed)?;
+    // A dynamically linked program: its interpreter runs first, from its
+    // own place, and is told where the program is (`AT_ENTRY`, `AT_PHDR`)
+    // and where it is itself (`AT_BASE`).
+    let interpreter = match &parsed.interpreter {
+        Some(path) => {
+            let path = core::str::from_utf8(path).map_err(|_| Errno::ENOEXEC)?;
+            let location = vfs.resolve_as(creds, cwd, path, true)?;
+            if location.inode().metadata().kind != FileType::Regular {
+                return Err(Errno::EACCES);
+            }
+            let image = read_file(&location, creds)?;
+            let loaded = elf::parse_at(
+                &image,
+                elf::MACHINE,
+                STACK_TOP - STACK_SIZE,
+                INTERPRETER_BASE,
+            )
+            .map_err(|_| Errno::ELIBBAD)?;
+            // Its own interpreter, if it names one, is not loaded.
+            map_segments(&mut memory, &image, &loaded)?;
+            Some(loaded)
         }
-    }
-    let mut top = 0;
-    for (&page, &perms) in &pages {
-        memory.add(page, page + 4096, Protection::of(perms))?;
-        top = top.max(page + 4096);
-    }
-    for segment in &parsed.segments {
-        let start = segment.file_offset as usize;
-        let bytes = &image[start..start + segment.file_size as usize];
-        memory.fill(segment.address, bytes)?;
-    }
+        None => None,
+    };
     memory.set_brk_start(top);
     memory.add(
         STACK_TOP - STACK_SIZE,
@@ -704,7 +740,10 @@ fn load(
         (stack::AT_PHENT, u64::from(parsed.header_size)),
         (stack::AT_PHNUM, u64::from(parsed.header_count)),
         (stack::AT_PAGESZ, 4096),
-        (stack::AT_BASE, 0),
+        (
+            stack::AT_BASE,
+            interpreter.as_ref().map_or(0, |loaded| loaded.bias),
+        ),
         (stack::AT_FLAGS, 0),
         (stack::AT_ENTRY, parsed.entry),
         (stack::AT_UID, 0),
@@ -729,7 +768,11 @@ fn load(
     memory.write(pointer, &stack_image)?;
 
     let mut context = UserContext::new();
-    context.set_pc(parsed.entry);
+    context.set_pc(
+        interpreter
+            .as_ref()
+            .map_or(parsed.entry, |loaded| loaded.entry),
+    );
     context.set_stack_pointer(pointer);
     use kestrel_vfs::permission::{SET_GID, SET_UID};
     // Set-ID bits mean nothing on a nosuid mount.
