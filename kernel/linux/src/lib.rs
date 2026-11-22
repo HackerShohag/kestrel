@@ -64,6 +64,8 @@ pub mod ipc;
 #[cfg(target_os = "none")]
 pub mod locks;
 #[cfg(target_os = "none")]
+pub mod loopdev;
+#[cfg(target_os = "none")]
 pub mod memory;
 #[cfg(target_os = "none")]
 pub mod mountapi;

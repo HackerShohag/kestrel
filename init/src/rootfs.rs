@@ -101,6 +101,15 @@ pub fn mount_system() {
             Arc::new(Disk::new(Arc::new(RamDisk::new(RAM0_BLOCKS)))),
         );
         vfs.make_node(&top, "/dev/ram0", FileType::BlockDevice, 0o660, (1, 0))?;
+        // Loop devices: /dev/loop-control and /dev/loop0 to loop7.
+        let (major, minor) = kestrel_linux::loopdev::CONTROL;
+        vfs.make_node(
+            &top,
+            "/dev/loop-control",
+            FileType::CharDevice,
+            0o660,
+            (major, minor),
+        )?;
         // /dev/shm, a tmpfs for POSIX shared memory and what puts files
         // there to share them (a quarter of the memory: the root file
         // system is in memory too).
@@ -117,6 +126,9 @@ pub fn mount_system() {
         }
         vfs.mount(&top, "/proc", kestrel_linux::procfs::new(vfs))?;
         vfs.mount(&top, "/sys", ramfs::new())?;
+        for index in 0..kestrel_linux::loopdev::INITIAL {
+            kestrel_linux::loopdev::add(vfs, index)?;
+        }
         // What is built in, where programs that look for kernel modules
         // (test suites) look: Kestrel has no modules, and these drivers.
         let modules = alloc::format!("/lib/modules/{}", kestrel_linux::abi::RELEASE);

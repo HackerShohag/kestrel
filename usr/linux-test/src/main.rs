@@ -2565,6 +2565,47 @@ fn passing_files(checks: &mut Checks) {
     );
 }
 
+/// A loop device: a free one from `/dev/loop-control`, bound to a file,
+/// reads that file and is as big as it.
+fn loop_devices(checks: &mut Checks) {
+    const LOOP_SET_FD: u64 = 0x4C00;
+    const LOOP_CLR_FD: u64 = 0x4C01;
+    const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+    const BLKGETSIZE64: u64 = 0x8008_1272;
+    let file = open("/tmp/linux-test-loop", 0o102, 0o644);
+    let mut data = [0u8; 4096];
+    data[..5].copy_from_slice(b"loop!");
+    let filled = file >= 0 && write(file as u64, &data) == 4096;
+    let control = open("/dev/loop-control", 2, 0);
+    let index = if control >= 0 {
+        call(nr::IOCTL, control as u64, LOOP_CTL_GET_FREE, 0)
+    } else {
+        -1
+    };
+    let mut name = *b"/dev/loop0\0\0";
+    if (0..10).contains(&index) {
+        name[9] = b'0' + index as u8;
+    }
+    let device = open(core::str::from_utf8(&name[..10]).unwrap(), 2, 0);
+    let bound = device >= 0 && call(nr::IOCTL, device as u64, LOOP_SET_FD, file as u64) == 0;
+    let mut size = 0u64;
+    let sized =
+        call(nr::IOCTL, device as u64, BLKGETSIZE64, &raw mut size as u64) == 0 && size == 4096;
+    let mut got = [0u8; 8];
+    let read =
+        call(nr::READ, device as u64, got.as_mut_ptr() as u64, 8) == 8 && &got[..5] == b"loop!";
+    let busy = call(nr::IOCTL, device as u64, LOOP_SET_FD, file as u64) == -16;
+    let cleared = call(nr::IOCTL, device as u64, LOOP_CLR_FD, 0) == 0;
+    for fd in [file, control, device] {
+        call(nr::CLOSE, fd as u64, 0, 0);
+    }
+    checks.check(
+        "loop devices",
+        filled && (0..10).contains(&index) && bound && sized && read && busy && cleared,
+        "a loop device did not read the file it was bound to",
+    );
+}
+
 /// A pidfd: readable once its process has ended, and `waitid` with
 /// `P_PIDFD` collects that process.
 fn pidfds(checks: &mut Checks) {
@@ -3215,6 +3256,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     passing_files(&mut checks);
     mount_api(&mut checks);
     pidfds(&mut checks);
+    loop_devices(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);

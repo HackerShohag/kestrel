@@ -118,6 +118,16 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The loop device this is, if it is one (`/dev/loopN`).
+    fn loop_device(&self) -> Option<&crate::loopdev::LoopFile> {
+        None
+    }
+
+    /// Whether this is `/dev/loop-control`.
+    fn loop_control(&self) -> bool {
+        false
+    }
+
     /// The process this stands for, if it is a pidfd.
     fn pidfd(&self) -> Option<&crate::pidfd::PidFd> {
         None
@@ -391,6 +401,11 @@ pub fn register_node(rdev: (u32, u32), device: u64, inode: u64) {
     NODES.lock().insert(rdev, (device, inode));
 }
 
+/// What a character device node numbered `major:minor` reports.
+pub fn device_metadata(major: u32, minor: u32) -> Metadata {
+    device(major, minor)
+}
+
 fn device(major: u32, minor: u32) -> Metadata {
     let (device, inode) = NODES
         .lock()
@@ -505,6 +520,7 @@ pub fn open_device(rdev: (u32, u32), mode: u64) -> Result<Arc<dyn File>> {
     Ok(match rdev {
         (5, 0) | (5, 1) | (4, _) => Arc::new(Console),
         (1, minor @ (3 | 5 | 7 | 8 | 9)) => Arc::new(MemoryDevice { minor, mode }),
+        crate::loopdev::CONTROL => Arc::new(crate::loopdev::Control),
         _ => return Err(Errno::ENXIO),
     })
 }

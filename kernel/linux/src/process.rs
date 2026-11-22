@@ -7176,6 +7176,9 @@ impl Process {
             // O_PATH: the node itself, whatever is behind it.
             _ if flags & abi::O_PATH != 0 => Arc::new(VfsFile::path_only(file)),
             FileType::CharDevice => open_device(metadata.rdev, (flags & 3).min(2))?,
+            FileType::BlockDevice if metadata.rdev.0 == crate::loopdev::MAJOR => {
+                crate::loopdev::open(metadata.rdev.1, file)?
+            }
             FileType::BlockDevice => crate::blockdev::open(metadata.rdev, file)?,
             FileType::Fifo => {
                 let access = flags & 3;
@@ -8250,6 +8253,106 @@ impl Process {
         locks::set(key, owner, from, to, write, matches!(command, 7 | 38)).map(|()| 0)
     }
 
+    /// The `ioctl`s of `/dev/loop-control` and of loop devices.
+    fn loop_ioctl(&mut self, file: &Arc<dyn File>, request: u64, argument: u64) -> Result<u64> {
+        const LOOP_SET_FD: u64 = 0x4C00;
+        const LOOP_CLR_FD: u64 = 0x4C01;
+        const LOOP_SET_STATUS: u64 = 0x4C02;
+        const LOOP_GET_STATUS: u64 = 0x4C03;
+        const LOOP_SET_STATUS64: u64 = 0x4C04;
+        const LOOP_GET_STATUS64: u64 = 0x4C05;
+        const LOOP_CHANGE_FD: u64 = 0x4C06;
+        const LOOP_SET_CAPACITY: u64 = 0x4C07;
+        const LOOP_SET_DIRECT_IO: u64 = 0x4C08;
+        const LOOP_SET_BLOCK_SIZE: u64 = 0x4C09;
+        const LOOP_CONFIGURE: u64 = 0x4C0A;
+        const LOOP_CTL_ADD: u64 = 0x4C80;
+        const LOOP_CTL_REMOVE: u64 = 0x4C81;
+        const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+        const BLKGETSIZE: u64 = 0x1260;
+        const BLKFLSBUF: u64 = 0x1261;
+        const BLKSSZGET: u64 = 0x1268;
+        const BLKBSZGET: u64 = 0x8008_1270;
+        const BLKGETSIZE64: u64 = 0x8008_1272;
+        if file.loop_control() {
+            return match request {
+                LOOP_CTL_GET_FREE => crate::loopdev::free(self.vfs).map(u64::from),
+                LOOP_CTL_ADD => crate::loopdev::add(self.vfs, argument as u32).map(|()| argument),
+                LOOP_CTL_REMOVE => {
+                    crate::loopdev::remove(self.vfs, argument as u32).map(|()| argument)
+                }
+                _ => Err(Errno::ENOTTY),
+            };
+        }
+        let device = file.loop_device().ok_or(Errno::ENOTTY)?.device.clone();
+        // The backing file of LOOP_SET_FD, LOOP_CHANGE_FD and
+        // LOOP_CONFIGURE, and whether it may be written.
+        let backing = |process: &Process, fd: u64| -> Result<(Arc<dyn File>, bool)> {
+            let backing = process.files().get(fd)?;
+            let writable = backing.vfs().is_some_and(|open| open.options().write);
+            Ok((backing, writable))
+        };
+        match request {
+            LOOP_SET_FD => {
+                let (backing, writable) = backing(self, argument)?;
+                device.bind(self.vfs, backing, writable, None, 0)?;
+            }
+            LOOP_CONFIGURE => {
+                // struct loop_config: fd, block_size, loop_info64.
+                let mut raw = [0u8; 8 + crate::loopdev::Info::SIZE];
+                self.memory().read(argument, &mut raw)?;
+                let fd = u32::from_le_bytes(raw[..4].try_into().expect("4 bytes"));
+                let block_size = u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+                let info = crate::loopdev::Info::from_bytes(&raw[8..]);
+                let (backing, writable) = backing(self, u64::from(fd))?;
+                device.bind(self.vfs, backing, writable, Some(&info), block_size)?;
+            }
+            LOOP_CLR_FD => device.unbind(self.vfs)?,
+            LOOP_CHANGE_FD => {
+                let (backing, _) = backing(self, argument)?;
+                device.change(self.vfs, backing)?;
+            }
+            LOOP_SET_STATUS | LOOP_SET_STATUS64 => {
+                let info = if request == LOOP_SET_STATUS64 {
+                    let mut raw = [0u8; crate::loopdev::Info::SIZE];
+                    self.memory().read(argument, &mut raw)?;
+                    crate::loopdev::Info::from_bytes(&raw)
+                } else {
+                    let mut raw = [0u8; crate::loopdev::OLD_INFO_SIZE];
+                    self.memory().read(argument, &mut raw)?;
+                    crate::loopdev::Info::from_old_bytes(&raw)
+                };
+                device.set_status(self.vfs, &info)?;
+            }
+            LOOP_GET_STATUS64 => {
+                let out = device.status(&file.metadata())?;
+                self.memory().write(argument, &out)?;
+            }
+            LOOP_GET_STATUS => {
+                let out = device.old_status(&file.metadata())?;
+                self.memory().write(argument, &out)?;
+            }
+            LOOP_SET_CAPACITY => device.refresh(self.vfs)?,
+            LOOP_SET_DIRECT_IO => device.set_direct(self.vfs, argument != 0)?,
+            LOOP_SET_BLOCK_SIZE => device.set_block_size(argument)?,
+            BLKGETSIZE64 => self
+                .memory()
+                .write(argument, &device.size().to_le_bytes())?,
+            BLKGETSIZE => self
+                .memory()
+                .write(argument, &(device.size() / 512).to_le_bytes())?,
+            BLKSSZGET => self
+                .memory()
+                .write(argument, &device.block_size().to_le_bytes())?,
+            BLKBSZGET => self
+                .memory()
+                .write(argument, &device.block_size().to_le_bytes())?,
+            BLKFLSBUF => {}
+            _ => return Err(Errno::ENOTTY),
+        }
+        Ok(0)
+    }
+
     fn ioctl(&mut self, fd: u64, request: u64, argument: u64) -> Result<u64> {
         // The request is an unsigned int; C libraries that pass an int
         // sign-extend it, and Linux ignores the upper half.
@@ -8271,6 +8374,9 @@ impl Process {
         const BLKSSZGET: u64 = 0x1268;
         const BLKFLSBUF: u64 = 0x1261;
         let file = self.files().get(fd)?;
+        if file.loop_device().is_some() || file.loop_control() {
+            return self.loop_ioctl(&file, request, argument);
+        }
         if let Some(block) = file.block_device()
             && let Some(answer) = block.ioctl(request)
         {
