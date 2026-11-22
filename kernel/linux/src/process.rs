@@ -787,6 +787,7 @@ impl Process {
                 kestrel_sched::sleep(Duration::from_millis(1));
             }
             locks::release(locks::Owner::Process(shared.pid), None);
+            crate::posixtimer::delete_all(shared.pid);
             shared.exit(exit);
         }
         exit
@@ -1247,6 +1248,8 @@ impl Process {
         // The new program's name is its own.
         self.shared.with_controls(|controls| controls.name = None);
         self.shared.executed.store(true, Ordering::Relaxed);
+        // Timers are the old program's.
+        crate::posixtimer::delete_all(self.shared.pid);
         self.shared.with_ids(|ids| ids.exec(uid, gid));
         // The other threads end first, as on Linux; this one becomes the
         // process's only thread.
@@ -1855,6 +1858,38 @@ impl Process {
                 },
             ),
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
+            Call::TimerCreate => self.timer_create(a[0], a[1], a[2]),
+            Call::TimerSettime => {
+                if a[2] == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                // struct itimerspec: the interval, then the value.
+                let interval = self.timespec(a[2])?;
+                let value = self.timespec(user_address(a[2], 16)?)?;
+                const TIMER_ABSTIME: u64 = 1;
+                let old = crate::posixtimer::set(
+                    self.shared.pid,
+                    a[0] as i32,
+                    value,
+                    interval,
+                    a[1] & TIMER_ABSTIME != 0,
+                )?;
+                if a[3] != 0 {
+                    self.write_itimerspec(a[3], old)?;
+                }
+                Ok(0)
+            }
+            Call::TimerGettime => {
+                let now = crate::posixtimer::get(self.shared.pid, a[0] as i32)?;
+                self.write_itimerspec(a[1], now)?;
+                Ok(0)
+            }
+            Call::TimerGetoverrun => {
+                crate::posixtimer::overrun(self.shared.pid, a[0] as i32).map(|count| count as u64)
+            }
+            Call::TimerDelete => {
+                crate::posixtimer::delete(self.shared.pid, a[0] as i32).map(|()| 0)
+            }
             Call::Statx => {
                 const AT_NO_AUTOMOUNT: u64 = 0x800;
                 const AT_STATX_SYNC_TYPE: u64 = 0x6000;
@@ -3321,7 +3356,12 @@ impl Process {
                 self.sleep_for(duration, a[1])
             }
             Call::ClockNanosleep => {
-                if !matches!(a[0], 0..=9 | 11) {
+                // A thread's CPU time cannot be slept on (Linux:
+                // EOPNOTSUPP); nor the raw and coarse clocks.
+                if a[0] == 3 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                if !matches!(a[0], 0..=2 | 7..=9 | 11) {
                     return Err(Errno::EINVAL);
                 }
                 let duration = self.timespec(a[2])?;
@@ -4587,6 +4627,87 @@ impl Process {
         Ok(done)
     }
 
+    /// `timer_create`: a POSIX timer on `clock`, telling as the
+    /// `struct sigevent` at `event` says (`SIGALRM` with the timer's id
+    /// without one); its id goes to `id_at`.
+    fn timer_create(&mut self, clock: u64, event: u64, id_at: u64) -> Result<u64> {
+        use crate::posixtimer::{Clock, Notify};
+        const SIGEV_SIGNAL: i32 = 0;
+        const SIGEV_NONE: i32 = 1;
+        const SIGEV_THREAD: i32 = 2;
+        const SIGEV_THREAD_ID: i32 = 4;
+        let clock = match clock as i32 {
+            0 => Clock::Real,
+            1 | 7 => Clock::Monotonic,
+            2 => Clock::Process,
+            3 => Clock::Thread(self.thread.tid),
+            // The alarm clocks wake a suspended machine: CAP_WAKE_ALARM.
+            8 | 9 if self.shared.ids().euid != 0 => return Err(Errno::EPERM),
+            8 => Clock::Real,
+            9 => Clock::Monotonic,
+            // CPU-time clocks of this process or of its threads.
+            id if id < 0 && id & 3 != 3 => {
+                let pid = !(id >> 3) as u32;
+                if id & 4 != 0 {
+                    let thread = if pid == 0 { self.thread.tid } else { pid };
+                    let ours = family::find_thread(thread)
+                        .and_then(|thread| thread.process())
+                        .is_some_and(|process| process.pid == self.shared.pid);
+                    if !ours {
+                        return Err(Errno::EINVAL);
+                    }
+                    Clock::Thread(thread)
+                } else if pid == 0 || pid == self.shared.pid {
+                    Clock::Process
+                } else {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        let notify = if event == 0 {
+            None
+        } else {
+            let mut raw = [0u8; 20];
+            self.memory().read(event, &mut raw)?;
+            let value = u64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+            let number = i32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+            let how = i32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+            let tid = i32::from_le_bytes(raw[16..20].try_into().expect("4 bytes"));
+            let valid = (1..=i32::from(signal::NSIG)).contains(&number);
+            Some(match how {
+                SIGEV_NONE => Notify {
+                    signal: None,
+                    thread: None,
+                },
+                SIGEV_SIGNAL | SIGEV_THREAD if valid => Notify {
+                    signal: Some((number as u8, value)),
+                    thread: None,
+                },
+                SIGEV_THREAD_ID if valid => {
+                    // A thread of this process.
+                    let ours = family::find_thread(tid as u32)
+                        .and_then(|thread| thread.process())
+                        .is_some_and(|process| process.pid == self.shared.pid);
+                    if !ours {
+                        return Err(Errno::EINVAL);
+                    }
+                    Notify {
+                        signal: Some((number as u8, value)),
+                        thread: Some(tid as u32),
+                    }
+                }
+                _ => return Err(Errno::EINVAL),
+            })
+        };
+        let id = crate::posixtimer::create(self.shared.pid, clock, notify)?;
+        if let Err(error) = self.memory().write(id_at, &id.to_le_bytes()) {
+            let _ = crate::posixtimer::delete(self.shared.pid, id);
+            return Err(error);
+        }
+        Ok(0)
+    }
+
     /// `mq_open`: a descriptor of the queue `name`, made if `O_CREAT`
     /// asks, with the `struct mq_attr` at `attributes` or the defaults.
     fn mq_open(&mut self, name: u64, flags: u64, mode: u64, attributes: u64) -> Result<u64> {
@@ -4763,6 +4884,10 @@ impl Process {
             .lock()
             .get(limits::RLIMIT_CPU)
             .unwrap_or(Limit::new(limits::INFINITY, limits::INFINITY));
+        let posix = crate::posixtimer::has_cpu_timers(self.shared.pid);
+        if posix {
+            crate::posixtimer::check_cpu(self.shared.pid);
+        }
         let watched = self.group.cpu_timers.lock().armed();
         if !watched && limit.soft == limits::INFINITY && limit.hard == limits::INFINITY {
             return;
@@ -4814,9 +4939,10 @@ impl Process {
             slot.map(|(at, every)| (at.saturating_sub(now).max(Duration::from_micros(1)), every));
         if let Some((interval, value)) = new {
             *slot = (!value.is_zero()).then(|| (now + value, interval));
+            let posix = crate::posixtimer::has_cpu_timers(self.shared.pid);
             self.shared
                 .cpu_timers_armed
-                .store(timers.armed(), Ordering::Relaxed);
+                .store(timers.armed() || posix, Ordering::Relaxed);
             crate::cpuwatch::watch();
         }
         old

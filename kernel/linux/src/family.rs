@@ -489,10 +489,16 @@ impl Thread {
     /// Take the lowest pending signal in `wanted`, blocked or not
     /// (`sigtimedwait`): the thread's own first, then the process's.
     pub fn take_signal_in(&self, wanted: u64) -> Option<SigInfo> {
-        if let Some(info) = self.pending.take(wanted) {
-            return Some(info);
+        let process = self.process()?;
+        let info = self
+            .pending
+            .take(wanted)
+            .or_else(|| process.pending.take(wanted))?;
+        // A POSIX timer's signal taken: the timer goes on.
+        if info.code == crate::posixtimer::SI_TIMER {
+            crate::posixtimer::delivered(process.pid, info.pid as i32);
         }
-        self.process()?.pending.take(wanted)
+        Some(info)
     }
 
     /// The signals waiting for this thread: its own and its process's
