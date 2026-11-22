@@ -134,6 +134,31 @@ const SCHED_BATCH: u32 = 3;
 const SCHED_IDLE: u32 = 5;
 const SCHED_DEADLINE: u32 = 6;
 
+/// What `adjtimex` keeps: the NTP discipline's values.
+#[derive(Clone, Copy)]
+struct Timex {
+    offset: i64,
+    frequency: i64,
+    max_error: i64,
+    estimated_error: i64,
+    status: i32,
+    constant: i64,
+    tick: i64,
+    tai: i32,
+}
+
+/// Linux's at boot: not synchronised, a tick of 1/USER_HZ.
+static TIMEX: SpinLock<Timex> = SpinLock::new(Timex {
+    offset: 0,
+    frequency: 0,
+    max_error: 16_000_000,
+    estimated_error: 16_000_000,
+    status: 0x40,
+    constant: 2,
+    tick: 10_000,
+    tai: 0,
+});
+
 /// `F_SETOWN_EX`'s kinds of owner.
 const F_OWNER_TID: i32 = 0;
 const F_OWNER_PID: i32 = 1;
@@ -1859,6 +1884,14 @@ impl Process {
             ),
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
             Call::TimerCreate => self.timer_create(a[0], a[1], a[2]),
+            Call::Adjtimex => self.adjtimex(a[0]),
+            Call::ClockAdjtime => match a[0] {
+                0 => self.adjtimex(a[1]),
+                // The other clocks are not adjusted (Linux: EOPNOTSUPP),
+                // or are none.
+                1..=11 => Err(Errno::EOPNOTSUPP),
+                _ => Err(Errno::EINVAL),
+            },
             Call::TimerSettime => {
                 if a[2] == 0 {
                     return Err(Errno::EINVAL);
@@ -4625,6 +4658,136 @@ impl Process {
             }
         }
         Ok(done)
+    }
+
+    /// `adjtimex`: the clock's discipline, as NTP sees it, in the
+    /// `struct timex` at `address`. What is set is kept and read back;
+    /// the clock runs at its own rate. `ADJ_SETOFFSET` moves the wall
+    /// clock. Checked as Linux checks it.
+    fn adjtimex(&mut self, address: u64) -> Result<u64> {
+        const ADJ_OFFSET: u32 = 0x1;
+        const ADJ_FREQUENCY: u32 = 0x2;
+        const ADJ_MAXERROR: u32 = 0x4;
+        const ADJ_ESTERROR: u32 = 0x8;
+        const ADJ_STATUS: u32 = 0x10;
+        const ADJ_TIMECONST: u32 = 0x20;
+        const ADJ_TAI: u32 = 0x80;
+        const ADJ_SETOFFSET: u32 = 0x100;
+        const ADJ_NANO: u32 = 0x2000;
+        const ADJ_TICK: u32 = 0x4000;
+        const ADJ_ADJTIME: u32 = 0x8000;
+        const ADJ_OFFSET_SINGLESHOT: u32 = 0x8001;
+        const ADJ_OFFSET_READONLY: u32 = 0x2000;
+        const STA_UNSYNC: i32 = 0x40;
+        const TIME_OK: u64 = 0;
+        const TIME_ERROR: u64 = 5;
+        let mut raw = [0u8; 208];
+        self.memory().read(address, &mut raw)?;
+        let int = |raw: &[u8; 208], at: usize| {
+            i32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"))
+        };
+        let long = |raw: &[u8; 208], at: usize| {
+            i64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"))
+        };
+        let modes = int(&raw, 0) as u32;
+        let privileged = self.shared.ids().euid == 0;
+        if modes & ADJ_ADJTIME != 0 {
+            // adjtime's form: the offset alone.
+            if modes & ADJ_OFFSET_SINGLESHOT != ADJ_OFFSET_SINGLESHOT {
+                return Err(Errno::EINVAL);
+            }
+            if modes & ADJ_OFFSET_READONLY == 0 && !privileged {
+                return Err(Errno::EPERM);
+            }
+        } else {
+            if modes != 0 && !privileged {
+                return Err(Errno::EPERM);
+            }
+            // The tick, in microseconds, within 10% of 1/USER_HZ.
+            if modes & ADJ_TICK != 0 && !(9_000..=11_000).contains(&long(&raw, 88)) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        if modes & ADJ_SETOFFSET != 0 {
+            let seconds = long(&raw, 72);
+            let fraction = long(&raw, 80);
+            let limit = if modes & ADJ_NANO != 0 {
+                1_000_000_000
+            } else {
+                1_000_000
+            };
+            if !(0..limit).contains(&fraction) {
+                return Err(Errno::EINVAL);
+            }
+            let nanos = if modes & ADJ_NANO != 0 {
+                fraction
+            } else {
+                fraction * 1000
+            };
+            let shift = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+            let now = wall_clock().as_nanos() as i128;
+            set_wall_clock(Duration::from_nanos((now + shift).max(0) as u64));
+        }
+        let state = {
+            let mut timex = TIMEX.lock();
+            if modes & ADJ_ADJTIME == 0 {
+                if modes & ADJ_OFFSET != 0 {
+                    timex.offset = long(&raw, 8);
+                }
+                if modes & ADJ_FREQUENCY != 0 {
+                    // At most 500 parts per million, in 16.16.
+                    timex.frequency = long(&raw, 16).clamp(-(500 << 16), 500 << 16);
+                }
+                if modes & ADJ_MAXERROR != 0 {
+                    timex.max_error = long(&raw, 24);
+                }
+                if modes & ADJ_ESTERROR != 0 {
+                    timex.estimated_error = long(&raw, 32);
+                }
+                if modes & ADJ_STATUS != 0 {
+                    timex.status = int(&raw, 40);
+                }
+                if modes & ADJ_TIMECONST != 0 {
+                    timex.constant = long(&raw, 48);
+                }
+                if modes & ADJ_TICK != 0 {
+                    timex.tick = long(&raw, 88);
+                }
+                if modes & ADJ_TAI != 0 {
+                    timex.tai = long(&raw, 48) as i32;
+                }
+            }
+            *timex
+        };
+        // What the clock is now.
+        let now = wall_clock();
+        let mut out = raw;
+        let put = |out: &mut [u8; 208], at: usize, bytes: &[u8]| {
+            out[at..at + bytes.len()].copy_from_slice(bytes)
+        };
+        put(&mut out, 8, &state.offset.to_le_bytes());
+        put(&mut out, 16, &state.frequency.to_le_bytes());
+        put(&mut out, 24, &state.max_error.to_le_bytes());
+        put(&mut out, 32, &state.estimated_error.to_le_bytes());
+        put(&mut out, 40, &state.status.to_le_bytes());
+        put(&mut out, 48, &state.constant.to_le_bytes());
+        put(&mut out, 56, &1i64.to_le_bytes());
+        put(&mut out, 64, &(500i64 << 16).to_le_bytes());
+        put(&mut out, 72, &now.as_secs().to_le_bytes());
+        let fraction = if modes & ADJ_NANO != 0 {
+            u64::from(now.subsec_nanos())
+        } else {
+            u64::from(now.subsec_micros())
+        };
+        put(&mut out, 80, &fraction.to_le_bytes());
+        put(&mut out, 88, &state.tick.to_le_bytes());
+        put(&mut out, 160, &state.tai.to_le_bytes());
+        self.memory().write(address, &out)?;
+        Ok(if state.status & STA_UNSYNC != 0 {
+            TIME_ERROR
+        } else {
+            TIME_OK
+        })
     }
 
     /// `timer_create`: a POSIX timer on `clock`, telling as the
