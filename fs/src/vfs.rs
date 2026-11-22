@@ -224,13 +224,25 @@ impl Vfs {
 
     /// What is mounted on `inode` (the last of mounts stacked on top of
     /// each other), or `inode` itself.
+    ///
+    /// Mounts are crossed in the order they were made, each at most once:
+    /// a mount stacked on another covers that one's root, which a later
+    /// mount found; and a directory bind-mounted on itself (as programs
+    /// and LTP do to make a mount point) leads to itself only once.
     fn crossed(&self, mut inode: Arc<dyn Inode>) -> Arc<dyn Inode> {
         let mounts = self.mounts.lock();
+        let mut from = 0;
         while inode.kind() == FileType::Directory {
             let metadata = inode.metadata();
             let identity = (metadata.device, metadata.inode);
-            match mounts.iter().rev().find(|(at, _, _, _)| *at == identity) {
-                Some((_, root, _, _)) => inode = root.clone(),
+            match mounts[from..]
+                .iter()
+                .position(|(at, _, _, _)| *at == identity)
+            {
+                Some(offset) => {
+                    inode = mounts[from + offset].1.clone();
+                    from += offset + 1;
+                }
                 None => break,
             }
         }

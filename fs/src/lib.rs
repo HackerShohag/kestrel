@@ -472,6 +472,13 @@ mod tests {
         assert_eq!(vfs.unlink(&root, "/mnt/new", false), Err(Errno::EROFS));
         // The rest of the tree is not affected.
         write(&vfs, &root, "/outside", b"still");
+        vfs.unmount_as(&rights, &root, "/mnt").unwrap();
+        // A directory bind-mounted on itself is crossed once, not for ever.
+        let itself = vfs.resolve(&root, "/mnt", true).unwrap().inode().clone();
+        vfs.mount(&root, "/mnt", itself).unwrap();
+        write(&vfs, &root, "/mnt/through", b"bound");
+        vfs.unmount_as(&rights, &root, "/mnt").unwrap();
+        assert_eq!(read(&vfs, &root, "/mnt/through"), b"bound");
     }
 
     /// A newc member, as `cpio -o -H newc` writes it.
