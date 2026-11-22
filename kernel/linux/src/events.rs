@@ -575,7 +575,15 @@ impl Epoll {
                     })
                 }
             };
-            poll::wait_for_change(wake.map(|wake| wake.saturating_sub(now)), ready);
+            // Woken by the interests' changes; adding or removing one
+            // (`epoll_ctl`) announces to everyone.
+            let keys: Vec<usize> = self
+                .interests
+                .lock()
+                .values()
+                .map(|interest| interest.file.wait_key())
+                .collect();
+            poll::wait_on(&keys, wake.map(|wake| wake.saturating_sub(now)), ready);
         }
     }
 }

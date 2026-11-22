@@ -84,6 +84,14 @@ pub trait File: Send + Sync {
         }
     }
 
+    /// What the file announces its readiness changes under
+    /// ([`crate::poll::notify_on`]), so that a wait on it is woken by its
+    /// changes only; 0, the default, for a file that announces with
+    /// [`crate::poll::notify`].
+    fn wait_key(&self) -> usize {
+        0
+    }
+
     /// When the file becomes ready by itself (a timer), so that a wait on
     /// it ends then: a point in `time::now`'s time.
     fn deadline(&self) -> Option<core::time::Duration> {

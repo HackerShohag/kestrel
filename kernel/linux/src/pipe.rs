@@ -210,10 +210,15 @@ impl Pipe {
         self.writers.load(Ordering::Acquire) == 0
     }
 
-    /// Something changed: wake the other end, and whoever polls.
+    /// Something changed: wake the other end, and whoever polls it.
     fn notify(&self) {
         self.changed.wake_all();
-        poll::notify();
+        poll::notify_on(self.key());
+    }
+
+    /// The wait key of both ends: where the pipe is.
+    fn key(&self) -> usize {
+        self as *const Pipe as usize
     }
 
     /// Read what is there: `None` if a reader would have to wait.
@@ -276,6 +281,10 @@ fn metadata(pipe: &Pipe) -> Metadata {
 }
 
 impl File for ReadEnd {
+    fn wait_key(&self) -> usize {
+        self.0.key()
+    }
+
     fn pipe(&self) -> Option<&Arc<Pipe>> {
         Some(&self.0)
     }
@@ -325,6 +334,10 @@ impl File for ReadEnd {
 }
 
 impl File for WriteEnd {
+    fn wait_key(&self) -> usize {
+        self.0.key()
+    }
+
     fn pipe(&self) -> Option<&Arc<Pipe>> {
         Some(&self.0)
     }
@@ -401,6 +414,10 @@ impl Drop for WriteEnd {
 struct BothEnds(ReadEnd, WriteEnd);
 
 impl File for BothEnds {
+    fn wait_key(&self) -> usize {
+        self.0.0.key()
+    }
+
     fn pipe(&self) -> Option<&Arc<Pipe>> {
         Some(&self.0.0)
     }

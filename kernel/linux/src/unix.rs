@@ -68,16 +68,26 @@ struct Queued {
     rights: VecDeque<(u64, Rights)>,
 }
 
+/// A new wait key for a connection or a listener. Small numbers, so that
+/// they never equal the addresses other files use as theirs.
+fn new_key() -> usize {
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Bytes one way.
 struct Channel {
     data: SpinLock<Queued>,
+    /// The wait key of the connection: both its channels have it.
+    key: usize,
     reader_gone: AtomicBool,
     writer_gone: AtomicBool,
 }
 
 impl Channel {
-    fn new(packets: bool) -> Arc<Channel> {
+    fn new(packets: bool, key: usize) -> Arc<Channel> {
         Arc::new(Channel {
+            key,
             data: SpinLock::new(Queued {
                 bytes: VecDeque::new(),
                 messages: packets.then(VecDeque::new),
@@ -136,7 +146,7 @@ impl Channel {
         }
         *start += taken as u64;
         drop(queued);
-        poll::notify();
+        poll::notify_on(self.key);
         Ok((len, waiting, passed))
     }
 
@@ -166,7 +176,7 @@ impl Channel {
         }
         queued.bytes.extend(&bytes[..len]);
         drop(queued);
-        poll::notify();
+        poll::notify_on(self.key);
         Ok(len)
     }
 
@@ -227,7 +237,8 @@ impl Stream {
         (first, first_is): (Vec<u8>, Ucred),
         (second, second_is): (Vec<u8>, Ucred),
     ) -> (Stream, Stream) {
-        let (a_to_b, b_to_a) = (Channel::new(packets), Channel::new(packets));
+        let key = new_key();
+        let (a_to_b, b_to_a) = (Channel::new(packets, key), Channel::new(packets, key));
         (
             Stream {
                 inbound: b_to_a.clone(),
@@ -246,14 +257,14 @@ impl Stream {
 
     fn shut_writing(&self) {
         self.outbound.writer_gone.store(true, Ordering::Release);
-        poll::notify();
+        poll::notify_on(self.outbound.key);
     }
 
     /// `SHUT_RD`: reads find the end once what came is read, and the
     /// other end's writes fail (`EPIPE`), as on Linux.
     fn shut_reading(&self) {
         self.inbound.reader_gone.store(true, Ordering::Release);
-        poll::notify();
+        poll::notify_on(self.inbound.key);
     }
 }
 
@@ -261,11 +272,13 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.inbound.reader_gone.store(true, Ordering::Release);
         self.outbound.writer_gone.store(true, Ordering::Release);
-        poll::notify();
+        poll::notify_on(self.inbound.key);
     }
 }
 
 struct Listener {
+    /// Its wait key: a connection that comes is announced under it.
+    key: usize,
     backlog: usize,
     packets: bool,
     queue: SpinLock<VecDeque<Stream>>,
@@ -690,6 +703,7 @@ impl UnixSocket {
             _ => return Err(Errno::EINVAL),
         };
         let listener = Arc::new(Listener {
+            key: new_key(),
             backlog: backlog.clamp(1, 4096),
             packets: self.packets,
             queue: SpinLock::new(VecDeque::new()),
@@ -788,7 +802,7 @@ impl UnixSocket {
         drop(queue);
         *state = State::Connected(mine);
         drop(state);
-        poll::notify();
+        poll::notify_on(listener.key);
         Ok(())
     }
 
@@ -971,6 +985,17 @@ impl Drop for UnixSocket {
 }
 
 impl File for UnixSocket {
+    fn wait_key(&self) -> usize {
+        if self.datagram.is_some() {
+            return 0;
+        }
+        match &*self.state.lock() {
+            State::Connected(stream) => stream.inbound.key,
+            State::Listening { listener, .. } => listener.key,
+            State::Fresh { .. } => 0,
+        }
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.recv(buffer, false)
     }
