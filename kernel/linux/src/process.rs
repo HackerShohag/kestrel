@@ -1885,6 +1885,7 @@ impl Process {
             Call::Newfstatat => self.stat(a[0], a[1], a[2], a[3]),
             Call::TimerCreate => self.timer_create(a[0], a[1], a[2]),
             Call::Adjtimex => self.adjtimex(a[0]),
+            Call::Sendmmsg | Call::Recvmmsg => self.messages(call == Call::Recvmmsg, a),
             Call::ClockAdjtime => match a[0] {
                 0 => self.adjtimex(a[1]),
                 // The other clocks are not adjusted (Linux: EOPNOTSUPP),
@@ -4047,6 +4048,55 @@ impl Process {
             list.push((base, len.min(io::MAX_TRANSFER)));
         }
         Ok(list)
+    }
+
+    /// `sendmmsg` and `recvmmsg`: `sendmsg` or `recvmsg` on each `struct
+    /// mmsghdr` of the vector (a `msghdr`, then the length done), until
+    /// one fails; the count done, or the first one's error.
+    /// `MSG_WAITFORONE` waits for the first message only.
+    fn messages(&mut self, receive: bool, a: [u64; 6]) -> Result<u64> {
+        const MMSGHDR: u64 = 64;
+        const MSG_DONTWAIT: u64 = 0x40;
+        const MSG_WAITFORONE: u64 = 0x1_0000;
+        let (fd, vector, count, mut flags) = (a[0], a[1], a[2].min(1024), a[3]);
+        // The descriptor first, as Linux checks it.
+        let file = self.files().get(fd)?;
+        if file.socket().is_none() && file.unix().is_none() {
+            return Err(Errno::ENOTSOCK);
+        }
+        if receive && a[4] != 0 {
+            // The timeout has to be valid; it is not waited on.
+            self.timespec(a[4])?;
+        }
+        let mut done = 0;
+        while done < count {
+            let header = user_address(vector, done * MMSGHDR)?;
+            let result = if self.is_unix(fd) {
+                let call = if receive {
+                    Call::Recvmsg
+                } else {
+                    Call::Sendmsg
+                };
+                self.unix_call(call, [fd, header, flags & !MSG_WAITFORONE, 0, 0, 0])
+            } else if receive {
+                self.recvmsg(fd, header, flags & !MSG_WAITFORONE)
+            } else {
+                self.sendmsg(fd, header, flags)
+            };
+            match result {
+                Ok(len) => {
+                    self.memory()
+                        .write(user_address(header, 56)?, &(len as u32).to_le_bytes())?;
+                    done += 1;
+                    if receive && flags & MSG_WAITFORONE != 0 {
+                        flags |= MSG_DONTWAIT;
+                    }
+                }
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
     }
 
     fn sendmsg(&mut self, fd: u64, message: u64, flags: u64) -> Result<u64> {
