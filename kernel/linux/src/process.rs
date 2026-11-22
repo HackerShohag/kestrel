@@ -12,7 +12,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::arch::user::{ReturnReason, UserContext};
@@ -82,10 +82,32 @@ const UNAME26: u32 = 0x0020000;
 /// clock to read.
 const BOOT_EPOCH: u64 = 1_794_873_600;
 
-/// The wall clock: the fixed date the kernel starts at, plus the time since
-/// boot, until there is a real-time clock to read. File times use it too.
+/// How far `settimeofday` and `clock_settime` have moved the wall clock
+/// from `BOOT_EPOCH`, in nanoseconds.
+static REALTIME_SHIFT: AtomicI64 = AtomicI64::new(0);
+
+/// The wall clock: the fixed date the kernel starts at, as far as it has
+/// been set since, plus the time since boot, until there is a real-time
+/// clock to read. File times use it too.
 pub fn wall_clock() -> Duration {
-    Duration::from_secs(BOOT_EPOCH) + time::now()
+    realtime_base() + time::now()
+}
+
+/// What the wall clock read at boot: `CLOCK_REALTIME` minus
+/// `CLOCK_MONOTONIC`.
+fn realtime_base() -> Duration {
+    let base =
+        (BOOT_EPOCH as i128) * 1_000_000_000 + REALTIME_SHIFT.load(Ordering::Relaxed) as i128;
+    Duration::from_nanos(base.clamp(0, u64::MAX as i128) as u64)
+}
+
+/// Sets the wall clock to `to`.
+fn set_wall_clock(to: Duration) {
+    let shift = to.as_nanos() as i128
+        - time::now().as_nanos() as i128
+        - (BOOT_EPOCH as i128) * 1_000_000_000;
+    let shift = shift.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    REALTIME_SHIFT.store(shift, Ordering::Relaxed);
 }
 
 /// `base + offset` for an address a program gave: `EFAULT`, as Linux has
@@ -1858,7 +1880,7 @@ impl Process {
                 // CLOCK_REALTIME and CLOCK_REALTIME_ALARM count from the
                 // epoch; the others from boot.
                 let realtime = if matches!(a[0], 0 | 8) {
-                    Duration::from_secs(BOOT_EPOCH)
+                    realtime_base()
                 } else {
                     Duration::ZERO
                 };
@@ -2227,6 +2249,56 @@ impl Process {
                     .swap((a[0] & 0o777) as u32, Ordering::Relaxed);
                 Ok(u64::from(old))
             }
+            Call::Settimeofday => {
+                let to = if a[0] != 0 {
+                    let mut raw = [0u8; 16];
+                    self.memory().read(a[0], &mut raw)?;
+                    let seconds = i64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+                    let micros = i64::from_le_bytes(raw[8..].try_into().expect("8 bytes"));
+                    if seconds < 0 || !(0..1_000_000).contains(&micros) {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(Duration::new(seconds as u64, micros as u32 * 1000))
+                } else {
+                    None
+                };
+                if a[1] != 0 {
+                    // The time zone is read and checked, then forgotten,
+                    // as Linux keeps it only for the FAT file system.
+                    let mut zone = [0u8; 8];
+                    self.memory().read(a[1], &mut zone)?;
+                    let west = i32::from_le_bytes(zone[..4].try_into().expect("4 bytes"));
+                    if !(-15 * 60..=15 * 60).contains(&west) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                if let Some(to) = to {
+                    set_wall_clock(to);
+                }
+                Ok(0)
+            }
+            Call::ClockSettime => {
+                let mut raw = [0u8; 16];
+                self.memory().read(a[1], &mut raw)?;
+                // Only the wall clock can be set; the others count from
+                // boot.
+                if a[0] != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let seconds = i64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+                let nanos = i64::from_le_bytes(raw[8..].try_into().expect("8 bytes"));
+                if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+                    return Err(Errno::EINVAL);
+                }
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                set_wall_clock(Duration::new(seconds as u64, nanos as u32));
+                Ok(0)
+            }
             Call::Getrusage => {
                 self.memory().write(a[1], &[0; 144])?;
                 Ok(0)
@@ -2238,10 +2310,14 @@ impl Process {
                 Ok(time::now().as_millis() as u64 / 10)
             }
             Call::Gettimeofday => {
+                if a[1] != 0 {
+                    // The time zone: UTC, no daylight saving time.
+                    self.memory().write(a[1], &[0; 8])?;
+                }
                 if a[0] != 0 {
-                    let now = time::now();
+                    let now = wall_clock();
                     let mut out = [0u8; 16];
-                    out[..8].copy_from_slice(&(now.as_secs() + BOOT_EPOCH).to_le_bytes());
+                    out[..8].copy_from_slice(&now.as_secs().to_le_bytes());
                     out[8..].copy_from_slice(&u64::from(now.subsec_micros()).to_le_bytes());
                     self.memory().write(a[0], &out)?;
                 }
@@ -2380,14 +2456,13 @@ impl Process {
             Call::Unsupported => Err(Errno::ENOSYS),
             Call::ArchPrctl => self.arch_prctl(a[0], a[1]),
             Call::ClockGettime => {
-                let now = time::now();
-                let seconds = match a[0] {
-                    0 | 5 | 8 | 11 => now.as_secs() + BOOT_EPOCH,
-                    1 | 2 | 3 | 4 | 6 | 7 | 9 => now.as_secs(),
+                let now = match a[0] {
+                    0 | 5 | 8 | 11 => wall_clock(),
+                    1 | 2 | 3 | 4 | 6 | 7 | 9 => time::now(),
                     _ => return Err(Errno::EINVAL),
                 };
                 let mut out = [0u8; 16];
-                out[..8].copy_from_slice(&seconds.to_le_bytes());
+                out[..8].copy_from_slice(&now.as_secs().to_le_bytes());
                 out[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_le_bytes());
                 self.memory().write(a[1], &out)?;
                 Ok(0)
@@ -2419,7 +2494,7 @@ impl Process {
                     self.sleep_for(duration, a[3])
                 } else {
                     let epoch = if matches!(a[0], 0 | 5 | 8 | 11) {
-                        Duration::from_secs(BOOT_EPOCH)
+                        realtime_base()
                     } else {
                         Duration::ZERO
                     };
@@ -2671,7 +2746,7 @@ impl Process {
                     Some(if operation == WAIT {
                         time::now().saturating_add(timeout)
                     } else if a[1] & CLOCK_REALTIME != 0 {
-                        timeout.saturating_sub(Duration::from_secs(BOOT_EPOCH))
+                        timeout.saturating_sub(realtime_base())
                     } else {
                         timeout
                     })
