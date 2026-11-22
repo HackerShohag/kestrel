@@ -49,7 +49,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.6 | `kq`: native submission and completion rings | done |
 | 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | done |
 | 4.8 | TCP/IP on loopback, sockets | done |
-| 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; an LTP subset | todo |
+| 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; the rest of the Linux ABI LTP tests; LTP at 90% | in progress (LTP 91.2% x86-64, 90.4% AArch64; loop devices, ext2 and the deferred list left) |
 
 Stage 3's milestones:
 
@@ -250,7 +250,7 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `pci` | PCI configuration space through ECAM, enumeration, BAR sizing and placement, `PciFunction`: a claimed function, with the writes to configuration space it may make (parsers host-testable) |
 | `dma` | `DmaSpace` and `DmaBuffer`: IO address spaces and the only memory devices may reach; IO page tables; DMA faults |
 | `time` | Monotonic clock (`now()`), the per-CPU timer, the `TimerHandler` hook |
-| `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks |
+| `task` | Tasks, direct context switching, park/unpark, the `Scheduler` trait, preemption, `PreemptGuard`, idle tasks; CPU time per task (`Task::cpu_time`) and `Task::kick` (interrupt the CPU a task runs on) |
 | `arch` | The interface every architecture provides; the list is the module documentation of `kernel/core/src/arch.rs` |
 | `arch::x86::boot` | `_start`, platform bring-up (ACPI, APICs) |
 | `arch::x86::cpu` | The x86 part of the per-CPU area (`GS` base), CPU protection features, protection keys for kernel pages (PKS) |
@@ -286,11 +286,11 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `mm::frame` | The global frame pool built from the boot memory map, with a per-CPU cache of single frames |
 | `mm::slab` | Slab bookkeeping: size classes, per-slab bitmaps, depots (host-testable) |
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
-| `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown |
+| `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown; `VmSpace::protect` (change permissions in place, telling whether a frame is held elsewhere: copy-on-write) and `compare_exchange_u32` on a word of user memory (futex words) |
 | `mm::heap` | The heap behind `alloc`: per-CPU object caches over slabs, whole frames for large requests, the `MemoryPolicy` hook |
 | `mm::pages` | Which pages of a heap's own address ranges are mapped and in use (host-testable) |
 | `mm::domain_heap` | `DomainHeap`: a heap with addresses of its own that can be thrown away whole, and with a protection key where the CPU has them; `in_kernel_heap`; which heap a task allocates from |
-| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update; `lockdep`, the lock-order checker of debug builds |
+| `sync` | `SpinLock` (masks interrupts while held), `Once`, `IrqGuard`; blocking `Mutex` and `RwLock`; `spsc`, a lock-free single-producer single-consumer ring (host-testable); `rcu`, read-copy-update (`synchronize`, `call_rcu`, `Rcu::replace_deferred`); `lockdep`, the lock-order checker of debug builds |
 
 The modules marked host-testable also compile for the host, so their unit tests run with plain `cargo test` and can run under Miri. Machine-facing modules are compiled only for the bare-metal target (`#[cfg(target_os = "none")]`).
 
@@ -304,11 +304,12 @@ The scheduling policy, in safe Rust. It implements the core's `task::Scheduler` 
 | `Class::Fair { weight }` | Shares the remaining time in proportion to weight (EEVDF); `Class::NORMAL` is weight 1024 |
 | `Class::Idle` | Runs only when the CPU has nothing else |
 
-- `spawn(name, f)` and `spawn_on(cpu, name, f)` start ordinary fair tasks; `spawn_with(name, class, cpu, f)` chooses class and pinning.
+- `spawn(name, f)` and `spawn_on(cpu, name, f)` start ordinary fair tasks; `spawn_with(name, class, cpu, f)` chooses class and pinning; `spawn_like(name, parent, f)` starts a task with another's class, weight and CPU affinity (new Linux threads and processes).
+- `set_affinity(task, cpus)` keeps a task on a set of CPUs (it moves at once if it is elsewhere); `set_weight(task, weight)` changes a fair task's weight (nice values).
 - Core groups: `create_group(guaranteed, limit)` and `spawn_in(&group, ..)` give a set of tasks CPUs of their own. `start_core_allocator(interval)` runs the control task that moves CPUs between groups as their load changes; it sleeps between rounds and shares CPU 0. `start_dedicated_core_allocator(cpu, interval)` gives it a CPU of its own on which it polls, for intervals down to microseconds.
 - `sleep`, `sleep_until`, `park_timeout`: a timer heap per CPU.
 - `runtime(task)`: CPU time used.
-- Time slice: 3 ms, only enforced when a task of the same class waits.
+- Time slice: 3 ms, only enforced when a task of the same class waits. When a fair task's slice ends it competes with the waiting ones and carries on if it is still the one EEVDF would pick.
 - A task's policy state (`SchedAttr`: class, pinning, lag, run time, last CPU) is stored as the task's `data`. Tasks not started through this crate (the main task) are treated as ordinary fair tasks.
 - Per-CPU state is behind one spin lock per CPU. The policy never holds two of them at once.
 
@@ -401,7 +402,7 @@ The virtual file system, in safe Rust and tested on the host (`cargo test -p kes
 | Module | Role |
 | --- | --- |
 | `inode` | `Inode`, what a file system implements; `FileType`, `Metadata`, `DirEntry` |
-| `vfs` | `Vfs` (the tree: root and mounts), `Location`, path resolution, `OpenFile` and `OpenOptions` |
+| `vfs` | `Vfs` (the tree: root and mounts with their flags), `Location`, path resolution, `OpenFile` and `OpenOptions`; renaming and exchanging names (`rename_as`, `exchange_as`) |
 | `ramfs` | A file system in memory: files, directories, symbolic and hard links, device nodes |
 | `cpio` | The initramfs format (cpio "newc"): reading members, unpacking into a directory |
 | `errno` | `Errno`, with Linux's numbers |
@@ -467,16 +468,16 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 
 | Module | Role |
 | --- | --- |
-| `elf` | Static executables, fixed or position independent; dynamic ones (with an interpreter) are refused (host tests) |
+| `elf` | Executables, fixed or position independent, and the interpreter a dynamically linked one names (host tests) |
 | `stack` | The stack a program starts with: argc, argv, envp, the auxiliary vector (host tests) |
 | `abi` | What differs between x86-64 and AArch64: system call numbers, `struct stat`, `O_*` flags (host tests) |
-| `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect`, `msync`. Shared mappings keep their frames across `fork` and write back to their file |
+| `memory` | Regions of a process's address space; pages put behind them when first touched; `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, `msync`, locking and advice. `fork` shares private pages copy-on-write; shared mappings keep their frames and write back to their file |
 | `file` | `File`, what a descriptor refers to: VFS files, `/dev/console`, `/dev/null`, `/dev/zero`, a capture buffer; the descriptor table |
 | `process` | `Process::start` (load) and `run`; `fork`, `execve`, signal delivery; the system calls |
 | `family` | The process table: `Shared` (what other processes see of one: parent, children, group, session, pending and blocked signals), `wait`, `kill`, `signal_group` |
 | `signal` | Signal numbers, default actions, `struct sigaction` (host tests) |
 | `pipe` | Pipes: a 64 KiB buffer between a reading and a writing end |
-| `poll` | `poll` and `ppoll`. Files report their `readiness`; pipes and the terminal call `poll::notify` when it changes |
+| `poll` | `poll`, `ppoll` and the waits of `select` and `epoll`. Files report their `readiness` and announce changes with `poll::notify`, or `poll::notify_on` under their `File::wait_key` (pipes, Unix connections), which wakes only the waits on them |
 | `kq` | The format of `kq` queues: header, submissions, completions, operations (host tests) |
 | `ring` | `kq` queues: `kq_setup`, `kq_enter`, operations kept while their file would make them wait |
 | `futex` | `futex`: waiters keyed by their process's memory and the word's address, or by the frame for a shared mapping |
@@ -485,7 +486,18 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 | `socket` | `kestrel-net`'s sockets as files, and the waiting the network stack leaves to its caller |
 | `procfs` | `/proc`: a directory per process, `self`, `mounts`, `meminfo` and the rest, made when read |
 | `events` | `eventfd`, `timerfd`, `epoll` |
-| `unix` | Unix domain stream sockets and `socketpair` |
+| `unix` | Unix domain sockets: streams, sequenced packets and datagrams, `socketpair`, passing files (`SCM_RIGHTS`) |
+| `credentials` | User and group IDs and how the `set*id` calls change them |
+| `limits` | Resource limits |
+| `ipc` | System V shared memory, semaphores and message queues |
+| `mqueue` | POSIX message queues |
+| `pagecache` | One page store per file (or anonymous shared mapping): the frames every shared mapping of it uses |
+| `posixtimer` | POSIX timers (`timer_create`), kept by one kernel task |
+| `cpuwatch` | Kicks threads with CPU-time timers or limits every 10 ms, so a busy loop is charged and signalled |
+| `pidfd` | Process file descriptors |
+| `mountapi` | The mount API's descriptors: file system contexts and mounts not attached yet |
+| `blockdev` | Block device files over `kestrel-blk` disks |
+| `kconfig` | `/proc/config.gz`: which Linux options Kestrel's ABI has (host tests) |
 | `io` | `io::execute`: carrying out an operation, for a queue (`Mode::Try`) or a POSIX call (`Mode::Wait`) |
 | `tty` | The line discipline and `struct termios`: canonical editing, echo, end-of-file, signal characters, raw mode (host tests) |
 | `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
@@ -504,14 +516,14 @@ let exit = process.run();                          // Exit::Code(n) or Exit::Sig
 - A new system call: add it to `abi::Call`, give it its number in both tables in `abi.rs` (AArch64 uses the generic table, which has only the `*at` forms), and handle it in `Process::dispatch`. Unknown numbers return `ENOSYS` and are logged.
 - User memory is reached only through `Memory::read`, `write` and `read_string`, which map pages on demand and turn a bad address into `EFAULT`.
 - A CPU exception the memory cannot resolve ends the process with the signal Linux would send (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGTRAP`).
-- Signals are taken at the top of `Process::run`'s loop, before each return to user mode. A handler gets a frame below the red zone: a `siginfo` with the signal number, then a zeroed `ucontext`. On x86-64 the return address is pushed; on AArch64 it goes in `x30`. The saved context stays in the kernel (`Process::saved`), so `rt_sigreturn` cannot be fed a forged one. Without `SA_RESTORER`, the handler returns to a page at `STACK_TOP` that holds `rt_sigreturn`.
+- Signals are taken at the top of `Process::run`'s loop, before each return to user mode. A handler gets a frame below the red zone (or on its alternate stack): a `siginfo`, then a `ucontext` with the interrupted registers and mask in Linux's layout. On x86-64 the return address is pushed; on AArch64 it goes in `x30`. `rt_sigreturn` takes the registers and the mask from the frame, as Linux does (C libraries change them there); the core checks the registers before running them, so a forged frame can only hurt the program itself. Without `SA_RESTORER`, the handler returns to a page at `STACK_TOP` that holds `rt_sigreturn`.
 - A wait a program makes has to end with `EINTR` when a signal comes: check `family::interrupted()` in the wait's condition (`Shared::send` unparks the process's task). When the handler has `SA_RESTART` and the call is one Linux restarts (`restart_kind` in `process.rs`), the call is rewound instead of failing: the program counter goes back over the system call instruction and the call is made again after the handler returns.
 - Locks: never hold two processes' `state` locks at once, and do not take `TABLE` while holding one. The lock checker treats all processes as one lock class.
 - The parts of a `Group` each have a lock, held for one step and never across a wait or a call on a file: a thread blocked in `read` holds nothing the others need. `self.memory()` and `self.files()` lock for one statement, so two of them in one statement, or one in a `match` scrutinee whose arms lock again, deadlock; bind the result first.
 - Threads: `family::Thread` has the thread's identifier, pending signals, blocked mask and task; signals to the process go to any thread that does not block them. `exit` ends a thread, `exit_group` and fatal signals all of them. A thread is dropped before it says it ended, and the last one announces the process's end once nothing holds the group: a parent woken by `wait4` finds the memory freed and the descriptors closed, as on Linux.
 - `/proc` sees a process's files, working directory and memory through `family::Inspect`, which `Group` implements; the process table holds it weakly.
 - `poll`, `epoll` and blocking reads of timers wait on `poll::notify` and on the earliest `File::deadline` of their files.
-- `fork` copies every page at once. Copy-on-write needs a write-protect fault hook on shared frames in `VmSpace` and comes later.
+- `fork` shares private pages read-only on both sides; the first write fault gives the writer the frame if nobody else holds it, or a copy (`Memory::own`). Regions whose frames the kernel holds too (`kq` queues) are copied at once. `CLONE_VM` without `CLONE_THREAD` (vfork, posix_spawn) gets such a copy too, where Linux would share the memory.
 - POSIX `read`, `write`, `pread64`, `pwrite64` and `close` are `kq` operations carried out with `Mode::Wait`: a new operation goes into `kq::Op` and `io::execute`, and both paths have it. A file that can make a reader or writer wait implements `try_read`/`try_write` (returning `EAGAIN`) as well as `readiness`.
 
 #### `kq` queues
@@ -961,7 +973,7 @@ A machine that hangs can be asked where every CPU is. `KESTREL_QEMU_ARGS` adds a
 KESTREL_QEMU_ARGS="-monitor unix:/tmp/mon.sock,server,nowait" KESTREL_LTP_ONLY='fcntl3[46]*' cargo xtask ltp --arch x86 --kvm
 ```
 
-`cargo xtask ltp` downloads LTP 20240930 (checked against its SHA-256), builds the tests of the directories in `SUITES` (`tools/xtask/src/ltp.rs`) statically, and boots with them in the initramfs and a runner script as `rdinit`. Exit status 0 is a pass, 32 (`TCONF`) means not applicable here, anything else a failure. When the console stays quiet for five minutes the test that was running is recorded as having hung the machine (a failure, listed apart), and a new boot goes on after it. The results, with the end of each failing test's output, are in `target/ltp/<arch>/results.txt`; the whole console in `console.txt`.
+`cargo xtask ltp` downloads LTP 20240930 (checked against its SHA-256), builds every system call suite but those `EXCLUDED` in `tools/xtask/src/ltp.rs` statically (musl on x86-64, glibc on AArch64), and runs the entries of LTP's own `runtest/syscalls` list in batches, each a boot with the tests in the initramfs and a runner script as `rdinit`. Exit status 0 is a pass, 32 (`TCONF`) means not applicable here, anything else a failure. When the console stays quiet for five minutes the test that was running is recorded as having hung the machine (a failure, listed apart), and a new boot goes on after it. The results, with the end of each failing test's output, are in `target/ltp/<arch>/results.txt`; the whole console in `console.txt`.
 
 The Stage 4 exit gate is "busybox: a shell script runs" (fork, exec, pipes, signals and jobs through BusyBox's `ash`) and "busybox: the shell reads the terminal" (an interactive shell reading a typed line). Both need `cargo xtask busybox` first; without BusyBox they say "not exercised".
 
@@ -1018,11 +1030,12 @@ Credit goes to whoever did the work:
 
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
-- Processes: copy-on-write `fork` (needs a write-protect fault hook in the core; every page is copied now), job control (stop and continue signals are ignored), `sigaltstack`, full `siginfo` and `ucontext` in signal frames, CPU-time accounting (`getrusage` and `times` report zeros), users and groups (everything runs as root), robust futexes, CPU affinity (reported, not applied).
-- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), `mount` from user space, `O_DIRECT`, dynamic (interpreted) ELF programs, most of `/sys`, `renameat2`'s exchange, pseudo-terminals.
-- Network: Unix domain datagram sockets and passing descriptors (`SCM_RIGHTS`), IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect. Only the wall-clock interval timer (`ITIMER_REAL`) exists.
-- Waiting: per-file wake-ups (one queue wakes every poller and `epoll` waiter now), edge-triggered `epoll` (taken as level-triggered), `signalfd`.
-- LTP (57.9% of the system call tests pass on x86-64, 56.6% on AArch64): the largest groups of failures are tests that need a loop device and `mount` (39), a kernel `.config` to read (15), `mknod` and `mkfifo` (FIFOs and device nodes), `fchdir`, System V shared memory, the coarse clocks, `persona`, users and permissions (everything runs as root), leases, `F_GETOWN_EX`, and tests that expect one error number where Kestrel checks another condition first. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
+- Processes: `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the memory itself (clone05; glibc's `posix_spawn` cannot report a failed `exec`); namespaces (`setns`, `CLONE_NEW*`, `pivot_root`); PI futexes; `SIGTTIN`/`SIGTTOU` from the terminal; `restart_block` for interrupted sleeps.
+- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), loop devices, `mkfs` and an ext2 or ext4 file system, `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, AIO.
+- Network: IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect; `MSG_MORE` does not cork.
+- Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
+- LTP (91.2% of the system call tests pass on x86-64, 90.4% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
+- Kernel: a lockup detector (a hang is found today with QEMU's monitor, `info registers -a` and `addr2line`), `sysretq`, FSGSBASE, PCID and gathering TLB flushes across `munmap` calls.
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: roll-forward after a crash (what was written since the last checkpoint is lost), an on-disk segment usage table (mounting reads every inode), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
 - Hardware: an RTC, real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.

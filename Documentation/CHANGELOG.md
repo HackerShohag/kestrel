@@ -115,6 +115,31 @@ The build passed the self-test on the OnePlus 6 (102 tests; the PCI ones are not
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-23: milestone 4.9 (second part), most of Linux's system calls
+
+Measured with LTP's own list of system call tests (`runtest/syscalls`, 1338 entries on x86-64, 1256 on AArch64): **91.2% pass on x86-64** (897 passed, 87 failed, 354 not applicable; LTP built with musl) at a92e080, and **90.4% on AArch64** (872 passed, 93 failed, 291 not applicable; built with glibc) at 279e1b6. Both are above the 90% the milestone asks for. The milestone stays open for the work it still owes: loop devices, an ext2 file system, a lockup detector, IPv6 and ICMP, and the rest listed in the developer's guide.
+
+Added
+
+- **Users and permissions**: real, effective and saved user and group IDs, supplementary groups, the `set*id` calls, permission checks in the VFS as Linux makes them, set-ID programs (not on `nosuid` mounts), `chroot`, resource limits (`getrlimit`, `setrlimit`, `prlimit64`; `RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_SIGPENDING`, `RLIMIT_NOFILE`, `RLIMIT_STACK` and the rest).
+- **Processes**: copy-on-write `fork`; dynamically linked programs (`PT_INTERP`: musl's and glibc's dynamic linkers run, with shared libraries and `dlopen`); `execveat`; `clone3`, `CLONE_VFORK` (the parent waits until the child runs a new program or ends), `CLONE_PARENT`, exit signals other than `SIGCHLD`; pidfds (`pidfd_open`, `pidfd_send_signal`, `pidfd_getfd`, `waitid(P_PIDFD)`, `clone3`'s `CLONE_PIDFD`); `unshare`; `ptrace` (`TRACEME`, `ATTACH`, `SEIZE`, peeking and poking, `CONT`, `SYSCALL`, `KILL`, `DETACH`, `GETSIGINFO`); `prctl`; core dumps; job control (`SIGSTOP`, `SIGTSTP`, `SIGCONT`, `WUNTRACED`, `WCONTINUED`, `waitid`); robust futex lists.
+- **Signals**: `siginfo` and `ucontext` in signal frames as Linux lays them out (registers and mask), which `rt_sigreturn` restores, changes by the handler included; alternate signal stacks; `sigtimedwait`; `signalfd`; queued real-time signals.
+- **Time**: CPU-time accounting per thread (`getrusage`, `times`, the CPU clocks, `ITIMER_VIRTUAL`, `ITIMER_PROF`), POSIX timers (`timer_create` and the rest), a settable wall clock (`settimeofday`, `clock_settime`, `adjtimex`).
+- **Scheduling**: nice values (per thread, as on Linux) weigh threads in the fair class; CPU affinity is applied (`sched_setaffinity`, inherited by new threads and processes); the `sched_*` policy calls.
+- **Memory**: shared mappings through one page store per file, so that processes mapping a file apart share its pages; `mremap`; `mlock` and friends, `mincore`, `madvise`, `fadvise`; `ETXTBSY`.
+- **Files**: block device files, `mount` and `umount2` with their flags, and Linux's mount API (`fsopen`, `fsconfig`, `fsmount`, `fspick`, `open_tree`, `move_mount`, `mount_setattr`); `renameat2`'s `RENAME_EXCHANGE`; `statx`; `name_to_handle_at`, `open_by_handle_at`; `splice`, `tee`, `vmsplice`, `copy_file_range`; `SEEK_DATA`, `SEEK_HOLE`; `flock`, leases, `F_GETOWN_EX`; FIFOs and device nodes; `select` and `pselect6`; `/proc/<pid>/mountinfo`, `fdinfo`, `smaps`, `/proc/sysvipc`, writable `/proc/sys`, `/proc/config.gz`.
+- **IPC**: System V shared memory, semaphores and message queues; POSIX message queues.
+- **Sockets**: Unix domain datagram and sequenced-packet sockets; passing open files (`SCM_RIGHTS`); `SO_PEERCRED`; `sendmmsg`, `recvmmsg`; `SHUT_RD`.
+- **Waiting**: edge-triggered and nested `epoll`; waits on pipes and Unix connections are woken by those files only.
+- **Core**: changing the permissions of mapped user pages in place (`VmSpace::protect`), compare-and-exchange on user memory (for futex words), CPU time per task and kicking the CPU a task runs on, `call_rcu` and `Rcu::replace_deferred`. The scheduler keeps a task's CPU affinity and lets its weight change, and a fair task whose slice ends competes with the waiting ones (two fair tasks used to take strict turns whatever their weights).
+- **LTP runner**: runs LTP's own `runtest/syscalls` list, every relevant suite, in batches, keeping the last 30 lines of a failed test.
+
+Fixed
+
+- `rt_sigreturn` ignored what a handler changed in its frame, which made musl's thread cancellation an endless stream of signals.
+- A CPU spinning on a spin lock answers TLB flush requests (fcntl34/36 hung the machine).
+- Many error numbers and the order of checks, as LTP's tests expect them.
+
 #### 2026-11-21: milestone 4.9 (first part), threads, /proc, events and LTP
 
 Added
