@@ -388,6 +388,7 @@ pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
 pub const EPOLLHUP: u32 = 0x010;
 pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
 
 struct Interest {
     file: Arc<dyn File>,
@@ -395,15 +396,53 @@ struct Interest {
     data: u64,
     /// `EPOLLONESHOT` reported it: quiet until `EPOLL_CTL_MOD`.
     spent: bool,
+    /// What it was ready for when last looked at: with `EPOLLET` only
+    /// what became ready since is reported.
+    seen: u32,
 }
 
-/// `epoll`: a set of files, and what is wanted of each. Level-triggered:
-/// a ready file is reported on every wait (`EPOLLET` is taken as level).
+/// `epoll`: a set of files, and what is wanted of each. Level-triggered,
+/// a ready file is reported on every wait; edge-triggered (`EPOLLET`),
+/// when it becomes ready for something it was not ready for when last
+/// looked at. (Linux also reports new data on a file already readable;
+/// with readiness only, that edge is not seen.)
 pub struct Epoll {
     interests: SpinLock<BTreeMap<usize, Interest>>,
 }
 
+/// How many epoll sets may be inside one another.
+const MAX_NESTING: usize = 5;
+
 impl Epoll {
+    /// The sets this one watches.
+    fn inner(&self) -> Vec<Arc<dyn File>> {
+        self.interests
+            .lock()
+            .values()
+            .filter(|interest| interest.file.epoll().is_some())
+            .map(|interest| interest.file.clone())
+            .collect()
+    }
+
+    /// How many sets deep it goes: 1, and the deepest one inside.
+    fn depth(&self) -> usize {
+        1 + self
+            .inner()
+            .iter()
+            .filter_map(|file| file.epoll().map(Epoll::depth))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether `target` is this set or inside it.
+    fn reaches(&self, target: &Epoll) -> bool {
+        core::ptr::eq(self, target)
+            || self
+                .inner()
+                .iter()
+                .any(|file| file.epoll().is_some_and(|inner| inner.reaches(target)))
+    }
+
     pub fn new() -> Epoll {
         Epoll {
             interests: SpinLock::new(BTreeMap::new()),
@@ -422,6 +461,18 @@ impl Epoll {
         if file.epoll().is_some_and(|other| core::ptr::eq(other, self)) {
             return Err(Errno::EINVAL);
         }
+        // An epoll set in another: no loop (ELOOP), and no deeper than
+        // Linux nests them (EINVAL).
+        if operation != 2
+            && let Some(other) = file.epoll()
+        {
+            if other.reaches(self) {
+                return Err(Errno::ELOOP);
+            }
+            if other.depth() + 1 > MAX_NESTING {
+                return Err(Errno::EINVAL);
+            }
+        }
         let mut interests = self.interests.lock();
         match operation {
             1 if interests.contains_key(&fd) => Err(Errno::EEXIST),
@@ -436,6 +487,7 @@ impl Epoll {
                         events,
                         data,
                         spent: false,
+                        seen: 0,
                     },
                 );
                 drop(interests);
@@ -468,6 +520,11 @@ impl Epoll {
             }
             if ready.hangup {
                 events |= EPOLLHUP;
+            }
+            if interest.events & EPOLLET != 0 {
+                let now = events;
+                events &= !interest.seen;
+                interest.seen = now;
             }
             if events != 0 {
                 if interest.events & EPOLLONESHOT != 0 {

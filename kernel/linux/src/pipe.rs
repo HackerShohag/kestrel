@@ -189,6 +189,12 @@ impl Pipe {
         Ok(size)
     }
 
+    /// Whether a whole page of it is free: when Linux reports a pipe
+    /// writable (it keeps data in page buffers).
+    fn has_free_page(&self) -> bool {
+        self.len().div_ceil(PAGE) < self.capacity() / PAGE
+    }
+
     /// How many bytes are in it.
     pub fn len(&self) -> usize {
         self.data.lock().len()
@@ -371,7 +377,7 @@ impl File for WriteEnd {
         let readers = self.0.readers.load(Ordering::Acquire);
         Readiness {
             readable: false,
-            writable: self.0.data.lock().len() < self.0.capacity() || readers == 0,
+            writable: self.0.has_free_page() || readers == 0,
             hangup: false,
         }
     }

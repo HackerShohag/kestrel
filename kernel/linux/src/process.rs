@@ -1220,7 +1220,12 @@ impl Process {
     /// `execve`: replace the program, keeping the process.
     fn exec(&mut self, path: u64, arguments: u64, environment: u64) -> Result<u64> {
         let path = self.path(path)?;
-        let arguments = self.string_list(arguments)?;
+        let mut arguments = self.string_list(arguments)?;
+        // No arguments at all: an empty one, as Linux gives since 5.18,
+        // so that argv[0] is there.
+        if arguments.is_empty() {
+            arguments.push(Vec::new());
+        }
         let environment = self.string_list(environment)?;
         let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
         let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
@@ -1885,6 +1890,11 @@ impl Process {
                 if location.inode().kind() != FileType::Directory {
                     return Err(Errno::ENOTDIR);
                 }
+                // Going in is searching it.
+                self.creds().check(
+                    &location.inode().metadata(),
+                    kestrel_vfs::permission::EXECUTE,
+                )?;
                 *self.group.cwd.lock() = location;
                 Ok(0)
             }
@@ -2332,6 +2342,16 @@ impl Process {
             Call::EpollCtl => {
                 let set = self.files().get(a[0])?;
                 let target = self.files().get(a[2])?;
+                // Files of a file system are always ready: Linux refuses to
+                // watch them (EPERM).
+                if target.vfs().is_some()
+                    && matches!(
+                        target.metadata().kind,
+                        FileType::Regular | FileType::Directory
+                    )
+                {
+                    return Err(Errno::EPERM);
+                }
                 let (events, data) = if a[1] == 2 {
                     (0, 0)
                 } else {
@@ -3165,12 +3185,20 @@ impl Process {
                 Ok(0)
             }
             Call::Fallocate => {
-                // Only reserving (mode 0): the file grows to cover the range.
+                // Reserving (0, or with FALLOC_FL_KEEP_SIZE without growing
+                // the file), punching a hole (with KEEP_SIZE) or zeroing a
+                // range: files take memory only as written, so reserving
+                // changes only the size.
+                const KEEP_SIZE: u64 = 1;
+                const PUNCH_HOLE: u64 = 2;
+                const ZERO_RANGE: u64 = 0x10;
                 let (mode, offset, len) = (a[1], a[2] as i64, a[3] as i64);
                 if offset < 0 || len <= 0 {
                     return Err(Errno::EINVAL);
                 }
-                if mode != 0 {
+                // A hole only within the size (with KEEP_SIZE, as Linux
+                // insists); the other modes are not had.
+                if !matches!(mode, 0 | KEEP_SIZE | 0x3 | ZERO_RANGE | 0x11) {
                     return Err(Errno::EOPNOTSUPP);
                 }
                 self.size_within_limit((offset as u64).saturating_add(len as u64))?;
@@ -3180,7 +3208,20 @@ impl Process {
                 }
                 let inode = file.vfs().ok_or(Errno::ENODEV)?.inode().clone();
                 let end = offset.checked_add(len).ok_or(Errno::EFBIG)? as u64;
-                if inode.metadata().size < end {
+                let size = inode.metadata().size;
+                if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 {
+                    // Zeros over what the file has of the range.
+                    let zeros = [0u8; 4096];
+                    let mut at = offset as u64;
+                    while at < end.min(size) {
+                        let len = (end.min(size) - at).min(4096) as usize;
+                        inode.write_at(at, &zeros[..len])?;
+                        // Shared mappings see the zeros too.
+                        crate::pagecache::wrote(&inode, at, &zeros[..len]);
+                        at += len as u64;
+                    }
+                }
+                if mode & KEEP_SIZE == 0 && size < end {
                     inode.truncate(end)?;
                 }
                 Ok(0)
@@ -5596,6 +5637,14 @@ impl Process {
 
     fn getdents(&mut self, fd: u64, out: u64, size: u64) -> Result<u64> {
         let file = self.files().get(fd)?;
+        let metadata = file.metadata();
+        if metadata.kind != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        // A directory that was removed lists nothing, not even . and ..
+        if metadata.links == 0 && file.vfs().is_some() {
+            return Err(Errno::ENOENT);
+        }
         let size = size as usize;
         // The smallest record (a one-letter name) has to fit.
         if size < 24 {
