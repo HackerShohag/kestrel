@@ -94,6 +94,9 @@ pub struct Shared {
     children_changed: WaitQueue,
     /// Who it is: user and group IDs.
     ids: SpinLock<Ids>,
+    /// Its nice value (`setpriority`), -20 to 19. Kept and reported; the
+    /// scheduling policy does not weigh it yet.
+    pub nice: core::sync::atomic::AtomicI32,
 }
 
 /// Signals waiting in one pool, a thread's or a process's: which ones (the
@@ -319,6 +322,9 @@ impl Shared {
             inspect: SpinLock::new(None),
             command: SpinLock::new(Command::default()),
             ids: SpinLock::new(ids),
+            nice: core::sync::atomic::AtomicI32::new(
+                parent.map_or(0, |parent| parent.nice.load(Ordering::Relaxed)),
+            ),
         });
         if let Some(parent) = parent {
             parent.state.lock().children.push(shared.clone());
@@ -681,6 +687,16 @@ fn signal_group_info(group: u32, info: SigInfo, sender: Option<&Ids>) -> bool {
         }
     }
     sent
+}
+
+/// Every live process.
+pub fn all() -> Vec<Arc<Shared>> {
+    TABLE
+        .lock()
+        .values()
+        .filter_map(Weak::upgrade)
+        .filter(|process| process.state.lock().exit.is_none())
+        .collect()
 }
 
 /// Whether any live process is in `group`.

@@ -2299,6 +2299,34 @@ impl Process {
                 set_wall_clock(Duration::new(seconds as u64, nanos as u32));
                 Ok(0)
             }
+            Call::Getpriority => {
+                let targets = self.priority_targets(a[0], a[1] as u32)?;
+                // The highest priority, as 20 minus the nice value: the
+                // C library turns it back.
+                let nice = targets
+                    .iter()
+                    .map(|target| target.nice.load(Ordering::Relaxed))
+                    .min()
+                    .unwrap_or(0);
+                Ok((20 - nice) as u64)
+            }
+            Call::Setpriority => {
+                let targets = self.priority_targets(a[0], a[1] as u32)?;
+                let nice = (a[2] as i32).clamp(-20, 19);
+                let ids = self.shared.ids();
+                for target in targets {
+                    let theirs = target.ids();
+                    if ids.euid != 0 && ids.euid != theirs.euid && ids.euid != theirs.ruid {
+                        return Err(Errno::EPERM);
+                    }
+                    // Raising priority is a privilege (`CAP_SYS_NICE`).
+                    if ids.euid != 0 && nice < target.nice.load(Ordering::Relaxed) {
+                        return Err(Errno::EACCES);
+                    }
+                    target.nice.store(nice, Ordering::Relaxed);
+                }
+                Ok(0)
+            }
             Call::Getrusage => {
                 self.memory().write(a[1], &[0; 144])?;
                 Ok(0)
@@ -3257,6 +3285,38 @@ impl Process {
         }
         self.memory().write(address, &bytes)?;
         Ok(ready as u64)
+    }
+
+    /// The processes `getpriority` and `setpriority` mean: `which` is a
+    /// process, a process group or a user, and `who` 0 is the caller's.
+    fn priority_targets(&self, which: u64, who: u32) -> Result<Vec<Arc<Shared>>> {
+        let targets: Vec<Arc<Shared>> = match which {
+            0 if who == 0 => alloc::vec![self.shared.clone()],
+            0 => family::find(who).into_iter().collect(),
+            1 => {
+                let group = if who == 0 { self.shared.group() } else { who };
+                family::all()
+                    .into_iter()
+                    .filter(|process| process.group() == group)
+                    .collect()
+            }
+            2 => {
+                let user = if who == 0 {
+                    self.shared.ids().ruid
+                } else {
+                    who
+                };
+                family::all()
+                    .into_iter()
+                    .filter(|process| process.ids().ruid == user)
+                    .collect()
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        if targets.is_empty() {
+            return Err(Errno::ESRCH);
+        }
+        Ok(targets)
     }
 
     /// `sendfile`: copy from one descriptor to another in the kernel. From
