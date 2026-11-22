@@ -624,7 +624,8 @@ impl Socket {
         if self.kind == Kind::Datagram {
             return self.send_to(data, None);
         }
-        let connection = self.connection()?;
+        // Sending on a stream that is not connected is EPIPE, as on Linux.
+        let connection = self.connection().map_err(|_| Errno::EPIPE)?;
         let now = self.stack.now();
         let (taken, out) = connection.tcb.lock().send(data, now)?;
         self.stack

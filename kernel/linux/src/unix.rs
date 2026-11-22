@@ -97,21 +97,42 @@ struct Stream {
     outbound: Arc<Channel>,
     /// The address of the other end, for `getpeername`.
     peer: Vec<u8>,
+    /// Who the other end was when the connection was made
+    /// (`SO_PEERCRED`): pid, user and group.
+    peer_credentials: Ucred,
+}
+
+/// A process's pid, effective user and group, as `struct ucred` has them.
+pub type Ucred = (u32, u32, u32);
+
+/// The calling process's, for `SO_PEERCRED`.
+fn own_credentials() -> Ucred {
+    family::current().map_or((0, 0, 0), |process| {
+        let ids = process.ids();
+        (process.pid, ids.euid, ids.egid)
+    })
 }
 
 impl Stream {
-    fn pair(first: Vec<u8>, second: Vec<u8>) -> (Stream, Stream) {
+    /// Two connected ends: the first named `first`, made by `first_is`,
+    /// the second likewise.
+    fn pair(
+        (first, first_is): (Vec<u8>, Ucred),
+        (second, second_is): (Vec<u8>, Ucred),
+    ) -> (Stream, Stream) {
         let (a_to_b, b_to_a) = (Channel::new(), Channel::new());
         (
             Stream {
                 inbound: b_to_a.clone(),
                 outbound: a_to_b.clone(),
                 peer: second,
+                peer_credentials: second_is,
             },
             Stream {
                 inbound: a_to_b,
                 outbound: b_to_a,
                 peer: first,
+                peer_credentials: first_is,
             },
         )
     }
@@ -141,6 +162,8 @@ struct Listener {
     backlog: usize,
     queue: SpinLock<VecDeque<Stream>>,
     name: Vec<u8>,
+    /// Who listens, as connections see it.
+    credentials: Ucred,
 }
 
 /// Where listeners are: by the (device, inode) of their socket node, or by
@@ -193,7 +216,8 @@ impl UnixSocket {
 
     /// `socketpair`: two sockets connected to each other.
     pub fn pair() -> (UnixSocket, UnixSocket) {
-        let (a, b) = Stream::pair(Vec::new(), Vec::new());
+        let me = own_credentials();
+        let (a, b) = Stream::pair((Vec::new(), me), (Vec::new(), me));
         (
             UnixSocket {
                 state: SpinLock::new(State::Connected(a)),
@@ -262,6 +286,7 @@ impl UnixSocket {
             backlog: backlog.clamp(1, 4096),
             queue: SpinLock::new(VecDeque::new()),
             name: name.clone(),
+            credentials: own_credentials(),
         });
         match node {
             Some(node) => {
@@ -335,13 +360,24 @@ impl UnixSocket {
         if queue.len() >= listener.backlog {
             return Err(Errno::EAGAIN);
         }
-        let (mine, theirs) = Stream::pair(own, listener.name.clone());
+        let (mine, theirs) = Stream::pair(
+            (own, own_credentials()),
+            (listener.name.clone(), listener.credentials),
+        );
         queue.push_back(theirs);
         drop(queue);
         *state = State::Connected(mine);
         drop(state);
         poll::notify();
         Ok(())
+    }
+
+    /// Who the other end of the connection is (`SO_PEERCRED`).
+    pub fn peer_credentials(&self) -> Option<Ucred> {
+        match &*self.state.lock() {
+            State::Connected(stream) => Some(stream.peer_credentials),
+            _ => None,
+        }
     }
 
     /// The socket's own name, and the peer's.

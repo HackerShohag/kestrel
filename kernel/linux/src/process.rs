@@ -82,6 +82,38 @@ const UNAME26: u32 = 0x0020000;
 /// `None`: not set, "kestrel" and "(none)".
 static NAMES: SpinLock<(Option<String>, Option<String>)> = SpinLock::new((None, None));
 
+/// The size of socket option `name` at `level` on a socket of `kind`
+/// (`None`: a Unix stream). An option no layer knows is `ENOPROTOOPT`; a
+/// level the socket's protocols do not have is `EOPNOTSUPP` to get and
+/// `ENOPROTOOPT` to set, as Linux's IP layer answers.
+fn socket_option(level: u64, name: u64, kind: Option<Kind>, set: bool) -> Result<usize> {
+    const SOL_SOCKET: u64 = 1;
+    const IPPROTO_IP: u64 = 0;
+    const IPPROTO_TCP: u64 = 6;
+    const IPPROTO_UDP: u64 = 17;
+    let known = |range: core::ops::RangeInclusive<u64>| {
+        if range.contains(&name) {
+            Ok(4)
+        } else {
+            Err(Errno::ENOPROTOOPT)
+        }
+    };
+    match (level, kind) {
+        (SOL_SOCKET, _) => match name {
+            // SO_LINGER, SO_PEERCRED, SO_RCVTIMEO and SO_SNDTIMEO
+            13 => Ok(8),
+            17 => Ok(12),
+            20 | 21 => Ok(16),
+            _ => known(1..=80),
+        },
+        (IPPROTO_IP, Some(_)) => known(1..=50),
+        (IPPROTO_TCP, Some(Kind::Stream)) => known(1..=40),
+        (IPPROTO_UDP, Some(Kind::Datagram)) => known(1..=110),
+        (_, Some(_)) if set => Err(Errno::ENOPROTOOPT),
+        _ => Err(Errno::EOPNOTSUPP),
+    }
+}
+
 /// Whether `file` was opened for reading (not `O_PATH`, which is neither).
 fn readable(file: &Arc<dyn File>) -> bool {
     file.access_mode() != 1 && !file.vfs().is_some_and(|open| open.options().path)
@@ -1542,6 +1574,11 @@ impl Process {
             }
             Call::Bind => {
                 let endpoint = self.read_sockaddr(a[1], a[2])?;
+                // Ports below 1024 are root's (CAP_NET_BIND_SERVICE).
+                if (1..1024).contains(&endpoint.port) && self.shared.ids().euid != 0 {
+                    self.with_socket(a[0], |_| Ok(()))?;
+                    return Err(Errno::EACCES);
+                }
                 self.with_socket(a[0], |socket| socket.socket().bind(endpoint))
                     .map(|()| 0)
             }
@@ -1558,14 +1595,31 @@ impl Process {
             }
             Call::Getsockname => {
                 let local = self.with_socket(a[0], |socket| Ok(socket.socket().local()))?;
+                self.name_room(a[1], a[2])?;
                 self.write_sockaddr(a[1], a[2], local).map(|()| 0)
             }
             Call::Getpeername => {
                 let peer = self.with_socket(a[0], |socket| socket.socket().peer())?;
+                self.name_room(a[1], a[2])?;
                 self.write_sockaddr(a[1], a[2], peer).map(|()| 0)
             }
             Call::Sendto => {
-                let peer = if a[4] != 0 {
+                const MSG_OOB: u64 = 1;
+                let kind = self.with_socket(a[0], |socket| Ok(socket.socket().kind()))?;
+                // No out-of-band data on a datagram socket.
+                if kind == Kind::Datagram && a[3] & MSG_OOB != 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                // A connected stream takes no address: it is read (and may
+                // fault) but not looked at, as on Linux.
+                let peer = if a[4] != 0 && kind == Kind::Stream {
+                    if a[5] as i32 > 128 || (a[5] as i32) < 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let mut raw = alloc::vec![0u8; a[5] as usize];
+                    self.memory().read(a[4], &mut raw)?;
+                    None
+                } else if a[4] != 0 {
                     Some(self.read_sockaddr(a[4], a[5])?)
                 } else {
                     None
@@ -1575,6 +1629,9 @@ impl Process {
                 self.send_on(a[0], &data, peer, a[3])
             }
             Call::Recvfrom => {
+                if a[4] != 0 {
+                    self.name_room(a[4], a[5])?;
+                }
                 let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
                 let (len, from) = self.recv_on(a[0], &mut data, a[3])?;
                 self.memory().write(a[1], &data[..len])?;
@@ -1593,8 +1650,11 @@ impl Process {
                 self.with_socket(a[0], |socket| socket.socket().shutdown(a[1] != 0))
                     .map(|()| 0)
             }
-            // Options are accepted and have no effect yet.
-            Call::Setsockopt => self.with_socket(a[0], |_| Ok(0)),
+            // Options are checked and accepted; they have no effect yet.
+            Call::Setsockopt => {
+                let kind = self.with_socket(a[0], |socket| Ok(socket.socket().kind()))?;
+                self.setsockopt(Some(kind), a[1], a[2], a[3], a[4])
+            }
             Call::Getsockopt => self.getsockopt(a[0], a[1], a[2], a[3], a[4]),
             Call::KqSetup => self.kq_setup(a[0], a[1]),
             Call::KqEnter => {
@@ -3236,10 +3296,12 @@ impl Process {
             }
             Call::Getsockname => {
                 let (own, _) = socket.names();
+                self.name_room(a[1], a[2])?;
                 self.write_sockaddr_un(a[1], a[2], &own).map(|()| 0)
             }
             Call::Getpeername => {
                 let peer = socket.names().1.ok_or(Errno::ENOTCONN)?;
+                self.name_room(a[1], a[2])?;
                 self.write_sockaddr_un(a[1], a[2], &peer).map(|()| 0)
             }
             Call::Sendto | Call::Sendmsg => {
@@ -3304,13 +3366,10 @@ impl Process {
                 }
                 socket.shutdown(a[1]).map(|()| 0)
             }
-            Call::Setsockopt => Ok(0),
+            Call::Setsockopt => self.setsockopt(None, a[1], a[2], a[3], a[4]),
             Call::Getsockopt => {
-                const SO_TYPE: u64 = 3;
-                let answer: i32 = if a[1] == 1 && a[2] == SO_TYPE { 1 } else { 0 };
-                self.memory().write(a[3], &answer.to_le_bytes())?;
-                self.memory().write(a[4], &4u32.to_le_bytes())?;
-                Ok(0)
+                let peer = socket.peer_credentials();
+                self.getsockopt_answer(None, None, peer, a[1], a[2], a[3], a[4])
             }
             _ => Err(Errno::EOPNOTSUPP),
         }
@@ -3357,7 +3416,9 @@ impl Process {
     /// A `struct sockaddr_in` from the program.
     fn read_sockaddr(&mut self, address: u64, len: u64) -> Result<Endpoint> {
         const AF_INET: u16 = 2;
-        if len < 16 {
+        // A length below the structure's, negative, or past the largest
+        // address there is.
+        if !(16..=128).contains(&(len as i32)) {
             return Err(Errno::EINVAL);
         }
         let mut bytes = [0u8; 16];
@@ -3417,8 +3478,19 @@ impl Process {
         flags: u64,
     ) -> Result<(usize, Option<Endpoint>)> {
         const MSG_DONTWAIT: u64 = 0x40;
+        const MSG_OOB: u64 = 1;
+        const MSG_ERRQUEUE: u64 = 0x2000;
         let nonblocking = self.files().nonblocking(fd) || flags & MSG_DONTWAIT != 0;
-        self.with_socket(fd, |socket| socket.recv(buffer, nonblocking))
+        self.with_socket(fd, |socket| {
+            // No urgent data is ever kept, and the error queue is empty.
+            if flags & MSG_OOB != 0 {
+                return Err(Errno::EINVAL);
+            }
+            if flags & MSG_ERRQUEUE != 0 {
+                return Err(Errno::EAGAIN);
+            }
+            socket.recv(buffer, nonblocking)
+        })
     }
 
     /// The `iovec`s of a `struct msghdr`: (address, length) pairs.
@@ -3507,35 +3579,113 @@ impl Process {
         value: u64,
         len_at: u64,
     ) -> Result<u64> {
-        const SOL_SOCKET: u64 = 1;
-        const SO_TYPE: u64 = 3;
-        const SO_ERROR: u64 = 4;
-        const SO_RCVBUF: u64 = 8;
-        const SO_SNDBUF: u64 = 7;
         let (status, kind) = self.with_socket(fd, |socket| {
             Ok((socket.socket().connect_status(), socket.socket().kind()))
         })?;
-        let answer: i32 = match (level, name) {
-            (SOL_SOCKET, SO_ERROR) => match status {
-                Some(Err(Errno::ENOTCONN)) | Some(Ok(())) | None => 0,
-                Some(Err(error)) => i32::from(error.0),
-            },
-            (SOL_SOCKET, SO_TYPE) => match kind {
-                Kind::Stream => 1,
-                Kind::Datagram => 2,
-            },
-            (SOL_SOCKET, SO_RCVBUF | SO_SNDBUF) => kestrel_net::tcp::BUFFER as i32,
-            // Options a program may set read back as off.
-            _ => 0,
+        let error = match status {
+            Some(Err(Errno::ENOTCONN)) | Some(Ok(())) | None => 0,
+            Some(Err(error)) => i32::from(error.0),
         };
+        self.getsockopt_answer(Some(kind), Some(error), None, level, name, value, len_at)
+    }
+
+    /// The answer to `getsockopt` on a socket of `kind` (`None`: a Unix
+    /// stream), with its pending error and peer if it has them: what
+    /// Kestrel knows of the option, zeros for the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn getsockopt_answer(
+        &mut self,
+        kind: Option<Kind>,
+        error: Option<i32>,
+        peer: Option<crate::unix::Ucred>,
+        level: u64,
+        name: u64,
+        value: u64,
+        len_at: u64,
+    ) -> Result<u64> {
+        const SOL_SOCKET: u64 = 1;
         let mut len = [0u8; 4];
         self.memory().read(len_at, &mut len)?;
-        if u32::from_le_bytes(len) < 4 {
+        let len = i32::from_le_bytes(len);
+        if len < 0 {
             return Err(Errno::EINVAL);
         }
-        self.memory().write(value, &answer.to_le_bytes())?;
-        self.memory().write(len_at, &4u32.to_le_bytes())?;
+        let size = socket_option(level, name, kind, false)?;
+        let mut answer = alloc::vec![0u8; size];
+        let int =
+            |answer: &mut Vec<u8>, value: i32| answer[..4].copy_from_slice(&value.to_le_bytes());
+        match (level, name) {
+            // SO_TYPE
+            (SOL_SOCKET, 3) => int(
+                &mut answer,
+                match kind {
+                    Some(Kind::Datagram) => 2,
+                    _ => 1,
+                },
+            ),
+            // SO_ERROR
+            (SOL_SOCKET, 4) => int(&mut answer, error.unwrap_or(0)),
+            // SO_SNDBUF, SO_RCVBUF
+            (SOL_SOCKET, 7 | 8) => int(&mut answer, kestrel_net::tcp::BUFFER as i32),
+            // SO_PEERCRED: who is at the other end of a Unix connection.
+            (SOL_SOCKET, 17) => {
+                let (pid, uid, gid) = peer.unwrap_or((0, u32::MAX, u32::MAX));
+                answer[..4].copy_from_slice(&pid.to_le_bytes());
+                answer[4..8].copy_from_slice(&uid.to_le_bytes());
+                answer[8..].copy_from_slice(&gid.to_le_bytes());
+            }
+            // SO_PROTOCOL, SO_DOMAIN
+            (SOL_SOCKET, 38) => int(
+                &mut answer,
+                match kind {
+                    Some(Kind::Stream) => 6,
+                    Some(Kind::Datagram) => 17,
+                    None => 0,
+                },
+            ),
+            (SOL_SOCKET, 39) => int(&mut answer, if kind.is_some() { 2 } else { 1 }),
+            // Options a program may set read back as off.
+            _ => {}
+        }
+        let len = (len as usize).min(size);
+        self.memory().write(value, &answer[..len])?;
+        self.memory().write(len_at, &(len as u32).to_le_bytes())?;
         Ok(0)
+    }
+
+    /// `setsockopt` on a socket of `kind` (`None`: a Unix stream): checked
+    /// as Linux checks it, then taken without effect.
+    fn setsockopt(
+        &mut self,
+        kind: Option<Kind>,
+        level: u64,
+        name: u64,
+        value: u64,
+        len: u64,
+    ) -> Result<u64> {
+        let size = socket_option(level, name, kind, true)?;
+        let len = len as i32;
+        if len < 4.min(size as i32) || len < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = alloc::vec![0u8; (len as usize).min(size)];
+        self.memory().read(value, &mut bytes)?;
+        Ok(0)
+    }
+
+    /// For `getsockname`, `getpeername` and `recvfrom`: the length at
+    /// `len_at` is readable and not negative, and there is a buffer.
+    fn name_room(&mut self, address: u64, len_at: u64) -> Result<()> {
+        let mut len = [0u8; 4];
+        self.memory().read(len_at, &mut len)?;
+        let len = i32::from_le_bytes(len);
+        if len < 0 {
+            return Err(Errno::EINVAL);
+        }
+        if address == 0 && len > 0 {
+            return Err(Errno::EFAULT);
+        }
+        Ok(())
     }
 
     /// `kq_setup`: a queue with `entries` submission slots, mapped into the
