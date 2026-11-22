@@ -54,9 +54,15 @@ const PER_PROCESS: [(&str, FileType); 11] = [
 
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
 /// has them. Read-only.
-const SYS_DIRECTORIES: [&str; 3] = ["fs", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 22] = [
+/// Paths below `/proc/sys`, a subdirectory after its parent.
+const SYS_DIRECTORIES: [&str; 4] = ["fs", "fs/mqueue", "kernel", "vm"];
+const SYS: [(&str, &str, &str); 27] = [
     ("fs", "file-max", "1048576\n"),
+    ("fs/mqueue", "msg_default", "10\n"),
+    ("fs/mqueue", "msg_max", "10\n"),
+    ("fs/mqueue", "msgsize_default", "8192\n"),
+    ("fs/mqueue", "msgsize_max", "8192\n"),
+    ("fs/mqueue", "queues_max", "256\n"),
     ("fs", "nr_open", "1024\n"),
     ("fs", "pipe-max-size", "65536\n"),
     // Pages of pipe buffers per user: 0 is "no limit", which is so here.
@@ -546,6 +552,15 @@ impl Inode for ProcInode {
                     .ok_or(Errno::ENOENT)?;
                 Ok(self.at(Node::SysDirectory(index)))
             }
+            Node::SysDirectory(directory)
+                if let Some(index) = SYS_DIRECTORIES.iter().position(|&path| {
+                    path.strip_prefix(SYS_DIRECTORIES[directory])
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        == Some(name)
+                }) =>
+            {
+                Ok(self.at(Node::SysDirectory(index)))
+            }
             Node::SysvIpc => {
                 let index = SYSV_IPC
                     .iter()
@@ -605,7 +620,9 @@ impl Inode for ProcInode {
         match self.node {
             Node::Sys => {
                 for (index, name) in SYS_DIRECTORIES.iter().enumerate() {
-                    entries.push((String::from(*name), 21 + index as u64, FileType::Directory));
+                    if !name.contains('/') {
+                        entries.push((String::from(*name), 21 + index as u64, FileType::Directory));
+                    }
                 }
             }
             Node::SysvIpc => {
@@ -614,6 +631,14 @@ impl Inode for ProcInode {
                 }
             }
             Node::SysDirectory(directory) => {
+                for (index, path) in SYS_DIRECTORIES.iter().enumerate() {
+                    if let Some(name) = path
+                        .strip_prefix(SYS_DIRECTORIES[directory])
+                        .and_then(|rest| rest.strip_prefix('/'))
+                    {
+                        entries.push((String::from(name), 21 + index as u64, FileType::Directory));
+                    }
+                }
                 for (index, (within, name, _)) in SYS.iter().enumerate() {
                     if *within == SYS_DIRECTORIES[directory] {
                         entries.push((String::from(*name), 32 + index as u64, FileType::Regular));

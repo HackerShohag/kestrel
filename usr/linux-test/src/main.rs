@@ -110,6 +110,11 @@ mod nr {
     pub const CLOCK_SETTIME: u64 = 227;
     pub const WAITID: u64 = 247;
     pub const SPLICE: u64 = 275;
+    pub const MQ_OPEN: u64 = 240;
+    pub const MQ_UNLINK: u64 = 241;
+    pub const MQ_TIMEDSEND: u64 = 242;
+    pub const MQ_TIMEDRECEIVE: u64 = 243;
+    pub const MQ_GETSETATTR: u64 = 245;
     pub const TEE: u64 = 276;
     pub const VMSPLICE: u64 = 278;
     pub const SIGNALFD4: u64 = 289;
@@ -214,6 +219,11 @@ mod nr {
     pub const CLOCK_SETTIME: u64 = 112;
     pub const WAITID: u64 = 95;
     pub const SPLICE: u64 = 76;
+    pub const MQ_OPEN: u64 = 180;
+    pub const MQ_UNLINK: u64 = 181;
+    pub const MQ_TIMEDSEND: u64 = 182;
+    pub const MQ_TIMEDRECEIVE: u64 = 183;
+    pub const MQ_GETSETATTR: u64 = 185;
     pub const TEE: u64 = 77;
     pub const VMSPLICE: u64 = 75;
     pub const SIGNALFD4: u64 = 74;
@@ -936,6 +946,65 @@ fn splicing(checks: &mut Checks) {
         "splice, tee and vmsplice",
         put && copied && spliced && read_back && still,
         "data did not move through the pipes as asked",
+    );
+}
+
+/// A POSIX message queue: two messages, the higher priority comes out
+/// first; the attributes count what is in it.
+fn message_queues(checks: &mut Checks) {
+    const O_CREAT: u64 = 0o100;
+    const O_EXCL: u64 = 0o200;
+    let name = b"linux-test\0".as_ptr() as u64;
+    let attributes = [0i64, 4, 64, 0];
+    let fd = syscall(
+        nr::MQ_OPEN,
+        [
+            name,
+            O_CREAT | O_EXCL | 2,
+            0o600,
+            attributes.as_ptr() as u64,
+            0,
+            0,
+        ],
+    );
+    let sent = fd >= 0
+        && syscall(
+            nr::MQ_TIMEDSEND,
+            [fd as u64, b"low".as_ptr() as u64, 3, 1, 0, 0],
+        ) == 0
+        && syscall(
+            nr::MQ_TIMEDSEND,
+            [fd as u64, b"high".as_ptr() as u64, 4, 9, 0, 0],
+        ) == 0;
+    let mut now = [0i64; 8];
+    let counted = syscall(
+        nr::MQ_GETSETATTR,
+        [fd as u64, 0, now.as_mut_ptr() as u64, 0, 0, 0],
+    ) == 0
+        && now[1] == 4
+        && now[2] == 64
+        && now[3] == 2;
+    let mut buffer = [0u8; 64];
+    let mut priority = 0u32;
+    let first = syscall(
+        nr::MQ_TIMEDRECEIVE,
+        [
+            fd as u64,
+            buffer.as_mut_ptr() as u64,
+            64,
+            &mut priority as *mut u32 as u64,
+            0,
+            0,
+        ],
+    ) == 4
+        && &buffer[..4] == b"high"
+        && priority == 9;
+    call(nr::CLOSE, fd as u64, 0, 0);
+    let unlinked = call(nr::MQ_UNLINK, name, 0, 0) == 0 && call(nr::MQ_UNLINK, name, 0, 0) == -2;
+    checks.check(
+        "POSIX message queues",
+        sent && counted && first && unlinked,
+        "a queue did not keep its messages in priority order, or did not go",
     );
 }
 
@@ -2425,6 +2494,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     job_control(&mut checks);
     core_dumps(&mut checks);
     splicing(&mut checks);
+    message_queues(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]

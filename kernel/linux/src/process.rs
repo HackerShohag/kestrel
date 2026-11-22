@@ -2332,6 +2332,100 @@ impl Process {
             Call::Waitid => self.waitid(a[0], a[1], a[2], a[3] as u32, a[4]),
             Call::Prctl => self.prctl(a),
             Call::Splice => self.splice(a),
+            Call::MqOpen => self.mq_open(a[0], a[1], a[2], a[3]),
+            Call::MqUnlink => {
+                let name = self.path(a[0])?;
+                crate::mqueue::unlink(&name, &self.shared.ids()).map(|()| 0)
+            }
+            Call::MqTimedsend => {
+                // In Linux's order: the timeout, the priority, the
+                // descriptor, then the rest.
+                let deadline = self.mq_deadline(a[4])?;
+                if a[3] >= u64::from(crate::mqueue::PRIO_MAX) {
+                    return Err(Errno::EINVAL);
+                }
+                let file = self.files().get(a[0])?;
+                let queue = file.message_queue().ok_or(Errno::EBADF)?;
+                let mut message = alloc::vec![0u8; (a[2] as usize).min(io::MAX_TRANSFER)];
+                self.memory().read(a[1], &mut message)?;
+                if (a[2] as usize) > message.len() {
+                    return Err(Errno::EMSGSIZE);
+                }
+                let sender = (self.shared.pid, self.shared.ids().ruid);
+                queue
+                    .send(&message, a[3] as u32, || Ok(deadline), sender)
+                    .map(|()| 0)
+            }
+            Call::MqTimedreceive => {
+                let deadline = self.mq_deadline(a[4])?;
+                let file = self.files().get(a[0])?;
+                let queue = file.message_queue().ok_or(Errno::EBADF)?;
+                let mut buffer = alloc::vec![0u8; (a[2] as usize).min(io::MAX_TRANSFER)];
+                let (len, priority) = queue.receive(&mut buffer, || Ok(deadline))?;
+                self.memory().write(a[1], &buffer[..len])?;
+                if a[3] != 0 {
+                    self.memory().write(a[3], &priority.to_le_bytes())?;
+                }
+                Ok(len as u64)
+            }
+            Call::MqNotify => {
+                const SIGEV_SIGNAL: i32 = 0;
+                const SIGEV_NONE: i32 = 1;
+                // The request is checked before the descriptor, as on
+                // Linux.
+                let notification = if a[1] == 0 {
+                    None
+                } else {
+                    // struct sigevent: the value, the signal, how.
+                    let mut event = [0u8; 16];
+                    self.memory().read(a[1], &mut event)?;
+                    let value = u64::from_le_bytes(event[..8].try_into().expect("8 bytes"));
+                    let number = i32::from_le_bytes(event[8..12].try_into().expect("4 bytes"));
+                    let how = i32::from_le_bytes(event[12..].try_into().expect("4 bytes"));
+                    let signal = match how {
+                        SIGEV_NONE => None,
+                        SIGEV_SIGNAL if (1..=i32::from(signal::NSIG)).contains(&number) => {
+                            Some((number as u8, value))
+                        }
+                        // SIGEV_THREAD needs a netlink socket, which
+                        // Kestrel has not.
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    Some(crate::mqueue::Notification {
+                        pid: self.shared.pid,
+                        signal,
+                    })
+                };
+                let file = self.files().get(a[0])?;
+                let queue = file.message_queue().ok_or(Errno::EBADF)?;
+                queue.notify(self.shared.pid, notification).map(|()| 0)
+            }
+            Call::MqGetsetattr => {
+                let file = self.files().get(a[0])?;
+                let queue = file.message_queue().ok_or(Errno::EBADF)?;
+                let new = if a[1] != 0 {
+                    let mut raw = [0u8; 8];
+                    self.memory().read(a[1], &mut raw)?;
+                    let flags = u64::from_le_bytes(raw);
+                    if flags & !abi::O_NONBLOCK != 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(flags & abi::O_NONBLOCK != 0)
+                } else {
+                    None
+                };
+                if a[2] != 0 {
+                    let mut out = [0u8; 64];
+                    for (index, value) in queue.attributes().iter().enumerate() {
+                        out[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+                    }
+                    self.memory().write(a[2], &out)?;
+                }
+                if let Some(nonblocking) = new {
+                    queue.nonblocking.store(nonblocking, Ordering::Relaxed);
+                }
+                Ok(0)
+            }
             Call::Tee => self.tee(a[0], a[1], a[2], a[3]),
             Call::Vmsplice => self.vmsplice(a[0], a[1], a[2], a[3]),
             Call::CopyFileRange => self.copy_file_range(a),
@@ -4123,6 +4217,63 @@ impl Process {
             }
         }
         Ok(done)
+    }
+
+    /// `mq_open`: a descriptor of the queue `name`, made if `O_CREAT`
+    /// asks, with the `struct mq_attr` at `attributes` or the defaults.
+    fn mq_open(&mut self, name: u64, flags: u64, mode: u64, attributes: u64) -> Result<u64> {
+        const O_CREAT: u64 = 0o100;
+        const O_EXCL: u64 = 0o200;
+        let name = self.path(name)?;
+        let access = flags & 3;
+        if access == 3 {
+            return Err(Errno::EINVAL);
+        }
+        let create = flags & O_CREAT != 0;
+        let attributes = if create && attributes != 0 {
+            let mut raw = [0u8; 32];
+            self.memory().read(attributes, &mut raw)?;
+            let long = |at: usize| i64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
+            let (max_messages, message_size) = (long(8), long(16));
+            if max_messages <= 0 || message_size <= 0 {
+                return Err(Errno::EINVAL);
+            }
+            Some(crate::mqueue::Attributes {
+                max_messages: max_messages as u64,
+                message_size: message_size as u64,
+            })
+        } else {
+            None
+        };
+        let mode = (mode as u32 & 0o777 & !self.umask()) as u16;
+        let (queue, made) = crate::mqueue::open(
+            &name,
+            create,
+            flags & O_EXCL != 0,
+            mode,
+            attributes,
+            access != 1,
+            access != 0,
+            &self.shared.ids(),
+        )?;
+        queue
+            .nonblocking
+            .store(flags & abi::O_NONBLOCK != 0, Ordering::Relaxed);
+        // Linux's message queue descriptors are close-on-exec.
+        let added = self.add_file(Arc::new(queue), flags | abi::O_CLOEXEC);
+        if added.is_err() && made {
+            crate::mqueue::unmake(&name);
+        }
+        added
+    }
+
+    /// The absolute `CLOCK_REALTIME` timeout of `mq_timedsend` and
+    /// `mq_timedreceive` (none for a null address), checked up front.
+    fn mq_deadline(&mut self, address: u64) -> Result<Option<Duration>> {
+        if address == 0 {
+            return Ok(None);
+        }
+        self.timespec(address).map(Some)
     }
 
     /// `prctl`: what a process sets about itself.

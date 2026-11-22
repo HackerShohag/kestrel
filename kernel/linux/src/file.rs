@@ -95,6 +95,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The POSIX message queue this is, for the `mq_*` calls.
+    fn message_queue(&self) -> Option<&crate::mqueue::MessageQueue> {
+        None
+    }
+
     /// The pipe this is an end of, for `splice`, `tee` and `vmsplice`.
     fn pipe(&self) -> Option<&Arc<crate::pipe::Pipe>> {
         None

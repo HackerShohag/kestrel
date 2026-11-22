@@ -64,6 +64,8 @@ pub mod locks;
 #[cfg(target_os = "none")]
 pub mod memory;
 #[cfg(target_os = "none")]
+pub mod mqueue;
+#[cfg(target_os = "none")]
 pub mod pagecache;
 #[cfg(target_os = "none")]
 pub mod pipe;
