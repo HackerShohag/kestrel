@@ -53,6 +53,7 @@ impl Ids {
             gid: self.fsgid,
             groups: self.groups.clone(),
             privileged: self.fsuid == 0,
+            root: None,
         }
     }
 
@@ -63,6 +64,7 @@ impl Ids {
             gid: self.rgid,
             groups: self.groups.clone(),
             privileged: self.ruid == 0,
+            root: None,
         }
     }
 

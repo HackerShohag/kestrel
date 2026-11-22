@@ -27,7 +27,7 @@ pub mod vfs;
 
 pub use errno::{Errno, Result};
 pub use inode::{Change, DirEntry, FileType, FsStats, Inode, Metadata, Times};
-pub use permission::Credentials;
+pub use permission::{Credentials, Root};
 pub use vfs::{Location, OpenFile, OpenOptions, Vfs, Whence};
 
 #[cfg(test)]
@@ -118,12 +118,14 @@ mod tests {
             gid: 100,
             groups: alloc::vec![50],
             privileged: false,
+            root: None,
         };
         let other = Credentials {
             uid: 200,
             gid: 200,
             groups: alloc::vec::Vec::new(),
             privileged: false,
+            root: None,
         };
         let read_only = OpenOptions {
             read: true,

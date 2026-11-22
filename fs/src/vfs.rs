@@ -25,7 +25,7 @@ use kestrel_core::sync::SpinLock;
 
 use crate::errno::{Errno, Result};
 use crate::inode::{Change, DirEntry, FileType, Inode, Metadata};
-use crate::permission::{Credentials, EXECUTE, READ, ROOT, SET_GID, WRITE};
+use crate::permission::{Credentials, EXECUTE, READ, ROOT, Root, SET_GID, WRITE};
 
 /// How many symbolic links one resolution may follow.
 pub const SYMLINK_MAX: usize = 40;
@@ -41,6 +41,11 @@ pub struct Location {
 impl Location {
     pub fn inode(&self) -> &Arc<dyn Inode> {
         &self.inode
+    }
+
+    /// Whether this is the same directory (or file) as `other`.
+    pub fn is(&self, other: &Location) -> bool {
+        Arc::ptr_eq(&self.inode, &other.inode)
     }
 
     /// The location this one was reached from; the root is its own.
@@ -286,8 +291,9 @@ impl Vfs {
         if path.len() > PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
+        let root = creds.root.as_ref().map_or(&self.root, |root| &root.0);
         let mut here = if path.starts_with('/') {
-            self.root.clone()
+            root.clone()
         } else {
             start.clone()
         };
@@ -304,6 +310,8 @@ impl Vfs {
             creds.check(&here.inode.metadata(), EXECUTE)?;
             match name {
                 "." => continue,
+                // Not above the root.
+                ".." if Arc::ptr_eq(&here.inode, &root.inode) => continue,
                 ".." => {
                     here = here.parent();
                     continue;
@@ -369,7 +377,11 @@ impl Vfs {
             None => ("", trimmed),
         };
         let directory = match directory {
-            "" if trimmed.starts_with('/') => self.root.clone(),
+            "" if trimmed.starts_with('/') => creds
+                .root
+                .as_ref()
+                .map_or(&self.root, |root| &root.0)
+                .clone(),
             "" => start.clone(),
             directory => self.resolve_as(creds, start, directory, true)?,
         };
@@ -696,9 +708,21 @@ impl Vfs {
 
     /// The path of `location` from the root, as `getcwd` reports it.
     pub fn path_of(&self, location: &Arc<Location>) -> Result<String> {
+        self.path_within(location, None)
+    }
+
+    /// The path of `location` from `root` (a process's root directory),
+    /// as `getcwd` gives it; one outside `root` starts with
+    /// `(unreachable)`, as on Linux.
+    pub fn path_within(&self, location: &Arc<Location>, root: Option<&Root>) -> Result<String> {
         let mut names = Vec::new();
         let mut here = location.clone();
+        let mut reached = root.is_none();
         while let Some(parent) = here.parent.clone() {
+            if root.is_some_and(|root| Arc::ptr_eq(&here.inode, &root.0.inode)) {
+                reached = true;
+                break;
+            }
             let identity = here.identity();
             let mut index = 2;
             let name = loop {
@@ -715,10 +739,13 @@ impl Vfs {
             names.push(name);
             here = parent;
         }
-        if names.is_empty() {
-            return Ok(String::from("/"));
+        if root.is_some_and(|root| Arc::ptr_eq(&here.inode, &root.0.inode)) {
+            reached = true;
         }
-        let mut path = String::new();
+        if names.is_empty() {
+            return Ok(String::from(if reached { "/" } else { "(unreachable)/" }));
+        }
+        let mut path = String::from(if reached { "" } else { "(unreachable)" });
         for name in names.iter().rev() {
             path.push('/');
             path.push_str(name);

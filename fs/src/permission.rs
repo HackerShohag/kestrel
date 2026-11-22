@@ -29,6 +29,27 @@ pub struct Credentials {
     pub gid: u32,
     pub groups: Vec<u32>,
     pub privileged: bool,
+    /// The process's root directory (`chroot`): where absolute paths
+    /// start and `..` stops. `None` is the file system's root.
+    pub root: Option<Root>,
+}
+
+/// A root directory, the same as another if it is the same directory.
+#[derive(Clone)]
+pub struct Root(pub alloc::sync::Arc<crate::vfs::Location>);
+
+impl PartialEq for Root {
+    fn eq(&self, other: &Root) -> bool {
+        self.0.is(&other.0)
+    }
+}
+
+impl Eq for Root {}
+
+impl core::fmt::Debug for Root {
+    fn fmt(&self, out: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(out, "Root")
+    }
 }
 
 /// The kernel itself, and every process until it changes its identity.
@@ -37,6 +58,7 @@ pub const ROOT: Credentials = Credentials {
     gid: 0,
     groups: Vec::new(),
     privileged: true,
+    root: None,
 };
 
 impl Credentials {
@@ -132,6 +154,7 @@ mod tests {
             gid,
             groups: groups.to_vec(),
             privileged: false,
+            root: None,
         }
     }
 
