@@ -769,6 +769,29 @@ impl Memory {
         Ok(())
     }
 
+    /// Atomically replace the 32-bit word at `address` with `new` if it is
+    /// `current`, as the program could (the page has to be writable): `Ok`
+    /// with the old value if replaced, `Err` with the value found if not.
+    /// `EINVAL` if the address is not 4-byte aligned, as futexes have it.
+    pub fn compare_exchange_u32(
+        &mut self,
+        address: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<core::result::Result<u32, u32>> {
+        if !address.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        loop {
+            match self.vm.compare_exchange_u32(address as usize, current, new) {
+                Ok(result) => return Ok(result),
+                Err(VmError::NotMapped) if self.fault(address, Access::Read) => {}
+                Err(VmError::NotWritable) if self.fault(address, Access::Write) => {}
+                Err(_) => return Err(Errno::EFAULT),
+            }
+        }
+    }
+
     /// Copy into the program's memory whatever the protection: the loader
     /// filling segments.
     pub fn fill(&mut self, address: u64, data: &[u8]) -> Result<()> {

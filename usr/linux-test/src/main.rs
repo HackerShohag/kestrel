@@ -27,6 +27,8 @@ mod nr {
     pub const MPROTECT: u64 = 10;
     pub const MUNMAP: u64 = 11;
     pub const SCHED_SETAFFINITY: u64 = 203;
+    pub const SET_ROBUST_LIST: u64 = 273;
+    pub const GET_ROBUST_LIST: u64 = 274;
     pub const SCHED_GETAFFINITY: u64 = 204;
     pub const GETCPU: u64 = 309;
     pub const BRK: u64 = 12;
@@ -142,6 +144,8 @@ mod nr {
     pub const MPROTECT: u64 = 226;
     pub const MUNMAP: u64 = 215;
     pub const SCHED_SETAFFINITY: u64 = 122;
+    pub const SET_ROBUST_LIST: u64 = 99;
+    pub const GET_ROBUST_LIST: u64 = 100;
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const GETCPU: u64 = 168;
     pub const BRK: u64 = 214;
@@ -2413,6 +2417,55 @@ fn signal_return(checks: &mut Checks) {
     );
 }
 
+/// A thread that ends holding a robust futex leaves it marked: the lock
+/// word gets `FUTEX_OWNER_DIED` in place of its identifier.
+fn robust_futexes(checks: &mut Checks) {
+    const SHARED_ANONYMOUS: u64 = 0x01 | 0x20;
+    const OWNER_DIED: u32 = 0x4000_0000;
+    let page = syscall(nr::MMAP, [0, 4096, 3, SHARED_ANONYMOUS, u64::MAX, 0]);
+    if page <= 0 {
+        checks.check("robust futexes", false, "mmap failed");
+        return;
+    }
+    let page = page as u64;
+    let lock = (page + 40) as *mut u32;
+    let child = fork();
+    if child == 0 {
+        // The list's head (the first entry, the lock word's offset from an
+        // entry, nothing pending), and one entry that leads back to it.
+        let words = page as *mut u64;
+        // SAFETY: the shared page is mapped readable and writable.
+        unsafe {
+            words.write_volatile(page + 32);
+            words.add(1).write_volatile(8);
+            words.add(2).write_volatile(0);
+            words.add(4).write_volatile(page);
+            lock.write_volatile(call(nr::GETTID, 0, 0, 0) as u32);
+        }
+        let set = syscall(nr::SET_ROBUST_LIST, [page, 24, 0, 0, 0, 0]) == 0;
+        let refused = syscall(nr::SET_ROBUST_LIST, [page, 16, 0, 0, 0, 0]) == -22;
+        let (mut head, mut len) = (0u64, 0u64);
+        let got = syscall(
+            nr::GET_ROBUST_LIST,
+            [0, &raw mut head as u64, &raw mut len as u64, 0, 0, 0],
+        ) == 0;
+        exit(if set && refused && got && head == page && len == 24 {
+            0
+        } else {
+            1
+        });
+    }
+    let child_ok = wait(child) == Some(0);
+    // SAFETY: as above.
+    let left = unsafe { lock.read_volatile() };
+    call(nr::MUNMAP, page, 4096, 0);
+    checks.check(
+        "robust futexes",
+        child_ok && left == OWNER_DIED,
+        "a robust futex held by a thread that ended was not marked",
+    );
+}
+
 /// `sched_setaffinity` moves the caller to the CPUs it names, and a child
 /// starts with them too.
 fn affinity(checks: &mut Checks) {
@@ -2902,6 +2955,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     signal_return(&mut checks);
     copy_on_write(&mut checks);
     affinity(&mut checks);
+    robust_futexes(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);

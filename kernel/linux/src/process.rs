@@ -1084,6 +1084,10 @@ impl Process {
                 }
             }
         };
+        // The robust futexes it held are marked as left by a dead owner,
+        // and one waiter of each is woken: also when the whole process
+        // ends, since waiters may be in other processes.
+        self.release_robust_futexes();
         // `CLONE_CHILD_CLEARTID`: the thread's identifier word becomes 0,
         // and whoever waits on it (`pthread_join`) is woken.
         if self.clear_tid != 0 && self.shared.group_exit().is_none() {
@@ -1514,6 +1518,8 @@ impl Process {
         while self.shared.thread_count() > 1 {
             kestrel_sched::sleep(Duration::from_millis(1));
         }
+        // Its robust futexes are in the old program's memory.
+        self.release_robust_futexes();
         self.vm = loaded.memory.vm.clone();
         *self.group.memory.lock() = loaded.memory;
         publish(&self.shared, &self.group, &path, &arguments);
@@ -1536,6 +1542,81 @@ impl Process {
         }
         self.clear_tid = 0;
         Ok(0)
+    }
+
+    /// Walk the thread's robust futex list (`set_robust_list`): each lock
+    /// word whose owner is this thread gets `FUTEX_OWNER_DIED`, keeps
+    /// `FUTEX_WAITERS`, and if it has waiters one of them is woken, as
+    /// Linux does when a thread ends or runs a new program. The list is
+    /// the program's and may be anything: at most `ROBUST_LIST_LIMIT`
+    /// entries are looked at, and a word that cannot be read ends the walk.
+    fn release_robust_futexes(&mut self) {
+        const ROBUST_LIST_LIMIT: usize = 2048;
+        const WAITERS: u32 = 0x8000_0000;
+        const OWNER_DIED: u32 = 0x4000_0000;
+        const TID_MASK: u32 = 0x3FFF_FFFF;
+        let head = self.thread.robust_list.swap(0, Ordering::Relaxed);
+        if head == 0 {
+            return;
+        }
+        let word = |memory: &mut Memory, at: u64| -> Option<u64> {
+            let mut bytes = [0u8; 8];
+            memory.read(at, &mut bytes).ok()?;
+            Some(u64::from_le_bytes(bytes))
+        };
+        let tid = self.thread.tid;
+        let release = |process: &mut Process, lock: u64| {
+            let mut memory = process.memory();
+            let mut bytes = [0u8; 4];
+            if memory.read(lock, &mut bytes).is_err() {
+                return;
+            }
+            let mut value = u32::from_le_bytes(bytes);
+            while value & TID_MASK == tid {
+                let new = (value & WAITERS) | OWNER_DIED;
+                match memory.compare_exchange_u32(lock, value, new) {
+                    Ok(Ok(_)) => {
+                        drop(memory);
+                        if value & WAITERS != 0 {
+                            futex::wake(&process.group, lock, 1, u32::MAX);
+                        }
+                        return;
+                    }
+                    Ok(Err(found)) => value = found,
+                    Err(_) => return,
+                }
+            }
+        };
+        let (first, offset, pending) = {
+            let mut memory = self.memory();
+            let (Some(first), Some(offset), Some(pending)) = (
+                word(&mut memory, head),
+                word(&mut memory, head.wrapping_add(8)),
+                word(&mut memory, head.wrapping_add(16)),
+            ) else {
+                return;
+            };
+            (first, offset, pending)
+        };
+        // Entries point at the next one; the lock word is `offset` bytes
+        // from its entry. The list ends where it comes back to the head.
+        let mut entry = first;
+        let mut seen = 0;
+        while entry != head && entry != 0 && seen < ROBUST_LIST_LIMIT {
+            let next = word(&mut self.memory(), entry);
+            // The one being taken or released right now is done last.
+            if entry != pending {
+                release(self, entry.wrapping_add(offset));
+            }
+            let Some(next) = next else {
+                break;
+            };
+            entry = next;
+            seen += 1;
+        }
+        if pending != 0 {
+            release(self, pending.wrapping_add(offset));
+        }
     }
 
     /// A list of strings in the program's memory: pointers up to a null.
@@ -2925,7 +3006,32 @@ impl Process {
                 }
                 Ok(0)
             }
-            Call::SetRobustList => Ok(0),
+            // The list's head is `struct robust_list_head`: 24 bytes.
+            Call::SetRobustList => {
+                if a[1] != 24 {
+                    return Err(Errno::EINVAL);
+                }
+                self.thread.robust_list.store(a[0], Ordering::Relaxed);
+                Ok(0)
+            }
+            Call::GetRobustList => {
+                let thread = if a[0] as u32 == 0 {
+                    self.thread.clone()
+                } else {
+                    family::find_thread(a[0] as u32).ok_or(Errno::ESRCH)?
+                };
+                // Another user's thread's list is not to be read
+                // (PTRACE_MODE_READ).
+                let theirs = thread.process().ok_or(Errno::ESRCH)?.ids();
+                let mine = self.shared.ids();
+                if mine.euid != 0 && mine.euid != theirs.euid && mine.euid != theirs.ruid {
+                    return Err(Errno::EPERM);
+                }
+                let head = thread.robust_list.load(Ordering::Relaxed);
+                self.memory().write(a[1], &head.to_le_bytes())?;
+                self.memory().write(a[2], &24u64.to_le_bytes())?;
+                Ok(0)
+            }
             Call::RtSigaction => {
                 if a[3] != 8 {
                     return Err(Errno::EINVAL);

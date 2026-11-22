@@ -352,6 +352,8 @@ pub struct Thread {
     user_time: AtomicU64,
     /// Its nice value: per thread, as on Linux.
     nice: core::sync::atomic::AtomicI32,
+    /// Where its robust futex list is (`set_robust_list`), or 0.
+    pub robust_list: AtomicU64,
 }
 
 /// CPU time: in user mode, and in all (user plus system).
@@ -822,6 +824,7 @@ impl Shared {
             task: SpinLock::new(None),
             user_time: AtomicU64::new(0),
             nice: core::sync::atomic::AtomicI32::new(self.nice.load(Ordering::Relaxed)),
+            robust_list: AtomicU64::new(0),
         });
         threads.push(thread.clone());
         THREADS.lock().insert(tid, Arc::downgrade(&thread));
