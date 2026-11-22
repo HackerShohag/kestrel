@@ -45,7 +45,7 @@ const EPOLL_EVENT: usize = 12;
 #[cfg(target_arch = "aarch64")]
 const EPOLL_EVENT: usize = 16;
 use crate::signal::{
-    self, Action, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
+    self, Action, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
 };
 use crate::socket::SocketFile;
 use crate::stack::{self, Start};
@@ -254,6 +254,10 @@ pub struct Process {
     /// A call a signal interrupted, and how it may be restarted: its
     /// number and arguments.
     restart: Option<(Restart, u64, [u64; 6])>,
+    /// `sigaltstack`: the alternate signal stack's base and size, and
+    /// whether it is disarmed while a handler runs on it
+    /// (`SS_AUTODISARM`).
+    alt_stack: Option<(u64, u64, bool)>,
 }
 
 /// How an interrupted call may be restarted, as Linux does it.
@@ -498,6 +502,7 @@ impl Process {
             saved: Vec::new(),
             restore_mask: None,
             restart: None,
+            alt_stack: None,
         })
     }
 
@@ -586,10 +591,12 @@ impl Process {
                         } else {
                             SEGV_MAPERR
                         };
-                        if self
-                            .push_frame(number, action, Some((code, address as u64)))
-                            .is_ok()
-                        {
+                        let info = signal::SigInfo {
+                            code,
+                            address: Some(address as u64),
+                            ..signal::SigInfo::kernel(number)
+                        };
+                        if self.push_frame(info, action).is_ok() {
                             continue;
                         }
                     }
@@ -631,7 +638,8 @@ impl Process {
             return Some(Exit::Code(0));
         }
         let mut restart = self.restart.take();
-        while let Some(number) = self.thread.take_signal() {
+        while let Some(info) = self.thread.take_signal() {
+            let number = info.number;
             let action = self.group.actions.lock()[usize::from(number - 1)];
             match action.handler {
                 SIG_IGN => continue,
@@ -652,7 +660,7 @@ impl Process {
                     {
                         self.rewind(call, arguments);
                     }
-                    if self.push_frame(number, action, None).is_err() {
+                    if self.push_frame(info, action).is_err() {
                         return Some(Exit::Signal(SIGSEGV));
                     }
                     break;
@@ -673,20 +681,48 @@ impl Process {
     /// stack, returning to its restorer (or the trampoline), which calls
     /// `rt_sigreturn`. A fault's `siginfo` says what and where (`si_code`,
     /// `si_addr`).
-    fn push_frame(&mut self, number: u8, action: Action, fault: Option<(i32, u64)>) -> Result<()> {
+    fn push_frame(&mut self, info: signal::SigInfo, action: Action) -> Result<()> {
+        let number = info.number;
         let mask = self
             .restore_mask
             .take()
             .unwrap_or_else(|| self.thread.blocked());
-        // Below the red zone: siginfo (128 bytes), then a zeroed ucontext.
+        // On the alternate stack if the handler asks for it and the thread
+        // is not on it already; else below the red zone of the stack it
+        // runs on.
         let sp = self.context.stack_pointer();
-        let base = sp.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
+        let on_alternate = self.on_alt_stack(sp);
+        let top = match self.alt_stack {
+            Some((base, size, disarm)) if action.flags & SA_ONSTACK != 0 && !on_alternate => {
+                if disarm {
+                    self.alt_stack = None;
+                }
+                base + size
+            }
+            _ => sp,
+        };
+        // siginfo (128 bytes), then the ucontext.
+        let base = top.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
         let mut frame = alloc::vec![0u8; 1152];
-        frame[..4].copy_from_slice(&i32::from(number).to_le_bytes());
-        if let Some((code, address)) = fault {
-            frame[8..12].copy_from_slice(&code.to_le_bytes());
-            frame[16..24].copy_from_slice(&address.to_le_bytes());
+        frame[..128].copy_from_slice(&info.to_bytes());
+        // ucontext: uc_stack (what the alternate stack is), and uc_sigmask
+        // (the mask the handler interrupted), where each architecture has
+        // them. The context itself is restored from the kernel's copy.
+        let uc = 128;
+        if let Some((stack, size, _)) = self.alt_stack {
+            frame[uc + 16..uc + 24].copy_from_slice(&stack.to_le_bytes());
+            let flags: i32 = if on_alternate { 1 } else { 0 };
+            frame[uc + 24..uc + 28].copy_from_slice(&flags.to_le_bytes());
+            frame[uc + 32..uc + 40].copy_from_slice(&size.to_le_bytes());
+        } else {
+            // SS_DISABLE.
+            frame[uc + 24..uc + 28].copy_from_slice(&2i32.to_le_bytes());
         }
+        #[cfg(not(target_arch = "aarch64"))]
+        let sigmask = uc + 296;
+        #[cfg(target_arch = "aarch64")]
+        let sigmask = uc + 40;
+        frame[sigmask..sigmask + 8].copy_from_slice(&mask.to_le_bytes());
         self.memory().write(base, &frame)?;
         let restorer = if action.flags & SA_RESTORER != 0 {
             action.restorer
@@ -726,6 +762,67 @@ impl Process {
             self.actions_changed();
         }
         Ok(())
+    }
+
+    /// Whether `sp` is on the alternate signal stack.
+    fn on_alt_stack(&self, sp: u64) -> bool {
+        self.alt_stack
+            .is_some_and(|(base, size, _)| sp > base && sp <= base + size)
+    }
+
+    /// `sigaltstack`: report the alternate stack to `old`, then set it from
+    /// `new` (a `stack_t`: base, flags, size). Not while running on it
+    /// (`EPERM`); smaller than `MINSIGSTKSZ` is `ENOMEM`.
+    fn sigaltstack(&mut self, new: u64, old: u64) -> Result<u64> {
+        const SS_ONSTACK: i32 = 1;
+        const SS_DISABLE: i32 = 2;
+        const SS_AUTODISARM: i32 = 1 << 31;
+        #[cfg(not(target_arch = "aarch64"))]
+        const MINSIGSTKSZ: u64 = 2048;
+        #[cfg(target_arch = "aarch64")]
+        const MINSIGSTKSZ: u64 = 5120;
+        let wanted = if new != 0 {
+            let mut bytes = [0u8; 24];
+            self.memory().read(new, &mut bytes)?;
+            Some((
+                u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")),
+                i32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")),
+                u64::from_le_bytes(bytes[16..].try_into().expect("8 bytes")),
+            ))
+        } else {
+            None
+        };
+        let on = self.on_alt_stack(self.context.stack_pointer());
+        if old != 0 {
+            let mut bytes = [0u8; 24];
+            match self.alt_stack {
+                Some((base, size, disarm)) => {
+                    bytes[..8].copy_from_slice(&base.to_le_bytes());
+                    let flags =
+                        if on { SS_ONSTACK } else { 0 } | if disarm { SS_AUTODISARM } else { 0 };
+                    bytes[8..12].copy_from_slice(&flags.to_le_bytes());
+                    bytes[16..].copy_from_slice(&size.to_le_bytes());
+                }
+                None => bytes[8..12].copy_from_slice(&SS_DISABLE.to_le_bytes()),
+            }
+            self.memory().write(old, &bytes)?;
+        }
+        if let Some((base, flags, size)) = wanted {
+            if on {
+                return Err(Errno::EPERM);
+            }
+            match flags & !SS_AUTODISARM {
+                SS_DISABLE => self.alt_stack = None,
+                0 | SS_ONSTACK => {
+                    if size < MINSIGSTKSZ {
+                        return Err(Errno::ENOMEM);
+                    }
+                    self.alt_stack = Some((base, size, flags & SS_AUTODISARM != 0));
+                }
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        Ok(0)
     }
 
     /// Wait until a signal is pending: for `pause` and `rt_sigsuspend`.
@@ -813,6 +910,13 @@ impl Process {
             saved: Vec::new(),
             restore_mask: None,
             restart: None,
+            // A child process has its parent's alternate stack; a thread
+            // (sharing memory) none, as on Linux.
+            alt_stack: if flags & CLONE_VM == 0 {
+                self.alt_stack
+            } else {
+                None
+            },
         };
         if flags & CLONE_CHILD_SETTID != 0 {
             child
@@ -879,6 +983,7 @@ impl Process {
         }
         self.actions_changed();
         self.saved.clear();
+        self.alt_stack = None;
         self.clear_tid = 0;
         Ok(0)
     }
@@ -1437,7 +1542,7 @@ impl Process {
                 *self.group.cwd.lock() = location;
                 Ok(0)
             }
-            Call::Mount => self.mount(a[0], a[1], a[2], a[3]),
+            Call::Mount => self.mount(a[0], a[1], a[2], a[3], a[4]),
             Call::Umount2 => {
                 // MNT_FORCE, MNT_DETACH, MNT_EXPIRE, UMOUNT_NOFOLLOW.
                 if a[1] & !0xF != 0 {
@@ -1728,46 +1833,67 @@ impl Process {
             Call::SchedSetaffinity => Ok(0),
             Call::SetRobustList => Ok(0),
             Call::RtSigaction => {
+                if a[3] != 8 {
+                    return Err(Errno::EINVAL);
+                }
                 let number = u8::try_from(a[0])
                     .ok()
                     .filter(|&number| (1..=signal::NSIG).contains(&number))
                     .ok_or(Errno::EINVAL)?;
                 let slot = usize::from(number - 1);
-                if a[2] != 0 {
-                    let action = self.group.actions.lock()[slot];
-                    self.memory().write(a[2], &action.to_bytes())?;
-                }
-                if a[1] != 0 {
+                // The new action is read before the old one is written:
+                // they may be the same memory.
+                let new = if a[1] != 0 {
                     if signal::bit(number) & signal::UNBLOCKABLE != 0 {
                         return Err(Errno::EINVAL);
                     }
                     let mut bytes = [0u8; Action::SIZE];
                     self.memory().read(a[1], &mut bytes)?;
-                    self.group.actions.lock()[slot] = Action::from_bytes(&bytes);
+                    Some(Action::from_bytes(&bytes))
+                } else {
+                    None
+                };
+                if a[2] != 0 {
+                    let action = self.group.actions.lock()[slot];
+                    self.memory().write(a[2], &action.to_bytes())?;
+                }
+                if let Some(action) = new {
+                    self.group.actions.lock()[slot] = action;
                     self.actions_changed();
                 }
                 Ok(0)
             }
             Call::RtSigprocmask => {
-                let old = self.thread.blocked();
-                if a[2] != 0 {
-                    self.memory().write(a[2], &old.to_le_bytes())?;
+                if a[3] != 8 {
+                    return Err(Errno::EINVAL);
                 }
-                if a[1] != 0 {
+                let old = self.thread.blocked();
+                // Read first: the new set and the old may be one buffer.
+                let new = if a[1] != 0 {
                     let mut bytes = [0u8; 8];
                     self.memory().read(a[1], &mut bytes)?;
                     let set = u64::from_le_bytes(bytes);
-                    let new = match a[0] {
+                    Some(match a[0] {
                         0 => old | set,
                         1 => old & !set,
                         2 => set,
                         _ => return Err(Errno::EINVAL),
-                    };
+                    })
+                } else {
+                    None
+                };
+                if a[2] != 0 {
+                    self.memory().write(a[2], &old.to_le_bytes())?;
+                }
+                if let Some(new) = new {
                     self.thread.set_blocked(new);
                 }
                 Ok(0)
             }
             Call::RtSigsuspend => {
+                if a[1] != 8 {
+                    return Err(Errno::EINVAL);
+                }
                 let mut bytes = [0u8; 8];
                 self.memory().read(a[0], &mut bytes)?;
                 self.restore_mask = Some(self.thread.blocked());
@@ -1779,15 +1905,7 @@ impl Process {
                 self.wait_for_signal();
                 Err(Errno::EINTR)
             }
-            Call::Sigaltstack => {
-                // No alternate stack yet: report it disabled.
-                if a[1] != 0 {
-                    let mut stack = [0u8; 24];
-                    stack[8..12].copy_from_slice(&2i32.to_le_bytes());
-                    self.memory().write(a[1], &stack)?;
-                }
-                Ok(0)
-            }
+            Call::Sigaltstack => self.sigaltstack(a[0], a[1]),
             Call::Fork | Call::Vfork => self.fork(0, 0, 0, 0, 0),
             #[cfg(not(target_arch = "aarch64"))]
             Call::Clone => self.fork(a[0], a[1], a[2], a[3], a[4]),
@@ -1829,6 +1947,9 @@ impl Process {
                 } else {
                     (Some(a[0]), a[1], a[2])
                 };
+                if tid as i32 <= 0 || group.is_some_and(|group| group as i32 <= 0) {
+                    return Err(Errno::EINVAL);
+                }
                 let thread = family::find_thread(tid as u32).ok_or(Errno::ESRCH)?;
                 let process = thread.process().ok_or(Errno::ESRCH)?;
                 if group.is_some_and(|group| group as u32 != process.pid) {
@@ -1837,8 +1958,97 @@ impl Process {
                 if number > u64::from(signal::NSIG) {
                     return Err(Errno::EINVAL);
                 }
-                thread.send(number as u8);
-                Ok(0)
+                let me = self.shared.ids();
+                if !me.may_signal(&process.ids()) {
+                    return Err(Errno::EPERM);
+                }
+                // Signal 0 only checks.
+                if number == 0 {
+                    return Ok(0);
+                }
+                let queued = thread.send_info(signal::SigInfo::from_process(
+                    number as u8,
+                    signal::SI_TKILL,
+                    self.shared.pid,
+                    me.ruid,
+                ));
+                if queued { Ok(0) } else { Err(Errno::EAGAIN) }
+            }
+            Call::RtSigqueueinfo | Call::RtTgsigqueueinfo => {
+                let (group, tid, number, address) = if call == Call::RtSigqueueinfo {
+                    (a[0], None, a[1], a[2])
+                } else {
+                    (a[0], Some(a[1]), a[2], a[3])
+                };
+                if number == 0 || number > u64::from(signal::NSIG) {
+                    return Err(Errno::EINVAL);
+                }
+                let mut bytes = [0u8; 128];
+                self.memory().read(address, &mut bytes)?;
+                let info = signal::SigInfo::from_bytes(number as u8, &bytes);
+                // A thread's ID names its process too.
+                let target = family::find(group as u32)
+                    .or_else(|| family::find_thread(group as u32)?.process())
+                    .ok_or(Errno::ESRCH)?;
+                // Only the kernel and a process itself may claim a code of
+                // kill or tkill, as on Linux.
+                if (info.code >= 0 || info.code == signal::SI_TKILL)
+                    && target.pid != self.shared.pid
+                {
+                    return Err(Errno::EPERM);
+                }
+                if !self.shared.ids().may_signal(&target.ids()) {
+                    return Err(Errno::EPERM);
+                }
+                let queued = match tid {
+                    None => target.send_info(info),
+                    Some(tid) => {
+                        let thread = family::find_thread(tid as u32).ok_or(Errno::ESRCH)?;
+                        if thread
+                            .process()
+                            .is_none_or(|process| process.pid != target.pid)
+                        {
+                            return Err(Errno::ESRCH);
+                        }
+                        thread.send_info(info)
+                    }
+                };
+                if queued { Ok(0) } else { Err(Errno::EAGAIN) }
+            }
+            Call::RtSigtimedwait => {
+                if a[3] != 8 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut set = [0u8; 8];
+                self.memory().read(a[0], &mut set)?;
+                let wanted = u64::from_le_bytes(set) & !signal::UNBLOCKABLE;
+                let deadline = if a[2] == 0 {
+                    None
+                } else {
+                    Some(time::now().saturating_add(self.timespec(a[2])?))
+                };
+                loop {
+                    if let Some(info) = self.thread.take_signal_in(wanted) {
+                        if a[1] != 0 {
+                            self.memory().write(a[1], &info.to_bytes())?;
+                        }
+                        return Ok(u64::from(info.number));
+                    }
+                    // Another signal the thread takes ends the wait.
+                    if self.thread.interrupted() {
+                        return Err(Errno::EINTR);
+                    }
+                    match deadline {
+                        None => kestrel_core::task::park(),
+                        Some(deadline) => {
+                            let left = deadline.saturating_sub(time::now());
+                            if left.is_zero() {
+                                return Err(Errno::EAGAIN);
+                            }
+                            kestrel_sched::park_timeout(left);
+                        }
+                    }
+                }
             }
             Call::Pipe | Call::Pipe2 => {
                 let flags = if call == Call::Pipe2 { a[1] } else { 0 };
@@ -3197,7 +3407,7 @@ impl Process {
     /// `MS_BIND` what `source` names. Remounting and changing propagation
     /// change nothing here, so they succeed on a mount point. Another file
     /// system type is `ENODEV`: none is mounted from a device yet.
-    fn mount(&mut self, source: u64, target: u64, kind: u64, flags: u64) -> Result<u64> {
+    fn mount(&mut self, source: u64, target: u64, kind: u64, flags: u64, data: u64) -> Result<u64> {
         const MS_REMOUNT: u64 = 32;
         const MS_BIND: u64 = 4096;
         const MS_MOVE: u64 = 8192;
@@ -3233,7 +3443,19 @@ impl Process {
             }
             let name = self.memory().read_string(kind, 64)?;
             match name.as_slice() {
-                b"tmpfs" | b"ramfs" => kestrel_vfs::ramfs::new(),
+                b"tmpfs" | b"ramfs" => {
+                    // size=, or half the memory, as Linux's default.
+                    let memory = kestrel_core::mm::frame::stats().total as u64 * 4096;
+                    let options = if data != 0 {
+                        self.memory().read_string(data, 4096)?
+                    } else {
+                        Vec::new()
+                    };
+                    let options = core::str::from_utf8(&options).unwrap_or("");
+                    let limit =
+                        kestrel_vfs::ramfs::size_option(options, memory).unwrap_or(memory / 2);
+                    kestrel_vfs::ramfs::tmpfs(limit)
+                }
                 b"proc" => crate::procfs::new(self.vfs),
                 _ => return Err(Errno::ENODEV),
             }

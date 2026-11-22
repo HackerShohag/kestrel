@@ -42,9 +42,94 @@ pub const SIG_IGN: u64 = 1;
 /// `sa_flags`.
 pub const SA_SIGINFO: u64 = 0x4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
 pub const SA_RESETHAND: u64 = 0x8000_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
+
+/// The first real-time signal: from it on, every one sent is queued, not
+/// merged with one already pending.
+pub const SIGRTMIN: u8 = 32;
+
+/// `si_code`: who sent a signal, and how.
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const SI_QUEUE: i32 = -1;
+pub const SI_TKILL: i32 = -6;
+
+/// What comes with a signal: `siginfo_t`'s fields, as far as Kestrel
+/// fills them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SigInfo {
+    pub number: u8,
+    pub code: i32,
+    /// The sender's process and real user ID (`kill`, `sigqueue`), or the
+    /// child's (`SIGCHLD`).
+    pub pid: u32,
+    pub uid: u32,
+    /// `sigqueue`'s value, or `SIGCHLD`'s status.
+    pub value: u64,
+    /// The address a fault was at (`SIGSEGV`, `SIGBUS`...).
+    pub address: Option<u64>,
+}
+
+impl SigInfo {
+    /// A signal the kernel itself sends.
+    pub fn kernel(number: u8) -> SigInfo {
+        SigInfo {
+            number,
+            code: SI_KERNEL,
+            pid: 0,
+            uid: 0,
+            value: 0,
+            address: None,
+        }
+    }
+
+    /// A signal a process sent, with `kill` (`SI_USER`) or another way.
+    pub fn from_process(number: u8, code: i32, pid: u32, uid: u32) -> SigInfo {
+        SigInfo {
+            number,
+            code,
+            pid,
+            uid,
+            value: 0,
+            address: None,
+        }
+    }
+
+    /// `siginfo_t` (128 bytes, the same on x86-64 and AArch64): number,
+    /// errno, code, then at 16 either the fault address or the sender's
+    /// pid and uid followed by the value or status.
+    pub fn to_bytes(&self) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        out[..4].copy_from_slice(&i32::from(self.number).to_le_bytes());
+        out[8..12].copy_from_slice(&self.code.to_le_bytes());
+        match self.address {
+            Some(address) => out[16..24].copy_from_slice(&address.to_le_bytes()),
+            None => {
+                out[16..20].copy_from_slice(&self.pid.to_le_bytes());
+                out[20..24].copy_from_slice(&self.uid.to_le_bytes());
+                out[24..32].copy_from_slice(&self.value.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// What `rt_sigqueueinfo` passes: the code, pid, uid and value; the
+    /// number is the call's own.
+    pub fn from_bytes(number: u8, bytes: &[u8; 128]) -> SigInfo {
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        SigInfo {
+            number,
+            code: word(8) as i32,
+            pid: word(16),
+            uid: word(20),
+            value: u64::from_le_bytes(bytes[24..32].try_into().expect("8 bytes")),
+            address: None,
+        }
+    }
+}
 
 /// The bit of `signal` in a signal set.
 pub fn bit(signal: u8) -> u64 {
@@ -147,6 +232,25 @@ pub fn wait_status(code: Option<u8>, signal: Option<u8>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn siginfo_is_laid_out_as_linux_does() {
+        let mut queued = SigInfo::from_process(40, SI_QUEUE, 7, 1000);
+        queued.value = 0x1234;
+        let bytes = queued.to_bytes();
+        assert_eq!(&bytes[..4], &40i32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &(-1i32).to_le_bytes());
+        assert_eq!(&bytes[16..20], &7u32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &1000u32.to_le_bytes());
+        assert_eq!(&bytes[24..32], &0x1234u64.to_le_bytes());
+        assert_eq!(SigInfo::from_bytes(40, &bytes), queued);
+        let fault = SigInfo {
+            address: Some(0xdead_0000),
+            code: 1,
+            ..SigInfo::kernel(SIGSEGV)
+        };
+        assert_eq!(&fault.to_bytes()[16..24], &0xdead_0000u64.to_le_bytes());
+    }
 
     #[test]
     fn actions_and_statuses_are_laid_out_as_linux_does() {

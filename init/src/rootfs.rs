@@ -31,7 +31,10 @@ const RAM0_BLOCKS: u64 = 81_920;
 /// Make the root file system and unpack the initramfs into it. A damaged
 /// archive leaves what was unpacked before the damage.
 pub fn mount() {
-    let vfs = ROOT.call_once(|| Vfs::new(ramfs::new()));
+    // A tmpfs of half the memory, as Linux's root file system is: files
+    // cannot take the memory the kernel itself needs.
+    let half = kestrel_core::mm::frame::stats().total as u64 * 4096 / 2;
+    let vfs = ROOT.call_once(|| Vfs::new(ramfs::tmpfs(half)));
     let Some(archive) = boot::initrd() else {
         info!("root file system: empty (no initramfs)");
         return;

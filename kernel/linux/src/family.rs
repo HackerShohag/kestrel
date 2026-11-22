@@ -22,7 +22,7 @@ use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, Result};
 
 use crate::credentials::Ids;
-use crate::signal::{self, UNBLOCKABLE};
+use crate::signal::{self, SigInfo, UNBLOCKABLE};
 
 /// How a process ended, as `wait` reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +81,7 @@ pub struct Shared {
     state: SpinLock<State>,
     /// Signals sent to the process and not yet delivered: any of its
     /// threads that does not block them takes them.
-    pending: AtomicU64,
+    pending: Pending,
     /// Signals the process ignores, by its actions: dropped when sent, as
     /// Linux does, so that they never interrupt a wait.
     ignored: AtomicU64,
@@ -96,12 +96,80 @@ pub struct Shared {
     ids: SpinLock<Ids>,
 }
 
+/// Signals waiting in one pool, a thread's or a process's: which ones (the
+/// bits, read without a lock by the checks that run often), and what came
+/// with each. A standard signal already pending is not queued again, as on
+/// Linux; a real-time one is, every time, up to [`QUEUE_MAX`].
+pub struct Pending {
+    bits: AtomicU64,
+    /// Changed together with `bits`, under this lock, which is taken last.
+    queue: SpinLock<Vec<SigInfo>>,
+}
+
+/// The most signals one pool queues (Linux's `RLIMIT_SIGPENDING` is
+/// larger, and per user).
+pub const QUEUE_MAX: usize = 1024;
+
+impl Pending {
+    const fn new() -> Pending {
+        Pending {
+            bits: AtomicU64::new(0),
+            queue: SpinLock::new(Vec::new()),
+        }
+    }
+
+    fn load(&self) -> u64 {
+        self.bits.load(Ordering::Acquire)
+    }
+
+    /// Add `info`. False if a real-time signal did not fit.
+    fn add(&self, info: SigInfo) -> bool {
+        let bit = signal::bit(info.number);
+        let mut queue = self.queue.lock();
+        if info.number < signal::SIGRTMIN && self.load() & bit != 0 {
+            return true;
+        }
+        if queue.len() >= QUEUE_MAX {
+            return false;
+        }
+        queue.push(info);
+        self.bits.fetch_or(bit, Ordering::AcqRel);
+        true
+    }
+
+    /// Take the lowest signal in `wanted`, the first sent of that number.
+    fn take(&self, wanted: u64) -> Option<SigInfo> {
+        if self.load() & wanted == 0 {
+            return None;
+        }
+        let mut queue = self.queue.lock();
+        let ready = self.load() & wanted;
+        if ready == 0 {
+            return None;
+        }
+        let number = ready.trailing_zeros() as u8 + 1;
+        let at = queue.iter().position(|info| info.number == number)?;
+        let info = queue.remove(at);
+        if !queue.iter().any(|other| other.number == number) {
+            self.bits.fetch_and(!signal::bit(number), Ordering::AcqRel);
+        }
+        Some(info)
+    }
+
+    /// Drop every pending signal in `mask`.
+    fn remove(&self, mask: u64) {
+        let mut queue = self.queue.lock();
+        queue.retain(|info| signal::bit(info.number) & mask == 0);
+        self.bits.fetch_and(!mask, Ordering::AcqRel);
+    }
+}
+
 /// One thread of a process.
 pub struct Thread {
     pub tid: u32,
     process: Weak<Shared>,
     /// Signals sent to this thread alone (`tgkill`), and those it blocks.
-    pending: AtomicU64,
+    pending: Pending,
     blocked: AtomicU64,
     /// Another thread called `execve`: this one has to end.
     doomed: AtomicBool,
@@ -149,19 +217,29 @@ impl Thread {
         }
     }
 
-    /// Send `number` to this thread alone.
+    /// Send `number` to this thread alone, from the kernel.
     pub fn send(&self, number: u8) {
-        if number == 0 || number > signal::NSIG {
-            return;
+        self.send_info(SigInfo::kernel(number));
+    }
+
+    /// Send a signal with what comes with it to this thread alone. False
+    /// if a real-time signal's queue was full (`EAGAIN`).
+    pub fn send_info(&self, info: SigInfo) -> bool {
+        if info.number == 0 || info.number > signal::NSIG {
+            return true;
         }
-        let bit = signal::bit(number);
+        let bit = signal::bit(info.number);
+        // Ignored signals are dropped, unless blocked: those wait, for
+        // `sigtimedwait` or a later handler, as on Linux.
         let ignored = self
             .process()
             .is_some_and(|process| process.ignored.load(Ordering::Acquire) & bit != 0);
-        if !ignored {
-            self.pending.fetch_or(bit, Ordering::AcqRel);
-            self.wake();
+        if ignored && self.blocked() & bit == 0 {
+            return true;
         }
+        let queued = self.pending.add(info);
+        self.wake();
+        queued
     }
 
     /// The signals this thread blocks.
@@ -175,50 +253,33 @@ impl Thread {
 
     /// Take the lowest pending signal this thread does not block: its own
     /// first, then the process's.
-    pub fn take_signal(&self) -> Option<u8> {
-        let process = self.process();
-        let pools = [
-            Some(&self.pending),
-            process.as_ref().map(|process| &process.pending),
-        ];
-        for pending in pools.into_iter().flatten() {
-            loop {
-                let now = pending.load(Ordering::Acquire);
-                let ready = now & !self.blocked();
-                if ready == 0 {
-                    break;
-                }
-                let number = ready.trailing_zeros() as u8 + 1;
-                let bit = signal::bit(number);
-                if pending
-                    .compare_exchange(now, now & !bit, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return Some(number);
-                }
-            }
+    pub fn take_signal(&self) -> Option<SigInfo> {
+        self.take_signal_in(!self.blocked())
+    }
+
+    /// Take the lowest pending signal in `wanted`, blocked or not
+    /// (`sigtimedwait`): the thread's own first, then the process's.
+    pub fn take_signal_in(&self, wanted: u64) -> Option<SigInfo> {
+        if let Some(info) = self.pending.take(wanted) {
+            return Some(info);
         }
-        None
+        self.process()?.pending.take(wanted)
     }
 
     /// The signals waiting for this thread: its own and its process's
     /// (`rt_sigpending`). Those it does not block are delivered before it
     /// could ask, so in practice these are blocked ones.
     pub fn pending(&self) -> u64 {
-        let shared = self
-            .process()
-            .map_or(0, |process| process.pending.load(Ordering::Acquire));
-        self.pending.load(Ordering::Acquire) | shared
+        let shared = self.process().map_or(0, |process| process.pending.load());
+        self.pending.load() | shared
     }
 
     /// Whether a wait of this thread should end: a signal it can take, the
     /// process ending, or the thread doomed.
     pub fn interrupted(&self) -> bool {
         let process = self.process();
-        let shared = process
-            .as_ref()
-            .map_or(0, |process| process.pending.load(Ordering::Acquire));
-        (self.pending.load(Ordering::Acquire) | shared) & !self.blocked() != 0
+        let shared = process.as_ref().map_or(0, |process| process.pending.load());
+        (self.pending.load() | shared) & !self.blocked() != 0
             || self.doomed.load(Ordering::Acquire)
             || process.is_some_and(|process| process.group_exit.lock().is_some())
     }
@@ -250,7 +311,7 @@ impl Shared {
                 session,
                 exit: None,
             }),
-            pending: AtomicU64::new(0),
+            pending: Pending::new(),
             ignored: AtomicU64::new(signal::DEFAULT_IGNORED),
             threads: SpinLock::new(Vec::new()),
             group_exit: SpinLock::new(None),
@@ -298,7 +359,7 @@ impl Shared {
         let thread = Arc::new(Thread {
             tid,
             process: Arc::downgrade(self),
-            pending: AtomicU64::new(0),
+            pending: Pending::new(),
             blocked: AtomicU64::new(blocked & !UNBLOCKABLE),
             doomed: AtomicBool::new(false),
             in_call: AtomicU64::new(0),
@@ -416,26 +477,39 @@ impl Shared {
     /// Send `number`: it is delivered the next time the process returns to
     /// user mode, and interrupts what it waits for.
     pub fn send(&self, number: u8) {
-        if number == 0 || number > signal::NSIG {
-            return;
+        self.send_info(SigInfo::kernel(number));
+    }
+
+    /// Send a signal with what comes with it to the process. False if a
+    /// real-time signal's queue was full (`EAGAIN`).
+    pub fn send_info(&self, info: SigInfo) -> bool {
+        if info.number == 0 || info.number > signal::NSIG {
+            return true;
         }
-        let bit = signal::bit(number);
-        if self.ignored.load(Ordering::Acquire) & bit != 0 {
-            return;
+        let bit = signal::bit(info.number);
+        if self.ignored.load(Ordering::Acquire) & bit != 0
+            && !self
+                .threads
+                .lock()
+                .iter()
+                .any(|thread| thread.blocked() & bit != 0)
+        {
+            return true;
         }
-        self.pending.fetch_or(bit, Ordering::AcqRel);
+        let queued = self.pending.add(info);
         // Any thread may take it: wake them all, and they look.
         let threads = self.threads.lock().clone();
         for thread in threads {
             thread.wake();
         }
+        queued
     }
 
     /// The signals the process's actions ignore. Pending ones go.
     pub fn set_ignored(&self, mask: u64) {
         let mask = mask & !UNBLOCKABLE;
         self.ignored.store(mask, Ordering::Release);
-        self.pending.fetch_and(!mask, Ordering::AcqRel);
+        self.pending.remove(mask);
     }
 
     /// The process ended: it becomes a zombie for its parent to collect
@@ -587,48 +661,78 @@ pub fn interrupted() -> bool {
 /// Send `number` to every process of group `group`. Returns whether there
 /// was one.
 pub fn signal_group(group: u32, number: u8) -> bool {
+    signal_group_info(group, SigInfo::kernel(number), None)
+}
+
+/// [`signal_group`] with what comes with the signal, from `sender`'s IDs
+/// (only to processes it may signal) or, with `None`, from the kernel.
+fn signal_group_info(group: u32, info: SigInfo, sender: Option<&Ids>) -> bool {
     let members: Vec<Arc<Shared>> = TABLE
         .lock()
         .values()
         .filter_map(Weak::upgrade)
         .filter(|process| process.state.lock().exit.is_none() && process.group() == group)
         .collect();
+    let mut sent = false;
     for member in &members {
-        member.send(number);
+        if sender.is_none_or(|ids| ids.may_signal(&member.ids())) {
+            member.send_info(info);
+            sent = true;
+        }
     }
-    !members.is_empty()
+    sent
+}
+
+/// Whether any live process is in `group`.
+fn group_exists(group: u32) -> bool {
+    TABLE
+        .lock()
+        .values()
+        .filter_map(Weak::upgrade)
+        .any(|process| process.state.lock().exit.is_none() && process.group() == group)
 }
 
 /// `kill`: `pid` above 0 is one process, 0 the sender's group, -1 every
 /// process but the sender, below -1 group `-pid`. Signal 0 only checks.
+/// The receivers get the sender's pid and real user ID (`SI_USER`).
+/// `EPERM` when there were processes but the sender may signal none.
 pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
     if number > signal::NSIG {
         return Err(Errno::EINVAL);
     }
     let me = sender.ids();
-    let sent = match pid {
+    let info = SigInfo::from_process(number, signal::SI_USER, sender.pid, me.ruid);
+    let group = |group: u32| {
+        if signal_group_info(group, info, Some(&me)) {
+            Ok(())
+        } else if group_exists(group) {
+            Err(Errno::EPERM)
+        } else {
+            Err(Errno::ESRCH)
+        }
+    };
+    match pid {
         pid if pid > 0 => {
             let target = u32::try_from(pid).ok().and_then(find).ok_or(Errno::ESRCH)?;
             if !me.may_signal(&target.ids()) {
                 return Err(Errno::EPERM);
             }
-            target.send(number);
-            true
+            target.send_info(info);
+            Ok(())
         }
-        0 => signal_group(sender.group(), number),
+        0 => group(sender.group()),
         -1 => {
             let everyone: Vec<Arc<Shared>> =
                 TABLE.lock().values().filter_map(Weak::upgrade).collect();
             let mut sent = false;
             for process in everyone.iter().filter(|process| process.pid != sender.pid) {
                 if me.may_signal(&process.ids()) {
-                    process.send(number);
+                    process.send_info(info);
                     sent = true;
                 }
             }
-            sent
+            if sent { Ok(()) } else { Err(Errno::ESRCH) }
         }
-        pid => signal_group(u32::try_from(-pid).map_err(|_| Errno::EINVAL)?, number),
-    };
-    if sent { Ok(()) } else { Err(Errno::ESRCH) }
+        pid => group(u32::try_from(-pid).map_err(|_| Errno::EINVAL)?),
+    }
 }

@@ -143,6 +143,7 @@ pub fn new(vfs: &'static Vfs) -> Arc<dyn Inode> {
 fn fs_name(magic: u64) -> &'static str {
     match magic {
         0x8584_58f6 => "ramfs",
+        0x0102_1994 => "tmpfs",
         0x4b4c_4653 => "kestrel-lfs",
         MAGIC => "proc",
         _ => "unknown",
