@@ -733,6 +733,11 @@ pub enum Whence {
     Start,
     Current,
     End,
+    /// `SEEK_DATA`, `SEEK_HOLE`: the next data, or hole, at or after the
+    /// offset. Every byte of a file is data and its end the only hole, as
+    /// Linux has it for file systems that do not keep holes.
+    Data,
+    Hole,
 }
 
 /// An open file: what a file descriptor refers to. Descriptors that were
@@ -766,19 +771,31 @@ impl OpenFile {
         if !self.options.read {
             return Err(Errno::EBADF);
         }
-        let at = *self.offset.lock();
-        let read = self.location.inode.read_at(at, buffer)?;
-        self.advance(at, read as u64);
-        Ok(read)
+        let at = self.reserve(buffer.len() as u64);
+        let read = self.location.inode.read_at(at, buffer);
+        self.settle(at, buffer.len() as u64, *read.as_ref().unwrap_or(&0) as u64);
+        read
     }
 
-    /// Move the offset past what was read or written at `at`. The lock is
-    /// not held across the file system's work (which may wait for a disk,
-    /// or take locks of its own, as `/proc` does): two calls at once on one
-    /// description can see the same offset, and the offset ends past both.
-    fn advance(&self, at: u64, len: u64) {
+    /// Take `len` bytes from the offset for a read or a write: the calls
+    /// of one description at once get ranges one after the other, as on
+    /// Linux. The lock is not held across the file system's work (which
+    /// may wait for a disk, or take locks of its own, as `/proc` does).
+    fn reserve(&self, len: u64) -> u64 {
         let mut offset = self.offset.lock();
-        *offset = (*offset).max(at + len);
+        let at = *offset;
+        *offset = at.saturating_add(len);
+        at
+    }
+
+    /// The call that reserved `len` bytes at `at` did `done`: what it did
+    /// not use goes back, unless the offset moved since (another call
+    /// took the bytes after, or `lseek` put it elsewhere).
+    fn settle(&self, at: u64, len: u64, done: u64) {
+        let mut offset = self.offset.lock();
+        if *offset == at.saturating_add(len) {
+            *offset = at + done;
+        }
     }
 
     /// Write at the offset (at the end, when opened for appending) and
@@ -787,18 +804,20 @@ impl OpenFile {
         if !self.options.write {
             return Err(Errno::EBADF);
         }
-        let at = if self.options.append {
-            self.location.inode.metadata().size
-        } else {
-            *self.offset.lock()
-        };
-        let written = self.location.inode.write_at(at, data)?;
         if self.options.append {
+            let at = self.location.inode.metadata().size;
+            let written = self.location.inode.write_at(at, data)?;
             *self.offset.lock() = at + written as u64;
-        } else {
-            self.advance(at, written as u64);
+            return Ok(written);
         }
-        Ok(written)
+        let at = self.reserve(data.len() as u64);
+        let written = self.location.inode.write_at(at, data);
+        self.settle(
+            at,
+            data.len() as u64,
+            *written.as_ref().unwrap_or(&0) as u64,
+        );
+        written
     }
 
     /// Read at `position` without moving the offset.
@@ -831,10 +850,22 @@ impl OpenFile {
             return Err(Errno::ESPIPE);
         }
         let mut current = self.offset.lock();
+        if matches!(whence, Whence::Data | Whence::Hole) {
+            let size = self.location.inode.metadata().size;
+            if offset < 0 || offset as u64 >= size {
+                return Err(Errno::ENXIO);
+            }
+            *current = if whence == Whence::Data {
+                offset as u64
+            } else {
+                size
+            };
+            return Ok(*current);
+        }
         let base = match whence {
             Whence::Start => 0,
             Whence::Current => *current as i64,
-            Whence::End => self.location.inode.metadata().size as i64,
+            _ => self.location.inode.metadata().size as i64,
         };
         let new = base
             .checked_add(offset)
@@ -858,7 +889,8 @@ impl OpenFile {
             entries.push(entry);
             at += 1;
         }
-        self.advance(start, at - start);
+        let mut offset = self.offset.lock();
+        *offset = (*offset).max(at);
         Ok(entries)
     }
 }

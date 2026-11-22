@@ -1824,6 +1824,8 @@ impl Process {
                     0 => Whence::Start,
                     1 => Whence::Current,
                     2 => Whence::End,
+                    3 => Whence::Data,
+                    4 => Whence::Hole,
                     _ => return Err(Errno::EINVAL),
                 };
                 // The table is not held across the call: the file's own

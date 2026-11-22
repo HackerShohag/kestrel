@@ -139,6 +139,8 @@ impl File for BlockFile {
             Whence::Start => 0,
             Whence::Current => *position as i64,
             Whence::End => self.size() as i64,
+            // A device has no holes.
+            Whence::Data | Whence::Hole => return Err(Errno::EINVAL),
         };
         let new = base
             .checked_add(offset)
