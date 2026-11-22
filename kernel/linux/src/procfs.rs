@@ -58,10 +58,13 @@ const PER_PROCESS: [(&str, FileType); 14] = [
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
 /// has them. Read-only.
 /// Paths below `/proc/sys`, a subdirectory after its parent.
-const SYS_DIRECTORIES: [&str; 4] = ["fs", "fs/mqueue", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 28] = [
+const SYS_DIRECTORIES: [&str; 5] = ["fs", "fs/inotify", "fs/mqueue", "kernel", "vm"];
+const SYS: [(&str, &str, &str); 32] = [
     ("fs", "file-max", "1048576\n"),
     ("fs", "lease-break-time", "45\n"),
+    ("fs/inotify", "max_queued_events", "16384\n"),
+    ("fs/inotify", "max_user_instances", "128\n"),
+    ("fs/inotify", "max_user_watches", "8192\n"),
     ("fs/mqueue", "msg_default", "10\n"),
     ("fs/mqueue", "msg_max", "10\n"),
     ("fs/mqueue", "msgsize_default", "8192\n"),
@@ -75,6 +78,7 @@ const SYS: [(&str, &str, &str); 28] = [
     ("kernel", "core_pattern", "core\n"),
     ("kernel", "core_uses_pid", "0\n"),
     ("kernel", "hostname", "kestrel\n"),
+    ("kernel", "printk", "4\t4\t1\t7\n"),
     ("kernel", "osrelease", "6.6.0-kestrel\n"),
     ("kernel", "ostype", "Linux\n"),
     ("kernel", "msgmax", "8192\n"),
