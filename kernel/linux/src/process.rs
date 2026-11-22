@@ -4177,6 +4177,10 @@ impl Process {
                 Ok(u64::from(futex::wake(&self.group, address, value, bitset)))
             }
             REQUEUE | CMP_REQUEUE => {
+                // Counts are ints: a negative one is refused.
+                if (a[2] as i32) < 0 || (a[3] as i32) < 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let expected = (operation == CMP_REQUEUE).then_some(a[5] as u32);
                 futex::requeue(&self.group, address, a[4], value, a[3] as u32, expected)
                     .map(u64::from)
