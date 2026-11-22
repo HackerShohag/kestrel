@@ -100,6 +100,14 @@ mod nr {
     pub const GETPID: u64 = 39;
     pub const GETPPID: u64 = 110;
     pub const PIPE2: u64 = 293;
+    pub const MINCORE: u64 = 27;
+    pub const MADVISE: u64 = 28;
+    pub const MLOCK: u64 = 149;
+    pub const MUNLOCK: u64 = 150;
+    pub const PSELECT6: u64 = 270;
+    pub const GETPRIORITY: u64 = 140;
+    pub const SETPRIORITY: u64 = 141;
+    pub const CLOCK_SETTIME: u64 = 227;
     pub const RT_SIGACTION: u64 = 13;
     pub const RT_SIGPROCMASK: u64 = 14;
     pub const RT_SIGSUSPEND: u64 = 130;
@@ -191,6 +199,14 @@ mod nr {
     pub const GETPID: u64 = 172;
     pub const GETPPID: u64 = 173;
     pub const PIPE2: u64 = 59;
+    pub const MINCORE: u64 = 232;
+    pub const MADVISE: u64 = 233;
+    pub const MLOCK: u64 = 228;
+    pub const MUNLOCK: u64 = 229;
+    pub const PSELECT6: u64 = 72;
+    pub const GETPRIORITY: u64 = 141;
+    pub const SETPRIORITY: u64 = 140;
+    pub const CLOCK_SETTIME: u64 = 112;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGSUSPEND: u64 = 133;
@@ -735,6 +751,109 @@ fn system_v_memory(checks: &mut Checks) {
         "System V shared memory",
         made && waited && seen && counted && detached && removed,
         "a segment was not shared with a child, or did not report and go",
+    );
+}
+
+/// What a program can ask of its memory: which pages are in (`mincore`),
+/// that some go (`MADV_DONTNEED`) or are not given to a child
+/// (`MADV_WIPEONFORK`), and that they stay (`mlock`).
+fn memory_advice(checks: &mut Checks) {
+    const LEN: u64 = 4 * 4096;
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_WIPEONFORK: u64 = 18;
+    let at = syscall(nr::MMAP, [0, LEN, 3, 0x22, u64::MAX, 0]);
+    if at < 0 {
+        checks.check("memory advice", false, "mmap failed");
+        return;
+    }
+    let page = |index: u64| (at as u64 + index * 4096) as *mut u64;
+    // SAFETY: pages 0 and 1 of the 4-page mapping at `at`.
+    unsafe {
+        page(0).write_volatile(1);
+        page(1).write_volatile(2);
+    }
+    let mut vector = [0u8; 4];
+    let counted = call(nr::MINCORE, at as u64, LEN, vector.as_mut_ptr() as u64) == 0
+        && vector == [1, 1, 0, 0];
+    let discarded = call(nr::MADVISE, at as u64, 4096, MADV_DONTNEED) == 0
+        // SAFETY: as above.
+        && unsafe { page(0).read_volatile() } == 0
+        && unsafe { page(1).read_volatile() } == 2;
+    let wiped = call(nr::MADVISE, page(1) as u64, 4096, MADV_WIPEONFORK) == 0;
+    let child = fork();
+    if child == 0 {
+        // SAFETY: as above, in the child.
+        let seen = unsafe { page(1).read_volatile() };
+        exit(seen);
+    }
+    let wiped = wiped && wait(child) == Some(0);
+    let locked = call(nr::MLOCK, at as u64, LEN, 0) == 0
+        && call(nr::MINCORE, at as u64, LEN, vector.as_mut_ptr() as u64) == 0
+        && vector == [1, 1, 1, 1]
+        && call(nr::MUNLOCK, at as u64, LEN, 0) == 0;
+    call(nr::MUNMAP, at as u64, LEN, 0);
+    checks.check(
+        "memory advice",
+        counted && discarded && wiped && locked,
+        "mincore, MADV_DONTNEED, MADV_WIPEONFORK or mlock did not do what it says",
+    );
+}
+
+/// `pselect6` on a pipe, the nice value, and setting the wall clock.
+fn select_priority_clock(checks: &mut Checks) {
+    let mut ends = [0i32; 2];
+    call(nr::PIPE2, ends.as_mut_ptr() as u64, 0, 0);
+    let (read_end, write_end) = (ends[0] as u64, ends[1] as u64);
+    // Nothing to read: the zero timeout ends it with no descriptors.
+    let mut readable = [1u64 << read_end];
+    let zero = [0u64; 2];
+    let empty = syscall(
+        nr::PSELECT6,
+        [
+            read_end + 1,
+            readable.as_mut_ptr() as u64,
+            0,
+            0,
+            zero.as_ptr() as u64,
+            0,
+        ],
+    ) == 0
+        && readable[0] == 0;
+    write(write_end, b"x");
+    let mut readable = [1u64 << read_end];
+    let mut writable = [1u64 << write_end];
+    let ready = syscall(
+        nr::PSELECT6,
+        [
+            write_end.max(read_end) + 1,
+            readable.as_mut_ptr() as u64,
+            writable.as_mut_ptr() as u64,
+            0,
+            0,
+            0,
+        ],
+    ) == 2
+        && readable[0] == 1 << read_end
+        && writable[0] == 1 << write_end;
+    call(nr::CLOSE, read_end, 0, 0);
+    call(nr::CLOSE, write_end, 0, 0);
+    // getpriority gives 20 minus the nice value.
+    let nice = call(nr::SETPRIORITY, 0, 0, 5) == 0 && call(nr::GETPRIORITY, 0, 0, 0) == 15;
+    call(nr::SETPRIORITY, 0, 0, 0);
+    // An hour forward, then back.
+    let mut now = [0u64; 2];
+    call(nr::CLOCK_GETTIME, 0, now.as_mut_ptr() as u64, 0);
+    let later = [now[0] + 3600, now[1]];
+    let set = call(nr::CLOCK_SETTIME, 0, later.as_ptr() as u64, 0) == 0;
+    let mut seen = [0u64; 2];
+    call(nr::CLOCK_GETTIME, 0, seen.as_mut_ptr() as u64, 0);
+    let moved = set && seen[0] >= now[0] + 3600 && seen[0] < now[0] + 3700;
+    call(nr::CLOCK_SETTIME, 0, now.as_ptr() as u64, 0);
+    let monotonic_kept = call(nr::CLOCK_SETTIME, 1, now.as_ptr() as u64, 0) == -22;
+    checks.check(
+        "select, priority and clock",
+        empty && ready && nice && moved && monotonic_kept,
+        "pselect6, getpriority/setpriority or clock_settime was wrong",
     );
 }
 
@@ -2116,6 +2235,8 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     limits(&mut checks);
     credentials(&mut checks);
     system_v_memory(&mut checks);
+    memory_advice(&mut checks);
+    select_priority_clock(&mut checks);
     hostile_arguments(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
