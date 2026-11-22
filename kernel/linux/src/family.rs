@@ -145,14 +145,34 @@ pub struct Controls {
     pub no_new_privileges: bool,
     /// `PR_SET_CHILD_SUBREAPER`: orphaned descendants become its children.
     pub subreaper: bool,
+    /// The scheduling policy a program asked for (`sched_setscheduler`,
+    /// `sched_setattr`), kept and reported: the scheduler's own policy
+    /// decides.
+    pub scheduling: Scheduling,
     /// `PR_SET_TIMERSLACK`, in nanoseconds, and what 0 resets it to.
     pub timer_slack: u64,
     pub default_timer_slack: u64,
 }
 
+/// What `sched_setattr` sets: the policy, its priority and flags, and a
+/// deadline task's runtime, deadline and period (nanoseconds).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scheduling {
+    pub policy: u32,
+    pub priority: u32,
+    pub flags: u64,
+    pub runtime: u64,
+    pub deadline: u64,
+    pub period: u64,
+}
+
+/// `SCHED_FLAG_RESET_ON_FORK`: children start with the normal policy.
+pub const SCHED_RESET_ON_FORK: u64 = 1;
+
 impl Default for Controls {
     fn default() -> Controls {
         Controls {
+            scheduling: Scheduling::default(),
             name: None,
             death_signal: 0,
             dumpable: true,
@@ -169,7 +189,13 @@ impl Controls {
     /// What a child of a process with these gets, as on Linux: no death
     /// signal, not a subreaper, the parent's slack as its default.
     fn inherited(&self) -> Controls {
+        let scheduling = if self.scheduling.flags & SCHED_RESET_ON_FORK != 0 {
+            Scheduling::default()
+        } else {
+            self.scheduling
+        };
         Controls {
+            scheduling,
             death_signal: 0,
             subreaper: false,
             default_timer_slack: self.timer_slack,
@@ -216,6 +242,9 @@ pub struct Shared {
     child_flags: AtomicU32,
     /// What `prctl` set.
     controls: SpinLock<Controls>,
+    /// It called `execve` (its parent may no longer move it to another
+    /// process group: `EACCES`).
+    pub executed: AtomicBool,
 }
 
 /// Signals waiting in one pool, a thread's or a process's: which ones (the
@@ -465,6 +494,7 @@ impl Shared {
             controls: SpinLock::new(
                 parent.map_or_else(Controls::default, |parent| parent.controls().inherited()),
             ),
+            executed: AtomicBool::new(false),
         });
         if let Some(parent) = parent {
             parent.state.lock().children.push(shared.clone());

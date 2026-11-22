@@ -125,6 +125,14 @@ fn writable(file: &Arc<dyn File>) -> bool {
     file.access_mode() != 0 && !file.vfs().is_some_and(|open| open.options().path)
 }
 
+/// Scheduling policies.
+const SCHED_OTHER: u32 = 0;
+const SCHED_FIFO: u32 = 1;
+const SCHED_RR: u32 = 2;
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+const SCHED_DEADLINE: u32 = 6;
+
 /// `F_SETOWN_EX`'s kinds of owner.
 const F_OWNER_TID: i32 = 0;
 const F_OWNER_PID: i32 = 1;
@@ -1184,6 +1192,7 @@ impl Process {
         };
         // The new program's name is its own.
         self.shared.with_controls(|controls| controls.name = None);
+        self.shared.executed.store(true, Ordering::Relaxed);
         self.shared.with_ids(|ids| ids.exec(uid, gid));
         // The other threads end first, as on Linux; this one becomes the
         // process's only thread.
@@ -1496,6 +1505,11 @@ impl Process {
                 self.change(a[0], a[1], a[4], owner(a[2], a[3]))
             }
             Call::Utimensat => {
+                // A null path is the descriptor itself, but not the
+                // working directory: EFAULT then, as on Linux.
+                if a[1] == 0 && a[0] == AT_FDCWD {
+                    return Err(Errno::EFAULT);
+                }
                 let (change, explicit) = self.times_change(a[2])?;
                 // A null path: the descriptor itself (`futimens`).
                 let flags = if a[1] == 0 {
@@ -2295,21 +2309,131 @@ impl Process {
                 }
                 Ok(found.len() as u64)
             }
-            // Every CPU, and nothing to set yet: placement is the
-            // scheduler's.
+            // Every CPU: placement is the scheduler's, and what a
+            // program asks for is checked and kept, not applied yet.
             Call::SchedGetaffinity => {
-                let len = (a[1] as usize).min(128);
-                if len < 8 {
+                let cpus = kestrel_core::cpu::present_count().min(64);
+                // Room for every CPU, in whole longs, as Linux wants.
+                if (a[1] as usize) * 8 < cpus || !a[1].is_multiple_of(8) {
                     return Err(Errno::EINVAL);
                 }
+                self.affinity_target(a[0])?;
                 let mut mask = alloc::vec![0u8; 8];
-                for index in 0..kestrel_core::cpu::present_count().min(64) {
+                for index in 0..cpus {
                     mask[index / 8] |= 1 << (index % 8);
                 }
                 self.memory().write(a[2], &mask)?;
                 Ok(8)
             }
-            Call::SchedSetaffinity => Ok(0),
+            Call::SchedSetaffinity => {
+                let cpus = kestrel_core::cpu::present_count().min(64);
+                let mut mask = alloc::vec![0u8; (a[1] as usize).min(128)];
+                self.memory().read(a[2], &mut mask)?;
+                let target = self.affinity_target(a[0])?;
+                let allowed = (0..cpus).any(|cpu| {
+                    mask.get(cpu / 8)
+                        .is_some_and(|byte| byte >> (cpu % 8) & 1 != 0)
+                });
+                if !allowed {
+                    return Err(Errno::EINVAL);
+                }
+                // Another user's process takes privilege (CAP_SYS_NICE).
+                let (mine, theirs) = (self.shared.ids(), target.ids());
+                if mine.euid != 0 && mine.euid != theirs.euid && mine.euid != theirs.ruid {
+                    return Err(Errno::EPERM);
+                }
+                Ok(0)
+            }
+            Call::SchedSetscheduler | Call::SchedSetparam => {
+                if (a[0] as i32) < 0 || a[if call == Call::SchedSetparam { 1 } else { 2 }] == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let target = self.affinity_target(a[0])?;
+                let (policy_word, param) = if call == Call::SchedSetscheduler {
+                    (a[1], a[2])
+                } else {
+                    (u64::from(target.controls().scheduling.policy), a[1])
+                };
+                let mut raw = [0u8; 4];
+                self.memory().read(param, &mut raw)?;
+                const RESET_ON_FORK: u64 = 0x4000_0000;
+                let scheduling = family::Scheduling {
+                    policy: (policy_word & !RESET_ON_FORK) as u32,
+                    priority: u32::from_le_bytes(raw),
+                    flags: if policy_word & RESET_ON_FORK != 0 {
+                        family::SCHED_RESET_ON_FORK
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                };
+                // SCHED_DEADLINE only through sched_setattr.
+                if scheduling.policy == SCHED_DEADLINE {
+                    return Err(Errno::EINVAL);
+                }
+                self.set_scheduling(&target, scheduling).map(|()| 0)
+            }
+            Call::SchedGetscheduler => {
+                if (a[0] as i32) < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let scheduling = self.affinity_target(a[0])?.controls().scheduling;
+                let reset = if scheduling.flags & family::SCHED_RESET_ON_FORK != 0 {
+                    0x4000_0000
+                } else {
+                    0
+                };
+                Ok(u64::from(scheduling.policy) | reset)
+            }
+            Call::SchedGetparam => {
+                if (a[0] as i32) < 0 || a[1] == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let scheduling = self.affinity_target(a[0])?.controls().scheduling;
+                self.memory()
+                    .write(a[1], &scheduling.priority.to_le_bytes())?;
+                Ok(0)
+            }
+            Call::SchedGetPriorityMax | Call::SchedGetPriorityMin => match a[0] as u32 {
+                SCHED_FIFO | SCHED_RR => Ok(if call == Call::SchedGetPriorityMax {
+                    99
+                } else {
+                    1
+                }),
+                SCHED_OTHER | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+                _ => Err(Errno::EINVAL),
+            },
+            Call::SchedRrGetInterval => {
+                if (a[0] as i32) < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let scheduling = self.affinity_target(a[0])?.controls().scheduling;
+                // A round-robin task's slice is 100 ms, as Linux's
+                // default; a FIFO task has none; others get a tick's worth.
+                let slice = match scheduling.policy {
+                    SCHED_RR => Duration::from_millis(100),
+                    SCHED_FIFO => Duration::ZERO,
+                    _ => Duration::from_millis(4),
+                };
+                let mut out = [0u8; 16];
+                out[..8].copy_from_slice(&slice.as_secs().to_le_bytes());
+                out[8..].copy_from_slice(&u64::from(slice.subsec_nanos()).to_le_bytes());
+                self.memory().write(a[1], &out)?;
+                Ok(0)
+            }
+            Call::SchedSetattr => self.sched_setattr(a[0], a[1], a[2]),
+            Call::SchedGetattr => self.sched_getattr(a[0], a[1], a[2], a[3]),
+            Call::Getcpu => {
+                // The node is 0: one memory node.
+                if a[0] != 0 {
+                    let cpu = kestrel_core::cpu::current_id() as u32;
+                    self.memory().write(a[0], &cpu.to_le_bytes())?;
+                }
+                if a[1] != 0 {
+                    self.memory().write(a[1], &0u32.to_le_bytes())?;
+                }
+                Ok(0)
+            }
             Call::SetRobustList => Ok(0),
             Call::RtSigaction => {
                 if a[3] != 8 {
@@ -2699,6 +2823,9 @@ impl Process {
                 Ok(0)
             }
             Call::Setpgid => {
+                if (a[1] as i32) < 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let target = match a[0] as u32 {
                     0 => self.shared.clone(),
                     pid => family::find(pid)
@@ -2707,7 +2834,27 @@ impl Process {
                         })
                         .ok_or(Errno::ESRCH)?,
                 };
-                target.set_group(a[1] as u32).map(|()| 0)
+                // A child: in the caller's session, and not since execve.
+                if target.pid != self.shared.pid {
+                    if target.session() != self.shared.session() {
+                        return Err(Errno::EPERM);
+                    }
+                    if target.executed.load(Ordering::Relaxed) {
+                        return Err(Errno::EACCES);
+                    }
+                }
+                // Into an existing group of the same session, or a new one
+                // of its own.
+                let group = if a[1] == 0 { target.pid } else { a[1] as u32 };
+                let session = self.shared.session();
+                if group != target.pid
+                    && !family::all()
+                        .iter()
+                        .any(|process| process.group() == group && process.session() == session)
+                {
+                    return Err(Errno::EPERM);
+                }
+                target.set_group(group).map(|()| 0)
             }
             Call::Getpgid => match a[0] as u32 {
                 0 => Ok(u64::from(self.shared.group())),
@@ -2852,6 +2999,10 @@ impl Process {
                 self.select(a[0], [a[1], a[2], a[3]], timeout, a[4], true)
             }
             Call::Getrusage => {
+                // RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD.
+                if !matches!(a[0] as i32, 0 | -1 | 1) {
+                    return Err(Errno::EINVAL);
+                }
                 self.memory().write(a[1], &[0; 144])?;
                 Ok(0)
             }
@@ -4364,6 +4515,127 @@ impl Process {
         self.timespec(address).map(Some)
     }
 
+    /// Set `target`'s scheduling as asked, with Linux's checks: a known
+    /// policy, a priority of 1 to 99 for the real-time ones and 0 for the
+    /// others, real-time and deadline policies for root only (no
+    /// RLIMIT_RTPRIO), another user's process for root only.
+    fn set_scheduling(&self, target: &Arc<Shared>, scheduling: family::Scheduling) -> Result<()> {
+        let priority = scheduling.priority;
+        match scheduling.policy {
+            SCHED_FIFO | SCHED_RR if (1..=99).contains(&priority) => {}
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE if priority == 0 => {}
+            _ => return Err(Errno::EINVAL),
+        }
+        if scheduling.policy == SCHED_DEADLINE {
+            // runtime <= deadline <= period (a period of 0 is the deadline).
+            let period = if scheduling.period == 0 {
+                scheduling.deadline
+            } else {
+                scheduling.period
+            };
+            if scheduling.runtime < 1024
+                || scheduling.runtime > scheduling.deadline
+                || scheduling.deadline > period
+            {
+                return Err(Errno::EINVAL);
+            }
+        }
+        let (mine, theirs) = (self.shared.ids(), target.ids());
+        if mine.euid != 0 {
+            if matches!(scheduling.policy, SCHED_FIFO | SCHED_RR | SCHED_DEADLINE) {
+                return Err(Errno::EPERM);
+            }
+            if mine.euid != theirs.euid && mine.euid != theirs.ruid {
+                return Err(Errno::EPERM);
+            }
+        }
+        target.with_controls(|controls| controls.scheduling = scheduling);
+        Ok(())
+    }
+
+    /// `sched_setattr`: a `struct sched_attr` (48 bytes or more, its size
+    /// first) for `pid`.
+    fn sched_setattr(&mut self, pid: u64, address: u64, flags: u64) -> Result<u64> {
+        const VERSION_0: u32 = 48;
+        const SCHED_FLAG_ALL: u64 = 0x7F;
+        if (pid as i32) < 0 || address == 0 || flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut size = [0u8; 4];
+        self.memory().read(address, &mut size)?;
+        let size = match u32::from_le_bytes(size) {
+            0 => VERSION_0,
+            size if size < VERSION_0 || size > 4096 => {
+                // Linux says how large it wants it.
+                self.memory().write(address, &VERSION_0.to_le_bytes())?;
+                return Err(Errno::E2BIG);
+            }
+            size => size,
+        };
+        let mut raw = alloc::vec![0u8; size as usize];
+        self.memory().read(address, &mut raw)?;
+        // What follows the fields Kestrel knows has to be zeros.
+        if raw[VERSION_0 as usize..].iter().any(|&byte| byte != 0) {
+            self.memory().write(address, &VERSION_0.to_le_bytes())?;
+            return Err(Errno::E2BIG);
+        }
+        let word = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
+        let long = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
+        let attr_flags = long(8);
+        if attr_flags & !SCHED_FLAG_ALL != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let nice = word(16) as i32;
+        let scheduling = family::Scheduling {
+            policy: word(4),
+            priority: word(20),
+            flags: attr_flags & family::SCHED_RESET_ON_FORK,
+            runtime: long(24),
+            deadline: long(32),
+            period: long(40),
+        };
+        let target = self.affinity_target(pid)?;
+        self.set_scheduling(&target, scheduling)?;
+        if matches!(scheduling.policy, SCHED_OTHER | SCHED_BATCH) {
+            target.nice.store(nice.clamp(-20, 19), Ordering::Relaxed);
+        }
+        Ok(0)
+    }
+
+    /// `sched_getattr`: `pid`'s `struct sched_attr`, in `size` bytes.
+    fn sched_getattr(&mut self, pid: u64, address: u64, size: u64, flags: u64) -> Result<u64> {
+        const VERSION_0: u64 = 48;
+        if (pid as i32) < 0 || address == 0 || flags != 0 || !(VERSION_0..=4096).contains(&size) {
+            return Err(Errno::EINVAL);
+        }
+        let target = self.affinity_target(pid)?;
+        let scheduling = target.controls().scheduling;
+        let mut out = [0u8; VERSION_0 as usize];
+        out[..4].copy_from_slice(&(VERSION_0 as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&scheduling.policy.to_le_bytes());
+        out[8..16].copy_from_slice(&scheduling.flags.to_le_bytes());
+        let nice = target.nice.load(Ordering::Relaxed);
+        out[16..20].copy_from_slice(&nice.to_le_bytes());
+        out[20..24].copy_from_slice(&scheduling.priority.to_le_bytes());
+        out[24..32].copy_from_slice(&scheduling.runtime.to_le_bytes());
+        out[32..40].copy_from_slice(&scheduling.deadline.to_le_bytes());
+        out[40..48].copy_from_slice(&scheduling.period.to_le_bytes());
+        self.memory().write(address, &out)?;
+        Ok(0)
+    }
+
+    /// The process `sched_setaffinity` and `sched_getaffinity` mean: a
+    /// thread or process by id, 0 for the caller.
+    fn affinity_target(&self, id: u64) -> Result<Arc<Shared>> {
+        match id as u32 {
+            0 => Ok(self.shared.clone()),
+            id => family::find_thread(id)
+                .and_then(|thread| thread.process())
+                .or_else(|| family::find(id))
+                .ok_or(Errno::ESRCH),
+        }
+    }
+
     /// `prctl`: what a process sets about itself.
     fn prctl(&mut self, a: [u64; 6]) -> Result<u64> {
         const LAST_CAPABILITY: u64 = 40;
@@ -5526,8 +5798,15 @@ impl Process {
     }
 
     fn readlink(&mut self, directory: u64, path: u64, out: u64, size: u64) -> Result<u64> {
+        if size as i32 <= 0 {
+            return Err(Errno::EINVAL);
+        }
         let path = self.path(path)?;
-        // An empty path reads the link the descriptor is (`O_PATH`).
+        // An empty path reads the link the descriptor is (`O_PATH`); the
+        // working directory is none.
+        if path.is_empty() && directory == AT_FDCWD {
+            return Err(Errno::ENOENT);
+        }
         let target = if path.is_empty() {
             let file = self.files().get(directory)?;
             file.vfs().ok_or(Errno::ENOENT)?.inode().read_link()?
