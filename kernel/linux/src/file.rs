@@ -155,8 +155,27 @@ impl Readiness {
     };
 }
 
-/// A file of the VFS.
-pub struct VfsFile(pub OpenFile);
+/// A file of the VFS. The flag says it counts as a writer of its inode
+/// (for `ETXTBSY`).
+pub struct VfsFile(pub OpenFile, bool);
+
+impl VfsFile {
+    /// `file`, opened by a program: a regular file opened for writing
+    /// counts as a writer, and cannot be one while it runs as a program
+    /// (`ETXTBSY`).
+    pub fn new(file: OpenFile) -> Result<VfsFile> {
+        let writer = file.options().write && file.inode().metadata().kind == FileType::Regular;
+        if writer {
+            text::open_for_writing(file.inode())?;
+        }
+        Ok(VfsFile(file, writer))
+    }
+
+    /// `file` as a name only (`O_PATH`): neither read nor written.
+    pub fn path_only(file: OpenFile) -> VfsFile {
+        VfsFile(file, false)
+    }
+}
 
 impl Drop for VfsFile {
     /// The open file description goes, and its `F_OFD_*` locks with it.
@@ -165,12 +184,99 @@ impl Drop for VfsFile {
             crate::locks::Owner::Description(self as *const VfsFile as usize),
             None,
         );
+        if self.1 {
+            text::closed_for_writing(self.0.inode());
+        }
+    }
+}
+
+/// Which files are open for writing and which run as programs: a file
+/// cannot be both, as on Linux (`ETXTBSY`), so that a running program's
+/// code does not change under it.
+pub mod text {
+    use alloc::collections::BTreeMap;
+    use alloc::sync::Arc;
+
+    use kestrel_core::sync::SpinLock;
+    use kestrel_vfs::{Errno, Inode, Result};
+
+    /// Writers and runners, by inode (its address: each holder keeps the
+    /// inode alive, so the address stays its own).
+    static USES: SpinLock<BTreeMap<usize, (u32, u32)>> = SpinLock::new(BTreeMap::new());
+
+    fn key(inode: &Arc<dyn Inode>) -> usize {
+        Arc::as_ptr(inode) as *const u8 as usize
+    }
+
+    pub fn open_for_writing(inode: &Arc<dyn Inode>) -> Result<()> {
+        let mut uses = USES.lock();
+        let entry = uses.entry(key(inode)).or_default();
+        if entry.1 > 0 {
+            return Err(Errno::ETXTBSY);
+        }
+        entry.0 += 1;
+        Ok(())
+    }
+
+    pub fn closed_for_writing(inode: &Arc<dyn Inode>) {
+        release(key(inode), |entry| entry.0 = entry.0.saturating_sub(1));
+    }
+
+    /// Whether `inode` runs as a program now.
+    pub fn is_running(inode: &Arc<dyn Inode>) -> bool {
+        USES.lock()
+            .get(&key(inode))
+            .is_some_and(|entry| entry.1 > 0)
+    }
+
+    fn release(key: usize, change: impl FnOnce(&mut (u32, u32))) {
+        let mut uses = USES.lock();
+        if let Some(entry) = uses.get_mut(&key) {
+            change(entry);
+            if *entry == (0, 0) {
+                uses.remove(&key);
+            }
+        }
+    }
+
+    /// A program image made from `inode`, for as long as an address space
+    /// holds it.
+    pub struct Running(Arc<dyn Inode>);
+
+    impl Running {
+        /// `ETXTBSY` if the file is open for writing.
+        pub fn new(inode: &Arc<dyn Inode>) -> Result<Running> {
+            let mut uses = USES.lock();
+            let entry = uses.entry(key(inode)).or_default();
+            if entry.0 > 0 {
+                return Err(Errno::ETXTBSY);
+            }
+            entry.1 += 1;
+            Ok(Running(inode.clone()))
+        }
+    }
+
+    impl Clone for Running {
+        /// `fork`: the child runs it too.
+        fn clone(&self) -> Running {
+            USES.lock().entry(key(&self.0)).or_default().1 += 1;
+            Running(self.0.clone())
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            release(key(&self.0), |entry| entry.1 = entry.1.saturating_sub(1));
+        }
     }
 }
 
 impl File for VfsFile {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.0.read(buffer)
+        let read = self.0.read(buffer)?;
+        let at = self.0.position().saturating_sub(read as u64);
+        crate::pagecache::read(self.0.inode(), at, &mut buffer[..read]);
+        Ok(read)
     }
 
     fn readable_bytes(&self) -> Option<usize> {
@@ -180,15 +286,22 @@ impl File for VfsFile {
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {
-        self.0.write(data)
+        let wrote = self.0.write(data)?;
+        let at = self.0.position().saturating_sub(wrote as u64);
+        crate::pagecache::wrote(self.0.inode(), at, &data[..wrote]);
+        Ok(wrote)
     }
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.0.read_at(offset, buffer)
+        let read = self.0.read_at(offset, buffer)?;
+        crate::pagecache::read(self.0.inode(), offset, &mut buffer[..read]);
+        Ok(read)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        self.0.write_at(offset, data)
+        let wrote = self.0.write_at(offset, data)?;
+        crate::pagecache::wrote(self.0.inode(), offset, &data[..wrote]);
+        Ok(wrote)
     }
 
     fn sync(&self) -> Result<()> {
@@ -305,85 +418,60 @@ impl File for Console {
     }
 }
 
-/// `/dev/full`: reads zeros, and is always full.
-pub struct Full;
+/// Linux's memory devices: `/dev/null`, `/dev/zero`, `/dev/full`,
+/// `/dev/random` and `/dev/urandom` (major 1), by minor number, with the
+/// access mode they were opened with (`F_GETFL`, and whether a shared
+/// mapping of `/dev/zero` may be writable).
+pub struct MemoryDevice {
+    minor: u32,
+    mode: u64,
+}
 
-impl File for Full {
-    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        buffer.fill(0);
-        Ok(buffer.len())
-    }
-
-    fn write(&self, _data: &[u8]) -> Result<usize> {
-        Err(Errno::ENOSPC)
-    }
-
-    fn metadata(&self) -> Metadata {
-        device(1, 7)
+impl MemoryDevice {
+    /// `/dev/null`, open for reading and writing.
+    pub fn null() -> MemoryDevice {
+        MemoryDevice { minor: 3, mode: 2 }
     }
 }
 
-/// `/dev/random` and `/dev/urandom`: the bytes `getrandom` gives.
-pub struct Random(pub u32);
-
-impl File for Random {
+impl File for MemoryDevice {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        crate::process::random_bytes(buffer);
-        Ok(buffer.len())
+        match self.minor {
+            3 => Ok(0),
+            8 | 9 => {
+                crate::process::random_bytes(buffer);
+                Ok(buffer.len())
+            }
+            _ => {
+                buffer.fill(0);
+                Ok(buffer.len())
+            }
+        }
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {
+        // /dev/full is always full; the others take everything.
+        if self.minor == 7 {
+            return Err(Errno::ENOSPC);
+        }
         Ok(data.len())
     }
 
     fn metadata(&self) -> Metadata {
-        device(1, self.0)
-    }
-}
-
-/// `/dev/null`.
-pub struct Null;
-
-impl File for Null {
-    fn read(&self, _buffer: &mut [u8]) -> Result<usize> {
-        Ok(0)
+        device(1, self.minor)
     }
 
-    fn write(&self, data: &[u8]) -> Result<usize> {
-        Ok(data.len())
-    }
-
-    fn metadata(&self) -> Metadata {
-        device(1, 3)
-    }
-}
-
-/// `/dev/zero`.
-pub struct Zero;
-
-impl File for Zero {
-    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        buffer.fill(0);
-        Ok(buffer.len())
-    }
-
-    fn write(&self, data: &[u8]) -> Result<usize> {
-        Ok(data.len())
-    }
-
-    fn metadata(&self) -> Metadata {
-        device(1, 5)
+    fn access_mode(&self) -> u64 {
+        self.mode
     }
 }
 
 /// The file for a device node, by its numbers.
-pub fn open_device(rdev: (u32, u32)) -> Result<Arc<dyn File>> {
+/// `mode` is the access mode it is opened with (0 read, 1 write, 2 both).
+pub fn open_device(rdev: (u32, u32), mode: u64) -> Result<Arc<dyn File>> {
     Ok(match rdev {
         (5, 0) | (5, 1) | (4, _) => Arc::new(Console),
-        (1, 3) => Arc::new(Null),
-        (1, 5) => Arc::new(Zero),
-        (1, 7) => Arc::new(Full),
-        (1, minor @ (8 | 9)) => Arc::new(Random(minor)),
+        (1, minor @ (3 | 5 | 7 | 8 | 9)) => Arc::new(MemoryDevice { minor, mode }),
         _ => return Err(Errno::ENXIO),
     })
 }

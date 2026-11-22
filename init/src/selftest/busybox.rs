@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use kestrel_linux::file::{Capture, Console, File, Files, Null};
+use kestrel_linux::file::{Capture, Console, File, Files, MemoryDevice};
 use kestrel_linux::process::{Exit, Process, Program};
 
 use crate::rootfs;
@@ -75,7 +75,7 @@ pub fn a_shell_script_runs() -> Result<(), String> {
         return Ok(());
     }
     let arguments: [&[u8]; 3] = [b"sh", b"-c", SCRIPT.as_bytes()];
-    let (exit, text) = shell(&arguments, Arc::new(Null))?;
+    let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
     if exit != Exit::Code(3) || text != EXPECTED {
         for line in text.lines() {
             kestrel_core::kprintln!("        | {line}");

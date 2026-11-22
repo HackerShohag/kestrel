@@ -101,6 +101,12 @@ pub fn mount_system() {
             Arc::new(Disk::new(Arc::new(RamDisk::new(RAM0_BLOCKS)))),
         );
         vfs.make_node(&top, "/dev/ram0", FileType::BlockDevice, 0o660, (1, 0))?;
+        // /dev/shm, a tmpfs for POSIX shared memory and what puts files
+        // there to share them (a quarter of the memory: the root file
+        // system is in memory too).
+        vfs.make_node(&top, "/dev/shm", FileType::Directory, 0o1777, (0, 0))?;
+        let quarter = kestrel_core::mm::frame::stats().total as u64 * 4096 / 4;
+        vfs.mount(&top, "/dev/shm", ramfs::tmpfs(quarter))?;
         vfs.symlink(&top, "/proc/self/fd", "/dev/fd")?;
         for (fd, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
             vfs.symlink(

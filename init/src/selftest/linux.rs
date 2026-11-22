@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use kestrel_linux::file::{Capture, Files, Null};
+use kestrel_linux::file::{Capture, Files, MemoryDevice};
 use kestrel_linux::process::{Exit, Process, Program, SIGSEGV};
 
 use crate::rootfs;
@@ -26,7 +26,7 @@ fn run(arguments: &[&[u8]]) -> Result<Option<(Exit, Vec<u8>)>, String> {
     let output = Arc::new(Capture::default());
     let mut files = Files::default();
     files
-        .add(Arc::new(Null), false)
+        .add(Arc::new(MemoryDevice::null()), false)
         .map_err(|e| alloc::format!("{e:?}"))?;
     files
         .add(output.clone(), false)

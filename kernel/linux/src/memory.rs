@@ -20,6 +20,7 @@ use kestrel_core::mm::vm::{Access, UFrame, USER_END, VmError, VmPerms, VmSpace};
 use kestrel_vfs::{Errno, Result};
 
 use crate::file::File;
+use crate::pagecache::Pages;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
@@ -31,31 +32,57 @@ const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
 /// How far `brk` may take the heap.
 const BRK_MAX: u64 = 1 << 32;
 
-/// What a region allows; `None` is `PROT_NONE`.
+/// What a region allows; `None` is `PROT_NONE`. Pages that may be
+/// written or run may be read too, as on x86 and AArch64; whether the
+/// program asked for reading is kept apart, for `/proc/<pid>/maps`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Protection(pub Option<VmPerms>);
+pub struct Protection(pub Option<VmPerms>, pub bool);
 
 impl Protection {
     /// From `mmap`'s `PROT_*` bits (read 1, write 2, execute 4).
     pub fn from_bits(bits: u64) -> Protection {
         if bits & 7 == 0 {
-            return Protection(None);
+            return Protection(None, false);
         }
-        Protection(Some(VmPerms {
-            write: bits & 2 != 0,
-            execute: bits & 4 != 0,
-        }))
+        Protection(
+            Some(VmPerms {
+                write: bits & 2 != 0,
+                execute: bits & 4 != 0,
+            }),
+            bits & 1 != 0,
+        )
+    }
+
+    /// Readable, and what `perms` allow besides.
+    pub fn of(perms: VmPerms) -> Protection {
+        Protection(Some(perms), true)
     }
 }
 
 /// What a shared mapping shares: its pages are the same frames in every
-/// process that has them (after `fork`), and a file's are written back.
+/// process that has them (after `fork`), and in every mapping of the same
+/// file; a file's are written back.
 #[derive(Clone)]
 struct Shared {
     /// The file and where in it the mapping's first page is.
     file: Option<(Arc<dyn File>, u64)>,
     /// The address of the mapping's first page.
     base: u64,
+    /// Its pages, by page of the file (or of the anonymous memory).
+    pages: Arc<Pages>,
+    /// Made from a file open for reading only (or a read-only System V
+    /// attachment): it may never become writable.
+    read_only: bool,
+}
+
+impl Shared {
+    /// The page of `pages` behind address `page`. Wrapping: a mapping
+    /// moved by `mremap` keeps its pages with a base that may lie below
+    /// address 0.
+    fn index(&self, page: u64) -> u64 {
+        let offset = self.file.as_ref().map_or(0, |(_, offset)| *offset);
+        offset.wrapping_add(page.wrapping_sub(self.base)) / PAGE
+    }
 }
 
 #[derive(Clone)]
@@ -101,6 +128,8 @@ pub struct Memory {
     brk: u64,
     /// `mlockall(MCL_FUTURE)`: regions made from now on are locked.
     lock_future: bool,
+    /// The program file this address space runs (`ETXTBSY` while it does).
+    pub program: Option<crate::file::text::Running>,
 }
 
 pub fn page_down(address: u64) -> u64 {
@@ -126,6 +155,7 @@ impl Memory {
             brk_start: 0,
             brk: 0,
             lock_future: false,
+            program: None,
         })
     }
 
@@ -144,6 +174,7 @@ impl Memory {
             brk_start: self.brk_start,
             brk: self.brk,
             lock_future: false,
+            program: self.program.clone(),
         };
         for (address, frame, perms) in self.vm.pages() {
             let Some((_, region)) = self.region(address as u64) else {
@@ -170,7 +201,7 @@ impl Memory {
     pub fn map_frames(&mut self, frames: &[UFrame]) -> Result<u64> {
         let len = frames.len() as u64 * PAGE;
         let start = self.find_space(len).ok_or(Errno::ENOMEM)?;
-        self.add(start, start + len, Protection(Some(VmPerms::READ_WRITE)))?;
+        self.add(start, start + len, Protection::of(VmPerms::READ_WRITE))?;
         for (index, frame) in frames.iter().enumerate() {
             self.vm
                 .map(
@@ -219,7 +250,7 @@ impl Memory {
         } else {
             VmPerms::READ_WRITE
         };
-        self.add(start, start + len, Protection(Some(perms)))?;
+        self.add(start, start + len, Protection::of(perms))?;
         for (index, frame) in frames.iter().enumerate() {
             self.vm
                 .map((start + index as u64 * PAGE) as usize, frame.clone(), perms)
@@ -229,6 +260,8 @@ impl Memory {
         region.shared = Some(Shared {
             file: None,
             base: start,
+            pages: Pages::of_frames(frames),
+            read_only,
         });
         Ok(start)
     }
@@ -247,7 +280,14 @@ impl Memory {
 
     /// Whether the page at `address` has a frame now (`mincore`).
     pub fn resident(&self, address: u64) -> bool {
-        self.vm.query(address as usize).is_some()
+        // A shared page another process brought in is in memory too.
+        let shared = self.region(address).is_some_and(|(_, region)| {
+            region
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.pages.has(shared.index(page_down(address))))
+        });
+        shared || self.vm.query(address as usize).is_some()
     }
 
     /// The bytes all regions cover.
@@ -416,42 +456,32 @@ impl Memory {
         end: u64,
         protection: Protection,
         file: Option<(Arc<dyn File>, u64)>,
+        read_only: bool,
     ) -> Result<()> {
         self.add(start, end, protection)?;
-        let mut page = start;
-        while page < end {
-            let frame = UFrame::alloc_zeroed().ok_or(Errno::ENOMEM)?;
-            if let Some((file, offset)) = &file {
-                let mut data = alloc::vec![0u8; PAGE as usize];
-                let mut done = 0;
-                while done < data.len() {
-                    let read = file
-                        .read_at(offset + (page - start) + done as u64, &mut data[done..])
-                        .unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    done += read;
-                }
-                frame.write_bytes(0, &data).map_err(vm_error)?;
-            }
-            // `PROT_NONE` gets its frames when the protection changes.
-            if let Some(perms) = protection.0 {
-                self.vm.map(page as usize, frame, perms).map_err(vm_error)?;
-            }
-            page += PAGE;
-        }
+        // The pages come in as they are touched (`fault`).
+        let pages = match &file {
+            Some((file, _)) => Pages::of_file(file),
+            None => Pages::anonymous(),
+        };
         let region = self.regions.get_mut(&start).expect("just added");
-        region.shared = Some(Shared { file, base: start });
+        region.shared = Some(Shared {
+            file,
+            base: start,
+            pages,
+            read_only,
+        });
         Ok(())
     }
 
     /// Where `address` is in physical memory, if it is in a shared mapping:
     /// what makes a futex there the same for every process that maps it.
+    /// The page need not be mapped in this process yet: it is the shared
+    /// page, whoever touched it.
     pub fn shared_frame(&self, address: u64) -> Option<u64> {
         let (_, region) = self.region(address)?;
-        region.shared.as_ref()?;
-        let (frame, _) = self.vm.query(page_down(address) as usize)?;
+        let shared = region.shared.as_ref()?;
+        let frame = shared.pages.frame(shared.index(page_down(address)))?;
         Some(frame.paddr() as u64 + address % PAGE)
     }
 
@@ -462,6 +492,7 @@ impl Memory {
             let Some(Shared {
                 file: Some((file, offset)),
                 base,
+                ..
             }) = &region.shared
             else {
                 continue;
@@ -579,7 +610,12 @@ impl Memory {
                 Access::Execute => mapped.execute,
             };
         }
-        let Some(frame) = UFrame::alloc_zeroed() else {
+        // A shared mapping's page is the one every mapping of it has.
+        let frame = match &region.shared {
+            Some(shared) => shared.pages.frame(shared.index(page)),
+            None => UFrame::alloc_zeroed(),
+        };
+        let Some(frame) = frame else {
             return false;
         };
         self.vm.map(page as usize, frame, perms).is_ok()
@@ -687,8 +723,11 @@ impl Memory {
             .is_none_or(|(_, region)| region.end <= start)
     }
 
-    /// `brk`: move the end of the heap, and return where it is. The heap is
-    /// one region, from the first page after the executable.
+    /// `brk`: move the end of the heap, and return where it is. The heap
+    /// starts at the first page after the executable; it may be split
+    /// into several regions (a C library's guard page, `mprotect`), so it
+    /// grows by a region after its end (or the last one made longer) and
+    /// shrinks as `munmap` does.
     pub fn brk(&mut self, wanted: u64) -> u64 {
         let base = page_up(self.brk_start).unwrap_or(self.brk_start);
         if wanted < self.brk_start || wanted > self.brk_start + BRK_MAX {
@@ -696,45 +735,38 @@ impl Memory {
         }
         let old_end = page_up(self.brk).unwrap_or(base).max(base);
         let new_end = page_up(wanted).unwrap_or(base).max(base);
-        let heap = Protection(Some(VmPerms::READ_WRITE));
+        let heap = Region {
+            end: new_end,
+            protection: Protection::of(VmPerms::READ_WRITE),
+            shared: None,
+            from_file: false,
+            fork: Fork::Copy,
+            locked: self.lock_future,
+        };
         if new_end > old_end {
             if !self.is_free(old_end, new_end) {
                 return self.brk;
             }
-            self.regions.insert(
-                base,
-                Region {
-                    end: new_end,
-                    protection: heap,
-                    shared: None,
-                    from_file: false,
-                    fork: Fork::Copy,
-                    locked: self.lock_future,
-                },
-            );
-        } else if new_end < old_end {
-            if new_end == base {
-                self.regions.remove(&base);
-            } else {
-                self.regions.insert(
-                    base,
-                    Region {
-                        end: new_end,
-                        protection: heap,
-                        shared: None,
-                        from_file: false,
-                        fork: Fork::Copy,
-                        locked: self.lock_future,
-                    },
-                );
+            let last = self
+                .regions
+                .range_mut(..old_end)
+                .next_back()
+                .filter(|(_, region)| {
+                    region.end == old_end
+                        && region.protection == heap.protection
+                        && region.shared.is_none()
+                        && !region.from_file
+                        && region.fork == heap.fork
+                        && region.locked == heap.locked
+                });
+            match last {
+                Some((_, region)) => region.end = new_end,
+                None => {
+                    self.regions.insert(old_end, heap);
+                }
             }
-            if self
-                .vm
-                .unmap_range(new_end as usize, (old_end - new_end) as usize)
-                .is_err()
-            {
-                return self.brk;
-            }
+        } else if new_end < old_end && self.clear(new_end, old_end).is_err() {
+            return self.brk;
         }
         self.brk = wanted;
         self.brk
@@ -755,6 +787,102 @@ impl Memory {
         (start >= floor).then_some(start)
     }
 
+    /// `mremap`: the mapping at `old` (`old_len` bytes, within one
+    /// region) becomes `new_len` bytes long, in place if it can, else
+    /// moved if `may_move` (to `fixed` if given, replacing what is there).
+    /// `keep_old` (`MREMAP_DONTUNMAP`) leaves the old range mapped, empty.
+    /// Returns where it is now.
+    pub fn remap(
+        &mut self,
+        old: u64,
+        old_len: u64,
+        new_len: u64,
+        may_move: bool,
+        fixed: Option<u64>,
+        keep_old: bool,
+    ) -> Result<u64> {
+        let old_end = old.checked_add(old_len).ok_or(Errno::EFAULT)?;
+        let (_, region) = self.region(old).ok_or(Errno::EFAULT)?;
+        if region.end < old_end {
+            return Err(Errno::EFAULT);
+        }
+        if fixed.is_none() && !keep_old {
+            if new_len <= old_len {
+                // Shrinking: the tail goes.
+                if new_len < old_len {
+                    self.clear(old + new_len, old_end)?;
+                }
+                return Ok(old);
+            }
+            let grown = old.checked_add(new_len).ok_or(Errno::ENOMEM)?;
+            if grown <= USER_END as u64 && self.is_free(old_end, grown) {
+                // Growing in place: the same kind of region, after it.
+                self.split(old_end);
+                self.regions.insert(
+                    old_end,
+                    Region {
+                        end: grown,
+                        ..region
+                    },
+                );
+                return Ok(old);
+            }
+        }
+        if !may_move {
+            return Err(Errno::ENOMEM);
+        }
+        let to = match fixed {
+            Some(to) => {
+                let to_end = to.checked_add(new_len).ok_or(Errno::EINVAL)?;
+                if to_end > USER_END as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                self.clear(to, to_end)?;
+                to
+            }
+            None => self.find_space(new_len).ok_or(Errno::ENOMEM)?,
+        };
+        // The region goes to its new place, with its pages.
+        let moved = old_len.min(new_len);
+        let mut region = region;
+        region.end = to + new_len;
+        if let Some(shared) = &mut region.shared {
+            shared.base = shared.base.wrapping_sub(old).wrapping_add(to);
+        }
+        self.regions.insert(to, region);
+        let mut page = 0;
+        while page < moved {
+            if let Some((frame, perms)) = self.vm.query((old + page) as usize) {
+                self.vm.unmap((old + page) as usize).map_err(vm_error)?;
+                self.vm
+                    .map((to + page) as usize, frame, perms)
+                    .map_err(vm_error)?;
+            }
+            page += PAGE;
+        }
+        if keep_old {
+            // The old range stays, with no pages: zeros when touched.
+            self.vm
+                .unmap_range(old as usize, old_len as usize)
+                .map_err(vm_error)?;
+        } else {
+            self.split(old);
+            self.split(old_end);
+            let doomed: Vec<u64> = self
+                .regions
+                .range(old..old_end)
+                .map(|(&at, _)| at)
+                .collect();
+            for at in doomed {
+                self.regions.remove(&at);
+            }
+            self.vm
+                .unmap_range(old as usize, old_len as usize)
+                .map_err(vm_error)?;
+        }
+        Ok(to)
+    }
+
     /// `munmap`.
     pub fn unmap(&mut self, start: u64, len: u64) -> Result<()> {
         let end = page_up(start.checked_add(len).ok_or(Errno::EINVAL)?).ok_or(Errno::EINVAL)?;
@@ -773,6 +901,15 @@ impl Memory {
         let mut at = start;
         while at < end {
             let (_, region) = self.region(at).ok_or(Errno::ENOMEM)?;
+            // A shared mapping of a file opened for reading only cannot
+            // become writable.
+            let read_only = region
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.read_only);
+            if read_only && protection.0.is_some_and(|perms| perms.write) {
+                return Err(Errno::EACCES);
+            }
             at = region.end;
         }
         self.split(start);

@@ -78,6 +78,8 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 /// `personality`'s flag for programs that want a 2.6 version number.
 const UNAME26: u32 = 0x0020000;
+/// `/dev/zero`'s device number: mapping it gives anonymous memory.
+const ZERO_DEVICE: (u32, u32) = (1, 5);
 /// `wait4`'s and `waitid`'s options about threads (`__WNOTHREAD`,
 /// `__WALL`, `__WCLONE`), taken and meaningless while every child is a
 /// process.
@@ -270,7 +272,7 @@ impl family::Inspect for Group {
                 let perms = match protection.0 {
                     None => [b'-', b'-', b'-', kind],
                     Some(perms) => [
-                        b'r',
+                        if protection.1 { b'r' } else { b'-' },
                         if perms.write { b'w' } else { b'-' },
                         if perms.execute { b'x' } else { b'-' },
                         kind,
@@ -430,6 +432,7 @@ fn load(
     let parsed = elf::parse(&image, elf::MACHINE, STACK_TOP - STACK_SIZE)?;
 
     let mut memory = Memory::new()?;
+    memory.program = Some(crate::file::text::Running::new(location.inode())?);
     // Pages of the segments, with what they allow; a page two segments
     // share allows what either does.
     let mut pages: alloc::collections::BTreeMap<u64, VmPerms> = alloc::collections::BTreeMap::new();
@@ -453,7 +456,7 @@ fn load(
     }
     let mut top = 0;
     for (&page, &perms) in &pages {
-        memory.add(page, page + 4096, Protection(Some(perms)))?;
+        memory.add(page, page + 4096, Protection::of(perms))?;
         top = top.max(page + 4096);
     }
     for segment in &parsed.segments {
@@ -465,12 +468,12 @@ fn load(
     memory.add(
         STACK_TOP - STACK_SIZE,
         STACK_TOP,
-        Protection(Some(VmPerms::READ_WRITE)),
+        Protection::of(VmPerms::READ_WRITE),
     )?;
     memory.add(
         TRAMPOLINE,
         TRAMPOLINE + 4096,
-        Protection(Some(VmPerms::READ_EXECUTE)),
+        Protection::of(VmPerms::READ_EXECUTE),
     )?;
     memory.fill(TRAMPOLINE, TRAMPOLINE_CODE)?;
 
@@ -1818,6 +1821,41 @@ impl Process {
                 .protect(a[0], a[1], Protection::from_bits(a[2]))
                 .map(|()| 0),
             Call::Madvise => self.madvise(a[0], a[1], a[2]),
+            Call::Mremap => {
+                const MREMAP_MAYMOVE: u64 = 1;
+                const MREMAP_FIXED: u64 = 2;
+                const MREMAP_DONTUNMAP: u64 = 4;
+                let (old, old_len, new_len, flags, new_address) = (a[0], a[1], a[2], a[3], a[4]);
+                let may_move = flags & MREMAP_MAYMOVE != 0;
+                let keep_old = flags & MREMAP_DONTUNMAP != 0;
+                if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
+                    || flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 && !may_move
+                    || keep_old && old_len != new_len
+                    || !old.is_multiple_of(4096)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let old_len = page_up(old_len).ok_or(Errno::EINVAL)?;
+                let new_len = page_up(new_len)
+                    .filter(|&len| len > 0)
+                    .ok_or(Errno::EINVAL)?;
+                // Duplicating a shared mapping (old_len 0) is not done.
+                if old_len == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let fixed = if flags & MREMAP_FIXED != 0 {
+                    // Page aligned, and not overlapping the old range.
+                    let overlaps = new_address < old + old_len && old < new_address + new_len;
+                    if !new_address.is_multiple_of(4096) || overlaps {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(new_address)
+                } else {
+                    None
+                };
+                self.memory()
+                    .remap(old, old_len, new_len, may_move, fixed, keep_old)
+            }
             Call::Mlock => self.mlock(a[0], a[1], 0, true),
             Call::Mlock2 => self.mlock(a[0], a[1], a[2], true),
             Call::Munlock => self.mlock(a[0], a[1], 0, false),
@@ -1947,11 +1985,31 @@ impl Process {
             }
             Call::Futex => self.futex(a),
             Call::Msync => {
-                if !a[0].is_multiple_of(4096) {
+                const MS_ASYNC: u64 = 1;
+                const MS_INVALIDATE: u64 = 2;
+                const MS_SYNC: u64 = 4;
+                let flags = a[2];
+                if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+                    || !a[0].is_multiple_of(4096)
+                    || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+                {
                     return Err(Errno::EINVAL);
                 }
-                let end = a[0].checked_add(a[1]).ok_or(Errno::ENOMEM)?;
-                self.memory().write_back(a[0], end).map(|()| 0)
+                let end = a[0]
+                    .checked_add(a[1])
+                    .and_then(page_up)
+                    .ok_or(Errno::ENOMEM)?;
+                let memory = self.memory();
+                if !memory.covers(a[0], end) {
+                    return Err(Errno::ENOMEM);
+                }
+                // Locked pages cannot be thrown away to be read again.
+                if flags & MS_INVALIDATE != 0
+                    && memory.kinds(a[0], end).iter().any(|kind| kind.locked)
+                {
+                    return Err(Errno::EBUSY);
+                }
+                memory.write_back(a[0], end).map(|()| 0)
             }
             Call::Eventfd | Call::Eventfd2 => {
                 const EFD_SEMAPHORE: u64 = 1;
@@ -2526,8 +2584,14 @@ impl Process {
                 if (a[1] as i64) < 0 {
                     return Err(Errno::EINVAL);
                 }
+                // A running program's file stays as it is.
+                if crate::file::text::is_running(location.inode()) {
+                    return Err(Errno::ETXTBSY);
+                }
                 self.size_within_limit(a[1])?;
-                location.inode().truncate(a[1]).map(|()| 0)
+                location.inode().truncate(a[1])?;
+                crate::pagecache::truncated(location.inode(), a[1]);
+                Ok(0)
             }
             Call::Ftruncate => {
                 let file = self.files().get(a[0])?;
@@ -2537,11 +2601,10 @@ impl Process {
                     return Err(Errno::EINVAL);
                 }
                 self.size_within_limit(a[1])?;
-                file.vfs()
-                    .ok_or(Errno::EINVAL)?
-                    .inode()
-                    .truncate(a[1])
-                    .map(|()| 0)
+                let inode = file.vfs().ok_or(Errno::EINVAL)?.inode();
+                inode.truncate(a[1])?;
+                crate::pagecache::truncated(inode, a[1]);
+                Ok(0)
             }
             Call::Fallocate => {
                 // Only reserving (mode 0): the file grows to cover the range.
@@ -3998,14 +4061,17 @@ impl Process {
             abi::open_options(flags, mode & !u64::from(self.umask())),
         )?;
         let metadata = file.inode().metadata();
+        if flags & abi::O_TRUNC != 0 && metadata.kind == FileType::Regular {
+            crate::pagecache::truncated(file.inode(), 0);
+        }
         // O_NOATIME, owners only.
         if flags & 0o1000000 != 0 && !self.creds().owns(&metadata) {
             return Err(Errno::EPERM);
         }
         let file: Arc<dyn File> = match metadata.kind {
             // O_PATH: the node itself, whatever is behind it.
-            _ if flags & abi::O_PATH != 0 => Arc::new(VfsFile(file)),
-            FileType::CharDevice => open_device(metadata.rdev)?,
+            _ if flags & abi::O_PATH != 0 => Arc::new(VfsFile::path_only(file)),
+            FileType::CharDevice => open_device(metadata.rdev, (flags & 3).min(2))?,
             FileType::BlockDevice => crate::blockdev::open(metadata.rdev, file)?,
             FileType::Fifo => {
                 let access = flags & 3;
@@ -4016,7 +4082,7 @@ impl Process {
                     flags & abi::O_NONBLOCK != 0,
                 )?
             }
-            _ => Arc::new(VfsFile(file)),
+            _ => Arc::new(VfsFile::new(file)?),
         };
         let fd = self.files().add(file, flags & abi::O_CLOEXEC != 0)?;
         self.files()
@@ -4736,19 +4802,67 @@ impl Process {
         offset: u64,
     ) -> Result<u64> {
         const MAP_SHARED: u64 = 0x01;
+        const MAP_PRIVATE: u64 = 0x02;
+        const MAP_SHARED_VALIDATE: u64 = 0x03;
+        const MAP_TYPE: u64 = 0x0F;
         const MAP_FIXED: u64 = 0x10;
         const MAP_ANONYMOUS: u64 = 0x20;
-        let len = page_up(len).filter(|&len| len > 0).ok_or(Errno::EINVAL)?;
-        if !offset.is_multiple_of(4096) {
-            return Err(Errno::EINVAL);
-        }
-        let protection_bits = Protection::from_bits(protection);
+        const MAP_LOCKED: u64 = 0x2000;
+        const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+        /// Every flag `MAP_SHARED_VALIDATE` takes: Linux's legacy ones
+        /// and `MAP_FIXED_NOREPLACE`, not `MAP_SYNC` (no DAX here).
+        const KNOWN: u64 = 0x0F
+            | 0x10
+            | 0x20
+            | 0x100
+            | 0x800
+            | 0x1000
+            | 0x2000
+            | 0x4000
+            | 0x8000
+            | 0x1_0000
+            | 0x2_0000
+            | 0x4_0000
+            | 0x10_0000
+            | 0x400_0000;
+        const PROT_WRITE: u64 = 2;
+        // In Linux's order: the descriptor, the length, the offset, the
+        // kind of mapping, then what the file allows.
         let file = if flags & MAP_ANONYMOUS == 0 {
             Some(self.files().get(fd)?)
         } else {
             None
         };
-        let start = if flags & MAP_FIXED != 0 {
+        if len == 0 || !offset.is_multiple_of(4096) {
+            return Err(Errno::EINVAL);
+        }
+        let len = page_up(len).ok_or(Errno::ENOMEM)?;
+        offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
+        let shared = match flags & MAP_TYPE {
+            MAP_SHARED => true,
+            MAP_SHARED_VALIDATE if flags & !KNOWN != 0 => return Err(Errno::EOPNOTSUPP),
+            MAP_SHARED_VALIDATE => true,
+            MAP_PRIVATE => false,
+            _ => return Err(Errno::EINVAL),
+        };
+        // A shared mapping of a file open for reading only never becomes
+        // writable (mprotect says EACCES), /dev/zero's included.
+        let read_only = file.as_ref().is_some_and(|file| file.access_mode() == 0);
+        // /dev/zero maps as anonymous memory, shared or not.
+        let file = file.filter(|file| file.metadata().rdev != ZERO_DEVICE);
+        if let Some(file) = &file {
+            let metadata = file.metadata();
+            match metadata.kind {
+                FileType::Regular | FileType::BlockDevice => {}
+                _ => return Err(Errno::ENODEV),
+            }
+            let mode = file.access_mode();
+            if mode == 1 || (shared && protection & PROT_WRITE != 0 && mode == 0) {
+                return Err(Errno::EACCES);
+            }
+        }
+        let protection_bits = Protection::from_bits(protection);
+        let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
             if !address.is_multiple_of(4096) {
                 return Err(Errno::EINVAL);
             }
@@ -4757,15 +4871,27 @@ impl Process {
             self.memory().find_space(len).ok_or(Errno::ENOMEM)?
         };
         let end = start.checked_add(len).ok_or(Errno::ENOMEM)?;
-        offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
-        if flags & MAP_SHARED != 0 {
+        if flags & MAP_FIXED_NOREPLACE != 0 && self.memory().is_used(start, end) {
+            return Err(Errno::EEXIST);
+        }
+        if flags & MAP_LOCKED != 0 {
+            self.may_lock(len)?;
+        }
+        let lock = |process: &mut Self| {
+            if flags & MAP_LOCKED != 0 {
+                let _ = process.memory().set_locked(start, end, true, false);
+            }
+        };
+        if shared {
             // Shared, with the file (written back) or with the children.
             let file = file.map(|file| (file, offset));
             self.memory()
-                .add_shared(start, end, protection_bits, file)?;
+                .add_shared(start, end, protection_bits, file, read_only)?;
+            lock(self);
             return Ok(start);
         }
         self.memory().add(start, end, protection_bits)?;
+        lock(self);
         if let Some(file) = file {
             self.memory().set_from_file(start);
             // A private copy of the file's contents, a page at a time: the
