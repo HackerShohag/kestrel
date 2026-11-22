@@ -296,11 +296,18 @@ pub fn build(root: &Path, arch: Arch) -> Result<()> {
             println!("xtask: ltp: {suite} did not build ({error})");
             continue;
         }
-        for entry in fs::read_dir(source.join(&directory))
-            .map_err(|e| e.to_string())?
-            .flatten()
+        // Some suites keep their tests a level down (ipc/shmget, ...).
+        let mut places = subdirectories(&source.join(&directory));
+        places.insert(0, source.join(&directory));
+        for entry in places
+            .iter()
+            .filter_map(|place| fs::read_dir(place).ok())
+            .flat_map(|entries| entries.flatten())
         {
             let path = entry.path();
+            if path.is_dir() {
+                continue;
+            }
             let mut magic = [0u8; 4];
             let is_elf = fs::File::open(&path)
                 .and_then(|mut file| file.read_exact(&mut magic))
@@ -318,6 +325,19 @@ pub fn build(root: &Path, arch: Arch) -> Result<()> {
     }
     println!("xtask: ltp: {count} tests built in {}", bin.display());
     Ok(())
+}
+
+/// The subdirectories of `directory`.
+fn subdirectories(directory: &Path) -> Vec<PathBuf> {
+    fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Boot with the tests and report the pass rate.
