@@ -2250,6 +2250,90 @@ fn unix_sockets(checks: &mut Checks) {
         bound && connected && accepted >= 0 && refused,
         "an abstract Unix socket name did not connect, or was taken twice",
     );
+
+    // Datagrams and sequenced packets keep their boundaries: a short read
+    // takes one message and drops the rest of it.
+    const SOCK_DGRAM: u64 = 2;
+    const SOCK_SEQPACKET: u64 = 5;
+    let mut kept = true;
+    for kind in [SOCK_DGRAM, SOCK_SEQPACKET] {
+        let paired = syscall(
+            nr::SOCKETPAIR,
+            [AF_UNIX, kind, 0, pair.as_mut_ptr() as u64, 0, 0],
+        ) == 0;
+        let (a, b) = (pair[0] as u64, pair[1] as u64);
+        let sent = write(a, b"one") == 3 && write(a, b"three!") == 6;
+        let first = call(nr::READ, b, got.as_mut_ptr() as u64, 2) == 2 && &got[..2] == b"on";
+        let second = call(nr::READ, b, got.as_mut_ptr() as u64, 8) == 6 && &got[..6] == b"three!";
+        call(nr::CLOSE, a, 0, 0);
+        call(nr::CLOSE, b, 0, 0);
+        kept &= paired && sent && first && second;
+    }
+
+    // A datagram to a name, from a socket with a name and from one
+    // without: the receiver learns who sent each.
+    let len = unix_address(b"\0linux-test-dgram", &mut address);
+    let receiver = call(nr::SOCKET, AF_UNIX, SOCK_DGRAM, 0) as u64;
+    let bound = call(nr::BIND, receiver, address.as_ptr() as u64, len) == 0;
+    let mut sender_address = [0u8; 110];
+    let sender_len = unix_address(b"\0linux-test-sender", &mut sender_address);
+    let named = call(nr::SOCKET, AF_UNIX, SOCK_DGRAM, 0) as u64;
+    let anonymous = call(nr::SOCKET, AF_UNIX, SOCK_DGRAM, 0) as u64;
+    let named_bound = call(nr::BIND, named, sender_address.as_ptr() as u64, sender_len) == 0;
+    let to = |fd: u64, data: &[u8]| {
+        syscall(
+            nr::SENDTO,
+            [
+                fd,
+                data.as_ptr() as u64,
+                data.len() as u64,
+                0,
+                address.as_ptr() as u64,
+                len,
+            ],
+        ) == data.len() as i64
+    };
+    let sent = to(named, b"named") && to(anonymous, b"anon");
+    let mut from = [0u8; 110];
+    let mut from_len = 110u32;
+    let mut receive = |from: &mut [u8; 110], from_len: &mut u32| {
+        *from_len = 110;
+        syscall(
+            nr::RECVFROM,
+            [
+                receiver,
+                got.as_mut_ptr() as u64,
+                8,
+                0,
+                from.as_mut_ptr() as u64,
+                from_len as *mut u32 as u64,
+            ],
+        )
+    };
+    let from_named = receive(&mut from, &mut from_len) == 5
+        && from_len as u64 == sender_len
+        && from[..sender_len as usize] == sender_address[..sender_len as usize];
+    let from_anonymous = receive(&mut from, &mut from_len) == 4 && from_len == 2;
+    // Nothing is bound there any more once the receiver is closed.
+    call(nr::CLOSE, receiver, 0, 0);
+    let refused = syscall(
+        nr::SENDTO,
+        [
+            named,
+            b"x".as_ptr() as u64,
+            1,
+            0,
+            address.as_ptr() as u64,
+            len,
+        ],
+    ) == -111;
+    call(nr::CLOSE, named, 0, 0);
+    call(nr::CLOSE, anonymous, 0, 0);
+    checks.check(
+        "unix datagrams",
+        kept && bound && named_bound && sent && from_named && from_anonymous && refused,
+        "Unix datagrams or packets lost their boundaries, their sender, or reached a closed socket",
+    );
 }
 
 /// `MAP_SHARED`: a page a child writes and its parent reads, and a file

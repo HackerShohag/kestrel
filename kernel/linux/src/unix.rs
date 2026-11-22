@@ -2,14 +2,20 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! Unix domain stream sockets: `socketpair`, and `bind`, `listen`,
-//! `accept`, `connect` on a path in the file system or on an abstract
-//! name (one that starts with a NUL byte).
+//! Unix domain sockets: streams, sequenced packets and datagrams;
+//! `socketpair`, and `bind`, `listen`, `accept`, `connect` on a path in
+//! the file system or on an abstract name (one that starts with a NUL
+//! byte).
 //!
 //! A connection is two channels, one each way. A channel is a pipe: its
 //! reader sees the end once its writer is gone, its writer gets `EPIPE`
-//! once its reader is. Binding makes a socket node at the path, as on
-//! Linux; connecting finds the listener by the node's identity.
+//! once its reader is. A packet channel also keeps where each message
+//! ends. Binding makes a socket node at the path, as on Linux; connecting
+//! finds the listener by the node's identity.
+//!
+//! A datagram socket has a mailbox instead, which any datagram socket can
+//! send to by name; connecting one only sets where its sends go by
+//! default.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
@@ -26,41 +32,78 @@ use crate::signal::SIGPIPE;
 
 const CAPACITY: usize = 64 * 1024;
 
+/// The largest datagram, Linux's default send buffer less its overhead.
+const LARGEST_DATAGRAM: usize = 212_992 - 32;
+
+/// How many datagrams, and how many bytes, a mailbox holds.
+const MAILBOX_COUNT: usize = 256;
+const MAILBOX_BYTES: usize = 212_992;
+
+/// What `socket` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    Stream,
+    /// `SOCK_SEQPACKET`: a connection that keeps message boundaries.
+    Packet,
+    Datagram,
+}
+
+/// The bytes in a channel, and for a packet channel the length of each
+/// message in them.
+struct Queued {
+    bytes: VecDeque<u8>,
+    messages: Option<VecDeque<usize>>,
+}
+
 /// Bytes one way.
 struct Channel {
-    data: SpinLock<VecDeque<u8>>,
+    data: SpinLock<Queued>,
     reader_gone: AtomicBool,
     writer_gone: AtomicBool,
 }
 
 impl Channel {
-    fn new() -> Arc<Channel> {
+    fn new(packets: bool) -> Arc<Channel> {
         Arc::new(Channel {
-            data: SpinLock::new(VecDeque::new()),
+            data: SpinLock::new(Queued {
+                bytes: VecDeque::new(),
+                messages: packets.then(VecDeque::new),
+            }),
             reader_gone: AtomicBool::new(false),
             writer_gone: AtomicBool::new(false),
         })
     }
 
-    fn take(&self, buffer: &mut [u8]) -> Result<usize> {
-        let mut data = self.data.lock();
-        if data.is_empty() {
+    /// Read what came: for a packet channel one message, the part that
+    /// does not fit dropped. Also how long that message was.
+    fn take(&self, buffer: &mut [u8]) -> Result<(usize, usize)> {
+        let mut queued = self.data.lock();
+        let Queued { bytes, messages } = &mut *queued;
+        let waiting = match messages {
+            Some(messages) => messages.front().copied(),
+            None => (!bytes.is_empty()).then_some(bytes.len()),
+        };
+        let Some(waiting) = waiting else {
             // The writer is gone, or the reader shut its side: the end.
             return if self.writer_gone.load(Ordering::Acquire)
                 || self.reader_gone.load(Ordering::Acquire)
             {
-                Ok(0)
+                Ok((0, 0))
             } else {
                 Err(Errno::EAGAIN)
             };
-        }
-        let len = buffer.len().min(data.len());
-        for (slot, byte) in buffer.iter_mut().zip(data.drain(..len)) {
+        };
+        let len = buffer.len().min(waiting);
+        for (slot, byte) in buffer.iter_mut().zip(bytes.drain(..len)) {
             *slot = byte;
         }
-        drop(data);
+        if let Some(messages) = messages {
+            bytes.drain(..waiting - len);
+            messages.pop_front();
+        }
+        drop(queued);
         poll::notify();
-        Ok(len)
+        Ok((len, waiting))
     }
 
     fn put(&self, bytes: &[u8]) -> Result<usize> {
@@ -68,26 +111,49 @@ impl Channel {
         if self.reader_gone.load(Ordering::Acquire) || self.writer_gone.load(Ordering::Acquire) {
             return Err(Errno::EPIPE);
         }
-        let mut data = self.data.lock();
-        let room = CAPACITY - data.len();
-        if room == 0 {
-            return Err(Errno::EAGAIN);
-        }
-        let len = room.min(bytes.len());
-        data.extend(&bytes[..len]);
-        drop(data);
+        let mut queued = self.data.lock();
+        let room = CAPACITY - queued.bytes.len();
+        let len = match &mut queued.messages {
+            // A message goes whole or waits.
+            Some(_) if bytes.len() > CAPACITY => return Err(Errno::EMSGSIZE),
+            Some(_) if bytes.len() > room => return Err(Errno::EAGAIN),
+            Some(messages) => {
+                messages.push_back(bytes.len());
+                bytes.len()
+            }
+            None if room == 0 => return Err(Errno::EAGAIN),
+            None => room.min(bytes.len()),
+        };
+        queued.bytes.extend(&bytes[..len]);
+        drop(queued);
         poll::notify();
         Ok(len)
     }
 
     fn readable(&self) -> bool {
-        !self.data.lock().is_empty()
+        let queued = self.data.lock();
+        let waiting = match &queued.messages {
+            Some(messages) => !messages.is_empty(),
+            None => !queued.bytes.is_empty(),
+        };
+        drop(queued);
+        waiting
             || self.writer_gone.load(Ordering::Acquire)
             || self.reader_gone.load(Ordering::Acquire)
     }
 
+    /// Whether `len` more bytes can go in now (a packet channel takes a
+    /// message whole; one larger than the channel fails at once).
+    fn fits(&self, len: usize) -> bool {
+        let queued = self.data.lock();
+        let fits =
+            queued.messages.is_none() || len > CAPACITY || queued.bytes.len() + len <= CAPACITY;
+        drop(queued);
+        (fits && self.writable()) || self.reader_gone.load(Ordering::Acquire)
+    }
+
     fn writable(&self) -> bool {
-        self.data.lock().len() < CAPACITY || self.reader_gone.load(Ordering::Acquire)
+        self.data.lock().bytes.len() < CAPACITY || self.reader_gone.load(Ordering::Acquire)
     }
 }
 
@@ -115,12 +181,13 @@ fn own_credentials() -> Ucred {
 
 impl Stream {
     /// Two connected ends: the first named `first`, made by `first_is`,
-    /// the second likewise.
+    /// the second likewise; `packets` keeps message boundaries.
     fn pair(
+        packets: bool,
         (first, first_is): (Vec<u8>, Ucred),
         (second, second_is): (Vec<u8>, Ucred),
     ) -> (Stream, Stream) {
-        let (a_to_b, b_to_a) = (Channel::new(), Channel::new());
+        let (a_to_b, b_to_a) = (Channel::new(packets), Channel::new(packets));
         (
             Stream {
                 inbound: b_to_a.clone(),
@@ -160,6 +227,7 @@ impl Drop for Stream {
 
 struct Listener {
     backlog: usize,
+    packets: bool,
     queue: SpinLock<VecDeque<Stream>>,
     name: Vec<u8>,
     /// Who listens, as connections see it.
@@ -183,9 +251,241 @@ enum State {
     Connected(Stream),
 }
 
-/// A Unix domain stream socket.
+/// A Unix domain socket.
 pub struct UnixSocket {
     state: SpinLock<State>,
+    /// A sequenced-packet socket's connections keep message boundaries.
+    packets: bool,
+    /// What a datagram socket is instead; `state` stays fresh.
+    datagram: Option<Datagram>,
+}
+
+/// Where a datagram socket's datagrams wait: each with its sender's name.
+struct Mailbox {
+    queue: SpinLock<VecDeque<(Vec<u8>, Name)>>,
+    /// `SHUT_RD`: reads find the end once the queue is empty.
+    read_shut: AtomicBool,
+    /// The socket is closed: sends to it are refused.
+    gone: AtomicBool,
+}
+
+impl Mailbox {
+    fn new() -> Arc<Mailbox> {
+        Arc::new(Mailbox {
+            queue: SpinLock::new(VecDeque::new()),
+            read_shut: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        })
+    }
+
+    fn has_room(&self) -> bool {
+        let queue = self.queue.lock();
+        queue.len() < MAILBOX_COUNT
+            && queue.iter().map(|(data, _)| data.len()).sum::<usize>() < MAILBOX_BYTES
+    }
+
+    fn put(&self, data: &[u8], sender: &Name) -> Result<usize> {
+        if self.gone.load(Ordering::Acquire) {
+            return Err(Errno::ECONNREFUSED);
+        }
+        let mut queue = self.queue.lock();
+        let held = queue.iter().map(|(data, _)| data.len()).sum::<usize>();
+        if queue.len() >= MAILBOX_COUNT || held + data.len() > MAILBOX_BYTES {
+            return Err(Errno::EAGAIN);
+        }
+        queue.push_back((data.to_vec(), sender.clone()));
+        drop(queue);
+        poll::notify();
+        Ok(data.len())
+    }
+
+    fn readable(&self) -> bool {
+        !self.queue.lock().is_empty() || self.read_shut.load(Ordering::Acquire)
+    }
+}
+
+/// Datagram sockets' mailboxes by the (device, inode) of their socket
+/// node, or by abstract name.
+static MAILBOXES: SpinLock<BTreeMap<(u64, u64), Weak<Mailbox>>> = SpinLock::new(BTreeMap::new());
+static ABSTRACT_MAILBOXES: SpinLock<BTreeMap<Vec<u8>, Weak<Mailbox>>> =
+    SpinLock::new(BTreeMap::new());
+
+struct Datagram {
+    mailbox: Arc<Mailbox>,
+    state: SpinLock<DatagramState>,
+}
+
+#[derive(Default)]
+struct DatagramState {
+    name: Option<Name>,
+    node: Option<(u64, u64)>,
+    /// Where sends without a name go, and its name.
+    peer: Option<(Weak<Mailbox>, Name)>,
+    /// From `socketpair`, who the other end is.
+    peer_credentials: Option<Ucred>,
+    write_shut: bool,
+}
+
+/// The mailbox bound at `name`. Sending to a path takes write permission
+/// on its node, as connecting does.
+fn find_mailbox(
+    vfs: &Vfs,
+    creds: &Credentials,
+    cwd: &Arc<Location>,
+    name: &Name,
+) -> Result<Arc<Mailbox>> {
+    let mailbox = if name.first() == Some(&0) {
+        ABSTRACT_MAILBOXES.lock().get(name).and_then(Weak::upgrade)
+    } else {
+        let path = core::str::from_utf8(name).map_err(|_| Errno::EINVAL)?;
+        let metadata = vfs.stat_as(creds, cwd, path, true)?;
+        if metadata.kind != FileType::Socket {
+            return Err(Errno::ECONNREFUSED);
+        }
+        creds.check(&metadata, kestrel_vfs::permission::WRITE)?;
+        MAILBOXES
+            .lock()
+            .get(&(metadata.device, metadata.inode))
+            .and_then(Weak::upgrade)
+    };
+    mailbox
+        .filter(|mailbox| !mailbox.gone.load(Ordering::Acquire))
+        .ok_or(Errno::ECONNREFUSED)
+}
+
+impl Datagram {
+    fn new() -> Datagram {
+        Datagram {
+            mailbox: Mailbox::new(),
+            state: SpinLock::new(DatagramState::default()),
+        }
+    }
+
+    fn pair() -> (Datagram, Datagram) {
+        let (a, b) = (Datagram::new(), Datagram::new());
+        let me = Some(own_credentials());
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let mut state = from.state.lock();
+            state.peer = Some((Arc::downgrade(&to.mailbox), Vec::new()));
+            state.peer_credentials = me;
+        }
+        (a, b)
+    }
+
+    fn connect(
+        &self,
+        vfs: &Vfs,
+        creds: &Credentials,
+        cwd: &Arc<Location>,
+        name: Name,
+    ) -> Result<()> {
+        let mailbox = find_mailbox(vfs, creds, cwd, &name)?;
+        self.state.lock().peer = Some((Arc::downgrade(&mailbox), name));
+        Ok(())
+    }
+
+    fn send(&self, to: Option<Arc<Mailbox>>, data: &[u8], nonblocking: bool) -> Result<usize> {
+        if data.len() > LARGEST_DATAGRAM {
+            return Err(Errno::EMSGSIZE);
+        }
+        let (mailbox, sender) = {
+            let mut state = self.state.lock();
+            if state.write_shut {
+                return Err(Errno::EPIPE);
+            }
+            let sender = state.name.clone().unwrap_or_default();
+            match to {
+                Some(mailbox) => (mailbox, sender),
+                None => {
+                    let (peer, _) = state.peer.as_ref().ok_or(Errno::ENOTCONN)?;
+                    match peer
+                        .upgrade()
+                        .filter(|peer| !peer.gone.load(Ordering::Acquire))
+                    {
+                        Some(peer) => (peer, sender),
+                        None => {
+                            // The peer is gone: refused once, then not
+                            // connected, as on Linux.
+                            state.peer = None;
+                            return Err(Errno::ECONNREFUSED);
+                        }
+                    }
+                }
+            }
+        };
+        wait(
+            !nonblocking,
+            || mailbox.has_room() || mailbox.gone.load(Ordering::Acquire),
+            || mailbox.put(data, &sender),
+        )
+    }
+
+    /// One datagram: how much was copied, how long it was, and who sent it.
+    fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<(usize, usize, Name)> {
+        let mailbox = &self.mailbox;
+        wait(
+            !nonblocking,
+            || mailbox.readable(),
+            || {
+                let mut queue = mailbox.queue.lock();
+                let Some((data, sender)) = queue.pop_front() else {
+                    return if mailbox.read_shut.load(Ordering::Acquire) {
+                        Ok((0, 0, Vec::new()))
+                    } else {
+                        Err(Errno::EAGAIN)
+                    };
+                };
+                drop(queue);
+                poll::notify();
+                let len = buffer.len().min(data.len());
+                buffer[..len].copy_from_slice(&data[..len]);
+                Ok((len, data.len(), sender))
+            },
+        )
+    }
+
+    fn readiness(&self) -> Readiness {
+        let peer = self
+            .state
+            .lock()
+            .peer
+            .as_ref()
+            .map(|(peer, _)| peer.upgrade());
+        Readiness {
+            readable: self.mailbox.readable(),
+            writable: match peer {
+                Some(Some(peer)) => peer.has_room() || peer.gone.load(Ordering::Acquire),
+                _ => true,
+            },
+            hangup: false,
+        }
+    }
+}
+
+impl Drop for Datagram {
+    fn drop(&mut self) {
+        self.mailbox.gone.store(true, Ordering::Release);
+        let state = self.state.lock();
+        let ours =
+            |entry: &Weak<Mailbox>| core::ptr::eq(entry.as_ptr(), Arc::as_ptr(&self.mailbox));
+        match (&state.node, &state.name) {
+            (Some(node), _) => {
+                let mut bound = MAILBOXES.lock();
+                if bound.get(node).is_some_and(ours) {
+                    bound.remove(node);
+                }
+            }
+            (None, Some(name)) => {
+                let mut bound = ABSTRACT_MAILBOXES.lock();
+                if bound.get(name).is_some_and(ours) {
+                    bound.remove(name);
+                }
+            }
+            (None, None) => {}
+        }
+        drop(state);
+        poll::notify();
+    }
 }
 
 /// A socket's address: a path, or `\0` and an abstract name.
@@ -205,27 +505,57 @@ fn wait<T>(block: bool, ready: impl Fn() -> bool, mut op: impl FnMut() -> Result
 }
 
 impl UnixSocket {
-    pub fn new() -> UnixSocket {
+    pub fn new(style: Style) -> UnixSocket {
         UnixSocket {
             state: SpinLock::new(State::Fresh {
                 name: None,
                 node: None,
             }),
+            packets: style == Style::Packet,
+            datagram: (style == Style::Datagram).then(Datagram::new),
+        }
+    }
+
+    fn with_state(state: State, style: Style, datagram: Option<Datagram>) -> UnixSocket {
+        UnixSocket {
+            state: SpinLock::new(state),
+            packets: style == Style::Packet,
+            datagram,
         }
     }
 
     /// `socketpair`: two sockets connected to each other.
-    pub fn pair() -> (UnixSocket, UnixSocket) {
+    pub fn pair(style: Style) -> (UnixSocket, UnixSocket) {
+        let fresh = || State::Fresh {
+            name: None,
+            node: None,
+        };
+        if style == Style::Datagram {
+            let (a, b) = Datagram::pair();
+            return (
+                UnixSocket::with_state(fresh(), style, Some(a)),
+                UnixSocket::with_state(fresh(), style, Some(b)),
+            );
+        }
         let me = own_credentials();
-        let (a, b) = Stream::pair((Vec::new(), me), (Vec::new(), me));
+        let (a, b) = Stream::pair(style == Style::Packet, (Vec::new(), me), (Vec::new(), me));
         (
-            UnixSocket {
-                state: SpinLock::new(State::Connected(a)),
-            },
-            UnixSocket {
-                state: SpinLock::new(State::Connected(b)),
-            },
+            UnixSocket::with_state(State::Connected(a), style, None),
+            UnixSocket::with_state(State::Connected(b), style, None),
         )
+    }
+
+    fn style(&self) -> Style {
+        match (&self.datagram, self.packets) {
+            (Some(_), _) => Style::Datagram,
+            (None, true) => Style::Packet,
+            (None, false) => Style::Stream,
+        }
+    }
+
+    /// Whether the socket is a datagram socket.
+    pub fn is_datagram(&self) -> bool {
+        self.datagram.is_some()
     }
 
     /// `bind`: a path gets a socket node; an abstract name is taken.
@@ -237,17 +567,34 @@ impl UnixSocket {
         name: Name,
         permissions: u16,
     ) -> Result<()> {
+        if let Some(datagram) = &self.datagram
+            && datagram.state.lock().name.is_some()
+        {
+            return Err(Errno::EINVAL);
+        }
         let mut state = self.state.lock();
         let State::Fresh { name: None, .. } = &*state else {
             return Err(Errno::EINVAL);
         };
         if name.first() == Some(&0) {
+            // Streams and datagrams share the abstract names.
             if ABSTRACT
                 .lock()
                 .get(&name)
                 .is_some_and(|listener| listener.strong_count() > 0)
+                || ABSTRACT_MAILBOXES
+                    .lock()
+                    .get(&name)
+                    .is_some_and(|mailbox| mailbox.strong_count() > 0)
             {
                 return Err(Errno::EADDRINUSE);
+            }
+            if let Some(datagram) = &self.datagram {
+                ABSTRACT_MAILBOXES
+                    .lock()
+                    .insert(name.clone(), Arc::downgrade(&datagram.mailbox));
+                datagram.state.lock().name = Some(name);
+                return Ok(());
             }
             *state = State::Fresh {
                 name: Some(name),
@@ -265,14 +612,27 @@ impl UnixSocket {
                 }
             })?;
         let metadata = vfs.stat_as(creds, cwd, path, true)?;
+        let node = (metadata.device, metadata.inode);
+        if let Some(datagram) = &self.datagram {
+            MAILBOXES
+                .lock()
+                .insert(node, Arc::downgrade(&datagram.mailbox));
+            let mut own = datagram.state.lock();
+            own.name = Some(name);
+            own.node = Some(node);
+            return Ok(());
+        }
         *state = State::Fresh {
             name: Some(name),
-            node: Some((metadata.device, metadata.inode)),
+            node: Some(node),
         };
         Ok(())
     }
 
     pub fn listen(&self, backlog: usize) -> Result<()> {
+        if self.datagram.is_some() {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let mut state = self.state.lock();
         let (name, node) = match &*state {
             State::Fresh {
@@ -284,6 +644,7 @@ impl UnixSocket {
         };
         let listener = Arc::new(Listener {
             backlog: backlog.clamp(1, 4096),
+            packets: self.packets,
             queue: SpinLock::new(VecDeque::new()),
             name: name.clone(),
             credentials: own_credentials(),
@@ -309,15 +670,20 @@ impl UnixSocket {
 
     /// `accept`: a connection that came, as a new socket.
     pub fn accept(&self, nonblocking: bool) -> Result<UnixSocket> {
+        if self.datagram.is_some() {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let listener = self.listener()?;
         let stream = wait(
             !nonblocking,
             || !listener.queue.lock().is_empty(),
             || listener.queue.lock().pop_front().ok_or(Errno::EAGAIN),
         )?;
-        Ok(UnixSocket {
-            state: SpinLock::new(State::Connected(stream)),
-        })
+        Ok(UnixSocket::with_state(
+            State::Connected(stream),
+            self.style(),
+            None,
+        ))
     }
 
     /// `connect` to the socket named `name`. On Unix sockets a
@@ -331,6 +697,9 @@ impl UnixSocket {
         cwd: &Arc<Location>,
         name: Name,
     ) -> Result<()> {
+        if let Some(datagram) = &self.datagram {
+            return datagram.connect(vfs, creds, cwd, name);
+        }
         let listener = if name.first() == Some(&0) {
             ABSTRACT.lock().get(&name).and_then(Weak::upgrade)
         } else {
@@ -346,6 +715,9 @@ impl UnixSocket {
                 .and_then(Weak::upgrade)
         };
         let listener = listener.ok_or(Errno::ECONNREFUSED)?;
+        if listener.packets != self.packets {
+            return Err(Errno::EPROTOTYPE);
+        }
         let mut state = self.state.lock();
         if matches!(*state, State::Connected(_)) {
             return Err(Errno::EISCONN);
@@ -361,6 +733,7 @@ impl UnixSocket {
             return Err(Errno::EAGAIN);
         }
         let (mine, theirs) = Stream::pair(
+            self.packets,
             (own, own_credentials()),
             (listener.name.clone(), listener.credentials),
         );
@@ -374,6 +747,9 @@ impl UnixSocket {
 
     /// Who the other end of the connection is (`SO_PEERCRED`).
     pub fn peer_credentials(&self) -> Option<Ucred> {
+        if let Some(datagram) = &self.datagram {
+            return datagram.state.lock().peer_credentials;
+        }
         match &*self.state.lock() {
             State::Connected(stream) => Some(stream.peer_credentials),
             _ => None,
@@ -382,6 +758,13 @@ impl UnixSocket {
 
     /// The socket's own name, and the peer's.
     pub fn names(&self) -> (Name, Option<Name>) {
+        if let Some(datagram) = &self.datagram {
+            let state = datagram.state.lock();
+            return (
+                state.name.clone().unwrap_or_default(),
+                state.peer.as_ref().map(|(_, name)| name.clone()),
+            );
+        }
         match &*self.state.lock() {
             State::Fresh { name, .. } => (name.clone().unwrap_or_default(), None),
             State::Listening { listener, .. } => (listener.name.clone(), None),
@@ -399,6 +782,16 @@ impl UnixSocket {
     /// `shutdown`: `how` is `SHUT_RD` (0), `SHUT_WR` (1) or `SHUT_RDWR`
     /// (2).
     pub fn shutdown(&self, how: u64) -> Result<()> {
+        if let Some(datagram) = &self.datagram {
+            if how != 0 {
+                datagram.state.lock().write_shut = true;
+            }
+            if how != 1 {
+                datagram.mailbox.read_shut.store(true, Ordering::Release);
+            }
+            poll::notify();
+            return Ok(());
+        }
         self.with_stream(|stream| {
             if how != 0 {
                 stream.shut_writing();
@@ -410,15 +803,59 @@ impl UnixSocket {
         })
     }
 
-    /// Send all of `data` (some of it, without waiting); `EPIPE` raises
-    /// `SIGPIPE` unless `quiet`.
+    /// Send all of `data` (some of it, without waiting) to the peer;
+    /// `EPIPE` raises `SIGPIPE` unless `quiet`.
     pub fn send(&self, data: &[u8], nonblocking: bool, quiet: bool) -> Result<usize> {
+        self.send_to(None, data, nonblocking, quiet)
+    }
+
+    /// `sendto` with a name: a datagram goes to that socket. A connection
+    /// takes no name.
+    pub fn send_to_name(
+        &self,
+        (vfs, creds, cwd): (&Vfs, &Credentials, &Arc<Location>),
+        name: Name,
+        data: &[u8],
+        nonblocking: bool,
+        quiet: bool,
+    ) -> Result<usize> {
+        if self.datagram.is_none() {
+            return Err(match &*self.state.lock() {
+                State::Connected(_) => Errno::EISCONN,
+                _ => Errno::EOPNOTSUPP,
+            });
+        }
+        let mailbox = find_mailbox(vfs, creds, cwd, &name)?;
+        self.send_to(Some(mailbox), data, nonblocking, quiet)
+    }
+
+    fn send_to(
+        &self,
+        to: Option<Arc<Mailbox>>,
+        data: &[u8],
+        nonblocking: bool,
+        quiet: bool,
+    ) -> Result<usize> {
+        let result = match &self.datagram {
+            Some(datagram) => datagram.send(to, data, nonblocking),
+            None => self.send_on_stream(data, nonblocking),
+        };
+        if result == Err(Errno::EPIPE)
+            && !quiet
+            && let Some(me) = family::current()
+        {
+            me.send(SIGPIPE);
+        }
+        result
+    }
+
+    fn send_on_stream(&self, data: &[u8], nonblocking: bool) -> Result<usize> {
         let mut sent = 0;
-        let result = loop {
+        loop {
             let step = wait(
                 !nonblocking,
                 || {
-                    self.with_stream(|stream| Ok(stream.outbound.writable()))
+                    self.with_stream(|stream| Ok(stream.outbound.fits(data.len() - sent)))
                         .unwrap_or(true)
                 },
                 || self.with_stream(|stream| stream.outbound.put(&data[sent..])),
@@ -433,17 +870,19 @@ impl UnixSocket {
                 Err(_) if sent > 0 => break Ok(sent),
                 Err(error) => break Err(error),
             }
-        };
-        if result == Err(Errno::EPIPE)
-            && !quiet
-            && let Some(me) = family::current()
-        {
-            me.send(SIGPIPE);
         }
-        result
     }
 
     pub fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<usize> {
+        self.recv_from(buffer, nonblocking).map(|(len, _, _)| len)
+    }
+
+    /// Read: how much was copied, how long the message was (for a stream
+    /// the same), and who sent it (for a connection, nobody named).
+    pub fn recv_from(&self, buffer: &mut [u8], nonblocking: bool) -> Result<(usize, usize, Name)> {
+        if let Some(datagram) = &self.datagram {
+            return datagram.recv(buffer, nonblocking);
+        }
         wait(
             !nonblocking,
             || {
@@ -452,12 +891,13 @@ impl UnixSocket {
             },
             || self.with_stream(|stream| stream.inbound.take(buffer)),
         )
+        .map(|(len, whole)| (len, whole, Vec::new()))
     }
 }
 
 impl Default for UnixSocket {
     fn default() -> UnixSocket {
-        UnixSocket::new()
+        UnixSocket::new(Style::Stream)
     }
 }
 
@@ -494,6 +934,9 @@ impl File for UnixSocket {
     }
 
     fn readiness(&self) -> Readiness {
+        if let Some(datagram) = &self.datagram {
+            return datagram.readiness();
+        }
         match &*self.state.lock() {
             State::Connected(stream) => Readiness {
                 readable: stream.inbound.readable(),

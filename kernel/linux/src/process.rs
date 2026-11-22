@@ -117,6 +117,16 @@ fn socket_option(level: u64, name: u64, kind: Option<Kind>, set: bool) -> Result
 }
 
 /// Whether `file` was opened for reading (not `O_PATH`, which is neither).
+/// The kind of Unix domain socket a `socket` type asks for; a raw one is
+/// a datagram socket, as on Linux.
+fn unix_style(kind: u64) -> unix::Style {
+    match kind & 0xf {
+        1 => unix::Style::Stream,
+        5 => unix::Style::Packet,
+        _ => unix::Style::Datagram,
+    }
+}
+
 fn readable(file: &Arc<dyn File>) -> bool {
     file.access_mode() != 1 && !file.vfs().is_some_and(|open| open.options().path)
 }
@@ -1757,7 +1767,12 @@ impl Process {
                 let protocol_fits = match a[0] {
                     AF_UNIX => a[2] == 0 || a[2] == 1,
                     // TCP for streams, UDP for datagrams.
-                    _ => a[2] == 0 || (kind, a[2]) == (1, 6) || (kind, a[2]) == (2, 17),
+                    // Protocol 0 is never a raw socket.
+                    _ => {
+                        (a[2] == 0 && kind != 3)
+                            || (kind, a[2]) == (1, 6)
+                            || (kind, a[2]) == (2, 17)
+                    }
                 };
                 if !protocol_fits {
                     return Err(Errno::EPROTONOSUPPORT);
@@ -1765,11 +1780,7 @@ impl Process {
                 if a[0] != AF_UNIX {
                     return Err(Errno::EOPNOTSUPP);
                 }
-                if kind != 1 {
-                    // Only stream pairs so far.
-                    return Err(Errno::EPROTONOSUPPORT);
-                }
-                let (first, second) = UnixSocket::pair();
+                let (first, second) = UnixSocket::pair(unix_style(kind));
                 let first = self.add_file(Arc::new(first), a[1])?;
                 let second = match self.add_file(Arc::new(second), a[1]) {
                     Ok(fd) => fd,
@@ -3981,6 +3992,7 @@ impl Process {
 
     /// The socket calls on a Unix domain socket.
     fn unix_call(&mut self, call: Call, a: [u64; 6]) -> Result<u64> {
+        const MSG_TRUNC: u64 = 0x20;
         const MSG_DONTWAIT: u64 = 0x40;
         const MSG_NOSIGNAL: u64 = 0x4000;
         let file = self.files().get(a[0])?;
@@ -4019,6 +4031,21 @@ impl Process {
                 self.write_sockaddr_un(a[1], a[2], &peer).map(|()| 0)
             }
             Call::Sendto | Call::Sendmsg => {
+                // Where to: `sendto`'s address, or the message header's.
+                let (to, to_len) = if call == Call::Sendto {
+                    (a[4], a[5])
+                } else {
+                    let mut header = [0u8; 12];
+                    self.memory().read(a[1], &mut header)?;
+                    let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+                    let len = u32::from_le_bytes(header[8..].try_into().expect("4 bytes"));
+                    (name, u64::from(len))
+                };
+                let to = if to != 0 && to_len != 0 {
+                    Some(self.read_sockaddr_un(to, to_len)?)
+                } else {
+                    None
+                };
                 let (data, flags) = if call == Call::Sendto {
                     let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
                     self.memory().read(a[1], &mut data)?;
@@ -4034,18 +4061,31 @@ impl Process {
                     (data, a[2])
                 };
                 let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
-                socket
-                    .send(&data, nonblocking, flags & MSG_NOSIGNAL != 0)
-                    .map(|len| len as u64)
+                let quiet = flags & MSG_NOSIGNAL != 0;
+                match to {
+                    Some(name) => {
+                        let (creds, cwd) = (self.creds(), self.cwd());
+                        socket.send_to_name(
+                            (self.vfs, &creds, &cwd),
+                            name,
+                            &data,
+                            nonblocking,
+                            quiet,
+                        )
+                    }
+                    None => socket.send(&data, nonblocking, quiet),
+                }
+                .map(|len| len as u64)
             }
             Call::Recvfrom => {
                 let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
-                let len = socket.recv(&mut data, nonblocking || a[3] & MSG_DONTWAIT != 0)?;
+                let nonblocking = nonblocking || a[3] & MSG_DONTWAIT != 0;
+                let (len, whole, sender) = socket.recv_from(&mut data, nonblocking)?;
                 self.memory().write(a[1], &data[..len])?;
                 if a[4] != 0 {
-                    self.write_sockaddr_un(a[4], a[5], &[])?;
+                    self.write_sockaddr_un(a[4], a[5], &sender)?;
                 }
-                Ok(len as u64)
+                Ok(if a[3] & MSG_TRUNC != 0 { whole } else { len } as u64)
             }
             Call::Recvmsg => {
                 let iovecs = self.iovecs(a[1])?;
@@ -4055,7 +4095,8 @@ impl Process {
                     .sum::<usize>()
                     .min(io::MAX_TRANSFER);
                 let mut data = alloc::vec![0; total];
-                let len = socket.recv(&mut data, nonblocking || a[2] & MSG_DONTWAIT != 0)?;
+                let nonblocking = nonblocking || a[2] & MSG_DONTWAIT != 0;
+                let (len, whole, sender) = socket.recv_from(&mut data, nonblocking)?;
                 let mut done = 0;
                 for (base, room) in iovecs {
                     let chunk = room.min(len - done);
@@ -4065,14 +4106,23 @@ impl Process {
                         break;
                     }
                 }
-                // No address, no control messages, no flags.
-                self.memory()
-                    .write(user_address(a[1], 8)?, &0u32.to_le_bytes())?;
+                // The sender of a datagram; no control messages; whether
+                // the message was cut.
+                let mut name = [0u8; 8];
+                self.memory().read(a[1], &mut name)?;
+                let name = u64::from_le_bytes(name);
+                if socket.is_datagram() && name != 0 {
+                    self.write_sockaddr_un(name, user_address(a[1], 8)?, &sender)?;
+                } else {
+                    self.memory()
+                        .write(user_address(a[1], 8)?, &0u32.to_le_bytes())?;
+                }
                 self.memory()
                     .write(user_address(a[1], 40)?, &0u64.to_le_bytes())?;
+                let cut = if whole > len { MSG_TRUNC as u32 } else { 0 };
                 self.memory()
-                    .write(user_address(a[1], 48)?, &0u32.to_le_bytes())?;
-                Ok(len as u64)
+                    .write(user_address(a[1], 48)?, &cut.to_le_bytes())?;
+                Ok(if a[2] & MSG_TRUNC != 0 { whole } else { len } as u64)
             }
             Call::Shutdown => {
                 if a[1] > 2 {
@@ -4101,12 +4151,16 @@ impl Process {
         const AF_INET: u64 = 2;
         const SOCK_STREAM: u64 = 1;
         const SOCK_DGRAM: u64 = 2;
+        const SOCK_RAW: u64 = 3;
         if domain == AF_UNIX {
-            // Streams only so far.
-            return match kind & 0xf {
-                SOCK_STREAM => self.add_file(Arc::new(UnixSocket::new()), kind),
-                _ => Err(Errno::EPROTONOSUPPORT),
-            };
+            if !matches!(kind & 0xf, 1 | 2 | 3 | 5) {
+                return Err(Errno::ESOCKTNOSUPPORT);
+            }
+            if protocol > 1 {
+                return Err(Errno::EPROTONOSUPPORT);
+            }
+            let socket = UnixSocket::new(unix_style(kind & 0xf));
+            return self.add_file(Arc::new(socket), kind);
         }
         if domain != AF_INET {
             return Err(Errno::EAFNOSUPPORT);
@@ -4117,7 +4171,9 @@ impl Process {
         let kind = match (kind & 0xf, protocol) {
             (SOCK_STREAM, 0 | 6) => Kind::Stream,
             (SOCK_DGRAM, 0 | 17) => Kind::Datagram,
-            (SOCK_STREAM | SOCK_DGRAM, _) => return Err(Errno::EPROTONOSUPPORT),
+            // No raw sockets: protocol 0 is never one, and the rest are
+            // not kept.
+            (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _) => return Err(Errno::EPROTONOSUPPORT),
             _ => return Err(Errno::EINVAL),
         };
         let fd = self
