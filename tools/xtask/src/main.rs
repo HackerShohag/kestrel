@@ -501,8 +501,11 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
     if options.initrd.is_some() {
         return Ok(initrd_path(options));
     }
-    let program =
-        fs::read(linux_test).map_err(|e| format!("reading {}: {e}", linux_test.display()))?;
+    let read = |path: &Path| fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()));
+    let program = read(linux_test)?;
+    // A program with an interpreter, and the interpreter, built with it.
+    let dynamic = read(&linux_test.with_file_name("dynamic-test"))?;
+    let interpreter = read(&linux_test.with_file_name("dynamic-interp"))?;
     let busybox = busybox::built(&workspace_root(), options.arch)?;
     let mut archive = cpio::Archive::default();
     archive
@@ -534,6 +537,8 @@ fn initramfs(options: &Options, target: &Path, linux_test: &Path) -> Result<Path
         .add("usr/sbin", cpio::Kind::Directory, 0o755)
         .add("usr/test", cpio::Kind::Directory, 0o755)
         .add("usr/test/linux", cpio::Kind::File(&program), 0o755)
+        .add("usr/test/dynamic", cpio::Kind::File(&dynamic), 0o755)
+        .add("usr/test/interp", cpio::Kind::File(&interpreter), 0o755)
         .add(
             "usr/test/link",
             cpio::Kind::Symlink("../../etc/hostname"),

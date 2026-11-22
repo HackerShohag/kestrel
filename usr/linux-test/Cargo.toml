@@ -4,7 +4,7 @@
 
 [package]
 name = "kestrel-usr-linux-test"
-description = "A static Linux program that exercises the Linux ABI, for the self-test"
+description = "Linux programs that exercise the Linux ABI, for the self-test"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,5 +14,19 @@ publish.workspace = true
 [[bin]]
 name = "linux-test"
 path = "src/main.rs"
+test = false
+bench = false
+
+# A program with an interpreter, and the interpreter: the self-test of
+# dynamically linked programs (`PT_INTERP`).
+[[bin]]
+name = "dynamic-test"
+path = "src/dynamic.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "dynamic-interp"
+path = "src/interp.rs"
 test = false
 bench = false

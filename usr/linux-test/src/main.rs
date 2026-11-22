@@ -501,6 +501,28 @@ fn processes(checks: &mut Checks) {
         "the new program did not exit 7",
     );
 
+    // A dynamically linked program: the kernel starts its interpreter,
+    // which checks where it was put and goes on to the program.
+    let child = fork();
+    if child == 0 {
+        let mut buffer = [0; 128];
+        let program = path("/usr/test/dynamic", &mut buffer);
+        let arguments = [b"dynamic\0".as_ptr() as u64, 0];
+        let environment = [0u64];
+        call(
+            nr::EXECVE,
+            program,
+            arguments.as_ptr() as u64,
+            environment.as_ptr() as u64,
+        );
+        exit(99);
+    }
+    checks.check(
+        "dynamically linked program",
+        wait(child) == Some(0),
+        "a program with an interpreter did not start through it",
+    );
+
     let child = fork();
     if child == 0 {
         let pause = [0u64, 10_000_000];
