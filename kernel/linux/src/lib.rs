@@ -72,6 +72,8 @@ pub mod mqueue;
 #[cfg(target_os = "none")]
 pub mod pagecache;
 #[cfg(target_os = "none")]
+pub mod pidfd;
+#[cfg(target_os = "none")]
 pub mod pipe;
 #[cfg(target_os = "none")]
 pub mod poll;

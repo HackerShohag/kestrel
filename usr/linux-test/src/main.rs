@@ -48,6 +48,7 @@ mod nr {
     pub const MKDIRAT: u64 = 258;
     pub const UMOUNT2: u64 = 166;
     pub const FSOPEN: u64 = 430;
+    pub const PIDFD_OPEN: u64 = 434;
     pub const FSCONFIG: u64 = 431;
     pub const FSMOUNT: u64 = 432;
     pub const MOVE_MOUNT: u64 = 429;
@@ -172,6 +173,7 @@ mod nr {
     pub const MKDIRAT: u64 = 34;
     pub const UMOUNT2: u64 = 39;
     pub const FSOPEN: u64 = 430;
+    pub const PIDFD_OPEN: u64 = 434;
     pub const FSCONFIG: u64 = 431;
     pub const FSMOUNT: u64 = 432;
     pub const MOVE_MOUNT: u64 = 429;
@@ -2563,6 +2565,63 @@ fn passing_files(checks: &mut Checks) {
     );
 }
 
+/// A pidfd: readable once its process has ended, and `waitid` with
+/// `P_PIDFD` collects that process.
+fn pidfds(checks: &mut Checks) {
+    const P_PIDFD: u64 = 3;
+    const WEXITED: u64 = 4;
+    let mut pipe = [0i32; 2];
+    let piped = syscall(nr::PIPE2, [pipe.as_mut_ptr() as u64, 0, 0, 0, 0, 0]) == 0;
+    let child = fork();
+    if child == 0 {
+        // Ends once the parent says so.
+        let mut byte = [0u8; 1];
+        call(nr::READ, pipe[0] as u64, byte.as_mut_ptr() as u64, 1);
+        exit(5);
+    }
+    let pidfd = syscall(nr::PIDFD_OPEN, [child as u64, 0, 0, 0, 0, 0]);
+    let mut entry = [0u8; 8];
+    entry[..4].copy_from_slice(&(pidfd as i32).to_le_bytes());
+    entry[4..6].copy_from_slice(&1u16.to_le_bytes());
+    // Not yet: the child waits.
+    let early = syscall(
+        nr::PPOLL,
+        [
+            entry.as_mut_ptr() as u64,
+            1,
+            [0u64, 0].as_ptr() as u64,
+            0,
+            8,
+            0,
+        ],
+    ) == 0;
+    write(pipe[1] as u64, b"x");
+    let ready =
+        syscall(nr::PPOLL, [entry.as_mut_ptr() as u64, 1, 0, 0, 8, 0]) == 1 && entry[6] & 1 != 0;
+    let mut info = [0u8; 128];
+    let collected = syscall(
+        nr::WAITID,
+        [
+            P_PIDFD,
+            pidfd as u64,
+            info.as_mut_ptr() as u64,
+            WEXITED,
+            0,
+            0,
+        ],
+    ) == 0
+        && i32::from_le_bytes(info[16..20].try_into().unwrap()) == child as i32
+        && i32::from_le_bytes(info[24..28].try_into().unwrap()) == 5;
+    for fd in [pipe[0], pipe[1], pidfd as i32] {
+        call(nr::CLOSE, fd as u64, 0, 0);
+    }
+    checks.check(
+        "pidfds",
+        piped && pidfd >= 0 && early && ready && collected,
+        "a pidfd was not readable once its process ended, or waitid did not collect it",
+    );
+}
+
 /// The mount API: a tmpfs made with `fsopen` and `fsconfig`, mounted
 /// with `fsmount` and attached with `move_mount`, is a file system of its
 /// own at the mount point.
@@ -3155,6 +3214,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     robust_futexes(&mut checks);
     passing_files(&mut checks);
     mount_api(&mut checks);
+    pidfds(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);

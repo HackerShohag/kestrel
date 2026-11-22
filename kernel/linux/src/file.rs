@@ -118,6 +118,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The process this stands for, if it is a pidfd.
+    fn pidfd(&self) -> Option<&crate::pidfd::PidFd> {
+        None
+    }
+
     /// The mount API's object this is (`fsopen`, `fsmount`, `open_tree`).
     fn mount_object(&self) -> Option<&crate::mountapi::Object> {
         None

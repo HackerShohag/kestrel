@@ -135,6 +135,8 @@ pub trait Inspect: Send + Sync {
     /// For each region, by start: its bytes in memory, and whether it is
     /// locked.
     fn region_use(&self) -> alloc::collections::BTreeMap<u64, (u64, bool)>;
+    /// The file its descriptor `fd` refers to (`pidfd_getfd`).
+    fn file(&self, fd: u64) -> Option<Arc<dyn crate::file::File>>;
 }
 
 /// What `prctl` sets on a process.
@@ -243,6 +245,9 @@ pub struct Shared {
     /// Its nice value (`setpriority`), -20 to 19. Kept and reported; the
     /// scheduling policy does not weigh it yet.
     pub nice: core::sync::atomic::AtomicI32,
+    /// The signal its parent gets when it ends (`clone`'s low byte;
+    /// `SIGCHLD` for `fork`), 0 for none.
+    pub exit_signal: core::sync::atomic::AtomicU8,
     /// Woken when a stopped process continues (or is killed).
     resumed: WaitQueue,
     /// What its `SIGCHLD` action asks: `NO_STOP_REPORTS`,
@@ -624,6 +629,7 @@ impl Shared {
             nice: core::sync::atomic::AtomicI32::new(
                 parent.map_or(0, |parent| parent.nice.load(Ordering::Relaxed)),
             ),
+            exit_signal: core::sync::atomic::AtomicU8::new(signal::SIGCHLD),
             resumed: WaitQueue::new(),
             // The actions are inherited with the memory.
             child_flags: AtomicU32::new(
@@ -1121,6 +1127,8 @@ impl Shared {
                 core::mem::take(&mut state.children),
             )
         };
+        // A pidfd of it may be polled.
+        crate::poll::notify();
         // Orphans go to the nearest living subreaper above, if any.
         let mut reaper = None;
         let mut above = parent.clone();
@@ -1173,7 +1181,11 @@ impl Shared {
                     TABLE.lock().remove(&self.pid);
                 }
                 let (code, status) = exit.code_and_status();
-                parent.send_info(SigInfo::child(code, self.pid, self.ids().ruid, status));
+                let number = self.exit_signal.load(Ordering::Relaxed);
+                if number != 0 {
+                    let info = SigInfo::child(code, self.pid, self.ids().ruid, status);
+                    parent.send_info(SigInfo { number, ..info });
+                }
                 parent.children_changed.wake_all();
             }
             None => {

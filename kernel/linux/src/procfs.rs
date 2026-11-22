@@ -197,6 +197,10 @@ fn stat_line(shared: &Shared, id: u32, state: char) -> String {
 pub struct ProcInode {
     vfs: &'static Vfs,
     node: Node,
+    /// For `/proc/<pid>`: the process it was found for, so that an open
+    /// directory stands for that process even if its number is reused
+    /// (`pidfd_send_signal` takes one as a pidfd).
+    process: Option<alloc::sync::Weak<Shared>>,
 }
 
 /// The root of a `/proc` showing the processes and the mounts of `vfs`.
@@ -204,6 +208,7 @@ pub fn new(vfs: &'static Vfs) -> Arc<dyn Inode> {
     Arc::new(ProcInode {
         vfs,
         node: Node::Root,
+        process: None,
     })
 }
 
@@ -264,7 +269,17 @@ impl ProcInode {
         Arc::new(ProcInode {
             vfs: self.vfs,
             node,
+            process: None,
         })
+    }
+
+    /// The process a `/proc/<pid>` directory was found for, while it has
+    /// not ended.
+    pub fn process(&self) -> Option<Arc<Shared>> {
+        self.process
+            .as_ref()?
+            .upgrade()
+            .filter(|process| !process.is_zombie())
     }
 
     fn kind(&self) -> FileType {
@@ -590,8 +605,12 @@ impl Inode for ProcInode {
                     return Ok(self.at(Node::Global(index)));
                 }
                 let pid: u32 = name.parse().map_err(|_| Errno::ENOENT)?;
-                process(pid)?;
-                Ok(self.at(Node::Process(pid)))
+                let found = process(pid)?;
+                Ok(Arc::new(ProcInode {
+                    vfs: self.vfs,
+                    node: Node::Process(pid),
+                    process: Some(Arc::downgrade(&found)),
+                }))
             }
             Node::Sys => {
                 let index = SYS_DIRECTORIES

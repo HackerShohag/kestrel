@@ -406,6 +406,10 @@ impl Group {
 }
 
 impl family::Inspect for Group {
+    fn file(&self, fd: u64) -> Option<Arc<dyn File>> {
+        self.files.lock().get(fd).ok()
+    }
+
     fn limit(&self, resource: usize) -> Result<Limit> {
         self.limits.lock().get(resource)
     }
@@ -534,6 +538,28 @@ pub struct Process {
     /// whether it is disarmed while a handler runs on it
     /// (`SS_AUTODISARM`).
     alt_stack: Option<(u64, u64, bool)>,
+    /// A `vfork` child: what its parent waits on until it runs a new
+    /// program or ends.
+    vfork: Option<Arc<Vfork>>,
+}
+
+/// A parent waiting for its `vfork` child (`CLONE_VFORK`).
+#[derive(Default)]
+struct Vfork {
+    done: core::sync::atomic::AtomicBool,
+    queue: kestrel_sync::WaitQueue,
+}
+
+impl Vfork {
+    fn release(&self) {
+        self.done.store(true, Ordering::Release);
+        self.queue.wake_all();
+    }
+
+    fn wait(&self) {
+        self.queue
+            .wait_until(|| self.done.load(Ordering::Acquire).then_some(()));
+    }
 }
 
 /// How an interrupted call may be restarted, as Linux does it.
@@ -959,6 +985,7 @@ impl Process {
             restore_mask: None,
             restart: None,
             alt_stack: None,
+            vfork: None,
         })
     }
 
@@ -1024,6 +1051,9 @@ impl Process {
 
     pub fn run(mut self) -> Exit {
         let exit = self.run_thread();
+        if let Some(vfork) = self.vfork.take() {
+            vfork.release();
+        }
         // How large it was, for its parent's RUSAGE_CHILDREN.
         let resident = self.memory().present_pages().len() as u64 * 4096;
         self.shared.note_resident(resident);
@@ -1381,9 +1411,17 @@ impl Process {
         const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
         const CLONE_PARENT: u64 = 0x0000_8000;
+        const CLONE_VFORK: u64 = 0x0000_4000;
+        const CLONE_FS: u64 = 0x0000_0200;
+        const CLONE_NEWNS: u64 = 0x0002_0000;
         let thread = flags & CLONE_THREAD != 0;
-        // A thread shares memory and signal actions, as Linux requires.
-        if thread && flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND {
+        // A thread shares signal actions, and signal actions are shared
+        // only with memory, as Linux requires; a new mount namespace
+        // cannot share the file system context.
+        if (thread && flags & CLONE_SIGHAND == 0)
+            || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0)
+            || flags & (CLONE_FS | CLONE_NEWNS) == CLONE_FS | CLONE_NEWNS
+        {
             return Err(Errno::EINVAL);
         }
         let mut context = self.context.clone();
@@ -1442,6 +1480,10 @@ impl Process {
                 self.shared.clone()
             };
             let shared = Shared::new_child_with_id(&parent, id);
+            // The signal the parent gets when it ends: clone's low byte.
+            shared
+                .exit_signal
+                .store((flags & 0xFF) as u8, Ordering::Relaxed);
             shared.set_ignored(signal::ignored(&actions));
             let inspect: Arc<dyn family::Inspect> = group.clone();
             shared.set_inspect(Arc::downgrade(&inspect));
@@ -1474,7 +1516,9 @@ impl Process {
             } else {
                 None
             },
+            vfork: (flags & CLONE_VFORK != 0).then(|| Arc::new(Vfork::default())),
         };
+        let vfork = child.vfork.clone();
         if flags & CLONE_CHILD_SETTID != 0 {
             child
                 .memory()
@@ -1498,7 +1542,193 @@ impl Process {
             }
             return Err(Errno::EAGAIN);
         }
+        // CLONE_VFORK: the parent goes on once the child runs a new
+        // program or ends.
+        if let Some(vfork) = vfork {
+            vfork.wait();
+        }
         Ok(id)
+    }
+
+    /// `clone3`: `clone` with its arguments in a `struct clone_args`
+    /// (flags, pidfd, child_tid, parent_tid, exit_signal, stack,
+    /// stack_size, tls, set_tid, set_tid_size, cgroup) of `size` bytes.
+    fn clone3(&mut self, arguments: u64, size: u64) -> Result<u64> {
+        const VERSION_0: usize = 64;
+        const CLONE_PIDFD: u64 = 0x1000;
+        const CLONE_THREAD: u64 = 0x0001_0000;
+        const CLONE_PARENT: u64 = 0x0000_8000;
+        let size = size as usize;
+        if size < VERSION_0 {
+            return Err(Errno::EINVAL);
+        }
+        if size > 4096 {
+            return Err(Errno::E2BIG);
+        }
+        let mut raw = alloc::vec![0u8; size];
+        self.memory().read(arguments, &mut raw)?;
+        // A newer structure than this one knows: fine while what it adds
+        // is zero.
+        if raw.len() > 88 && raw[88..].iter().any(|&byte| byte != 0) {
+            return Err(Errno::E2BIG);
+        }
+        raw.resize(raw.len().max(88), 0);
+        let word = |index: usize| {
+            u64::from_le_bytes(raw[index * 8..index * 8 + 8].try_into().expect("8 bytes"))
+        };
+        let (flags, child_tid, parent_tid, exit_signal) = (word(0), word(2), word(3), word(4));
+        let (stack, stack_size, tls, set_tid_size) = (word(5), word(6), word(7), word(9));
+        // The exit signal has a field of its own here, not the low byte of
+        // the flags; a thread or a sibling has none.
+        if flags & 0xFF != 0
+            || exit_signal > 64
+            || (exit_signal != 0 && flags & (CLONE_THREAD | CLONE_PARENT) != 0)
+            || (stack == 0) != (stack_size == 0)
+        {
+            return Err(Errno::EINVAL);
+        }
+        // Choosing the child's id is not supported; a pidfd for a thread
+        // is Linux's PIDFD_THREAD, not here.
+        if set_tid_size != 0 || (flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0) {
+            return Err(Errno::EINVAL);
+        }
+        // CLONE_PIDFD: where the pidfd goes has to be writable before there
+        // is a child, as on Linux.
+        let pidfd_at = word(1);
+        if flags & CLONE_PIDFD != 0 {
+            self.memory().write(pidfd_at, &0i32.to_le_bytes())?;
+        }
+        let top = if stack == 0 {
+            0
+        } else {
+            stack.checked_add(stack_size).ok_or(Errno::EINVAL)?
+        };
+        let child = self.fork(
+            (flags & !CLONE_PIDFD) | exit_signal,
+            top,
+            parent_tid,
+            child_tid,
+            tls,
+        )?;
+        if flags & CLONE_PIDFD != 0 {
+            let fd = match family::find(child as u32) {
+                Some(process) => {
+                    let pidfd = Arc::new(crate::pidfd::PidFd { process });
+                    self.add_file(pidfd, abi::O_CLOEXEC)?
+                }
+                None => return Ok(child),
+            };
+            self.memory().write(pidfd_at, &(fd as i32).to_le_bytes())?;
+        }
+        Ok(child)
+    }
+
+    /// `pidfd_open`: a descriptor for process `pid` (not one of its other
+    /// threads), close-on-exec, non-blocking with `PIDFD_NONBLOCK`.
+    fn pidfd_open(&mut self, pid: u64, flags: u64) -> Result<u64> {
+        if flags & !abi::O_NONBLOCK != 0 || pid as i32 <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        let process = family::find(pid as u32).ok_or_else(|| {
+            if family::find_thread(pid as u32).is_some() {
+                Errno::EINVAL
+            } else {
+                Errno::ESRCH
+            }
+        })?;
+        let pidfd = Arc::new(crate::pidfd::PidFd { process });
+        self.add_file(pidfd, abi::O_CLOEXEC | (flags & abi::O_NONBLOCK))
+    }
+
+    /// The process the pidfd at `fd` stands for (`EBADF` if it is not one).
+    fn pidfd_process(&self, fd: u64) -> Result<Arc<Shared>> {
+        let file = self.files().get(fd)?;
+        let pidfd = file.pidfd().ok_or(Errno::EBADF)?;
+        Ok(pidfd.process.clone())
+    }
+
+    /// [`pidfd_process`](Process::pidfd_process), where a `/proc/<pid>`
+    /// directory counts as a pidfd too, as `pidfd_send_signal` has it
+    /// (`ESRCH` once its process has ended).
+    fn signal_target(&self, fd: u64) -> Result<Arc<Shared>> {
+        let file = self.files().get(fd)?;
+        if let Some(pidfd) = file.pidfd() {
+            return Ok(pidfd.process.clone());
+        }
+        let open = file.vfs().ok_or(Errno::EBADF)?;
+        let inode = open.inode();
+        let proc = inode
+            .as_any()
+            .downcast_ref::<crate::procfs::ProcInode>()
+            .ok_or(Errno::EBADF)?;
+        if proc.kind() != FileType::Directory {
+            return Err(Errno::EBADF);
+        }
+        proc.process().ok_or(Errno::ESRCH)
+    }
+
+    /// `pidfd_send_signal`: as `kill` to the pidfd's process, with the
+    /// `siginfo` at `info` if there is one (as `rt_sigqueueinfo` takes it).
+    fn pidfd_send_signal(&mut self, fd: u64, number: u64, info: u64, flags: u64) -> Result<u64> {
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let target = self.signal_target(fd)?;
+        if number > u64::from(signal::NSIG) {
+            return Err(Errno::EINVAL);
+        }
+        if target.is_zombie() {
+            return Err(Errno::ESRCH);
+        }
+        let me = self.shared.ids();
+        if !me.may_signal(&target.ids()) {
+            return Err(Errno::EPERM);
+        }
+        if number == 0 {
+            return Ok(0);
+        }
+        let info = if info == 0 {
+            signal::SigInfo::from_process(number as u8, signal::SI_USER, self.shared.pid, me.ruid)
+        } else {
+            let mut bytes = [0u8; 128];
+            self.memory().read(info, &mut bytes)?;
+            let signo = i32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"));
+            if signo != number as i32 {
+                return Err(Errno::EINVAL);
+            }
+            let info = signal::SigInfo::from_bytes(number as u8, &bytes);
+            // Only the kernel and a process itself may claim a code of
+            // kill or tkill.
+            if (info.code >= 0 || info.code == signal::SI_TKILL) && target.pid != self.shared.pid {
+                return Err(Errno::EPERM);
+            }
+            info
+        };
+        if target.send_info(info) {
+            Ok(0)
+        } else {
+            Err(Errno::EAGAIN)
+        }
+    }
+
+    /// `pidfd_getfd`: a copy of the pidfd's process's descriptor `target`,
+    /// close-on-exec, for a caller that may trace it (same user, or
+    /// privileged).
+    fn pidfd_getfd(&mut self, fd: u64, target: u64, flags: u64) -> Result<u64> {
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let process = self.pidfd_process(fd)?;
+        let (mine, theirs) = (self.shared.ids(), process.ids());
+        if mine.euid != 0 && (mine.euid != theirs.ruid || mine.euid != theirs.euid) {
+            return Err(Errno::EPERM);
+        }
+        if process.is_zombie() {
+            return Err(Errno::ESRCH);
+        }
+        let inspect = process.inspect().ok_or(Errno::ESRCH)?;
+        let file = inspect.file(target).ok_or(Errno::EBADF)?;
+        self.add_file(file, abi::O_CLOEXEC)
     }
 
     /// `execve`: replace the program, keeping the process.
@@ -1587,6 +1817,10 @@ impl Process {
         self.release_robust_futexes();
         self.vm = loaded.memory.vm.clone();
         *self.group.memory.lock() = loaded.memory;
+        // A vfork child's parent goes on.
+        if let Some(vfork) = self.vfork.take() {
+            vfork.release();
+        }
         publish(&self.shared, &self.group, &path, &arguments);
         self.context = loaded.context;
         self.files().close_on_exec_all();
@@ -3178,7 +3412,14 @@ impl Process {
                 Err(Errno::EINTR)
             }
             Call::Sigaltstack => self.sigaltstack(a[0], a[1]),
-            Call::Fork | Call::Vfork => self.fork(0, 0, 0, 0, 0),
+            Call::Fork => self.fork(u64::from(signal::SIGCHLD), 0, 0, 0, 0),
+            // As Linux: CLONE_VM | CLONE_VFORK | SIGCHLD. The memory is
+            // a copy, not shared, but the parent waits as it does there.
+            Call::Vfork => self.fork(0x4000 | 0x100 | u64::from(signal::SIGCHLD), 0, 0, 0, 0),
+            Call::Clone3 => self.clone3(a[0], a[1]),
+            Call::PidfdOpen => self.pidfd_open(a[0], a[1]),
+            Call::PidfdSendSignal => self.pidfd_send_signal(a[0], a[1], a[2], a[3]),
+            Call::PidfdGetfd => self.pidfd_getfd(a[0], a[1], a[2]),
             #[cfg(not(target_arch = "aarch64"))]
             Call::Clone => self.fork(a[0], a[1], a[2], a[3], a[4]),
             #[cfg(target_arch = "aarch64")]
@@ -6316,6 +6557,7 @@ impl Process {
         const P_ALL: u64 = 0;
         const P_PID: u64 = 1;
         const P_PGID: u64 = 2;
+        const P_PIDFD: u64 = 3;
         let events = WEXITED | WSTOPPED | WCONTINUED;
         if options & !(events | WNOHANG | WNOWAIT | THREAD_OPTIONS) != 0 || options & events == 0 {
             return Err(Errno::EINVAL);
@@ -6326,10 +6568,24 @@ impl Process {
             P_PID if id > 0 => i64::from(id),
             P_PGID if id == 0 => 0,
             P_PGID if id > 0 => -i64::from(id),
-            // P_PIDFD: there are no pid file descriptors.
+            P_PIDFD => {
+                let process = self.pidfd_process(id as u32 as u64)?;
+                i64::from(process.pid)
+            }
             _ => return Err(Errno::EINVAL),
         };
+        // A non-blocking pidfd waits as WNOHANG does, but says EAGAIN when
+        // nothing is there yet.
+        let nonblocking = kind == P_PIDFD && self.files().nonblocking(id as u32 as u64);
+        let options = if nonblocking {
+            options | WNOHANG
+        } else {
+            options
+        };
         let found = self.shared.wait(which, options)?;
+        if nonblocking && found.is_none() {
+            return Err(Errno::EAGAIN);
+        }
         if info != 0 {
             // Nothing yet (WNOHANG): a zeroed siginfo, si_pid 0.
             let mut out = [0u8; 128];
