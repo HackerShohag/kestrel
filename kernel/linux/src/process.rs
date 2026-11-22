@@ -78,6 +78,10 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 /// `personality`'s flag for programs that want a 2.6 version number.
 const UNAME26: u32 = 0x0020000;
+/// `statfs`'s magic numbers for what is on none of the VFS's file systems.
+const PIPEFS_MAGIC: u64 = 0x5049_5045;
+const SOCKFS_MAGIC: u64 = 0x534F_434B;
+const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
 /// The wall clock at boot: 2026-11-17 00:00 UTC, until there is a real
 /// clock to read.
 const BOOT_EPOCH: u64 = 1_794_873_600;
@@ -1340,7 +1344,25 @@ impl Process {
             }
             Call::Fstatfs => {
                 let file = self.files().get(a[0])?;
-                let stats = file.vfs().ok_or(Errno::ENOSYS)?.inode().statfs()?;
+                let stats = match file.vfs() {
+                    Some(open) => open.inode().statfs()?,
+                    // Pipes and sockets are on Linux's internal file
+                    // systems; what else has no file system is an
+                    // anonymous inode.
+                    None => kestrel_vfs::FsStats {
+                        kind: match file.metadata().kind {
+                            FileType::Fifo => PIPEFS_MAGIC,
+                            FileType::Socket => SOCKFS_MAGIC,
+                            _ => ANON_INODE_FS_MAGIC,
+                        },
+                        block_size: kestrel_core::mm::PAGE_SIZE as u64,
+                        blocks: 0,
+                        free_blocks: 0,
+                        files: 0,
+                        free_files: 0,
+                        name_max: 255,
+                    },
+                };
                 self.write_statfs(a[1], &stats)
             }
             Call::Alarm => {
