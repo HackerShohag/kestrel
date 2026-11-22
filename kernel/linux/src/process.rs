@@ -637,6 +637,110 @@ fn map_segments(memory: &mut Memory, image: &[u8], parsed: &elf::Image) -> Resul
     Ok(top)
 }
 
+/// The part of a signal frame's `ucontext` that the registers and the mask
+/// take on either architecture.
+const UCONTEXT_SIZE: usize = 1024;
+
+/// Write `context`'s registers and the signal mask `mask` into `uc`, a
+/// `ucontext` as Linux lays it out (x86-64: `uc_mcontext.gregs` at 40 in
+/// the order of `<sys/ucontext.h>`, `uc_sigmask` at 296).
+#[cfg(not(target_arch = "aarch64"))]
+fn write_registers(context: &UserContext, uc: &mut [u8], mask: u64) {
+    let registers = [
+        context.r8,
+        context.r9,
+        context.r10,
+        context.r11,
+        context.r12,
+        context.r13,
+        context.r14,
+        context.r15,
+        context.rdi,
+        context.rsi,
+        context.rbp,
+        context.rbx,
+        context.rdx,
+        context.rax,
+        context.rcx,
+        context.rsp,
+        context.rip,
+        context.rflags,
+    ];
+    for (index, value) in registers.iter().enumerate() {
+        let at = 40 + index * 8;
+        uc[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    // `oldmask`, after cs/gs/fs, err and trapno.
+    uc[40 + 21 * 8..40 + 22 * 8].copy_from_slice(&mask.to_le_bytes());
+    uc[296..304].copy_from_slice(&mask.to_le_bytes());
+}
+
+/// Take the registers and the mask back from `uc` (see
+/// [`write_registers`]); the rest of `context` stays. The core checks the
+/// registers before it runs them.
+#[cfg(not(target_arch = "aarch64"))]
+fn read_registers(context: &mut UserContext, uc: &[u8]) -> u64 {
+    let word = |index: usize| {
+        let at = 40 + index * 8;
+        u64::from_le_bytes(uc[at..at + 8].try_into().expect("8 bytes"))
+    };
+    let registers = [
+        &mut context.r8,
+        &mut context.r9,
+        &mut context.r10,
+        &mut context.r11,
+        &mut context.r12,
+        &mut context.r13,
+        &mut context.r14,
+        &mut context.r15,
+        &mut context.rdi,
+        &mut context.rsi,
+        &mut context.rbp,
+        &mut context.rbx,
+        &mut context.rdx,
+        &mut context.rax,
+        &mut context.rcx,
+        &mut context.rsp,
+        &mut context.rip,
+        &mut context.rflags,
+    ];
+    for (index, register) in registers.into_iter().enumerate() {
+        *register = word(index);
+    }
+    u64::from_le_bytes(uc[296..304].try_into().expect("8 bytes"))
+}
+
+/// AArch64: `uc_sigmask` at 40, `uc_mcontext` at 176 (fault address, x0
+/// to x30, sp, pc, pstate; its reserved area, zero, ends with no records).
+#[cfg(target_arch = "aarch64")]
+fn write_registers(context: &UserContext, uc: &mut [u8], mask: u64) {
+    uc[40..48].copy_from_slice(&mask.to_le_bytes());
+    let values = context
+        .x
+        .iter()
+        .copied()
+        .chain([context.sp, context.pc, context.pstate]);
+    for (index, value) in values.enumerate() {
+        let at = 184 + index * 8;
+        uc[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_registers(context: &mut UserContext, uc: &[u8]) -> u64 {
+    let word = |index: usize| {
+        let at = 184 + index * 8;
+        u64::from_le_bytes(uc[at..at + 8].try_into().expect("8 bytes"))
+    };
+    for index in 0..31 {
+        context.x[index] = word(index);
+    }
+    context.sp = word(31);
+    context.pc = word(32);
+    context.pstate = word(33);
+    u64::from_le_bytes(uc[40..48].try_into().expect("8 bytes"))
+}
+
 /// Load the program at `path` into a new address space: an ELF executable,
 /// or a script whose `#!` line names its interpreter.
 fn load(
@@ -1104,10 +1208,13 @@ impl Process {
         let base = top.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
         let mut frame = alloc::vec![0u8; 1152];
         frame[..128].copy_from_slice(&info.to_bytes());
-        // ucontext: uc_stack (what the alternate stack is), and uc_sigmask
-        // (the mask the handler interrupted), where each architecture has
-        // them. The context itself is restored from the kernel's copy.
+        // ucontext: uc_stack (what the alternate stack is), uc_mcontext (the
+        // registers of the interrupted code) and uc_sigmask (its mask),
+        // where each architecture has them. `rt_sigreturn` takes the
+        // registers and the mask back from there: a handler may change
+        // them (C libraries do, to cancel a thread).
         let uc = 128;
+        write_registers(&self.context, &mut frame[uc..], mask);
         if let Some((stack, size, _)) = self.alt_stack {
             frame[uc + 16..uc + 24].copy_from_slice(&stack.to_le_bytes());
             let flags: i32 = if on_alternate { 1 } else { 0 };
@@ -1117,11 +1224,6 @@ impl Process {
             // SS_DISABLE.
             frame[uc + 24..uc + 28].copy_from_slice(&2i32.to_le_bytes());
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let sigmask = uc + 296;
-        #[cfg(target_arch = "aarch64")]
-        let sigmask = uc + 40;
-        frame[sigmask..sigmask + 8].copy_from_slice(&mask.to_le_bytes());
         self.memory().write(base, &frame)?;
         let restorer = if action.flags & SA_RESTORER != 0 {
             action.restorer
@@ -1483,13 +1585,19 @@ impl Process {
             }
             // The context comes back whole, result register included.
             Call::RtSigreturn => {
-                match self.saved.pop() {
-                    Some((context, mask)) => {
-                        self.context = context;
-                        self.thread.set_blocked(mask);
-                    }
-                    None => return Some(Exit::Signal(SIGSEGV)),
+                // The frame is at the stack pointer once the handler has
+                // returned to the restorer; what the kernel kept of the
+                // interrupted code only says that a handler ran.
+                if self.saved.pop().is_none() {
+                    return Some(Exit::Signal(SIGSEGV));
                 }
+                let base = self.context.stack_pointer();
+                let mut uc = alloc::vec![0u8; UCONTEXT_SIZE];
+                if self.memory().read(base + 128, &mut uc).is_err() {
+                    return Some(Exit::Signal(SIGSEGV));
+                }
+                let mask = read_registers(&mut self.context, &uc);
+                self.thread.set_blocked(mask);
                 return None;
             }
             _ => {}

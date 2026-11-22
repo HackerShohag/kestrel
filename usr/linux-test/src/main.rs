@@ -419,6 +419,22 @@ fn caught() -> u64 {
     unsafe { (&raw const CAUGHT).read_volatile() }
 }
 
+/// Where a `ucontext` keeps the interrupted code's signal mask.
+#[cfg(target_arch = "x86_64")]
+const UC_SIGMASK: usize = 296;
+#[cfg(target_arch = "aarch64")]
+const UC_SIGMASK: usize = 40;
+
+/// A handler that changes the mask its return restores: it adds SIGUSR2.
+extern "C" fn mask_changer(_: i32, _: *const u8, uc: *mut u8) {
+    // SAFETY: the kernel passes a `ucontext` of its signal frame, which the
+    // handler may change; the mask is 8 bytes at `UC_SIGMASK`.
+    unsafe {
+        let mask = uc.add(UC_SIGMASK) as *mut u64;
+        mask.write_unaligned(mask.read_unaligned() | 1 << (SIGUSR2 - 1));
+    }
+}
+
 /// What a forked child changes stays in the child.
 static mut SHARED_WORD: u64 = 1;
 
@@ -2364,6 +2380,39 @@ fn unix_sockets(checks: &mut Checks) {
     );
 }
 
+/// `rt_sigreturn` restores what the signal frame says when the handler
+/// returns, changes the handler made included (C libraries change the
+/// mask and the registers there to cancel threads).
+fn signal_return(checks: &mut Checks) {
+    const SA_SIGINFO: u64 = 4;
+    let child = fork();
+    if child == 0 {
+        let action = [
+            mask_changer as *const () as u64,
+            SA_SIGINFO | SA_RESTORER,
+            restorer as *const () as u64,
+            0,
+        ];
+        let set = syscall(
+            nr::RT_SIGACTION,
+            [SIGUSR1, action.as_ptr() as u64, 0, 8, 0, 0],
+        ) == 0;
+        call(nr::KILL, call(nr::GETPID, 0, 0, 0) as u64, SIGUSR1, 0);
+        let mut mask = 0u64;
+        syscall(nr::RT_SIGPROCMASK, [0, 0, &raw mut mask as u64, 8, 0, 0]);
+        exit(if set && mask & 1 << (SIGUSR2 - 1) != 0 {
+            0
+        } else {
+            1
+        });
+    }
+    checks.check(
+        "signal return restores the frame",
+        wait(child) == Some(0),
+        "a handler's change to the mask in its frame was lost on return",
+    );
+}
+
 /// `sched_setaffinity` moves the caller to the CPUs it names, and a child
 /// starts with them too.
 fn affinity(checks: &mut Checks) {
@@ -2850,6 +2899,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     system_files(&mut checks);
     event_files(&mut checks);
     unix_sockets(&mut checks);
+    signal_return(&mut checks);
     copy_on_write(&mut checks);
     affinity(&mut checks);
     shared_memory(&mut checks);
