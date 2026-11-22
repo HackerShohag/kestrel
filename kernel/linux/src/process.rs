@@ -6064,6 +6064,8 @@ impl Process {
             return Err(Errno::EINVAL);
         }
         let mut position = self.offset_at(offset)?;
+        // A non-blocking output fails with EAGAIN rather than wait.
+        let nonblocking = self.files().nonblocking(out_fd);
         let mut buffer = alloc::vec![0u8; (count as usize).min(64 * 1024)];
         let mut done = 0u64;
         while done < count {
@@ -6078,7 +6080,12 @@ impl Process {
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => break,
             };
-            let wrote = match to.write(&buffer[..read]) {
+            let wrote = if nonblocking {
+                to.try_write(&buffer[..read])
+            } else {
+                to.write(&buffer[..read])
+            };
+            let wrote = match wrote {
                 Ok(wrote) => wrote,
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => break,
