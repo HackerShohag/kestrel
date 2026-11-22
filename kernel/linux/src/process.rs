@@ -753,6 +753,31 @@ fn load(
     depth: usize,
 ) -> Result<Loaded> {
     let location = vfs.resolve_as(creds, cwd, path, true)?;
+    load_found(
+        vfs,
+        creds,
+        cwd,
+        location,
+        path,
+        arguments,
+        environment,
+        depth,
+    )
+}
+
+/// [`load`] of the file at `location`, already found; `path` is what the
+/// program is called (what a script's interpreter is given).
+#[allow(clippy::too_many_arguments)]
+fn load_found(
+    vfs: &'static Vfs,
+    creds: &Credentials,
+    cwd: &Arc<Location>,
+    location: Arc<Location>,
+    path: &str,
+    arguments: &[&[u8]],
+    environment: &[&[u8]],
+    depth: usize,
+) -> Result<Loaded> {
     let metadata = location.inode().metadata();
     // Nothing runs from a noexec mount.
     let mount = vfs.flags_of(metadata.device);
@@ -1477,7 +1502,45 @@ impl Process {
 
     /// `execve`: replace the program, keeping the process.
     fn exec(&mut self, path: u64, arguments: u64, environment: u64) -> Result<u64> {
+        self.exec_at(AT_FDCWD, path, arguments, environment, 0)
+    }
+
+    /// `execveat`: the program at `path` from the directory `directory`
+    /// (`AT_FDCWD`: the working one), the file `directory` is itself with
+    /// `AT_EMPTY_PATH` and an empty path, a final symbolic link refused
+    /// (`ELOOP`) with `AT_SYMLINK_NOFOLLOW`.
+    fn exec_at(
+        &mut self,
+        directory: u64,
+        path: u64,
+        arguments: u64,
+        environment: u64,
+        flags: u64,
+    ) -> Result<u64> {
+        if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+            return Err(Errno::EINVAL);
+        }
         let path = self.path(path)?;
+        let fd_relative = directory != AT_FDCWD && directory as i32 != -100;
+        let (location, name) = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            let file = self.files().get(directory)?;
+            let location = file.vfs().ok_or(Errno::EACCES)?.location().clone();
+            (location, alloc::format!("/dev/fd/{}", directory as i32))
+        } else {
+            let base = self.base(directory, &path)?;
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            let location = self.vfs.resolve_as(&self.creds(), &base, &path, follow)?;
+            if !follow && location.inode().kind() == FileType::Symlink {
+                return Err(Errno::ELOOP);
+            }
+            // What a script is told it is, as Linux names it.
+            let name = if fd_relative && !path.starts_with('/') {
+                alloc::format!("/dev/fd/{}/{path}", directory as i32)
+            } else {
+                path.clone()
+            };
+            (location, name)
+        };
         let mut arguments = self.string_list(arguments)?;
         // No arguments at all: an empty one, as Linux gives since 5.18,
         // so that argv[0] is there.
@@ -1487,11 +1550,12 @@ impl Process {
         let environment = self.string_list(environment)?;
         let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
         let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
-        let loaded = load(
+        let loaded = load_found(
             self.vfs,
             &self.creds(),
             &self.cwd(),
-            &path,
+            location,
+            &name,
             &arguments,
             &environment,
             0,
@@ -3112,6 +3176,7 @@ impl Process {
             #[cfg(target_arch = "aarch64")]
             Call::Clone => self.fork(a[0], a[1], a[2], a[4], a[3]),
             Call::Execve => self.exec(a[0], a[1], a[2]),
+            Call::Execveat => self.exec_at(a[0], a[1], a[2], a[3], a[4]),
             Call::Wait4 => {
                 use family::{WCONTINUED, WEXITED, WNOHANG, WSTOPPED};
                 // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL,

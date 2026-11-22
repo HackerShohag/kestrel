@@ -102,6 +102,7 @@ mod nr {
     pub const SYNC: u64 = 162;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXECVE: u64 = 59;
+    pub const EXECVEAT: u64 = 322;
     pub const WAIT4: u64 = 61;
     pub const KILL: u64 = 62;
     pub const GETPID: u64 = 39;
@@ -220,6 +221,7 @@ mod nr {
     pub const SYNC: u64 = 81;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const EXECVE: u64 = 221;
+    pub const EXECVEAT: u64 = 281;
     pub const WAIT4: u64 = 260;
     pub const KILL: u64 = 129;
     pub const GETPID: u64 = 172;
@@ -527,6 +529,50 @@ fn processes(checks: &mut Checks) {
         "execve",
         wait(child) == Some(7 << 8),
         "the new program did not exit 7",
+    );
+
+    // execveat: a program named from a directory descriptor; a flag
+    // execveat does not know is refused.
+    let child = fork();
+    if child == 0 {
+        let directory = open("/usr/test", 0o200000, 0);
+        let arguments = [
+            b"linux\0".as_ptr() as u64,
+            b"exit\0".as_ptr() as u64,
+            b"9\0".as_ptr() as u64,
+            0,
+        ];
+        let environment = [0u64];
+        let refused = syscall(
+            nr::EXECVEAT,
+            [
+                directory as u64,
+                b"linux\0".as_ptr() as u64,
+                arguments.as_ptr() as u64,
+                environment.as_ptr() as u64,
+                0x8000_0000,
+                0,
+            ],
+        ) == -22;
+        if refused {
+            syscall(
+                nr::EXECVEAT,
+                [
+                    directory as u64,
+                    b"linux\0".as_ptr() as u64,
+                    arguments.as_ptr() as u64,
+                    environment.as_ptr() as u64,
+                    0,
+                    0,
+                ],
+            );
+        }
+        exit(99);
+    }
+    checks.check(
+        "execveat",
+        wait(child) == Some(9 << 8),
+        "a program named from a directory descriptor did not run",
     );
 
     // A dynamically linked program: the kernel starts its interpreter,
