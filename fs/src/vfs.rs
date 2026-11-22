@@ -17,6 +17,7 @@
 //! the group of a set-group-ID directory. The forms without `_as` act as
 //! the kernel itself, with every right.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -61,13 +62,43 @@ impl Location {
 
 /// A mount: the (device, inode) of the directory it covers, the root of
 /// what is mounted there, where, and whether it is read-only.
-type Mount = ((u64, u64), Arc<dyn Inode>, String, bool);
+/// A mount: the directory it covers (file system and inode), the root of
+/// what is mounted, where (a path), and its flags (`MOUNT_*`).
+type Mount = ((u64, u64), Arc<dyn Inode>, String, u32);
+
+/// Mount flags, Linux's `MS_*` bits. Nothing on a read-only mount may
+/// change (`EROFS`); the others are for the system calls to act on, but
+/// `MOUNT_NO_SYMFOLLOW`, which path lookup does.
+pub const MOUNT_READ_ONLY: u32 = 1;
+pub const MOUNT_NO_SUID: u32 = 2;
+pub const MOUNT_NO_DEV: u32 = 4;
+pub const MOUNT_NO_EXEC: u32 = 8;
+pub const MOUNT_NO_SYMFOLLOW: u32 = 0x100;
 
 /// The file system tree: a root and what is mounted where.
 pub struct Vfs {
     root: Arc<Location>,
     /// Mount points by (device, inode), and the root mounted there.
     mounts: SpinLock<Vec<Mount>>,
+    /// Mounts `MNT_EXPIRE` marked, by the file system of their root, and
+    /// not entered since.
+    expiring: SpinLock<Vec<u64>>,
+}
+
+/// Open file descriptions, by the file system of their file: a file
+/// system with any is busy and cannot be unmounted but lazily.
+static OPEN_ON: SpinLock<BTreeMap<u64, usize>> = SpinLock::new(BTreeMap::new());
+
+/// How `umount2` takes a mount off.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Unmount {
+    /// `MNT_DETACH`: even if busy; what is open keeps working.
+    pub detach: bool,
+    /// `MNT_EXPIRE`: the first call marks the mount (`EAGAIN`); a second,
+    /// with nothing entering it between, takes it off.
+    pub expire: bool,
+    /// `UMOUNT_NOFOLLOW`: a symbolic link at `path` is not followed.
+    pub no_follow: bool,
 }
 
 /// How a file is opened: the parts of `open`'s flags the VFS acts on. The
@@ -98,6 +129,7 @@ impl Vfs {
                 parent: None,
             }),
             mounts: SpinLock::new(Vec::new()),
+            expiring: SpinLock::new(Vec::new()),
         }
     }
 
@@ -120,6 +152,18 @@ impl Vfs {
         root: Arc<dyn Inode>,
         read_only: bool,
     ) -> Result<()> {
+        let flags = if read_only { MOUNT_READ_ONLY } else { 0 };
+        self.mount_flags(start, path, root, flags)
+    }
+
+    /// [`mount`](Vfs::mount) with `flags` (`MOUNT_*`).
+    pub fn mount_flags(
+        &self,
+        start: &Arc<Location>,
+        path: &str,
+        root: Arc<dyn Inode>,
+        flags: u32,
+    ) -> Result<()> {
         let point = self.resolve_as(&ROOT, start, path, true)?;
         if point.inode.kind() != FileType::Directory || root.kind() != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -127,9 +171,7 @@ impl Vfs {
         // `point` is what is visible there, so a second mount stacks on
         // the first, as in Linux.
         let at = self.path_of(&point)?;
-        self.mounts
-            .lock()
-            .push((point.identity(), root, at, read_only));
+        self.mounts.lock().push((point.identity(), root, at, flags));
         Ok(())
     }
 
@@ -137,9 +179,29 @@ impl Vfs {
     /// stacked there). `EINVAL` if it shows no mounted root, `EBUSY` while
     /// something is mounted inside it.
     pub fn unmount_as(&self, creds: &Credentials, start: &Arc<Location>, path: &str) -> Result<()> {
-        let location = self.resolve_as(creds, start, path, true)?;
+        self.unmount_with(creds, start, path, Unmount::default())
+    }
+
+    /// `umount2`: take off the mount whose root `path` shows, as `how`
+    /// says. `EBUSY` while a file on it is open (unless detaching) or
+    /// something is mounted on it; `EINVAL` if `path` is no mount's root.
+    pub fn unmount_with(
+        &self,
+        creds: &Credentials,
+        start: &Arc<Location>,
+        path: &str,
+        how: Unmount,
+    ) -> Result<()> {
+        // What was marked before this call's own lookup, which enters the
+        // mount and so would clear the mark.
+        let marked = self.expiring.lock().clone();
+        let location = self.resolve_as(creds, start, path, !how.no_follow)?;
+        if location.inode.kind() == FileType::Symlink {
+            return Err(Errno::EINVAL);
+        }
         let identity = location.identity();
         let mut mounts = self.mounts.lock();
+        // Not the root of a mount: EINVAL, before anything else.
         let index = mounts
             .iter()
             .rposition(|(_, root, _, _)| {
@@ -148,20 +210,36 @@ impl Vfs {
             })
             .ok_or(Errno::EINVAL)?;
         let device = identity.0;
-        if mounts
-            .iter()
-            .enumerate()
-            .any(|(other, ((at, _), _, _, _))| other != index && *at == device)
+        if how.expire && !marked.contains(&device) {
+            drop(mounts);
+            self.expiring.lock().push(device);
+            return Err(Errno::EAGAIN);
+        }
+        let busy = OPEN_ON.lock().get(&device).is_some_and(|&count| count > 0);
+        if (!how.detach && busy)
+            || mounts
+                .iter()
+                .enumerate()
+                .any(|(other, ((at, _), _, _, _))| other != index && *at == device)
         {
             return Err(Errno::EBUSY);
         }
         mounts.remove(index);
+        drop(mounts);
+        self.expiring.lock().retain(|&device| device != identity.0);
         Ok(())
     }
 
     /// Make the mount whose root `path` shows read-only or writable
     /// (`mount` with `MS_REMOUNT`). `EINVAL` if it shows no mounted root.
     pub fn set_read_only(&self, start: &Arc<Location>, path: &str, read_only: bool) -> Result<()> {
+        let flags = if read_only { MOUNT_READ_ONLY } else { 0 };
+        self.set_flags(start, path, flags)
+    }
+
+    /// Give the mount whose root `path` shows `flags` (`MOUNT_*`), as
+    /// `mount` with `MS_REMOUNT` does.
+    pub fn set_flags(&self, start: &Arc<Location>, path: &str, flags: u32) -> Result<()> {
         let identity = self.resolve(start, path, true)?.identity();
         let mut mounts = self.mounts.lock();
         let mount = mounts
@@ -172,16 +250,22 @@ impl Vfs {
                 (metadata.device, metadata.inode) == identity
             })
             .ok_or(Errno::EINVAL)?;
-        mount.3 = read_only;
+        mount.3 = flags;
         Ok(())
+    }
+
+    /// The flags of the mounts of the file system with `device`.
+    pub fn flags_of(&self, device: u64) -> u32 {
+        self.mounts
+            .lock()
+            .iter()
+            .filter(|(_, root, _, _)| root.metadata().device == device)
+            .fold(0, |flags, mount| flags | mount.3)
     }
 
     /// Whether the file system with `device` is mounted read-only.
     pub fn is_read_only(&self, device: u64) -> bool {
-        self.mounts
-            .lock()
-            .iter()
-            .any(|(_, root, _, read_only)| *read_only && root.metadata().device == device)
+        self.flags_of(device) & MOUNT_READ_ONLY != 0
     }
 
     /// `EROFS` if what is on `device` may not change.
@@ -247,6 +331,9 @@ impl Vfs {
                 Some(offset) => {
                     inode = mounts[from + offset].1.clone();
                     from += offset + 1;
+                    // Entered: no longer unused (MNT_EXPIRE).
+                    let device = inode.metadata().device;
+                    self.expiring.lock().retain(|&marked| marked != device);
                 }
                 None => break,
             }
@@ -323,6 +410,10 @@ impl Vfs {
             }
             let inode = self.crossed(here.inode.lookup(name)?);
             if inode.kind() == FileType::Symlink && (!last || follow || trailing_slash) {
+                // A mount that follows no symbolic links (nosymfollow).
+                if self.flags_of(inode.metadata().device) & MOUNT_NO_SYMFOLLOW != 0 {
+                    return Err(Errno::ELOOP);
+                }
                 *links += 1;
                 if *links > SYMLINK_MAX {
                     return Err(Errno::ELOOP);
@@ -489,6 +580,10 @@ impl Vfs {
         if options.truncate && options.write && kind == FileType::Regular {
             location.inode.truncate(0)?;
         }
+        *OPEN_ON
+            .lock()
+            .entry(location.inode.metadata().device)
+            .or_default() += 1;
         Ok(OpenFile {
             location,
             options,
@@ -794,6 +889,19 @@ pub struct OpenFile {
     location: Arc<Location>,
     options: OpenOptions,
     offset: SpinLock<u64>,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let device = self.location.inode.metadata().device;
+        let mut open = OPEN_ON.lock();
+        if let Some(count) = open.get_mut(&device) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                open.remove(&device);
+            }
+        }
+    }
 }
 
 impl OpenFile {
