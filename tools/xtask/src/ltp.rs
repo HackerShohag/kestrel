@@ -256,7 +256,7 @@ while IFS= read -r line <&3; do
     esac
     code=$?
     if [ $code -ne 0 ] && [ $code -ne 32 ]; then
-        tail -n 12 /tmp/ltp.out | sed \"s/^/LTP-LOG $name: /\"
+        tail -n 30 /tmp/ltp.out | sed \"s/^/LTP-LOG $name: /\"
     fi
     echo \"LTP-RESULT $name $code\"
 done
