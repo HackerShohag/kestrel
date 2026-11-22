@@ -2129,9 +2129,19 @@ extern "C" fn program_main(stack: *const u64) -> ! {
         heap.read_volatile() == 1 && heap.add(99_999).read_volatile() == 2
     };
     let shrunk = call(nr::BRK, start, 0, 0) as u64;
+    // Again, ending inside a page (as LTP's brk01 does), with the last
+    // byte written; then a page of the heap made read-only, and the heap
+    // grown past it (brk02).
+    let end = start + 2 * 4096 - 1;
+    let regrown = call(nr::BRK, end, 0, 0) as u64 == end;
+    // SAFETY: the heap reaches `end` now.
+    unsafe { (end as *mut u8).write_volatile(3) };
+    let protected = call(nr::MPROTECT, start + 4096, 4096, 1) == 0;
+    let past = call(nr::BRK, start + 3 * 4096, 0, 0) as u64 == start + 3 * 4096;
+    call(nr::BRK, start, 0, 0);
     checks.check(
         "brk",
-        grown == start + 100_000 && filled && shrunk == start,
+        grown == start + 100_000 && filled && shrunk == start && regrown && protected && past,
         "the heap did not grow and shrink",
     );
 
