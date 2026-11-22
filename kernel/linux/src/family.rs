@@ -305,6 +305,12 @@ impl Thread {
         if ignored && self.blocked() & bit == 0 {
             return true;
         }
+        if self
+            .process()
+            .is_some_and(|process| !process.may_queue(&info))
+        {
+            return false;
+        }
         let queued = self.pending.add(info);
         self.wake();
         // A signalfd may be waiting for it.
@@ -577,6 +583,9 @@ impl Shared {
         {
             return true;
         }
+        if !self.may_queue(&info) {
+            return false;
+        }
         let queued = self.pending.add(info);
         // Any thread may take it: wake them all, and they look.
         let threads = self.threads.lock().clone();
@@ -586,6 +595,31 @@ impl Shared {
         // A signalfd may be waiting for it.
         crate::poll::notify();
         queued
+    }
+
+    /// Whether `info` may be queued for the process: a real-time signal
+    /// that a process sent counts against its `RLIMIT_SIGPENDING` (on
+    /// Linux, against its user's; here, against the process's own
+    /// queues). Others always may, as Linux lets them past the limit.
+    fn may_queue(&self, info: &SigInfo) -> bool {
+        if info.number < signal::SIGRTMIN || info.code == signal::SI_KERNEL {
+            return true;
+        }
+        let Some(limit) = self
+            .inspect()
+            .and_then(|inspect| inspect.limit(crate::limits::RLIMIT_SIGPENDING).ok())
+        else {
+            return true;
+        };
+        // One queue lock at a time: they are of one class.
+        let own = self.pending.queue.lock().len();
+        let threads = self.threads.lock().clone();
+        let queued = own
+            + threads
+                .iter()
+                .map(|thread| thread.pending.queue.lock().len())
+                .sum::<usize>();
+        (queued as u64) < limit.soft
     }
 
     /// What sending `number` does at once, whatever the process's actions
