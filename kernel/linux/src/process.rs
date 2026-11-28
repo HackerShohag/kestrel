@@ -1198,6 +1198,14 @@ impl Process {
     /// default action, or set the program up to run its handler. Returns
     /// how the process ends if one ends it.
     fn deliver_signals(&mut self) -> Option<Exit> {
+        // Most returns to the program have nothing to do here: found out
+        // without a lock.
+        if self.restart.is_none()
+            && self.restore_mask.is_none()
+            && !self.thread.has_work(&self.shared)
+        {
+            return None;
+        }
         if let Some(exit) = self.shared.group_exit() {
             return Some(exit);
         }

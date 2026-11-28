@@ -238,6 +238,11 @@ pub struct Shared {
     /// Set by `exit_group` or a fatal signal: every thread ends, and the
     /// process ends so.
     group_exit: SpinLock<Option<Exit>>,
+    /// `group_exit` is set, or the process is stopped (`state.stopped`):
+    /// mirrors, read without a lock by [`Thread::has_work`] on every return
+    /// to the program.
+    exiting: AtomicBool,
+    stopped_now: AtomicBool,
     /// Woken when a child exits: what `wait4` waits on.
     children_changed: WaitQueue,
     /// Who it is: user and group IDs.
@@ -543,6 +548,18 @@ impl Thread {
         self.blocked.load(Ordering::Acquire)
     }
 
+    /// Whether going back to the program needs signal work first: a
+    /// signal it does not block, for it or for `process`, the process
+    /// ending or stopped, or the thread doomed. Takes no lock; anything
+    /// that sets one of these wakes the thread or kicks its CPU after.
+    pub fn has_work(&self, process: &Shared) -> bool {
+        let pending = self.pending.load() | process.pending.load();
+        pending & !self.blocked() != 0
+            || self.doomed()
+            || process.exiting.load(Ordering::Acquire)
+            || process.stopped_now.load(Ordering::Acquire)
+    }
+
     pub fn set_blocked(&self, mask: u64) {
         self.blocked.store(mask & !UNBLOCKABLE, Ordering::Release);
     }
@@ -622,6 +639,8 @@ impl Shared {
             ignored: AtomicU64::new(signal::DEFAULT_IGNORED),
             threads: SpinLock::new(Vec::new()),
             group_exit: SpinLock::new(None),
+            exiting: AtomicBool::new(false),
+            stopped_now: AtomicBool::new(false),
             children_changed: WaitQueue::new(),
             inspect: SpinLock::new(None),
             command: SpinLock::new(Command::default()),
@@ -676,6 +695,7 @@ impl Shared {
         {
             let mut state = self.state.lock();
             state.stopped = true;
+            self.stopped_now.store(true, Ordering::Release);
             state.report = Some(Event::Traced(info.number));
         }
         self.tell_parent(signal::CLD_TRAPPED, i32::from(info.number));
@@ -703,6 +723,7 @@ impl Shared {
         *self.trace_stop.lock() = None;
         let mut state = self.state.lock();
         state.stopped = false;
+        self.stopped_now.store(false, Ordering::Release);
         if state.report == Some(Event::Traced(info.number)) {
             state.report = None;
         }
@@ -905,6 +926,7 @@ impl Shared {
             let mut group_exit = self.group_exit.lock();
             if group_exit.is_none() {
                 *group_exit = Some(exit);
+                self.exiting.store(true, Ordering::Release);
             }
         }
         let threads = self.threads.lock().clone();
@@ -1041,6 +1063,7 @@ impl Shared {
                 return;
             }
             state.stopped = true;
+            self.stopped_now.store(true, Ordering::Release);
             state.report = Some(Event::Stopped(number));
         }
         self.tell_parent(signal::CLD_STOPPED, i32::from(number));
@@ -1057,6 +1080,7 @@ impl Shared {
             let was = state.stopped;
             if was {
                 state.stopped = false;
+                self.stopped_now.store(false, Ordering::Release);
                 state.report = Some(Event::Continued);
             }
             was
@@ -1121,6 +1145,7 @@ impl Shared {
             let mut state = self.state.lock();
             state.exit = Some(exit);
             state.stopped = false;
+            self.stopped_now.store(false, Ordering::Release);
             state.report = None;
             (
                 state.parent.as_ref().and_then(Weak::upgrade),
