@@ -35,6 +35,8 @@ pub enum Target {
 pub enum Kind {
     Tmpfs,
     Proc,
+    /// Mounted from the block device the `source` option names.
+    Ext2,
 }
 
 impl Kind {
@@ -43,6 +45,7 @@ impl Kind {
         match name {
             b"tmpfs" | b"ramfs" => Ok(Kind::Tmpfs),
             b"proc" => Ok(Kind::Proc),
+            b"ext2" => Ok(Kind::Ext2),
             _ => Err(Errno::ENODEV),
         }
     }
@@ -108,6 +111,17 @@ impl Context {
             }
         }
         text
+    }
+
+    /// The `source` option's value: what to mount from.
+    pub fn source(&self) -> Option<String> {
+        let state = self.state.lock();
+        state
+            .options
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "source")
+            .and_then(|(_, value)| value.clone())
     }
 
     /// Whether the options ask for read-only (the last of `ro` and `rw`).

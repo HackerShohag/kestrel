@@ -263,6 +263,10 @@ const TESTS: &[(&str, Test)] = &[
     ("lfs: /data is mounted", block::data_is_mounted),
     ("busybox: a shell script runs", busybox::a_shell_script_runs),
     (
+        "busybox: an ext2 file system on a loop device",
+        busybox::an_ext2_file_system_on_a_loop_device,
+    ),
+    (
         "busybox: the shell reads the terminal",
         busybox::the_shell_reads_the_terminal,
     ),

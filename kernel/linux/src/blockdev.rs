@@ -27,6 +27,16 @@ pub fn register(rdev: (u32, u32), disk: Arc<Disk>) {
     DISKS.lock().insert(rdev, disk);
 }
 
+/// The disk of the block device numbered `rdev`, for a file system to be
+/// mounted from: a registered disk, or a loop device as it is bound now
+/// (`ENXIO` for neither, or an unbound loop device).
+pub fn disk(rdev: (u32, u32)) -> Result<Arc<Disk>> {
+    if rdev.0 == crate::loopdev::MAJOR {
+        return crate::loopdev::device(rdev.1)?.disk();
+    }
+    DISKS.lock().get(&rdev).cloned().ok_or(Errno::ENXIO)
+}
+
 /// Open the block device a node numbered `rdev` stands for (`ENXIO` if
 /// there is none), as the open file `node`.
 pub fn open(rdev: (u32, u32), node: OpenFile) -> Result<Arc<dyn File>> {

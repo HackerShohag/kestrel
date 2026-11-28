@@ -104,3 +104,30 @@ pub fn the_shell_reads_the_terminal() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// An ext2 image made by BusyBox's `mke2fs` in a file, bound to a loop
+/// device, mounted, changed, and mounted again: what was written is there.
+const EXT2_SCRIPT: &str = "dd if=/dev/zero of=/tmp/ext2.img bs=1024 count=4096 2>/dev/null; \
+                           mke2fs -F /tmp/ext2.img >/dev/null 2>&1 || echo no-mkfs; \
+                           losetup /dev/loop1 /tmp/ext2.img || echo no-loop; \
+                           mkdir -p /tmp/ext2; mount -t ext2 /dev/loop1 /tmp/ext2 || echo no-mount; \
+                           echo hello > /tmp/ext2/f; mkdir /tmp/ext2/d; mv /tmp/ext2/f /tmp/ext2/d/g; \
+                           ln -s d/g /tmp/ext2/link; ls /tmp/ext2; \
+                           umount /tmp/ext2; mount -t ext2 /dev/loop1 /tmp/ext2; cat /tmp/ext2/link; \
+                           rm -r /tmp/ext2/d; ls /tmp/ext2; umount /tmp/ext2; losetup -d /dev/loop1; exit 4";
+const EXT2_EXPECTED: &str = "d\nlink\nlost+found\nhello\nlink\nlost+found\n";
+
+pub fn an_ext2_file_system_on_a_loop_device() -> Result<(), String> {
+    if !present() {
+        return Ok(());
+    }
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", EXT2_SCRIPT.as_bytes()];
+    let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    if exit != Exit::Code(4) || text != EXT2_EXPECTED {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    Ok(())
+}

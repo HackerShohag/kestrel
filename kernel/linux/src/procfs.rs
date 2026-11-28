@@ -508,7 +508,7 @@ impl ProcInode {
                 );
             }
             "filesystems" => {
-                out.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\n\tkestrel-lfs\n")
+                out.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\n\tkestrel-lfs\n\text2\n")
             }
             _ => {}
         }

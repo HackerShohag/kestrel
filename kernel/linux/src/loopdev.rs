@@ -352,18 +352,22 @@ impl Loop {
             new.name = info.name;
         }
         new.size = new.measure();
+        *binding = Some(new.clone());
+        // Not under the lock: writing /sys walks the mount table, which
+        // asks mounted file systems, which may read through this device.
+        drop(binding);
         publish(vfs, self.index, Some(&new));
-        *binding = Some(new);
         Ok(())
     }
 
     /// `LOOP_CLR_FD`.
     pub fn unbind(&self, vfs: &Vfs) -> Result<()> {
-        let mut binding = self.binding.lock();
-        if binding.take().is_none() {
+        // The file goes after the lock: closing it takes the VFS's locks.
+        let old = self.binding.lock().take();
+        if old.is_none() {
             return Err(Errno::ENXIO);
         }
-        drop(binding);
+        drop(old);
         publish(vfs, self.index, None);
         Ok(())
     }
@@ -383,10 +387,12 @@ impl Loop {
         {
             return Err(Errno::EINVAL);
         }
-        current.file = file;
+        let old = core::mem::replace(&mut current.file, file);
         current.size = current.measure();
         let now = current.clone();
         drop(binding);
+        // As in `unbind`: the old file goes after the lock.
+        drop(old);
         publish(vfs, self.index, Some(&now));
         Ok(())
     }
@@ -514,6 +520,72 @@ impl Loop {
         }
         let len = (data.len() as u64).min(binding.size - offset) as usize;
         binding.file.write_at(binding.offset + offset, &data[..len])
+    }
+}
+
+/// A bound loop device as the block layer sees it, for mounting what is
+/// on it: whole 4 KiB blocks of the bound file, as big as the device was
+/// when it was made.
+struct LoopDisk {
+    device: Arc<Loop>,
+    blocks: u64,
+}
+
+impl kestrel_blk::Device for LoopDisk {
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn submit(
+        &self,
+        _queue: usize,
+        mut request: kestrel_blk::Request,
+        done: kestrel_blk::Completion,
+    ) {
+        let at = request.block * kestrel_blk::BLOCK_SIZE as u64;
+        let result = match request.operation {
+            kestrel_blk::Operation::Read => {
+                // What the file does not hold reads as zeros.
+                request.data.fill(0);
+                self.device.read_at(at, &mut request.data).map(|_| ())
+            }
+            kestrel_blk::Operation::Write => {
+                let mut done = 0;
+                let mut result = Ok(());
+                while done < request.data.len() {
+                    match self
+                        .device
+                        .write_at(at + done as u64, &request.data[done..])
+                    {
+                        Ok(0) => {
+                            result = Err(Errno::EIO);
+                            break;
+                        }
+                        Ok(wrote) => done += wrote,
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    }
+                }
+                result
+            }
+            kestrel_blk::Operation::Flush => Ok(()),
+        };
+        done.complete(result.map(|()| request.data));
+    }
+}
+
+impl Loop {
+    /// The device as a disk, for a file system to be mounted from (`ENXIO`
+    /// while it is not bound).
+    pub fn disk(self: &Arc<Self>) -> Result<Arc<kestrel_blk::Disk>> {
+        let size = self.bound()?.size;
+        let device = Arc::new(LoopDisk {
+            device: self.clone(),
+            blocks: size / kestrel_blk::BLOCK_SIZE as u64,
+        });
+        Ok(Arc::new(kestrel_blk::Disk::new(device)))
     }
 }
 

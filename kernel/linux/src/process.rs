@@ -7318,10 +7318,26 @@ impl Process {
                     Self::new_tmpfs(core::str::from_utf8(&options).unwrap_or(""))
                 }
                 b"proc" => crate::procfs::new(self.vfs),
+                b"ext2" => {
+                    let source = self.path(source)?;
+                    self.mount_ext2(&source)?
+                }
                 _ => return Err(Errno::ENODEV),
             }
         };
         self.vfs.mount_flags(&cwd, &target, root, kept).map(|()| 0)
+    }
+
+    /// The root of the ext2 file system on the block device at `source`:
+    /// `ENOTBLK` for what is not a block device, `ENXIO` for a device with
+    /// nothing behind it, `EINVAL` for what is not ext2.
+    fn mount_ext2(&self, source: &str) -> Result<Arc<dyn kestrel_vfs::Inode>> {
+        let node = self.vfs.stat_as(&self.creds(), &self.cwd(), source, true)?;
+        if node.kind != FileType::BlockDevice {
+            return Err(Errno::ENOTBLK);
+        }
+        let disk = crate::blockdev::disk(node.rdev)?;
+        kestrel_ext2::mount(disk)
     }
 
     /// A tmpfs as `mount` and `fsconfig` make it: `size=` from `options`,
@@ -7404,6 +7420,10 @@ impl Process {
                 let root = match kind {
                     mountapi::Kind::Tmpfs => Self::new_tmpfs(&context.options()),
                     mountapi::Kind::Proc => crate::procfs::new(self.vfs),
+                    mountapi::Kind::Ext2 => {
+                        let source = context.source().ok_or(Errno::EINVAL)?;
+                        self.mount_ext2(&source)?
+                    }
                 };
                 context.set_created(root)?;
             }
