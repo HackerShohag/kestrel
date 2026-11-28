@@ -4981,8 +4981,10 @@ impl Process {
     }
 
     /// Run `action` on the socket at `fd`; `ENOTSOCK` if it is not one.
+    /// An `O_PATH` descriptor is no file to a socket call: `EBADF`, as
+    /// Linux's lookup skips those.
     fn with_socket<R>(&self, fd: u64, action: impl FnOnce(&SocketFile) -> Result<R>) -> Result<R> {
-        let file = self.files().get(fd)?;
+        let file = self.not_path_only(fd)?;
         action(file.socket().ok_or(Errno::ENOTSOCK)?)
     }
 
