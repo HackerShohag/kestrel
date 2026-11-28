@@ -12,7 +12,12 @@
 //! pointer on the task's kernel stack (seven pushes, leaving the stack
 //! pointer 16-byte aligned), records that stack pointer as the one to use on
 //! the way back (for `syscall` in the per-CPU area, for traps in the TSS),
-//! loads the user registers and leaves with `iretq`.
+//! loads the user registers and leaves with `iretq`, or with `sysretq` when
+//! `rcx` and `r11` already hold the instruction pointer and flags (as they
+//! do after a system call, by the `syscall` instruction's convention).
+//! `sysretq` is cheaper; it takes the instruction pointer from `rcx` and
+//! the flags from `r11`, so it can only be used when the program would see
+//! those values there anyway.
 //!
 //! Coming back: `syscall_entry` and `trap_from_user` both end up on that
 //! recorded stack position, store the user registers into the context found
@@ -127,6 +132,14 @@ impl ReturnReason {
 // `trap_common` with the stack holding: vector, error code, rip, cs, rflags,
 // rsp, ss, and above them the context pointer pushed by `user_enter`.
 // Both return paths reset RFLAGS to a known state for kernel code.
+//
+// The `sysretq` path (`rsi` non-zero) switches to the user stack before
+// `swapgs` and `sysretq`, with interrupts masked. What can still arrive
+// there runs on a stack of its own (NMI, machine check: IST) or cannot
+// happen (debug traps: the kernel runs with TF clear and sets no
+// breakpoints). `sysretq` would fault in ring 0 on a non-canonical `rcx`;
+// `execute` only gets here with `rip` below `USER_END`. By the GDT's
+// layout, `sysretq` loads the user code and data selectors.
 global_asm!(
     r#"
 .text
@@ -141,6 +154,8 @@ user_enter:
     push rdi
     mov gs:[{kernel_rsp}], rsp
     mov gs:[{tss_rsp0}], rsp
+    test rsi, rsi
+    jnz 2f
     push {user_ss}
     push qword ptr [rdi + {rsp}]
     push qword ptr [rdi + {rflags}]
@@ -163,6 +178,25 @@ user_enter:
     mov rdi, [rdi + 0x28]
     swapgs
     iretq
+2:
+    mov rcx, [rdi + {rip}]
+    mov r11, [rdi + {rflags}]
+    mov rax, [rdi + 0x00]
+    mov rbx, [rdi + 0x08]
+    mov rdx, [rdi + 0x18]
+    mov rsi, [rdi + 0x20]
+    mov rbp, [rdi + 0x30]
+    mov r8, [rdi + 0x38]
+    mov r9, [rdi + 0x40]
+    mov r10, [rdi + 0x48]
+    mov r12, [rdi + 0x58]
+    mov r13, [rdi + 0x60]
+    mov r14, [rdi + 0x68]
+    mov r15, [rdi + 0x70]
+    mov rsp, [rdi + {rsp}]
+    mov rdi, [rdi + 0x28]
+    swapgs
+    sysretq
 
 .global syscall_entry
 syscall_entry:
@@ -259,14 +293,16 @@ trap_from_user:
 unsafe extern "sysv64" {
     /// Run user code with the registers in `context` until it traps or
     /// makes a system call, then store its registers back. Returns 0 for a
-    /// system call and 1 for a trap.
+    /// system call and 1 for a trap. A non-zero `sysret` leaves with
+    /// `sysretq`, which puts `rip` in `rcx` and `rflags` in `r11`.
     ///
     /// # Safety
     /// Interrupts must be masked. `context.rip` and `context.rsp` must be
     /// canonical, `context.rflags` must have the interrupt flag set and no
     /// privileged bits, and the active address space must be a user
-    /// address space sharing the kernel half.
-    fn user_enter(context: *mut UserContext) -> u64;
+    /// address space sharing the kernel half. With `sysret`, `context.rip`
+    /// must also be below `USER_END`.
+    fn user_enter(context: *mut UserContext, sysret: u64) -> u64;
     fn syscall_entry();
 }
 
@@ -377,10 +413,14 @@ impl UserContext {
             regs::wrmsr(regs::MSR_KERNEL_GS_BASE, self.gs_base);
         }
 
+        // `sysretq` loses nothing when `rcx` and `r11` already hold what it
+        // puts there.
+        let sysret = self.rcx == self.rip && self.r11 == self.rflags;
         // SAFETY: interrupts are masked (`irq`), the instruction and stack
-        // pointers were validated and the flags sanitised above, and `vm`,
-        // a user address space sharing the kernel half, was just activated.
-        let trapped = unsafe { user_enter(self) } != 0;
+        // pointers were validated (`rip` below `USER_END`) and the flags
+        // sanitised above, and `vm`, a user address space sharing the
+        // kernel half, was just activated.
+        let trapped = unsafe { user_enter(self, u64::from(sysret)) } != 0;
 
         // Still with interrupts masked, on whatever CPU the program ran.
         let reason = if !trapped {
