@@ -90,6 +90,10 @@ mod nr {
     pub const FTRUNCATE: u64 = 77;
     pub const RECVMSG: u64 = 47;
     pub const EVENTFD2: u64 = 290;
+    pub const IO_SETUP: u64 = 206;
+    pub const IO_DESTROY: u64 = 207;
+    pub const IO_GETEVENTS: u64 = 208;
+    pub const IO_SUBMIT: u64 = 209;
     pub const TIMERFD_CREATE: u64 = 283;
     pub const TIMERFD_SETTIME: u64 = 286;
     pub const TIMERFD_GETTIME: u64 = 287;
@@ -216,6 +220,10 @@ mod nr {
     pub const FTRUNCATE: u64 = 46;
     pub const RECVMSG: u64 = 212;
     pub const EVENTFD2: u64 = 19;
+    pub const IO_SETUP: u64 = 0;
+    pub const IO_DESTROY: u64 = 1;
+    pub const IO_SUBMIT: u64 = 2;
+    pub const IO_GETEVENTS: u64 = 4;
     pub const TIMERFD_CREATE: u64 = 85;
     pub const TIMERFD_SETTIME: u64 = 86;
     pub const TIMERFD_GETTIME: u64 = 87;
@@ -1927,6 +1935,66 @@ fn network6(checks: &mut Checks) {
     );
 }
 
+/// Asynchronous I/O: a write and a read submitted together complete, the
+/// read signalling an eventfd, and the context is gone once destroyed.
+fn asynchronous_io(checks: &mut Checks) {
+    const PWRITE: u16 = 1;
+    const PREAD: u16 = 0;
+    const IOCB_FLAG_RESFD: u32 = 1;
+    const O_RDWR: u64 = 2;
+    const O_CREAT: u64 = 0o100;
+    let fd = open("/tmp/aio", O_CREAT | O_RDWR, 0o600);
+    let eventfd = call(nr::EVENTFD2, 0, 0, 0);
+    let mut context = 0u64;
+    let set_up = call(nr::IO_SETUP, 8, &raw mut context as u64, 0) == 0 && context != 0;
+    let written = *b"asynchronous";
+    let mut read = [0u8; 12];
+    let iocb = |data: u64, opcode: u16, buffer: u64, flags: u32| {
+        let mut iocb = [0u8; 64];
+        iocb[..8].copy_from_slice(&data.to_le_bytes());
+        iocb[16..18].copy_from_slice(&opcode.to_le_bytes());
+        iocb[20..24].copy_from_slice(&(fd as u32).to_le_bytes());
+        iocb[24..32].copy_from_slice(&buffer.to_le_bytes());
+        iocb[32..40].copy_from_slice(&12u64.to_le_bytes());
+        iocb[56..60].copy_from_slice(&flags.to_le_bytes());
+        iocb[60..64].copy_from_slice(&(eventfd as u32).to_le_bytes());
+        iocb
+    };
+    let write_cb = iocb(7, PWRITE, written.as_ptr() as u64, 0);
+    let read_cb = iocb(8, PREAD, read.as_mut_ptr() as u64, IOCB_FLAG_RESFD);
+    let list = [write_cb.as_ptr() as u64, read_cb.as_ptr() as u64];
+    let submitted = call(nr::IO_SUBMIT, context, 2, list.as_ptr() as u64);
+    let mut events = [0u8; 64];
+    let collected = syscall(
+        nr::IO_GETEVENTS,
+        [context, 2, 2, events.as_mut_ptr() as u64, 0, 0],
+    );
+    let word = |at: usize| u64::from_le_bytes(events[at..at + 8].try_into().unwrap());
+    // Data, then the result of each, in the order submitted.
+    let results = (word(0), word(16), word(32), word(48)) == (7, 12, 8, 12);
+    let mut count = [0u8; 8];
+    let signalled = call(nr::READ, eventfd as u64, count.as_mut_ptr() as u64, 8) == 8
+        && u64::from_le_bytes(count) == 1;
+    let destroyed = call(nr::IO_DESTROY, context, 0, 0) == 0;
+    let gone = call(nr::IO_SUBMIT, context, 2, list.as_ptr() as u64) == -22;
+    call(nr::CLOSE, eventfd as u64, 0, 0);
+    call(nr::CLOSE, fd as u64, 0, 0);
+    let mut buffer = [0u8; 128];
+    call(nr::UNLINKAT, AT_FDCWD, path("/tmp/aio", &mut buffer), 0);
+    checks.check(
+        "asynchronous i/o",
+        set_up
+            && submitted == 2
+            && collected == 2
+            && results
+            && read == written
+            && signalled
+            && destroyed
+            && gone,
+        "submitted requests did not complete, signal their eventfd, or outlived the context",
+    );
+}
+
 /// File leases: an open that conflicts with one breaks it, telling the
 /// holder (`SIGIO`) and waiting until it gives way; while it is being
 /// broken the holder can lower it only as far as the opener needs.
@@ -3465,6 +3533,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     network6(&mut checks);
     ping_socket(&mut checks);
     leases(&mut checks);
+    asynchronous_io(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

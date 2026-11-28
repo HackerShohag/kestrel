@@ -32,6 +32,8 @@
 extern crate alloc;
 
 pub mod abi;
+#[cfg(target_os = "none")]
+pub mod aio;
 pub mod credentials;
 pub mod elf;
 pub mod kconfig;

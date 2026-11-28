@@ -41,7 +41,7 @@ CONFIG_BLOCK=y
 CONFIG_BLK_DEV_RAM=y
 # CONFIG_MODULES is not set
 # CONFIG_SWAP is not set
-# CONFIG_AIO is not set
+CONFIG_AIO=y
 # CONFIG_IO_URING is not set
 # CONFIG_INOTIFY_USER is not set
 # CONFIG_FANOTIFY is not set

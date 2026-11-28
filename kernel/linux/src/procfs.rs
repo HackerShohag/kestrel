@@ -59,7 +59,8 @@ const PER_PROCESS: [(&str, FileType); 14] = [
 /// has them. Read-only.
 /// Paths below `/proc/sys`, a subdirectory after its parent.
 const SYS_DIRECTORIES: [&str; 5] = ["fs", "fs/inotify", "fs/mqueue", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 32] = [
+const SYS: [(&str, &str, &str); 33] = [
+    ("fs", "aio-max-nr", "65536\n"),
     ("fs", "file-max", "1048576\n"),
     ("fs", "lease-break-time", "45\n"),
     ("fs/inotify", "max_queued_events", "16384\n"),

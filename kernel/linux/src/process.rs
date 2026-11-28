@@ -363,6 +363,8 @@ pub struct Group {
     sem_undo: SpinLock<Vec<(i32, u16, i32)>>,
     /// `ITIMER_VIRTUAL`, `ITIMER_PROF` and where `RLIMIT_CPU` stands.
     cpu_timers: SpinLock<CpuTimers>,
+    /// Asynchronous I/O contexts (`io_setup`).
+    aio: crate::aio::Contexts,
 }
 
 /// The process's CPU-time timers: `ITIMER_VIRTUAL` (user time) and
@@ -433,6 +435,7 @@ impl Group {
             shm: SpinLock::new(Vec::new()),
             sem_undo: SpinLock::new(Vec::new()),
             cpu_timers: SpinLock::new(CpuTimers::default()),
+            aio: crate::aio::Contexts::default(),
         })
     }
 
@@ -1879,7 +1882,9 @@ impl Process {
         self.actions_changed();
         self.saved.clear();
         self.alt_stack = None;
-        // The old program's memory is gone, its attachments with it.
+        // The old program's memory is gone, its attachments and
+        // asynchronous I/O contexts with it.
+        drop(self.group.aio.clear());
         let attached = core::mem::take(&mut *self.group.shm.lock());
         let now = wall_clock().as_secs();
         for (_, _, id) in attached {
@@ -4259,6 +4264,23 @@ impl Process {
                 self.poll(a[0], a[1], timeout)
             }
             Call::Sendfile => self.sendfile(a[0], a[1], a[2], a[3]),
+            Call::IoSetup => self.io_setup(a[0], a[1]),
+            Call::IoDestroy => {
+                let context = self.group.aio.remove(a[0])?;
+                let _ = self.memory().unmap(context.base, context.len);
+                Ok(0)
+            }
+            Call::IoSubmit => self.io_submit(a[0], a[1], a[2]),
+            Call::IoCancel => {
+                // The request's key is read first; nothing is ever in
+                // flight to cancel.
+                let mut key = [0u8; 4];
+                self.memory().read(user_address(a[1], 8)?, &mut key)?;
+                self.group.aio.get(a[0])?;
+                Err(Errno::EINVAL)
+            }
+            Call::IoGetevents => self.io_getevents(a[0], a[1], a[2], a[3], a[4], 0),
+            Call::IoPgetevents => self.io_getevents(a[0], a[1], a[2], a[3], a[4], a[5]),
             Call::Unsupported => Err(Errno::ENOSYS),
             Call::ArchPrctl => self.arch_prctl(a[0], a[1]),
             Call::ClockGettime => {
@@ -8351,6 +8373,222 @@ impl Process {
             }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// `io_setup`: a context for `nr_events` requests, named by a page
+    /// mapped for it (see [`crate::aio`]), whose address goes to `at`,
+    /// which has to hold 0.
+    fn io_setup(&mut self, nr_events: u64, at: u64) -> Result<u64> {
+        let mut current = [0u8; 8];
+        self.memory().read(at, &mut current)?;
+        if current != [0; 8] || nr_events as u32 == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let asked = crate::aio::Contexts::reserve(nr_events as u32)?;
+        const PAGE: u64 = 4096;
+        let base = match self.mmap(0, PAGE, 3, 0x22, u64::MAX, 0) {
+            Ok(base) => base,
+            Err(error) => {
+                crate::aio::Contexts::unreserve(asked);
+                return Err(error);
+            }
+        };
+        self.group.aio.add(base, PAGE, asked);
+        if let Err(error) = self.memory().write(at, &base.to_le_bytes()) {
+            let _ = self.group.aio.remove(base);
+            let _ = self.memory().unmap(base, PAGE);
+            return Err(error);
+        }
+        Ok(0)
+    }
+
+    /// `io_submit`: carry out up to `nr` requests (`struct iocb`s whose
+    /// addresses are at `list`) and queue their completions. How many were
+    /// taken; an error only if the first was refused.
+    fn io_submit(&mut self, id: u64, nr: u64, list: u64) -> Result<u64> {
+        if (nr as i64) < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let context = self.group.aio.get(id)?;
+        let mut done = 0;
+        while done < nr {
+            match self.submit_one(&context, list.wrapping_add(done * 8)) {
+                Ok(()) => done += 1,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    fn submit_one(&mut self, context: &crate::aio::Context, at: u64) -> Result<()> {
+        const PREAD: u16 = 0;
+        const PWRITE: u16 = 1;
+        const FSYNC: u16 = 2;
+        const FDSYNC: u16 = 3;
+        const PREADV: u16 = 7;
+        const PWRITEV: u16 = 8;
+        const IOCB_FLAG_RESFD: u32 = 1;
+        let mut pointer = [0u8; 8];
+        self.memory().read(at, &mut pointer)?;
+        let address = u64::from_le_bytes(pointer);
+        let mut iocb = [0u8; 64];
+        self.memory().read(address, &mut iocb)?;
+        let word = |at: usize| u64::from_le_bytes(iocb[at..at + 8].try_into().expect("8 bytes"));
+        let half = |at: usize| u32::from_le_bytes(iocb[at..at + 4].try_into().expect("4 bytes"));
+        let (data, opcode, fd) = (word(0), u16::from_le_bytes([iocb[16], iocb[17]]), half(20));
+        let (buffer, len, offset) = (word(24), word(32), word(40));
+        let (reserved, flags, resfd) = (word(48), half(56), half(60));
+        if reserved != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let signal = if flags & IOCB_FLAG_RESFD != 0 {
+            let file = self.files().get(u64::from(resfd))?;
+            file.eventfd().ok_or(Errno::EINVAL)?;
+            Some(file)
+        } else {
+            None
+        };
+        let file = self.files().get(u64::from(fd))?;
+        let (reads, writes) = (file.access_mode() != 1, file.access_mode() != 0);
+        match opcode {
+            PREAD | PREADV if !reads => return Err(Errno::EBADF),
+            PWRITE | PWRITEV if !writes => return Err(Errno::EBADF),
+            PREAD | PWRITE | PREADV | PWRITEV | FSYNC | FDSYNC => {}
+            _ => return Err(Errno::EINVAL),
+        }
+        if !context.has_room() {
+            return Err(Errno::EAGAIN);
+        }
+        // The request is taken; how it went is in its completion.
+        let pieces = match opcode {
+            PREAD | PWRITE => Ok(alloc::vec![(buffer, len)]),
+            PREADV | PWRITEV => self.iovec_array(buffer, len),
+            _ => Ok(alloc::vec::Vec::new()),
+        };
+        let result = pieces.and_then(|pieces| {
+            if (offset as i64) < 0 {
+                return Err(Errno::EINVAL);
+            }
+            if matches!(opcode, FSYNC | FDSYNC) {
+                return file.sync().map(|()| 0);
+            }
+            let mut moved = 0u64;
+            for (base, len) in pieces {
+                let len = len.min(io::MAX_TRANSFER as u64) as u32;
+                let op = if matches!(opcode, PREAD | PREADV) {
+                    Op::Read {
+                        fd: u64::from(fd),
+                        address: base,
+                        len,
+                        offset: Some(offset + moved),
+                    }
+                } else {
+                    Op::Write {
+                        fd: u64::from(fd),
+                        address: base,
+                        len,
+                        offset: Some(offset + moved),
+                    }
+                };
+                let step = io::execute(&self.group.memory, &self.group.files, &op, Mode::Wait)
+                    .expect("waiting gives a result")?;
+                moved += step;
+                if step < u64::from(len) {
+                    break;
+                }
+            }
+            Ok(moved)
+        });
+        let result = match result {
+            Ok(count) => count as i64,
+            Err(error) => -i64::from(error.0),
+        };
+        context.complete(crate::aio::event(data, address, result));
+        if let Some(eventfd) = signal.as_ref().and_then(|file| file.eventfd()) {
+            eventfd.signal();
+        }
+        Ok(())
+    }
+
+    /// `count` `struct iovec`s at `at`: where and how long.
+    fn iovec_array(&mut self, at: u64, count: u64) -> Result<Vec<(u64, u64)>> {
+        if count > 1024 {
+            return Err(Errno::EINVAL);
+        }
+        let mut raw = alloc::vec![0u8; count as usize * 16];
+        self.memory().read(at, &mut raw)?;
+        Ok(raw
+            .chunks_exact(16)
+            .map(|pair| {
+                let word =
+                    |at: usize| u64::from_le_bytes(pair[at..at + 8].try_into().expect("8 bytes"));
+                (word(0), word(8))
+            })
+            .collect())
+    }
+
+    /// `io_getevents` and `io_pgetevents` (whose `struct { sigmask, size }`
+    /// at `masking`, if any, holds while it waits): at least `least` and at
+    /// most `most` completions into the `struct io_event`s at `out`,
+    /// waiting at most the `struct timespec` at `timeout` (forever if
+    /// none).
+    fn io_getevents(
+        &mut self,
+        id: u64,
+        least: u64,
+        most: u64,
+        out: u64,
+        timeout: u64,
+        masking: u64,
+    ) -> Result<u64> {
+        let context = self.group.aio.get(id)?;
+        let (least, most) = (least as i64, most as i64);
+        if least < 0 || most < 0 || least > most {
+            return Err(Errno::EINVAL);
+        }
+        let timeout = if timeout == 0 {
+            None
+        } else {
+            Some(self.timespec(timeout)?)
+        };
+        if masking != 0 {
+            let mut pair = [0u8; 16];
+            self.memory().read(masking, &mut pair)?;
+            let mask = u64::from_le_bytes(pair[..8].try_into().expect("8 bytes"));
+            if mask != 0 {
+                let mut set = [0u8; 8];
+                self.memory().read(mask, &mut set)?;
+                self.restore_mask = Some(self.thread.blocked());
+                self.thread.set_blocked(u64::from_le_bytes(set));
+            }
+        }
+        let deadline = timeout.map(|timeout| time::now() + timeout);
+        loop {
+            let alive = self.group.aio.get(id).is_ok();
+            if context.completed() >= least as usize || !alive {
+                break;
+            }
+            if family::interrupted() {
+                return Err(Errno::EINTR);
+            }
+            let left = match deadline {
+                Some(deadline) => match deadline.checked_sub(time::now()) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => break,
+                },
+                None => Duration::from_millis(100),
+            };
+            let _ = context.ready.wait_until_timeout(left, || {
+                (context.completed() >= least as usize || family::interrupted()).then_some(())
+            });
+        }
+        let events = context.take(most as usize);
+        for (index, event) in events.iter().enumerate() {
+            self.memory()
+                .write(out + (index * crate::aio::EVENT_SIZE) as u64, event)?;
+        }
+        Ok(events.len() as u64)
     }
 
     /// `F_SETOWN` and `F_SETOWN_EX`: the process or group must exist.

@@ -91,6 +91,17 @@ impl EventFd {
         Ok(8)
     }
 
+    /// Add one, as a completion of asynchronous I/O does; at the top the
+    /// count stays.
+    pub fn signal(&self) {
+        let mut counter = self.counter.lock();
+        if *counter < COUNTER_MAX {
+            *counter += 1;
+        }
+        drop(counter);
+        poll::notify();
+    }
+
     fn add(&self, data: &[u8]) -> Result<usize> {
         let value = u64::from_le_bytes(
             data.get(..8)
@@ -113,6 +124,10 @@ impl EventFd {
 }
 
 impl File for EventFd {
+    fn eventfd(&self) -> Option<&EventFd> {
+        Some(self)
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         wait_for(|| None, || *self.counter.lock() > 0, || self.take(buffer))
     }

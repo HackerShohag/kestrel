@@ -158,6 +158,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The eventfd this is, for asynchronous I/O that signals one.
+    fn eventfd(&self) -> Option<&crate::events::EventFd> {
+        None
+    }
+
     /// The VFS file behind it, if there is one.
     fn vfs(&self) -> Option<&OpenFile> {
         None

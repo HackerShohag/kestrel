@@ -186,6 +186,13 @@ pub enum Call {
     Poll,
     Ppoll,
     Sendfile,
+    /// Asynchronous I/O.
+    IoSetup,
+    IoDestroy,
+    IoSubmit,
+    IoCancel,
+    IoGetevents,
+    IoPgetevents,
     /// Calls C libraries probe for and do without: `ENOSYS`, as from a
     /// kernel that predates them, and not logged (`rseq`).
     Unsupported,
@@ -307,6 +314,12 @@ pub fn call(number: u64) -> Option<Call> {
         26 => Msync,
         285 => Fallocate,
         284 => Eventfd,
+        206 => IoSetup,
+        207 => IoDestroy,
+        208 => IoGetevents,
+        209 => IoSubmit,
+        210 => IoCancel,
+        333 => IoPgetevents,
         290 => Eventfd2,
         282 => Signalfd,
         289 => Signalfd4,
@@ -572,6 +585,12 @@ pub fn call(number: u64) -> Option<Call> {
 pub fn call(number: u64) -> Option<Call> {
     use Call::*;
     Some(match number {
+        0 => IoSetup,
+        1 => IoDestroy,
+        2 => IoSubmit,
+        3 => IoCancel,
+        4 => IoGetevents,
+        292 => IoPgetevents,
         17 => Getcwd,
         23 => Dup,
         24 => Dup3,
