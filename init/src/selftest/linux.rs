@@ -52,6 +52,9 @@ pub fn a_static_program_runs() -> Result<(), String> {
         return Ok(());
     };
     let text = String::from_utf8_lossy(&output);
+    for line in text.lines().filter(|line| line.starts_with("measure: ")) {
+        kestrel_core::kprintln!("        {line}");
+    }
     if exit != Exit::Code(0) || !text.contains("linux-test: all passed") {
         for line in text.lines().filter(|line| !line.starts_with("ok ")) {
             kestrel_core::kprintln!("        {line}");

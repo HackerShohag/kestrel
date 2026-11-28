@@ -3092,6 +3092,20 @@ fn monotonic() -> u64 {
     time[0] * 1_000_000_000 + time[1]
 }
 
+/// How long the cheapest system call takes, for the log: a line
+/// `measure: getppid N ns`, which the self-test prints.
+fn measure_system_calls() {
+    const CALLS: u64 = 100_000;
+    let start = monotonic();
+    for _ in 0..CALLS {
+        call(nr::GETPPID, 0, 0, 0);
+    }
+    let took = monotonic() - start;
+    print("measure: getppid ");
+    print_number(took / CALLS);
+    print(" ns\n");
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn program_main(stack: *const u64) -> ! {
     // SAFETY: the kernel laid the stack out as Linux does: argc, the
@@ -3404,6 +3418,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
         );
     }
     let _ = nr::ARCH_PRCTL;
+    measure_system_calls();
 
     print("linux-test: ");
     if checks.failures == 0 {
