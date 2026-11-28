@@ -306,6 +306,10 @@ const TESTS: &[(&str, Test)] = &[
         user::unmap_range_is_one_flush,
     ),
     (
+        "user mode: scattered pages are unmapped with one flush",
+        user::scattered_pages_are_one_flush,
+    ),
+    (
         "user mode: a page unmapped while a CPU was away is gone on its return",
         user::a_page_unmapped_while_away_is_gone_on_return,
     ),

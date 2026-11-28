@@ -342,6 +342,16 @@ impl VmSpace {
         Ok(frame)
     }
 
+    /// Start unmapping pages one by one with a single round of flush
+    /// requests at the end: see [`Gather`].
+    pub fn gather(&self) -> Gather<'_> {
+        Gather {
+            vm: self,
+            pages: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
     /// Remove every mapping in `len` bytes starting at `start` and return
     /// the frames, in address order. Pages in the range that are not mapped
     /// are skipped. When this returns, no CPU can reach any of the frames
@@ -553,6 +563,58 @@ impl VmSpace {
             }
         }
         shoot_down(cpu, active & !(1 << cpu.index()));
+    }
+}
+
+/// Pages unmapped one by one, for one flush at the end: what unmapping
+/// scattered pages wants (`unmap` flushes for each).
+///
+/// [`unmap`](Gather::unmap) takes the mapping away at once; the frame is
+/// kept here until [`finish`](Gather::finish), or the drop, has flushed
+/// every CPU that has the space loaded. Until then a CPU may still reach
+/// the old page through its cached translation, which is safe because
+/// the frame is alive. Forgetting the gather leaks those frames, nothing
+/// worse.
+pub struct Gather<'a> {
+    vm: &'a VmSpace,
+    pages: Vec<usize>,
+    frames: Vec<UFrame>,
+}
+
+impl Gather<'_> {
+    /// Take the mapping at `vaddr` away, keeping its frame until the flush.
+    /// The frame is also returned, for a caller that maps it elsewhere.
+    pub fn unmap(&mut self, vaddr: usize) -> Result<UFrame, VmError> {
+        VmSpace::check_page(vaddr)?;
+        let frame = {
+            let mut tables = self.vm.inner.tables.lock();
+            let Tables { mapper, frames } = &mut *tables;
+            mapper
+                .as_mut()
+                .expect("the address space is alive")
+                .unmap(vaddr, PageSize::Size4K)?;
+            frames
+                .remove(&vaddr)
+                .expect("every mapped page has a frame")
+                .0
+        };
+        self.pages.push(vaddr);
+        self.frames.push(frame.clone());
+        Ok(frame)
+    }
+
+    /// Flush once for every page unmapped, then let their frames go.
+    /// Like [`VmSpace::unmap`], this waits for other CPUs.
+    pub fn finish(self) {}
+}
+
+impl Drop for Gather<'_> {
+    fn drop(&mut self) {
+        if !self.pages.is_empty() {
+            self.vm.flush(&self.pages);
+        }
+        // Only now: no CPU can reach them any more.
+        self.frames.clear();
     }
 }
 

@@ -768,6 +768,90 @@ pub fn unmap_range_is_one_flush() -> Result<(), String> {
     Ok(())
 }
 
+pub fn scattered_pages_are_one_flush() -> Result<(), String> {
+    // Every other page of 64 is mapped, and a reader on another CPU keeps
+    // touching the first. Unmapping them through a gather must stop the
+    // reader only once it is finished, cost one flush request for all,
+    // and free every frame.
+    const PAGES: usize = 64;
+    let before_frames = kestrel_mem::report().uncommitted_frames();
+    let vm = address_space()?;
+    for page in (0..PAGES).step_by(2) {
+        let frame = UFrame::alloc_zeroed().ok_or_else(oom)?;
+        vm.map(DATA + page * PAGE_SIZE, frame, VmPerms::READ_WRITE)
+            .map_err(|e| alloc::format!("mapping page {page}: {e:?}"))?;
+    }
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let fault = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_cpu = (cpu::current_id() + 1) % cpu::online_count();
+    let reader = {
+        let (vm, interrupts, fault, stop) =
+            (vm.clone(), interrupts.clone(), fault.clone(), stop.clone());
+        kestrel_sched::spawn_on(reader_cpu, "reader", move || {
+            let mut context = context(TOUCH);
+            while !stop.load(Ordering::Relaxed) {
+                match context.execute(&vm) {
+                    ReturnReason::Interrupted => {
+                        interrupts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    reason => {
+                        if let Some(address) = reason.memory_fault() {
+                            fault.store(address as u64, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                }
+            }
+            vm::leave_user_space();
+        })
+        .ok_or_else(oom)?
+    };
+    let nudger = Nudger::start()?;
+    let running = wait_until(Duration::from_secs(10), || {
+        interrupts.load(Ordering::Relaxed) >= 3
+    });
+    let requests = vm::flush_request_count();
+    let mut gather = vm.gather();
+    let mut unmapped = 0;
+    let mut refused = 0;
+    for page in 0..PAGES {
+        match gather.unmap(DATA + page * PAGE_SIZE) {
+            Ok(_) => unmapped += 1,
+            Err(VmError::NotMapped) => refused += 1,
+            Err(error) => return Err(alloc::format!("{error:?}")),
+        }
+    }
+    let gathered = vm::flush_request_count() - requests;
+    gather.finish();
+    let requests = vm::flush_request_count() - requests;
+    let faulted = wait_until(Duration::from_secs(5), || {
+        fault.load(Ordering::Relaxed) != 0
+    });
+    stop.store(true, Ordering::Relaxed);
+    reader.join();
+    nudger.stop();
+    check!(running, "the reader never ran");
+    check!(
+        (unmapped, refused) == (PAGES / 2, PAGES / 2),
+        "{} pages unmapped, {} refused",
+        unmapped,
+        refused
+    );
+    check!(gathered == 0, "{} flush requests before the end", gathered);
+    check!(requests <= 1, "{} flush requests for the gather", requests);
+    check!(faulted, "the reader kept using a page after the gather");
+    drop(vm);
+    vm::leave_user_space();
+    let after_frames = kestrel_mem::report().uncommitted_frames();
+    check!(
+        after_frames == before_frames,
+        "{} frames leaked",
+        before_frames as isize - after_frames as isize
+    );
+    Ok(())
+}
+
 pub fn lock_waiter_answers_flushes() -> Result<(), String> {
     // Another CPU has the address space loaded and waits for a spin lock
     // this task holds, with interrupts masked as spin locks have them.
