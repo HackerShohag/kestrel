@@ -51,6 +51,7 @@ check:
 	cargo test -p kestrel-vfs
 	cargo test -p kestrel-blk
 	cargo test -p kestrel-lfs
+	cargo test -p kestrel-ext2
 	cargo test -p kestrel-net
 	cargo test -p kestrel-linux
 	cargo test -p xtask

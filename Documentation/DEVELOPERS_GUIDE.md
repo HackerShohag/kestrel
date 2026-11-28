@@ -195,6 +195,7 @@ drivers/
   fbcon/                kestrel-fbcon: text console on a framebuffer
 fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
   lfs/                  kestrel-lfs: Kestrel's native log-structured file system
+  ext2/                 kestrel-ext2: the second extended file system, read and written
 block/                  kestrel-blk: the block layer, the RAM disk, the page cache
 net/                    kestrel-net: IPv4, TCP and UDP, per core
 init/                   kestrel-kernel: the kernel image (main, the self-test)
@@ -462,6 +463,24 @@ Kestrel's native file system, log-structured, in safe Rust; host tests (`cargo t
 - All state is behind one lock in `Lfs`, so no operation holds two inodes' locks. `LfsInode` is the VFS's view of an inode: there is one per inode, and an inode without names goes once nobody holds it.
 
 At boot `init/src/rootfs.rs` formats a 32 MiB RAM disk and mounts it at `/data` (`rootfs::data()` gives the `Lfs`).
+
+### fs/ext2 (kestrel-ext2)
+
+The second extended file system, read and written, in safe Rust: what `mke2fs` makes and Linux mounts as `ext2`. Host tests (`cargo test -p kestrel-ext2`) make images with the crate's own `format::make`, use them, mount them again and check the bitmaps against the counts; `KESTREL_EXT2_IMAGE=PATH` saves the image the big test leaves, and `KESTREL_EXT2_FOREIGN=PATH` changes an image someone else made, for `e2fsck -fn PATH` to judge.
+
+```rust
+let root = kestrel_ext2::mount(disk)?;            // an Arc<Disk>; EINVAL if it is not ext2
+let file = root.create("f", FileType::Regular, 0o644, (0, 0))?;
+file.write_at(0, b"hello")?;                        // on the disk when this returns
+```
+
+- Format (`format.rs`): revision 0 and 1, 1, 2 and 4 KiB blocks, `filetype`, `sparse_super`, `large_file`. An unknown incompatible feature (extents, 64-bit, a journal to replay) refuses the mount; an unknown read-only-compatible one makes it read-only; compatible ones (`dir_index`, `resize_inode`, `ext_attr`) are ignored safely: htree directories read as plain ones and lose `INDEX_FL` when changed, reserved descriptor blocks are marked used in the bitmaps.
+- All metadata is behind one lock in `Ext2`. Every change goes through the block cache and is synced before the call returns (`Ext2::commit`), so whoever reads the device next sees it; only the primary superblock and descriptors are updated, as Linux does between checks.
+- `Ext2Inode` is the VFS's view of an inode, one per inode while there are handles; one that loses its last name while open is freed by the next operation after its last handle goes. A deletion time is always larger than the inode count (ext3 keeps the orphan list in `i_dtime`).
+- Parsing never trusts the image: a pointer outside the file system or a directory entry that does not fit its block is `EIO`.
+- No `fallocate` (`can_allocate` is false), as Linux's ext2. No inode flags (`chattr`) yet.
+
+The Linux layer mounts it with `mount -t ext2 DEVICE` or `fsopen("ext2")` and a `source`: `blockdev::disk` gives the disk of a block device node, `/dev/ram0` or a bound loop device (`loopdev::Loop::disk`).
 
 ### kernel/linux (kestrel-linux)
 
@@ -949,7 +968,7 @@ A translated file is a derived work of the C it comes from. It starts with the S
 
 | Kind | Where | Runs with |
 | --- | --- | --- |
-| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/base`, `drivers/fbcon`, `fs`, `fs/lfs`, `block`, `net` and `kernel/linux` | `cargo test -p kestrel-core`, `-p kestrel-driver`, `-p kestrel-fbcon`, `-p kestrel-vfs`, `-p kestrel-lfs`, `-p kestrel-blk`, `-p kestrel-net`, `-p kestrel-linux` (all: `make check`) |
+| Host unit tests | `#[cfg(test)]` modules in `kernel/core`, `drivers/base`, `drivers/fbcon`, `fs`, `fs/lfs`, `fs/ext2`, `block`, `net` and `kernel/linux` | `cargo test -p kestrel-core`, `-p kestrel-driver`, `-p kestrel-fbcon`, `-p kestrel-vfs`, `-p kestrel-lfs`, `-p kestrel-ext2`, `-p kestrel-blk`, `-p kestrel-net`, `-p kestrel-linux` (all: `make check`) |
 | In-kernel self-test | `init/src/selftest.rs` and `init/src/selftest/` | `make test ARCH=x86`, `make test ARCH=arm64` (or `cargo xtask test --arch ...`) |
 | Deliberate crashes | `crash()` in `init/src/main.rs` | `cargo xtask crash --arch x86`, `cargo xtask crash --arch arm64` |
 | Board device tree | `check()` in `tools/xtask/src/board.rs` | `cargo xtask bootimg` |
@@ -1035,7 +1054,7 @@ Credit goes to whoever did the work:
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
 - Processes: `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the memory itself (clone05; glibc's `posix_spawn` cannot report a failed `exec`); namespaces (`setns`, `CLONE_NEW*`, `pivot_root`); PI futexes; `SIGTTIN`/`SIGTTOU` from the terminal; `restart_block` for interrupted sleeps.
-- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), `mkfs` and an ext2 or ext4 file system (loop devices exist, but nothing mounts what is on one), partition scanning, `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, AIO.
+- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), ext4 (Stage 5; ext2 is there), inode flags (`chattr`: immutable, append-only), partition scanning, `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, AIO.
 - Network: IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect; `MSG_MORE` does not cork.
 - Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
 - LTP (91.2% of the system call tests pass on x86-64, 90.4% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
