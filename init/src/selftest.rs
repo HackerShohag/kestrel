@@ -306,6 +306,10 @@ const TESTS: &[(&str, Test)] = &[
         user::unmap_range_is_one_flush,
     ),
     (
+        "user mode: a page unmapped while a CPU was away is gone on its return",
+        user::a_page_unmapped_while_away_is_gone_on_return,
+    ),
+    (
         "user mode: an NMI finds its CPU whatever the program's GS base",
         user::an_nmi_in_user_mode_finds_its_cpu,
     ),

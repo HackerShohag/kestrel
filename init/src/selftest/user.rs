@@ -568,6 +568,91 @@ pub fn an_nmi_in_user_mode_finds_its_cpu() -> Result<(), String> {
     Ok(())
 }
 
+/// A CPU that switched from one address space to another may keep the
+/// first one's translations, tagged (x86-64's PCIDs). A page of the first
+/// space unmapped while it is away must be gone when it comes back,
+/// although nobody asked that CPU to flush: the space was not loaded
+/// there.
+pub fn a_page_unmapped_while_away_is_gone_on_return() -> Result<(), String> {
+    if cpu::online_count() < 2 {
+        return Ok(());
+    }
+    let first = address_space()?;
+    let data = UFrame::alloc_zeroed().ok_or_else(oom)?;
+    first
+        .map(DATA, data, VmPerms::READ)
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    let second = address_space()?;
+    // 1: the page is cached and the CPU runs the second space; 2: the
+    // page is unmapped. `outcome`: the fault address, or `u64::MAX` if the
+    // page could still be read.
+    let phase = Arc::new(AtomicUsize::new(0));
+    let outcome = Arc::new(AtomicU64::new(0));
+    let target = (cpu::current_id() + 1) % cpu::online_count();
+    let away = {
+        let (first, second, phase, outcome) = (
+            first.clone(),
+            second.clone(),
+            phase.clone(),
+            outcome.clone(),
+        );
+        kestrel_sched::spawn_on(target, "away and back", move || {
+            let mut reader = context(TOUCH);
+            for _ in 0..3 {
+                if !matches!(reader.execute(&first), ReturnReason::Interrupted) {
+                    outcome.store(1, Ordering::Relaxed);
+                    phase.store(3, Ordering::Release);
+                    return;
+                }
+            }
+            let mut other = context(SPIN);
+            let _ = other.execute(&second);
+            phase.store(1, Ordering::Release);
+            while phase.load(Ordering::Acquire) != 2 {
+                core::hint::spin_loop();
+            }
+            for _ in 0..20 {
+                match reader.execute(&first) {
+                    ReturnReason::Interrupted => {}
+                    reason => {
+                        let address = reason.memory_fault().map_or(2, |address| address as u64);
+                        outcome.store(address, Ordering::Relaxed);
+                        vm::leave_user_space();
+                        return;
+                    }
+                }
+            }
+            outcome.store(u64::MAX, Ordering::Relaxed);
+            vm::leave_user_space();
+        })
+        .ok_or_else(oom)?
+    };
+    let nudger = Nudger::start()?;
+    let away_now = wait_until(Duration::from_secs(10), || {
+        phase.load(Ordering::Acquire) != 0
+    });
+    let unmapped = first.unmap(DATA);
+    phase.store(2, Ordering::Release);
+    let back = wait_until(Duration::from_secs(10), || {
+        outcome.load(Ordering::Relaxed) != 0
+    });
+    away.join();
+    nudger.stop();
+    check!(away_now && back, "the reader never got as far");
+    check!(unmapped.is_ok(), "unmapping gave {:?}", unmapped.err());
+    let outcome = outcome.load(Ordering::Relaxed);
+    check!(
+        outcome != u64::MAX,
+        "the page was still readable after the CPU came back"
+    );
+    check!(
+        outcome == DATA as u64,
+        "the reader stopped with {:#x}",
+        outcome
+    );
+    Ok(())
+}
+
 pub fn unmap_range_is_one_flush() -> Result<(), String> {
     // 256 pages are mapped and a reader on another CPU keeps touching the
     // first. Removing them all at once must stop the reader and cost one
