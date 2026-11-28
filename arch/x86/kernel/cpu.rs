@@ -86,7 +86,7 @@ pub(crate) unsafe fn install(cpu: &'static CpuLocal, boot: bool) {
     // the tables clears the `GS` base, which is set right after; nothing in
     // between uses it.
     unsafe {
-        CpuTables::load(cpu.arch.tables.get(), ist_tops);
+        CpuTables::load(cpu.arch.tables.get(), ist_tops, ptr::from_ref(cpu) as u64);
         regs::wrmsr(regs::MSR_GS_BASE, ptr::from_ref(cpu) as u64);
         regs::wrmsr(regs::MSR_KERNEL_GS_BASE, 0);
     }

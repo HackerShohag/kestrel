@@ -52,9 +52,18 @@ pub struct TrapFrame {
 // `trap_common` runs with the stack holding: vector, error code, rip, cs,
 // rflags, rsp, ss. The saved CS (at rsp + 24) tells whether the trap came
 // from user mode. Those traps do not return here: `trap_from_user` (in
-// `user.rs`) hands them to the task that entered user mode. The three fatal
-// exceptions that run on their own stacks (2, 8, 18) always take the
-// kernel path, whose handler needs no per-CPU state.
+// `user.rs`) hands them to the task that entered user mode.
+//
+// The three that run on their own stacks (2, 8, 18: NMI, double fault,
+// machine check) can arrive anywhere, also in user mode or in the few
+// instructions on the way in and out of it where `GS` still has the
+// program's base, which the program chooses. So they never trust `GS`:
+// they save `MSR_GS_BASE`, load the CPU's own area from the word above the
+// top of their stack (written by `gdt::CpuTables::load`; at entry it is
+// 56 bytes up, 192 once the registers and the saved base are pushed),
+// call the handler, and put the saved base back before `iretq`. Two words
+// are pushed for the saved base so that the stack stays 16-byte aligned
+// for the call.
 // The assembly text itself carries no comments because comment syntax
 // differs between assembler dialects.
 global_asm!(
@@ -117,11 +126,11 @@ TRAP_NOERR 31
 
 trap_common:
     cmp qword ptr [rsp], 2
-    je 2f
+    je 3f
     cmp qword ptr [rsp], 8
-    je 2f
+    je 3f
     cmp qword ptr [rsp], 18
-    je 2f
+    je 3f
     test qword ptr [rsp + 24], 3
     jnz trap_from_user
 2:
@@ -161,6 +170,59 @@ trap_common:
     add rsp, 16
     iretq
 
+3:
+    push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
+    mov ecx, {gs_base}
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    push rax
+    push rax
+    mov rax, [rsp + 192]
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+    lea rdi, [rsp + 16]
+    cld
+    call {dispatch}
+    pop rax
+    pop rax
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, {gs_base}
+    wrmsr
+    pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    add rsp, 16
+    iretq
+
 .section .rodata.traps, "a"
 .balign 8
 .global trap_stub_table
@@ -179,6 +241,7 @@ trap_stub_table:
 .text
 "#,
     dispatch = sym trap_dispatch,
+    gs_base = const regs::MSR_GS_BASE,
 );
 
 static BREAKPOINTS: AtomicUsize = AtomicUsize::new(0);

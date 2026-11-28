@@ -306,6 +306,10 @@ const TESTS: &[(&str, Test)] = &[
         user::unmap_range_is_one_flush,
     ),
     (
+        "user mode: an NMI finds its CPU whatever the program's GS base",
+        user::an_nmi_in_user_mode_finds_its_cpu,
+    ),
+    (
         "user mode: the last handle frees the address space",
         user::last_handle_frees_the_address_space,
     ),

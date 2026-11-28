@@ -34,6 +34,10 @@ pub(crate) const IST_NMI: u8 = 2;
 pub(crate) const IST_MACHINE_CHECK: u8 = 3;
 
 const IST_STACKS: usize = 3;
+/// Bytes kept above the top of each fatal-exception stack: the first word
+/// holds the CPU's per-CPU area, for the handlers that cannot trust `GS`
+/// (see `trap.rs`). 16 keeps the top aligned.
+pub(crate) const IST_RESERVE: usize = 16;
 const IST_STACK_ORDER: usize = 2;
 const IST_STACK_SIZE: usize = 4096 << IST_STACK_ORDER;
 const GDT_ENTRIES: usize = 7;
@@ -87,8 +91,9 @@ impl CpuTables {
     /// # Safety
     /// `tables` must point to tables that live forever, are not moved, and
     /// are used by no other CPU. `ist_tops` must be the tops of three stacks
-    /// reserved for this CPU's fatal exceptions.
-    pub(crate) unsafe fn load(tables: *mut CpuTables, ist_tops: [usize; IST_STACKS]) {
+    /// reserved for this CPU's fatal exceptions, each with `IST_RESERVE`
+    /// bytes above it, where `cpu` (the CPU's per-CPU area) is written.
+    pub(crate) unsafe fn load(tables: *mut CpuTables, ist_tops: [usize; IST_STACKS], cpu: u64) {
         // SAFETY: per the contract this CPU has exclusive use of the tables.
         let tables = unsafe { &mut *tables };
         for (slot, top) in [IST_DOUBLE_FAULT, IST_NMI, IST_MACHINE_CHECK]
@@ -96,6 +101,9 @@ impl CpuTables {
             .zip(ist_tops)
         {
             tables.tss.set_ist(slot, top as u64);
+            // SAFETY: the reserve above the top belongs to this CPU's stack
+            // (contract), aligned and unused by anything else.
+            unsafe { (top as *mut u64).write(cpu) };
         }
 
         let tss_base = &raw const tables.tss as u64;
@@ -172,14 +180,14 @@ static BSP_IST_STACKS: BootStacks = BootStacks(UnsafeCell::new([
 /// frame pool does.
 pub(crate) fn bsp_ist_tops() -> [usize; IST_STACKS] {
     let base = BSP_IST_STACKS.0.get() as usize;
-    core::array::from_fn(|index| base + (index + 1) * IST_STACK_SIZE)
+    core::array::from_fn(|index| base + (index + 1) * IST_STACK_SIZE - IST_RESERVE)
 }
 
 /// Allocate fatal-exception stacks for another CPU. They are never freed.
 pub(crate) fn alloc_ist_tops() -> Option<[usize; IST_STACKS]> {
     let mut tops = [0; IST_STACKS];
     for top in &mut tops {
-        *top = phys_to_virt(frame::alloc(IST_STACK_ORDER)?) + IST_STACK_SIZE;
+        *top = phys_to_virt(frame::alloc(IST_STACK_ORDER)?) + IST_STACK_SIZE - IST_RESERVE;
     }
     Some(tops)
 }

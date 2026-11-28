@@ -29,7 +29,7 @@ mod machine;
 
 use machine::{
     FAULT, FPU_REPORT, FPU_START, PRIVILEGED, PRIVILEGED_LEN, PROGRAM, SPIN, TOUCH, loaded,
-    reported, set_input,
+    reported, set_hostile_thread_base, set_input,
 };
 
 /// Where the program is mapped.
@@ -503,6 +503,66 @@ pub fn unmap_reaches_other_cpus() -> Result<(), String> {
         fault.load(Ordering::Relaxed) == DATA as u64,
         "the reader faulted at {:#x}",
         fault.load(Ordering::Relaxed)
+    );
+    vm::leave_user_space();
+    Ok(())
+}
+
+/// A non-maskable interrupt that comes while a CPU runs a program finds
+/// its CPU, whatever thread-pointer base the program chose: on x86-64 `GS`
+/// then has the program's base, and the handler must not use it. Where
+/// the architecture sends no such interrupt (`request_report` says so),
+/// there is nothing to test.
+pub fn an_nmi_in_user_mode_finds_its_cpu() -> Result<(), String> {
+    if cpu::online_count() < 2 {
+        return Ok(());
+    }
+    let vm = address_space()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let target = (cpu::current_id() + 1) % cpu::online_count();
+    let spinner = {
+        let (vm, stop, entered) = (vm.clone(), stop.clone(), entered.clone());
+        kestrel_sched::spawn_on(target, "nmi target", move || {
+            let mut context = context(SPIN);
+            set_hostile_thread_base(&mut context);
+            while !stop.load(Ordering::Relaxed) {
+                entered.fetch_add(1, Ordering::Relaxed);
+                if !matches!(context.execute(&vm), ReturnReason::Interrupted) {
+                    break;
+                }
+            }
+            vm::leave_user_space();
+        })
+        .ok_or_else(oom)?
+    };
+    let nudger = Nudger::start()?;
+    let running = wait_until(Duration::from_secs(10), || {
+        entered.load(Ordering::Relaxed) >= 3
+    });
+    // The program spins in user mode nearly all the time, so the requests
+    // find it there. Each answer prints where the CPU was; two will do.
+    let before = cpu::reports_made();
+    let sent = AtomicU64::new(0);
+    let answered = wait_until(Duration::from_secs(5), || {
+        let done = cpu::reports_made() - before;
+        let so_far = sent.load(Ordering::Relaxed);
+        if so_far < 2 && done == so_far && cpu::request_report(target) {
+            sent.fetch_add(1, Ordering::Relaxed);
+        }
+        // Nothing sent at all: the architecture has no such interrupt.
+        sent.load(Ordering::Relaxed) == 0 || done == 2
+    });
+    let sent = sent.load(Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    spinner.join();
+    nudger.stop();
+    check!(running, "the program never ran");
+    check!(
+        answered,
+        "{} of {} requests were answered",
+        cpu::reports_made() - before,
+        sent
     );
     vm::leave_user_space();
     Ok(())

@@ -118,6 +118,12 @@ pub fn is_privilege_fault(reason: ReturnReason) -> bool {
     )
 }
 
+/// Give `context` a thread-pointer base the kernel must not use: the
+/// program's choice, here 0, which is no per-CPU area.
+pub fn set_hostile_thread_base(context: &mut UserContext) {
+    context.gs_base = 0;
+}
+
 /// Run `context` until it stops for something other than an interrupt:
 /// one that was pending as the program was entered is taken before its
 /// first instruction, and says nothing about the context.

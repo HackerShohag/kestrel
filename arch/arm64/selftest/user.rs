@@ -117,6 +117,11 @@ pub fn is_unmapped_read(reason: ReturnReason, address: usize) -> bool {
     )
 }
 
+/// Give `context` a thread-pointer base the kernel must not use. The
+/// kernel keeps its per-CPU pointer in a register programs cannot reach,
+/// so there is nothing to set.
+pub fn set_hostile_thread_base(_context: &mut UserContext) {}
+
 /// Whether `reason` is the refusal of a privileged instruction.
 pub fn is_privilege_fault(reason: ReturnReason) -> bool {
     matches!(
