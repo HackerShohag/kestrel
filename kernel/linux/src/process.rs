@@ -4063,6 +4063,9 @@ impl Process {
                     return Err(Errno::EBADF);
                 }
                 let inode = file.vfs().ok_or(Errno::ENODEV)?.inode().clone();
+                if !inode.can_allocate() {
+                    return Err(Errno::EOPNOTSUPP);
+                }
                 let end = offset.checked_add(len).ok_or(Errno::EFBIG)? as u64;
                 let size = inode.metadata().size;
                 if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 {

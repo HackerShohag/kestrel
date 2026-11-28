@@ -275,6 +275,12 @@ pub trait Inode: Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// Whether `fallocate` works on this file system: some, as Linux's
+    /// ext2, do not have it at all (`EOPNOTSUPP`).
+    fn can_allocate(&self) -> bool {
+        true
+    }
+
     /// Make what was written to this file system durable: `fsync`, `sync`.
     /// File systems in memory have nothing to do.
     fn sync(&self) -> Result<()> {
