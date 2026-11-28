@@ -155,9 +155,15 @@ fn write_file(vfs: &Vfs, path: &str, text: &str) {
 
 fn remove_tree(vfs: &Vfs, path: &str) {
     let root = vfs.root();
-    for name in ["size", "ro"] {
+    for name in [
+        "size",
+        "ro",
+        "queue/logical_block_size",
+        "queue/dma_alignment",
+    ] {
         let _ = vfs.unlink(&root, &alloc::format!("{path}/{name}"), false);
     }
+    let _ = vfs.unlink(&root, &alloc::format!("{path}/queue"), true);
     remove_loop_directory(vfs, path);
     let _ = vfs.unlink(&root, path, true);
 }
@@ -175,6 +181,22 @@ fn remove_loop_directory(vfs: &Vfs, path: &str) {
         let _ = vfs.unlink(&root, &alloc::format!("{path}/loop/{name}"), false);
     }
     let _ = vfs.unlink(&root, &alloc::format!("{path}/loop"), true);
+}
+
+/// `/sys/block/NAME/queue`, as every block device has it: its logical
+/// block size and the alignment its DMA needs (none to speak of).
+pub fn queue(vfs: &Vfs, base: &str, block_size: u32) {
+    let root = vfs.root();
+    let directory = alloc::format!("{base}/queue");
+    if vfs.stat(&root, &directory, true).is_err() {
+        let _ = vfs.make_node(&root, &directory, FileType::Directory, 0o755, (0, 0));
+    }
+    write_file(
+        vfs,
+        &alloc::format!("{directory}/logical_block_size"),
+        &alloc::format!("{block_size}\n"),
+    );
+    write_file(vfs, &alloc::format!("{directory}/dma_alignment"), "511\n");
 }
 
 /// Write what `/sys/block/loopN` shows of device `index`.
@@ -198,6 +220,8 @@ fn publish(vfs: &Vfs, index: u32, binding: Option<&Binding>) {
         &alloc::format!("{base}/ro"),
         if read_only { "1\n" } else { "0\n" },
     );
+    let block_size = binding.map_or(512, |binding| binding.block_size);
+    queue(vfs, &base, block_size);
     let Some(binding) = binding else {
         remove_loop_directory(vfs, &base);
         return;

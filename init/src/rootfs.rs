@@ -129,6 +129,22 @@ pub fn mount_system() {
         for index in 0..kestrel_linux::loopdev::INITIAL {
             kestrel_linux::loopdev::add(vfs, index)?;
         }
+        // /sys/block/ram0, as for any block device: its size in sectors,
+        // and its queue.
+        vfs.make_node(&top, "/sys/block/ram0", FileType::Directory, 0o755, (0, 0))?;
+        let options = kestrel_vfs::vfs::OpenOptions {
+            write: true,
+            create: true,
+            truncate: true,
+            permissions: 0o444,
+            ..Default::default()
+        };
+        let sectors = RAM0_BLOCKS * kestrel_blk::BLOCK_SIZE as u64 / 512;
+        vfs.open(&top, "/sys/block/ram0/size", options)?
+            .write(alloc::format!("{sectors}\n").as_bytes())?;
+        vfs.open(&top, "/sys/block/ram0/ro", options)?
+            .write(b"0\n")?;
+        kestrel_linux::loopdev::queue(vfs, "/sys/block/ram0", 512);
         // What is built in, where programs that look for kernel modules
         // (test suites) look: Kestrel has no modules, and these drivers.
         let modules = alloc::format!("/lib/modules/{}", kestrel_linux::abi::RELEASE);
