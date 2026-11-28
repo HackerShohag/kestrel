@@ -216,12 +216,14 @@ impl VfsFile {
 }
 
 impl Drop for VfsFile {
-    /// The open file description goes, and its `F_OFD_*` locks with it.
+    /// The open file description goes, and its `F_OFD_*` locks and
+    /// leases with it.
     fn drop(&mut self) {
         crate::locks::release(
             crate::locks::Owner::Description(self as *const VfsFile as usize),
             None,
         );
+        crate::lease::release(self as *const VfsFile as usize);
         if self.1 {
             text::closed_for_writing(self.0.inode());
         }

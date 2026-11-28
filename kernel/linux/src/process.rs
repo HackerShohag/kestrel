@@ -220,12 +220,11 @@ const F_OWNER_PGRP: i32 = 2;
 const F_UNLCK: u64 = 2;
 
 /// What `fcntl` sets on an open file description: who gets its `SIGIO`
-/// (kind and id) and which signal, and its lease (write or read).
+/// (kind and id) and which signal. Its lease is in [`crate::lease`].
 #[derive(Clone, Copy, Default)]
 struct DescriptionState {
     owner: Option<(i32, i32)>,
     signal: u8,
-    lease: Option<bool>,
 }
 
 /// By the description's address, with a weak reference to know it is
@@ -4134,6 +4133,7 @@ impl Process {
                     return Err(Errno::ETXTBSY);
                 }
                 self.size_within_limit(a[1])?;
+                crate::lease::break_for(location.inode(), 0, true, false)?;
                 location.inode().truncate(a[1])?;
                 crate::pagecache::truncated(location.inode(), a[1]);
                 Ok(0)
@@ -7356,6 +7356,17 @@ impl Process {
     fn open(&mut self, directory: u64, path: u64, flags: u64, mode: u64) -> Result<u64> {
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
+        // Leases on the file are broken before the open (and its
+        // truncation) happens.
+        if flags & abi::O_PATH == 0
+            && let Ok(found) =
+                self.vfs
+                    .resolve_as(&self.creds(), &base, &path, flags & abi::O_NOFOLLOW == 0)
+            && found.inode().metadata().kind == FileType::Regular
+        {
+            let write = flags & 3 != 0 || flags & abi::O_TRUNC != 0;
+            crate::lease::break_for(found.inode(), 0, write, flags & abi::O_NONBLOCK != 0)?;
+        }
         let file = self.vfs.open_as(
             &self.creds(),
             &base,
@@ -8333,9 +8344,10 @@ impl Process {
             1024 => self.set_lease(fd, argument),
             1025 => {
                 let file = self.files().get(fd)?;
-                Ok(owner_of(&file)
-                    .lease
-                    .map_or(F_UNLCK, |write| u64::from(write)))
+                let lease = file
+                    .vfs()
+                    .and_then(|open| crate::lease::get(open.inode(), description_key(&file)));
+                Ok(lease.map_or(F_UNLCK, u64::from))
             }
             _ => Err(Errno::EINVAL),
         }
@@ -8362,9 +8374,9 @@ impl Process {
 
     /// `F_SETLEASE`: a read lease (0) on a file opened only for reading
     /// that nobody writes to, a write lease (1) on one nobody else has
-    /// open for writing, or none (2); the file's owner's (or root's).
-    /// Leases are kept and reported; opening the file does not break
-    /// them yet.
+    /// open for writing, or none (2); the file's owner's (or root's). The
+    /// caller becomes the description's owner, who is told when the lease
+    /// is broken (see [`crate::lease`]).
     fn set_lease(&mut self, fd: u64, kind: u64) -> Result<u64> {
         let file = self.files().get(fd)?;
         let Some(open) = file.vfs() else {
@@ -8387,7 +8399,18 @@ impl Process {
             1 => Some(true),
             _ => None,
         };
-        change_owner(&file, |owner| owner.lease = lease);
+        let pid = self.shared.pid;
+        let state = owner_of(&file);
+        crate::lease::set(
+            open.inode(),
+            description_key(&file),
+            lease,
+            pid,
+            state.signal,
+        )?;
+        if lease.is_some() {
+            change_owner(&file, |owner| owner.owner = Some((F_OWNER_PID, pid as i32)));
+        }
         Ok(0)
     }
 

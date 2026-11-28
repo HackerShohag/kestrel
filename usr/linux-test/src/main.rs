@@ -39,6 +39,7 @@ mod nr {
     pub const EXIT_GROUP: u64 = 231;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
     pub const GETCWD: u64 = 79;
     pub const CHDIR: u64 = 80;
     pub const ARCH_PRCTL: u64 = 158;
@@ -164,6 +165,7 @@ mod nr {
     pub const EXIT_GROUP: u64 = 94;
     pub const UNAME: u64 = 160;
     pub const FCNTL: u64 = 25;
+    pub const RT_SIGTIMEDWAIT: u64 = 137;
     pub const GETCWD: u64 = 17;
     pub const CHDIR: u64 = 49;
     pub const ARCH_PRCTL: u64 = u64::MAX;
@@ -1925,6 +1927,77 @@ fn network6(checks: &mut Checks) {
     );
 }
 
+/// File leases: an open that conflicts with one breaks it, telling the
+/// holder (`SIGIO`) and waiting until it gives way; while it is being
+/// broken the holder can lower it only as far as the opener needs.
+fn leases(checks: &mut Checks) {
+    const F_SETLEASE: u64 = 1024;
+    const F_GETLEASE: u64 = 1025;
+    const F_RDLCK: u64 = 0;
+    const F_WRLCK: u64 = 1;
+    const F_UNLCK: u64 = 2;
+    const SIGIO: u64 = 29;
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+    const O_WRONLY: u64 = 1;
+    const O_CREAT: u64 = 0o100;
+    const O_NONBLOCK: u64 = 0o4000;
+    const NAME: &str = "/tmp/leased";
+    let made = open(NAME, O_CREAT | O_WRONLY, 0o644);
+    call(nr::CLOSE, made as u64, 0, 0);
+    let set = 1u64 << (SIGIO - 1);
+    syscall(
+        nr::RT_SIGPROCMASK,
+        [SIG_BLOCK, &raw const set as u64, 0, 8, 0, 0],
+    );
+    let fd = open(NAME, 0, 0) as u64;
+    let leased = call(nr::FCNTL, fd, F_SETLEASE, F_WRLCK) == 0;
+    let child = fork();
+    if child == 0 {
+        // A reader: refused at once without waiting, then let in once the
+        // lease is a read lease. A writer: let in once it is gone.
+        let refused = open(NAME, O_NONBLOCK, 0) == EAGAIN;
+        let reader = open(NAME, 0, 0);
+        let writer = open(NAME, O_WRONLY, 0);
+        exit(u64::from(!(refused && reader >= 0 && writer >= 0)));
+    }
+    let timeout = [5u64, 0];
+    let told = || {
+        syscall(
+            nr::RT_SIGTIMEDWAIT,
+            [&raw const set as u64, 0, timeout.as_ptr() as u64, 8, 0, 0],
+        ) == SIGIO as i64
+    };
+    let first = told();
+    let to_read = call(nr::FCNTL, fd, F_GETLEASE, 0) == F_RDLCK as i64;
+    let lowered = call(nr::FCNTL, fd, F_SETLEASE, F_RDLCK) == 0;
+    let second = told();
+    let to_none = call(nr::FCNTL, fd, F_GETLEASE, 0) == F_UNLCK as i64;
+    let held_back = call(nr::FCNTL, fd, F_SETLEASE, F_RDLCK) == EAGAIN;
+    let removed = call(nr::FCNTL, fd, F_SETLEASE, F_UNLCK) == 0;
+    let status = wait(child);
+    syscall(
+        nr::RT_SIGPROCMASK,
+        [SIG_UNBLOCK, &raw const set as u64, 0, 8, 0, 0],
+    );
+    call(nr::CLOSE, fd, 0, 0);
+    let mut buffer = [0u8; 128];
+    call(nr::UNLINKAT, AT_FDCWD, path(NAME, &mut buffer), 0);
+    checks.check(
+        "leases are broken",
+        leased
+            && first
+            && to_read
+            && lowered
+            && second
+            && to_none
+            && held_back
+            && removed
+            && status == Some(0),
+        "a conflicting open did not break the lease, wait for it, or let the holder lower it",
+    );
+}
+
 /// A ping socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): an echo request to
 /// 127.0.0.1 comes back as a reply under the identifier the kernel chose.
 fn ping_socket(checks: &mut Checks) {
@@ -3391,6 +3464,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     network(&mut checks);
     network6(&mut checks);
     ping_socket(&mut checks);
+    leases(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);
