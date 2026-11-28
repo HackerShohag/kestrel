@@ -1925,6 +1925,52 @@ fn network6(checks: &mut Checks) {
     );
 }
 
+/// A ping socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): an echo request to
+/// 127.0.0.1 comes back as a reply under the identifier the kernel chose.
+fn ping_socket(checks: &mut Checks) {
+    let ping = call(nr::SOCKET, AF_INET, SOCK_DGRAM, 1);
+    let to = loopback(0);
+    // Type 8 (echo request), code 0, checksum and identifier the kernel's.
+    let request = [8u8, 0, 0, 0, 0, 0, 0, 1, b'k', b'e', b's'];
+    let sent = ping >= 0
+        && syscall(
+            nr::SENDTO,
+            [
+                ping as u64,
+                request.as_ptr() as u64,
+                request.len() as u64,
+                0,
+                to.as_ptr() as u64,
+                16,
+            ],
+        ) == request.len() as i64;
+    let mut reply = [0u8; 32];
+    let got = call(
+        nr::READ,
+        ping as u64,
+        reply.as_mut_ptr() as u64,
+        reply.len() as u64,
+    );
+    let mut name = [0u8; 16];
+    let mut name_len = 16u32;
+    let named = call(
+        nr::GETSOCKNAME,
+        ping as u64,
+        name.as_mut_ptr() as u64,
+        &raw mut name_len as u64,
+    ) == 0;
+    call(nr::CLOSE, ping as u64, 0, 0);
+    checks.check(
+        "a ping socket",
+        sent && got == 11
+            && reply[0] == 0
+            && named
+            && reply[4..6] == name[2..4]
+            && &reply[8..11] == b"kes",
+        "an echo request on a ping socket got no reply with its identifier",
+    );
+}
+
 /// `setitimer` and `alarm`: `SIGALRM` comes, after the time asked.
 fn timers(checks: &mut Checks) {
     const SIGALRM: u64 = 14;
@@ -3313,6 +3359,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     disk_files(&mut checks);
     network(&mut checks);
     network6(&mut checks);
+    ping_socket(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

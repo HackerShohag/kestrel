@@ -321,3 +321,116 @@ fn ipv6_datagrams() {
         Ok(MAX_DATAGRAM6)
     );
 }
+
+/// An echo request with identifier `ident` and sequence `sequence`, its
+/// checksum left to whoever sends it.
+fn echo(request: u8, ident: u16, sequence: u16) -> Vec<u8> {
+    let mut message = alloc::vec![request, 0, 0, 0];
+    message.extend_from_slice(&ident.to_be_bytes());
+    message.extend_from_slice(&sequence.to_be_bytes());
+    message.extend_from_slice(b"payload");
+    message
+}
+
+#[test]
+fn ping_sockets_get_their_replies() {
+    let stack = stack();
+    let ping = Socket::new(stack.clone(), Family::V4, Kind::Ping);
+    let other = Socket::new(stack.clone(), Family::V4, Kind::Ping);
+    other.bind(at(0)).unwrap();
+    assert_eq!(ping.send_to(&echo(8, 0, 1), Some(at(0))), Ok(15));
+    let ident = ping.local().port;
+    assert_ne!(ident, 0);
+    let mut buffer = [0u8; 64];
+    let (len, from) = ping.recv_from(&mut buffer).unwrap();
+    // A reply, with the identifier the stack gave, from 127.0.0.1.
+    assert_eq!((len, from), (15, at(0)));
+    assert_eq!(buffer[0], 0);
+    assert_eq!(u16::from_be_bytes([buffer[4], buffer[5]]), ident);
+    assert_eq!(&buffer[8..15], b"payload");
+    assert_eq!(wire::checksum(&[&buffer[..len]]), 0);
+    // Only its own.
+    assert_eq!(other.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    // Only echo requests go out.
+    assert_eq!(
+        ping.send_to(&echo(0, 0, 1), Some(at(0))),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(ping.send_to(&[8, 0, 0], Some(at(0))), Err(Errno::EINVAL));
+
+    // The same over IPv6, and an IPv6 ping socket cannot reach IPv4.
+    let six = Socket::new(stack.clone(), Family::V6, Kind::Ping);
+    assert_eq!(six.send_to(&echo(128, 0, 2), Some(at6(0))), Ok(15));
+    let (len, from) = six.recv_from(&mut buffer).unwrap();
+    assert_eq!((len, from.address, buffer[0]), (15, LOOPBACK6, 129));
+    assert_eq!(
+        six.send_to(&echo(128, 0, 2), Some(at(0))),
+        Err(Errno::ENETUNREACH)
+    );
+}
+
+#[test]
+fn raw_sockets_see_their_protocol() {
+    let stack = stack();
+    let icmp = Socket::new(stack.clone(), Family::V4, Kind::Raw(wire::PROTOCOL_ICMP));
+    let tcp = Socket::new(stack.clone(), Family::V4, Kind::Raw(wire::PROTOCOL_TCP));
+    assert_eq!(icmp.local().port, 1);
+    // The raw socket sends the message as it is, so it sums it itself.
+    let mut request = echo(8, 77, 1);
+    let sum = wire::checksum(&[&request]);
+    request[2..4].copy_from_slice(&sum.to_be_bytes());
+    assert_eq!(icmp.send_to(&request, Some(at(0))), Ok(15));
+    // Its own request and the stack's reply, each with its IPv4 header.
+    let mut buffer = [0u8; 128];
+    for kind in [8, 0] {
+        let (len, from) = icmp.recv_from(&mut buffer).unwrap();
+        assert_eq!((len, from.address), (20 + 15, LOOPBACK));
+        assert_eq!((buffer[0], buffer[9], buffer[20]), (0x45, 1, kind));
+    }
+    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(tcp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    // Echo requests blocked, only the reply comes.
+    assert_eq!(tcp.set_icmp_filter([0; 8]), Err(Errno::EOPNOTSUPP));
+    icmp.set_icmp_filter([1 << 8, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert_eq!(icmp.send_to(&request, Some(at(0))), Ok(15));
+    icmp.recv_from(&mut buffer).unwrap();
+    assert_eq!(buffer[20], 0);
+    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    icmp.set_icmp_filter([0; 8]).unwrap();
+    // A TCP connection's segments reach the TCP raw socket only.
+    let server = listening(&stack, 7300, 8);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(7300)).unwrap();
+    let (len, _) = tcp.recv_from(&mut buffer).unwrap();
+    assert_eq!(buffer[9], wire::PROTOCOL_TCP);
+    assert!(len >= 40);
+    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    drop((server, client));
+
+    // IP_HDRINCL: the program writes the header and the stack completes
+    // it; the reply comes back.
+    assert_eq!(icmp.set_header_included(true), Ok(()));
+    let packet = raw::bare_header(wire::PROTOCOL_ICMP, [127, 0, 0, 1], &request);
+    assert_eq!(icmp.send_to(&packet, Some(at(0))), Ok(35));
+    let replies = core::iter::from_fn(|| icmp.recv_from(&mut buffer).ok()).count();
+    assert_eq!(replies, 2);
+    // A packet that is no IPv4 packet goes nowhere, and a short one is
+    // refused.
+    assert_eq!(icmp.send_to(&[0xcc; 100], Some(at(0))), Ok(100));
+    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(icmp.send_to(&[0x45; 10], Some(at(0))), Err(Errno::EINVAL));
+    assert_eq!(tcp.set_header_included(false), Ok(()));
+    let udp = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    assert_eq!(udp.set_header_included(true), Err(Errno::ENOPROTOOPT));
+
+    // ICMPv6 on a raw IPv6 socket: summed by the stack, read without the
+    // header.
+    let six = Socket::new(stack.clone(), Family::V6, Kind::Raw(wire::PROTOCOL_ICMPV6));
+    six.connect(at6(0)).unwrap();
+    assert_eq!(six.send(&echo(128, 9, 1)), Ok(15));
+    for kind in [128, 129] {
+        let (len, from) = six.recv_from(&mut buffer).unwrap();
+        assert_eq!((len, from.address, buffer[0]), (15, LOOPBACK6, kind));
+    }
+    assert_eq!(six.send_to(&[1], Some(at(0))), Err(Errno::ENETUNREACH));
+}

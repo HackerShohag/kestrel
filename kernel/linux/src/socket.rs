@@ -155,7 +155,7 @@ impl SocketFile {
             match step {
                 Ok(len) => {
                     sent += len;
-                    if sent == data.len() || nonblocking || self.socket.kind() == Kind::Datagram {
+                    if sent == data.len() || nonblocking || !self.socket.kind().is_stream() {
                         break Ok(sent);
                     }
                 }
@@ -177,7 +177,7 @@ impl SocketFile {
 
     /// Receive, and from where for a datagram socket.
     pub fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<(usize, Option<Endpoint>)> {
-        let datagram = self.socket.kind() == Kind::Datagram;
+        let datagram = !self.socket.kind().is_stream();
         wait(
             !nonblocking,
             || self.readable(),

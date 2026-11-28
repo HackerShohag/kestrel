@@ -193,9 +193,15 @@ impl Packet {
         if 40 + len > packet.len() || EXTENSION_HEADERS.contains(&packet[6]) {
             return None;
         }
+        let source: Address = packet[8..24].try_into().ok()?;
+        let destination: Address = packet[24..40].try_into().ok()?;
+        // Mapped addresses are IPv4's; on an IPv6 packet they are spoofed.
+        if v4(&source).is_some() || v4(&destination).is_some() {
+            return None;
+        }
         Some(Packet {
-            source: packet[8..24].try_into().ok()?,
-            destination: packet[24..40].try_into().ok()?,
+            source,
+            destination,
             protocol: packet[6],
             payload: packet[40..40 + len].to_vec(),
         })

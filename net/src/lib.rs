@@ -2,10 +2,12 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! `kestrel-net`: the network stack. IPv4, IPv6, TCP and UDP, in safe Rust.
+//! `kestrel-net`: the network stack. IPv4, IPv6, TCP, UDP and ICMP, in safe
+//! Rust.
 //!
 //! - [`wire`]: packet formats and checksums.
 //! - [`tcp`]: a TCP connection as a state machine.
+//! - [`raw`]: ICMP echo, raw sockets and ping sockets.
 //! - [`Stack`]: interfaces (loopback, for now), the connection tables and
 //!   ports; [`Socket`]: what a program holds.
 //!
@@ -30,6 +32,7 @@
 
 extern crate alloc;
 
+pub mod raw;
 pub mod tcp;
 pub mod wire;
 
@@ -44,7 +47,7 @@ use kestrel_vfs::{Errno, Result};
 
 use tcp::{State, Tcb};
 pub use wire::{Address, mapped, v4};
-use wire::{Datagram, PROTOCOL_TCP, PROTOCOL_UDP, Packet, Segment};
+use wire::{Datagram, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, Packet, Segment};
 
 /// `::`, any address.
 pub const ANY: Address = [0; 16];
@@ -185,11 +188,16 @@ struct Udp {
     queue: SpinLock<VecDeque<(Endpoint, Vec<u8>)>>,
 }
 
-/// The stack: tables of connections, listeners and UDP ports.
+/// The stack: tables of connections, listeners, UDP ports, ping
+/// identifiers and raw sockets.
 pub struct Stack {
     shards: Vec<SpinLock<BTreeMap<Quad, Arc<Connection>>>>,
     listeners: SpinLock<BTreeMap<u16, Arc<Listener>>>,
     udp: SpinLock<BTreeMap<u16, Arc<Udp>>>,
+    /// Ping sockets, by the identifier of their echo requests.
+    ping: SpinLock<BTreeMap<u16, Arc<Udp>>>,
+    raw: SpinLock<BTreeMap<u32, Arc<raw::Raw>>>,
+    next_raw: AtomicU32,
     /// TCP ports in use: bound, listening, or the local port of an outgoing
     /// connection.
     tcp_ports: SpinLock<BTreeSet<u16>>,
@@ -207,6 +215,9 @@ impl Stack {
                 .collect(),
             listeners: SpinLock::new(BTreeMap::new()),
             udp: SpinLock::new(BTreeMap::new()),
+            ping: SpinLock::new(BTreeMap::new()),
+            raw: SpinLock::new(BTreeMap::new()),
+            next_raw: AtomicU32::new(0),
             tcp_ports: SpinLock::new(BTreeSet::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
             next_id: AtomicU32::new(0x1234_5678),
@@ -299,12 +310,15 @@ impl Stack {
         if !is_local(ip.destination) {
             return Vec::new();
         }
+        self.raw_input(&ip, packet);
         match ip.protocol {
             PROTOCOL_TCP => self.tcp_input(&ip),
             PROTOCOL_UDP => {
                 self.udp_input(&ip);
                 Vec::new()
             }
+            PROTOCOL_ICMP if ip.is_v4() => self.icmp_input(&ip),
+            PROTOCOL_ICMPV6 if !ip.is_v4() => self.icmp_input(&ip),
             _ => Vec::new(),
         }
     }
@@ -461,11 +475,20 @@ pub enum Family {
     V6,
 }
 
-/// Stream (TCP) or datagram (UDP).
+/// Stream (TCP), datagram (UDP), ping (ICMP echo) or raw (an IP
+/// protocol).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Stream,
     Datagram,
+    Ping,
+    Raw(u8),
+}
+
+impl Kind {
+    pub fn is_stream(self) -> bool {
+        self == Kind::Stream
+    }
 }
 
 enum SocketState {
@@ -474,10 +497,12 @@ enum SocketState {
     },
     Listening(Arc<Listener>),
     Connected(Arc<Connection>),
+    /// A UDP port or a ping identifier.
     Udp {
         socket: Arc<Udp>,
         peer: Option<Endpoint>,
     },
+    Raw(Arc<raw::Raw>),
     Closed,
 }
 
@@ -500,13 +525,18 @@ pub struct Socket {
 }
 
 impl Socket {
+    /// A socket. A raw one takes packets from now on.
     pub fn new(stack: Arc<Stack>, family: Family, kind: Kind) -> Socket {
+        let state = match kind {
+            Kind::Raw(protocol) => SocketState::Raw(stack.new_raw(family, protocol)),
+            _ => SocketState::Fresh { bound: None },
+        };
         Socket {
             stack,
             kind,
             v6: AtomicBool::new(family == Family::V6),
             v6_only: AtomicBool::new(false),
-            state: SpinLock::new(SocketState::Fresh { bound: None }),
+            state: SpinLock::new(state),
         }
     }
 
@@ -524,6 +554,60 @@ impl Socket {
 
     pub fn v6_only(&self) -> bool {
         self.v6_only.load(Ordering::Relaxed)
+    }
+
+    /// Whether it only uses its own family's addresses: IPv6-only, or a
+    /// ping or raw socket, whose protocol is the family's.
+    fn one_family(&self) -> bool {
+        self.v6_only() || matches!(self.kind, Kind::Ping | Kind::Raw(_))
+    }
+
+    /// `IP_HDRINCL`, of a raw IPv4 socket.
+    pub fn header_included(&self) -> Option<bool> {
+        match &*self.state.lock() {
+            SocketState::Raw(raw) if raw.family == Family::V4 => {
+                Some(raw.header_included.load(Ordering::Relaxed))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_header_included(&self, on: bool) -> Result<()> {
+        match &*self.state.lock() {
+            SocketState::Raw(raw) if raw.family == Family::V4 => {
+                raw.header_included.store(on, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Err(Errno::ENOPROTOOPT),
+        }
+    }
+
+    /// The ICMP types a raw ICMP socket blocks (`ICMP_FILTER` is the first
+    /// word, `ICMP6_FILTER` all of them).
+    pub fn icmp_filter(&self) -> Option<[u32; 8]> {
+        match &*self.state.lock() {
+            SocketState::Raw(raw) if raw.filters() => Some(*raw.blocked.lock()),
+            _ => None,
+        }
+    }
+
+    pub fn set_icmp_filter(&self, blocked: [u32; 8]) -> Result<()> {
+        match &*self.state.lock() {
+            SocketState::Raw(raw) if raw.filters() => {
+                *raw.blocked.lock() = blocked;
+                Ok(())
+            }
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
+    /// The table of ports a datagram or ping socket takes one from.
+    fn ports(&self) -> &SpinLock<BTreeMap<u16, Arc<Udp>>> {
+        if self.kind == Kind::Ping {
+            &self.stack.ping
+        } else {
+            &self.stack.udp
+        }
     }
 
     /// `IPV6_V6ONLY`: only before the socket has an address.
@@ -572,7 +656,7 @@ impl Socket {
     fn check_family(&self, address: Address) -> Result<()> {
         match (self.family(), v4(&address).is_some()) {
             (Family::V4, false) => Err(Errno::EAFNOSUPPORT),
-            (Family::V6, true) if self.v6_only() && address != ANY4 => Err(Errno::ENETUNREACH),
+            (Family::V6, true) if self.one_family() && address != ANY4 => Err(Errno::ENETUNREACH),
             _ => Ok(()),
         }
     }
@@ -582,7 +666,7 @@ impl Socket {
         let v6 = self.family() == Family::V6;
         Accepts {
             address,
-            v4: !v6 || !self.v6_only(),
+            v4: !v6 || !self.one_family(),
             v6,
         }
     }
@@ -608,17 +692,22 @@ impl Socket {
             return Err(Errno::EADDRNOTAVAIL);
         }
         let mut state = self.state.lock();
+        if let SocketState::Raw(raw) = &*state {
+            raw.filter.lock().0 = endpoint.address;
+            return Ok(());
+        }
         let SocketState::Fresh { bound: None } = *state else {
             return Err(Errno::EINVAL);
         };
         match self.kind {
+            Kind::Raw(_) => return Err(Errno::EINVAL),
             Kind::Stream => {
                 let port = self.stack.take_tcp_port(endpoint.port)?;
                 *state = SocketState::Fresh {
                     bound: Some(Endpoint { port, ..endpoint }),
                 };
             }
-            Kind::Datagram => {
+            Kind::Datagram | Kind::Ping => {
                 let socket = self.bind_udp(endpoint)?;
                 *state = SocketState::Udp { socket, peer: None };
             }
@@ -627,7 +716,7 @@ impl Socket {
     }
 
     fn bind_udp(&self, endpoint: Endpoint) -> Result<Arc<Udp>> {
-        let mut table = self.stack.udp.lock();
+        let mut table = self.ports().lock();
         let port = if endpoint.port != 0 {
             if table.contains_key(&endpoint.port) {
                 return Err(Errno::EADDRINUSE);
@@ -681,7 +770,7 @@ impl Socket {
 
     /// A connection that has arrived, and where from: `accept`.
     pub fn accept(&self) -> Result<(Socket, Endpoint)> {
-        if self.kind == Kind::Datagram {
+        if !self.kind.is_stream() {
             return Err(Errno::EOPNOTSUPP);
         }
         let state = self.state.lock();
@@ -710,7 +799,11 @@ impl Socket {
             return Err(Errno::ENETUNREACH);
         }
         let mut state = self.state.lock();
-        if self.kind == Kind::Datagram {
+        if let SocketState::Raw(raw) = &*state {
+            raw.filter.lock().1 = Some(peer.address);
+            return Ok(());
+        }
+        if !self.kind.is_stream() {
             let socket = match &*state {
                 SocketState::Udp { socket, .. } => socket.clone(),
                 SocketState::Fresh { bound: None } => self.bind_udp(Endpoint {
@@ -805,7 +898,7 @@ impl Socket {
 
     /// Send on a connection, or to the connected peer of a datagram socket.
     pub fn send(&self, data: &[u8]) -> Result<usize> {
-        if self.kind == Kind::Datagram {
+        if !self.kind.is_stream() {
             return self.send_to(data, None);
         }
         // Sending on a stream that is not connected is EPIPE, as on Linux.
@@ -820,7 +913,7 @@ impl Socket {
     /// Receive from a connection: `EAGAIN` while more may come, 0 at the
     /// end. For a datagram socket, one datagram.
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize> {
-        if self.kind == Kind::Datagram {
+        if !self.kind.is_stream() {
             return self.recv_from(buffer).map(|(len, _)| len);
         }
         let connection = self.connection()?;
@@ -843,6 +936,19 @@ impl Socket {
             self.check_family(peer.address)?;
         }
         let mut state = self.state.lock();
+        if let SocketState::Raw(raw) = &*state {
+            let raw = raw.clone();
+            drop(state);
+            let connected = raw.filter.lock().1;
+            let peer = peer
+                .map(|peer| to_this_host(peer).address)
+                .or(connected)
+                .ok_or(Errno::EDESTADDRREQ)?;
+            if !is_local(peer) {
+                return Err(Errno::ENETUNREACH);
+            }
+            return self.stack.send_raw(&raw, data, peer);
+        }
         if let SocketState::Fresh { bound: None } = *state {
             let socket = self.bind_udp(Endpoint {
                 address: self.any(),
@@ -870,16 +976,21 @@ impl Socket {
         if data.len() > most {
             return Err(Errno::EMSGSIZE);
         }
-        let datagram = Datagram {
-            source_port: socket.local.port,
-            destination_port: peer.port,
-            payload: data.to_vec(),
+        let (protocol, payload) = if self.kind == Kind::Ping {
+            raw::echo_request(data, socket.local.port, source, peer.address)?
+        } else {
+            let datagram = Datagram {
+                source_port: socket.local.port,
+                destination_port: peer.port,
+                payload: data.to_vec(),
+            };
+            (PROTOCOL_UDP, datagram.encode(source, peer.address))
         };
         let packet = Packet {
             source,
             destination: peer.address,
-            protocol: PROTOCOL_UDP,
-            payload: datagram.encode(source, peer.address),
+            protocol,
+            payload,
         }
         .encode(self.stack.id() as u16);
         drop(state);
@@ -890,10 +1001,22 @@ impl Socket {
     /// One datagram and where it came from; a longer one is cut to fit.
     pub fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Endpoint)> {
         let state = self.state.lock();
+        if let SocketState::Raw(raw) = &*state {
+            let (from, data) = raw.queue.lock().pop_front().ok_or(Errno::EAGAIN)?;
+            let len = data.len().min(buffer.len());
+            buffer[..len].copy_from_slice(&data[..len]);
+            return Ok((
+                len,
+                Endpoint {
+                    address: from,
+                    port: 0,
+                },
+            ));
+        }
         let SocketState::Udp { socket, .. } = &*state else {
             return match self.kind {
                 Kind::Stream => Err(Errno::EOPNOTSUPP),
-                Kind::Datagram => Err(Errno::EAGAIN),
+                _ => Err(Errno::EAGAIN),
             };
         };
         let (from, payload) = socket.queue.lock().pop_front().ok_or(Errno::EAGAIN)?;
@@ -904,7 +1027,7 @@ impl Socket {
 
     /// Shut down sending (and receiving, which needs nothing here).
     pub fn shutdown(&self, write: bool) -> Result<()> {
-        if self.kind == Kind::Datagram {
+        if !self.kind.is_stream() {
             return Ok(());
         }
         let connection = self.connection()?;
@@ -981,6 +1104,11 @@ impl Socket {
                 port: connection.quad.1,
             },
             SocketState::Udp { socket, .. } => socket.local,
+            // Linux shows a raw socket's protocol as its port.
+            SocketState::Raw(raw) => Endpoint {
+                address: raw.filter.lock().0,
+                port: u16::from(raw.protocol),
+            },
             SocketState::Closed => any,
         }
     }
@@ -995,6 +1123,12 @@ impl Socket {
             SocketState::Udp {
                 peer: Some(peer), ..
             } => Ok(*peer),
+            SocketState::Raw(raw) => raw
+                .filter
+                .lock()
+                .1
+                .map(|address| Endpoint { address, port: 0 })
+                .ok_or(Errno::ENOTCONN),
             _ => Err(Errno::ENOTCONN),
         }
     }
@@ -1013,13 +1147,18 @@ impl Socket {
                     hangup: tcb.finished(),
                 }
             }
+            SocketState::Raw(raw) => Readiness {
+                readable: !raw.queue.lock().is_empty(),
+                writable: true,
+                hangup: false,
+            },
             SocketState::Udp { socket, .. } => Readiness {
                 readable: !socket.queue.lock().is_empty(),
                 writable: true,
                 hangup: false,
             },
             SocketState::Fresh { .. } => Readiness {
-                writable: self.kind == Kind::Datagram,
+                writable: !self.kind.is_stream(),
                 ..Readiness::default()
             },
             SocketState::Closed => Readiness {
@@ -1057,7 +1196,10 @@ impl Drop for Socket {
                 }
             }
             SocketState::Udp { socket, .. } => {
-                self.stack.udp.lock().remove(&socket.local.port);
+                self.ports().lock().remove(&socket.local.port);
+            }
+            SocketState::Raw(raw) => {
+                self.stack.raw.lock().remove(&raw.id);
             }
             _ => {}
         }

@@ -91,6 +91,8 @@ struct Inet {
     kind: Kind,
     family: Family,
     v6_only: bool,
+    header_included: Option<bool>,
+    icmp_filter: Option<[u32; 8]>,
 }
 
 impl Inet {
@@ -100,6 +102,8 @@ impl Inet {
             kind: socket.kind(),
             family: socket.family(),
             v6_only: socket.v6_only(),
+            header_included: socket.header_included(),
+            icmp_filter: socket.icmp_filter(),
         }
     }
 }
@@ -116,6 +120,8 @@ fn socket_option(level: u64, name: u64, inet: Option<Inet>, set: bool) -> Result
     const IPPROTO_TCP: u64 = 6;
     const IPPROTO_UDP: u64 = 17;
     const IPPROTO_IPV6: u64 = 41;
+    const IPPROTO_ICMPV6: u64 = 58;
+    const SOL_RAW: u64 = 255;
     let known = |range: core::ops::RangeInclusive<u64>| {
         if range.contains(&name) {
             Ok(4)
@@ -138,6 +144,11 @@ fn socket_option(level: u64, name: u64, inet: Option<Inet>, set: bool) -> Result
         }
         (IPPROTO_TCP, Some(Kind::Stream)) => known(1..=40),
         (IPPROTO_UDP, Some(Kind::Datagram)) => known(1..=110),
+        // ICMP_FILTER, IPV6_CHECKSUM
+        (SOL_RAW, Some(Kind::Raw(_))) => known(1..=10),
+        // ICMP6_FILTER is 256 bits.
+        (IPPROTO_ICMPV6, Some(Kind::Raw(58))) if name == 1 => Ok(32),
+        (IPPROTO_ICMPV6, Some(Kind::Raw(58))) => Err(Errno::ENOPROTOOPT),
         (_, Some(_)) if set => Err(Errno::ENOPROTOOPT),
         _ => Err(Errno::EOPNOTSUPP),
     }
@@ -2447,7 +2458,7 @@ impl Process {
                     Ok((socket.socket().kind(), socket.socket().family()))
                 })?;
                 // No out-of-band data on a datagram socket.
-                if kind == Kind::Datagram && a[3] & MSG_OOB != 0 {
+                if !kind.is_stream() && a[3] & MSG_OOB != 0 {
                     return Err(Errno::EOPNOTSUPP);
                 }
                 // A connected stream takes no address: it is read (and may
@@ -2494,6 +2505,8 @@ impl Process {
             // Options are checked and accepted; only the IPv6 ones a
             // dual-stack program relies on have an effect.
             Call::Setsockopt => {
+                const IPPROTO_IP: u64 = 0;
+                const IP_HDRINCL: u64 = 3;
                 const IPPROTO_IPV6: u64 = 41;
                 const IPV6_ADDRFORM: u64 = 1;
                 const IPV6_V6ONLY: u64 = 26;
@@ -2502,7 +2515,28 @@ impl Process {
                 let int = value.get(..4).map_or(0, |bytes| {
                     i32::from_le_bytes(bytes.try_into().expect("4 bytes"))
                 });
+                let words = |count: usize| {
+                    let mut blocked = [0u32; 8];
+                    for (word, bytes) in blocked.iter_mut().zip(value.chunks_exact(4)).take(count) {
+                        *word = u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+                    }
+                    blocked
+                };
                 match (a[1], a[2]) {
+                    // ICMP_FILTER, ICMP6_FILTER
+                    (255, 1) if inet.family == Family::V4 => {
+                        let blocked = words(1);
+                        self.with_socket(a[0], |socket| socket.socket().set_icmp_filter(blocked))?;
+                    }
+                    (58, 1) => {
+                        let blocked = words(8);
+                        self.with_socket(a[0], |socket| socket.socket().set_icmp_filter(blocked))?;
+                    }
+                    (IPPROTO_IP, IP_HDRINCL) => {
+                        self.with_socket(a[0], |socket| {
+                            socket.socket().set_header_included(int != 0)
+                        })?;
+                    }
                     (IPPROTO_IPV6, IPV6_V6ONLY) => {
                         self.with_socket(a[0], |socket| socket.socket().set_v6_only(int != 0))?;
                     }
@@ -4951,7 +4985,8 @@ impl Process {
         action(file.socket().ok_or(Errno::ENOTSOCK)?)
     }
 
-    /// `socket`: IPv4 and IPv6 streams (TCP) and datagrams (UDP).
+    /// `socket`: IPv4 and IPv6 streams (TCP), datagrams (UDP), ping and
+    /// raw sockets.
     fn socket(&mut self, domain: u64, kind: u64, protocol: u64) -> Result<u64> {
         const AF_UNIX: u64 = 1;
         const AF_INET: u64 = 2;
@@ -4977,12 +5012,21 @@ impl Process {
         // SOCK_NONBLOCK and SOCK_CLOEXEC are the O_ flags of the same names.
         let (nonblocking, close_on_exec) =
             (kind & abi::O_NONBLOCK != 0, kind & abi::O_CLOEXEC != 0);
-        let kind = match (kind & 0xf, protocol) {
-            (SOCK_STREAM, 0 | 6) => Kind::Stream,
-            (SOCK_DGRAM, 0 | 17) => Kind::Datagram,
-            // No raw sockets: protocol 0 is never one, and the rest are
-            // not kept.
-            (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _) => return Err(Errno::EPROTONOSUPPORT),
+        let kind = match (kind & 0xf, protocol, family) {
+            (SOCK_STREAM, 0 | 6, _) => Kind::Stream,
+            (SOCK_DGRAM, 0 | 17, _) => Kind::Datagram,
+            // Ping sockets: every group may have them (ping_group_range
+            // is all of them).
+            (SOCK_DGRAM, 1, Family::V4) | (SOCK_DGRAM, 58, Family::V6) => Kind::Ping,
+            // Protocol 0 is never a raw one; the rest are root's
+            // (CAP_NET_RAW).
+            (SOCK_RAW, 1..=255, _) => {
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                Kind::Raw(protocol as u8)
+            }
+            (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _, _) => return Err(Errno::EPROTONOSUPPORT),
             _ => return Err(Errno::EINVAL),
         };
         let fd = self
@@ -5285,7 +5329,8 @@ impl Process {
             (SOL_SOCKET, 3) => int(
                 &mut answer,
                 match kind {
-                    Some(Kind::Datagram) => 2,
+                    Some(Kind::Datagram | Kind::Ping) => 2,
+                    Some(Kind::Raw(_)) => 3,
                     _ => 1,
                 },
             ),
@@ -5303,9 +5348,12 @@ impl Process {
             // SO_PROTOCOL, SO_DOMAIN
             (SOL_SOCKET, 38) => int(
                 &mut answer,
-                match kind {
-                    Some(Kind::Stream) => 6,
-                    Some(Kind::Datagram) => 17,
+                match inet.map(|inet| (inet.kind, inet.family)) {
+                    Some((Kind::Stream, _)) => 6,
+                    Some((Kind::Datagram, _)) => 17,
+                    Some((Kind::Ping, Family::V4)) => 1,
+                    Some((Kind::Ping, Family::V6)) => 58,
+                    Some((Kind::Raw(protocol), _)) => i32::from(protocol),
                     None => 0,
                 },
             ),
@@ -5321,6 +5369,18 @@ impl Process {
             (41, 26) => int(
                 &mut answer,
                 i32::from(inet.is_some_and(|inet| inet.v6_only)),
+            ),
+            // ICMP_FILTER, ICMP6_FILTER
+            (255, 1) | (58, 1) => {
+                let blocked = inet.and_then(|inet| inet.icmp_filter).unwrap_or([0; 8]);
+                for (bytes, word) in answer.chunks_exact_mut(4).zip(blocked) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            // IP_HDRINCL
+            (0, 3) => int(
+                &mut answer,
+                i32::from(inet.and_then(|inet| inet.header_included) == Some(true)),
             ),
             // Options a program may set read back as off.
             _ => {}
