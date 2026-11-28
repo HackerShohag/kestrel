@@ -5229,8 +5229,16 @@ impl Process {
         let name_len = u64::from(u32::from_le_bytes(
             header[8..12].try_into().expect("4 bytes"),
         ));
-        let peer = if name != 0 {
-            let family = self.family_of(fd)?;
+        let (kind, family) = self.with_socket(fd, |socket| {
+            Ok((socket.socket().kind(), socket.socket().family()))
+        })?;
+        const MSG_OOB: u64 = 1;
+        // No out-of-band data on a datagram socket.
+        if !kind.is_stream() && flags & MSG_OOB != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // A stream ignores the address, as TCP does.
+        let peer = if name != 0 && !kind.is_stream() {
             Some(self.read_sockaddr(name, name_len, family)?)
         } else {
             None
