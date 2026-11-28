@@ -522,6 +522,9 @@ pub struct Socket {
     v6: AtomicBool,
     v6_only: AtomicBool,
     state: SpinLock<SocketState>,
+    /// A UDP datagram sent in parts with `MSG_MORE`: where to, and what so
+    /// far.
+    pending: SpinLock<Option<(Option<Endpoint>, Vec<u8>)>>,
 }
 
 impl Socket {
@@ -537,6 +540,7 @@ impl Socket {
             v6: AtomicBool::new(family == Family::V6),
             v6_only: AtomicBool::new(false),
             state: SpinLock::new(state),
+            pending: SpinLock::new(None),
         }
     }
 
@@ -678,6 +682,7 @@ impl Socket {
             v6: AtomicBool::new(family == Family::V6),
             v6_only: AtomicBool::new(false),
             state: SpinLock::new(SocketState::Connected(connection)),
+            pending: SpinLock::new(None),
         }
     }
 
@@ -898,13 +903,14 @@ impl Socket {
 
     /// Send on a connection, or to the connected peer of a datagram socket.
     pub fn send(&self, data: &[u8]) -> Result<usize> {
-        if !self.kind.is_stream() {
-            return self.send_to(data, None);
-        }
+        self.send_to(data, None, false)
+    }
+
+    fn send_stream(&self, data: &[u8], more: bool) -> Result<usize> {
         // Sending on a stream that is not connected is EPIPE, as on Linux.
         let connection = self.connection().map_err(|_| Errno::EPIPE)?;
         let now = self.stack.now();
-        let (taken, out) = connection.tcb.lock().send(data, now)?;
+        let (taken, out) = connection.tcb.lock().send(data, more, now)?;
         self.stack
             .transmit(self.stack.encode_tcp(&connection.quad, out));
         Ok(taken)
@@ -923,15 +929,41 @@ impl Socket {
         Ok(len)
     }
 
-    /// Send one datagram to `peer`, or the connected peer.
-    pub fn send_to(&self, data: &[u8], peer: Option<Endpoint>) -> Result<usize> {
+    /// Send one datagram to `peer`, or the connected peer; on a stream,
+    /// send on the connection. With `more` (`MSG_MORE`) more is coming:
+    /// a stream holds back a short segment, and a UDP socket keeps the
+    /// data to send with the next as one datagram (to where the first
+    /// part was going).
+    pub fn send_to(&self, data: &[u8], peer: Option<Endpoint>, more: bool) -> Result<usize> {
         if self.kind == Kind::Stream {
             return if peer.is_some() {
                 Err(Errno::EISCONN)
             } else {
-                self.send(data)
+                self.send_stream(data, more)
             };
         }
+        if self.kind == Kind::Datagram {
+            let mut pending = self.pending.lock();
+            if pending.is_some() || more {
+                let (to, held) = pending.get_or_insert_with(|| (peer, Vec::new()));
+                if held.len() + data.len() > MAX_DATAGRAM6 {
+                    return Err(Errno::EMSGSIZE);
+                }
+                held.extend_from_slice(data);
+                if more {
+                    return Ok(data.len());
+                }
+                let (to, held) = (*to, core::mem::take(held));
+                *pending = None;
+                drop(pending);
+                return self.send_datagram(&held, to).map(|_| data.len());
+            }
+        }
+        self.send_datagram(data, peer)
+    }
+
+    /// Send `data` as one datagram, ping or raw packet.
+    fn send_datagram(&self, data: &[u8], peer: Option<Endpoint>) -> Result<usize> {
         if let Some(peer) = peer {
             self.check_family(peer.address)?;
         }

@@ -136,12 +136,13 @@ impl SocketFile {
     }
 
     /// Send all of `data` (a blocking stream sends it all, as on Linux),
-    /// to `peer` for a datagram socket. `EPIPE` raises `SIGPIPE` unless
-    /// `quiet`.
+    /// to `peer` for a datagram socket, `more` to come for `MSG_MORE`.
+    /// `EPIPE` raises `SIGPIPE` unless `quiet`.
     pub fn send(
         &self,
         data: &[u8],
         peer: Option<Endpoint>,
+        more: bool,
         nonblocking: bool,
         quiet: bool,
     ) -> Result<usize> {
@@ -150,7 +151,7 @@ impl SocketFile {
             let step = wait(
                 !nonblocking,
                 || self.writable(),
-                || self.socket.send_to(&data[sent..], peer),
+                || self.socket.send_to(&data[sent..], peer, more),
             );
             match step {
                 Ok(len) => {
@@ -200,7 +201,7 @@ impl File for SocketFile {
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {
-        self.send(data, None, false, false)
+        self.send(data, None, false, false, false)
     }
 
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
@@ -208,7 +209,7 @@ impl File for SocketFile {
     }
 
     fn try_write(&self, data: &[u8]) -> Result<usize> {
-        self.send(data, None, true, false)
+        self.send(data, None, false, true, false)
     }
 
     fn readiness(&self) -> Readiness {

@@ -5123,9 +5123,11 @@ impl Process {
     fn send_on(&mut self, fd: u64, data: &[u8], peer: Option<Endpoint>, flags: u64) -> Result<u64> {
         const MSG_DONTWAIT: u64 = 0x40;
         const MSG_NOSIGNAL: u64 = 0x4000;
+        const MSG_MORE: u64 = 0x8000;
         let nonblocking = self.files().nonblocking(fd) || flags & MSG_DONTWAIT != 0;
+        let more = flags & MSG_MORE != 0;
         self.with_socket(fd, |socket| {
-            socket.send(data, peer, nonblocking, flags & MSG_NOSIGNAL != 0)
+            socket.send(data, peer, more, nonblocking, flags & MSG_NOSIGNAL != 0)
         })
         .map(|len| len as u64)
     }

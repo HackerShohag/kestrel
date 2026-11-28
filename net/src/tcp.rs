@@ -238,6 +238,12 @@ impl Tcb {
 
     /// Send what the windows allow, and our `FIN` once all data is out.
     fn output(&mut self, now: Duration) -> Vec<Segment> {
+        self.output_holding(now, false)
+    }
+
+    /// Send what the windows allow; with `hold` (`MSG_MORE`), keep back a
+    /// last segment shorter than the MSS for the data still to come.
+    fn output_holding(&mut self, now: Duration, hold: bool) -> Vec<Segment> {
         let mut out = Vec::new();
         let sending = matches!(
             self.state,
@@ -260,6 +266,9 @@ impl Tcb {
                     break;
                 }
                 let len = self.mss.min(window - in_flight).min(unsent);
+                if hold && len == unsent && len < self.mss {
+                    break;
+                }
                 let payload: Vec<u8> = self
                     .send
                     .range(data_sent..data_sent + len)
@@ -450,8 +459,15 @@ impl Tcb {
         out
     }
 
-    /// The application writes: how much was taken, and what to send.
-    pub fn send(&mut self, data: &[u8], now: Duration) -> Result<(usize, Vec<Segment>)> {
+    /// The application writes: how much was taken, and what to send. With
+    /// `more`, more is coming soon (`MSG_MORE`): a short last segment
+    /// waits for it.
+    pub fn send(
+        &mut self,
+        data: &[u8],
+        more: bool,
+        now: Duration,
+    ) -> Result<(usize, Vec<Segment>)> {
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -465,7 +481,7 @@ impl Tcb {
             return Err(Errno::EAGAIN);
         }
         self.send.extend(&data[..take]);
-        Ok((take, self.output(now)))
+        Ok((take, self.output_holding(now, more)))
     }
 
     /// The application reads: how much, and a window update to send if
@@ -702,7 +718,7 @@ mod tests {
             };
             let mut out = Vec::new();
             if offset < data.len()
-                && let Ok((taken, segments)) = sender.send(&data[offset..], now)
+                && let Ok((taken, segments)) = sender.send(&data[offset..], false, now)
             {
                 offset += taken;
                 out = segments;
@@ -777,7 +793,7 @@ mod tests {
         // The peer sees the end, then can still send.
         let mut buffer = [0u8; 8];
         assert_eq!(link.b.recv(&mut buffer).unwrap().0, 0);
-        let (_, out) = link.b.send(b"last", link.now).unwrap();
+        let (_, out) = link.b.send(b"last", false, link.now).unwrap();
         link.run(Vec::new(), out);
         assert_eq!(link.a.recv(&mut buffer).unwrap().0, 4);
         let fin = link.b.shutdown(link.now);
@@ -785,7 +801,7 @@ mod tests {
         link.run(Vec::new(), fin);
         // TIME_WAIT ends on its timer.
         assert!(link.a.finished() && link.b.finished());
-        assert_eq!(link.a.send(b"x", link.now).err(), Some(Errno::EPIPE));
+        assert_eq!(link.a.send(b"x", false, link.now).err(), Some(Errno::EPIPE));
     }
 
     #[test]
@@ -818,7 +834,7 @@ mod tests {
     #[test]
     fn a_dead_peer_times_out() {
         let mut link = connected(0);
-        let (_, segments) = link.a.send(b"anyone?", link.now).unwrap();
+        let (_, segments) = link.a.send(b"anyone?", false, link.now).unwrap();
         drop(segments);
         // Nothing gets through: the timer fires until it gives up.
         let mut now = link.now;
@@ -837,7 +853,7 @@ mod tests {
         // has to wait.
         let data = pattern(3 * BUFFER);
         let mut offset = 0;
-        while let Ok((taken, out)) = link.a.send(&data[offset..], link.now) {
+        while let Ok((taken, out)) = link.a.send(&data[offset..], false, link.now) {
             offset += taken;
             link.run(out, Vec::new());
         }
@@ -855,7 +871,7 @@ mod tests {
                 link.run(Vec::new(), update);
             }
             if offset < data.len()
-                && let Ok((taken, out)) = link.a.send(&data[offset..], link.now)
+                && let Ok((taken, out)) = link.a.send(&data[offset..], false, link.now)
             {
                 offset += taken;
                 link.run(out, Vec::new());
