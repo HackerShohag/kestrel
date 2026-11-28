@@ -197,7 +197,7 @@ fs/                     kestrel-vfs: the virtual file system, a RAM file system,
   lfs/                  kestrel-lfs: Kestrel's native log-structured file system
   ext2/                 kestrel-ext2: the second extended file system, read and written
 block/                  kestrel-blk: the block layer, the RAM disk, the page cache
-net/                    kestrel-net: IPv4, TCP and UDP, per core
+net/                    kestrel-net: IPv4, IPv6, TCP, UDP and ICMP, per core
 init/                   kestrel-kernel: the kernel image (main, the self-test)
 lib/
   bootinfo/             kestrel-bootinfo: loader-to-kernel protocol
@@ -443,14 +443,17 @@ The network stack, in safe Rust; host tests (`cargo test -p kestrel-net`) run TC
 
 | Module | Role |
 | --- | --- |
-| `wire` | IPv4, TCP and UDP headers, the Internet checksum. Damaged, truncated and fragmented packets are dropped here |
+| `wire` | IPv4, IPv6, TCP and UDP headers, the Internet checksum and the pseudo-headers. Addresses are 16 bytes everywhere, IPv4 ones mapped (`::ffff:a.b.c.d`); a `Packet` between two mapped addresses is IPv4 on the wire, any other IPv6. Damaged, truncated and fragmented packets, and IPv6 ones with extension headers, are dropped here |
 | `tcp` | `Tcb`: one TCP connection as a state machine. Segments and calls go in, segments come out; `now` is passed in. Handshake, windows, retransmission with backoff, slow start, window probes, `FIN` and `TIME_WAIT`, resets |
-| `lib.rs` | `Stack`: loopback, the connection tables (sharded by address and port, a lock each), listeners, ports, UDP, `run_timers`. `Socket`: what a program holds; every operation returns at once |
+| `raw` | ICMP echo (the stack answers requests), raw sockets (a copy of every packet of their protocol, IPv4 ones with the header; `IP_HDRINCL`; ICMP type filters) and ping sockets (echo requests under an identifier the stack hands out like a port; they use the UDP code with a table of their own) |
+| `lib.rs` | `Stack`: loopback, the connection tables (sharded by address and port, a lock each), listeners, ports, UDP, `run_timers`. `Socket`: what a program holds, with its `Family` and `Kind` (stream, datagram, ping, raw); every operation returns at once |
 
 - Built per core, as the spec asks: CPUs working on different connections share no table, and each connection has its own lock (never two held at once). A packet is carried to completion on the CPU that sends it: loopback hands it to the receiving side, whose replies go through the same loop.
 - The stack needs three things from the kernel (`Hooks`): the time, a call when sockets may have become ready, and a call when a timer may have been armed.
 - In `kestrel-linux`, `socket.rs` makes sockets files and does the waiting: a blocking call tries, and on `EAGAIN` waits for a change or a signal. A task runs `Stack::run_timers`, sleeping until the earliest deadline, or for good when there is none.
-- Only loopback (127.0.0.0/8) so far; network cards come with Stage 5's drivers.
+- Dual stack, as on Linux: an IPv6 socket bound to `::` takes IPv4 traffic as well (`Accepts` says what a listener or UDP port takes), unless it is IPv6-only; `IPV6_ADDRFORM` turns a socket with an IPv4 peer into an IPv4 one.
+- `MSG_MORE`: a TCP send keeps back a short last segment (`Tcb::send`'s `more`), a UDP socket gathers the parts in `Socket.pending` and sends one datagram.
+- Only loopback (127.0.0.0/8 and `::1`) so far; network cards come with Stage 5's drivers. `kestrel-linux`'s `netdev` answers the interface `ioctl`s for `lo`.
 
 ### fs/lfs (kestrel-lfs)
 
@@ -505,6 +508,7 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 | `locks` | Record locks: `fcntl`'s POSIX and open file description locks, with deadlock detection |
 | `alarm` | `alarm` and `setitimer(ITIMER_REAL)`, kept by one kernel task |
 | `socket` | `kestrel-net`'s sockets as files, and the waiting the network stack leaves to its caller |
+| `netdev` | The interfaces as socket `ioctl`s show them (`struct ifreq`, `SIOCGIFCONF`): `lo` only (host tests) |
 | `procfs` | `/proc`: a directory per process, `self`, `mounts`, `meminfo` and the rest, made when read |
 | `events` | `eventfd`, `timerfd`, `epoll` |
 | `unix` | Unix domain sockets: streams, sequenced packets and datagrams, `socketpair`, passing files (`SCM_RIGHTS`) |
@@ -1056,7 +1060,7 @@ What is known to be missing, and what it waits for. Each item is done when its p
 
 - Processes: `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the memory itself (clone05; glibc's `posix_spawn` cannot report a failed `exec`); namespaces (`setns`, `CLONE_NEW*`, `pivot_root`); PI futexes; `SIGTTIN`/`SIGTTOU` from the terminal; `restart_block` for interrupted sleeps.
 - Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), ext4 (Stage 5; ext2 is there), inode flags (`chattr`: immutable, append-only), partition scanning, `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, AIO.
-- Network: IPv6, ICMP (`ping`) and raw sockets, network cards (Stage 5). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options are accepted without effect; `MSG_MORE` does not cork.
+- Network: network cards (Stage 5), multicast (group membership, so LTP's accept02 fails), IPv6 extension headers and control messages (`IPV6_HOPLIMIT` and the like). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options other than `IPV6_V6ONLY`, `IPV6_ADDRFORM`, `IP_HDRINCL` and the ICMP filters are accepted without effect.
 - Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
 - LTP (91.2% of the system call tests pass on x86-64, 90.4% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
 - Kernel: `sysretq`, FSGSBASE, PCID and gathering TLB flushes across `munmap` calls; on AArch64 the lockup detector can say which CPU is stuck but not where (no NMI).
