@@ -351,16 +351,19 @@ impl Memory {
             }
             at = region.end;
         }
+        // One flush for them all.
+        let mut gather = self.vm.gather();
         let mut page = start;
         while page < end {
             let shared = self
                 .region(page)
                 .is_some_and(|(_, region)| region.shared.is_some());
             if !shared && self.vm.query(page as usize).is_some() {
-                self.vm.unmap(page as usize).map_err(vm_error)?;
+                gather.unmap(page as usize).map_err(vm_error)?;
             }
             page += PAGE;
         }
+        gather.finish();
         Ok(())
     }
 
@@ -974,16 +977,19 @@ impl Memory {
             shared.base = shared.base.wrapping_sub(old).wrapping_add(to);
         }
         self.regions.insert(to, region);
+        // The pages move with one flush, not one each.
+        let mut gather = self.vm.gather();
         let mut page = 0;
         while page < moved {
-            if let Some((frame, perms)) = self.vm.query((old + page) as usize) {
-                self.vm.unmap((old + page) as usize).map_err(vm_error)?;
+            if let Some((_, perms)) = self.vm.query((old + page) as usize) {
+                let frame = gather.unmap((old + page) as usize).map_err(vm_error)?;
                 self.vm
                     .map((to + page) as usize, frame, perms)
                     .map_err(vm_error)?;
             }
             page += PAGE;
         }
+        gather.finish();
         if keep_old {
             // The old range stays, with no pages: zeros when touched.
             self.vm
