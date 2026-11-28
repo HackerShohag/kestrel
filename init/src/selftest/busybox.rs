@@ -132,9 +132,10 @@ pub fn an_ext2_file_system_on_a_loop_device() -> Result<(), String> {
     Ok(())
 }
 
-/// BusyBox's `ping` and `ping6` (raw sockets, as root) get their echo
-/// replies from loopback.
-const PING_SCRIPT: &str = "ping -c 1 -W 2 127.0.0.1 >/dev/null && echo four; \
+/// BusyBox's `ip` and `ifconfig` bring loopback up (it is), and `ping`
+/// and `ping6` (raw sockets, as root) get their echo replies from it.
+const PING_SCRIPT: &str = "ip link set lo up && ifconfig lo 127.0.0.1 up && echo up; \
+                           ping -c 1 -W 2 127.0.0.1 >/dev/null && echo four; \
                            ping6 -c 1 -W 2 ::1 >/dev/null && echo six; exit 4";
 
 pub fn ping_over_loopback() -> Result<(), String> {
@@ -143,7 +144,7 @@ pub fn ping_over_loopback() -> Result<(), String> {
     }
     let arguments: [&[u8]; 3] = [b"sh", b"-c", PING_SCRIPT.as_bytes()];
     let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
-    if exit != Exit::Code(4) || text != "four\nsix\n" {
+    if exit != Exit::Code(4) || text != "up\nfour\nsix\n" {
         for line in text.lines() {
             kestrel_core::kprintln!("        | {line}");
         }

@@ -266,7 +266,10 @@ const TESTS: &[(&str, Test)] = &[
         "busybox: an ext2 file system on a loop device",
         busybox::an_ext2_file_system_on_a_loop_device,
     ),
-    ("busybox: ping over loopback", busybox::ping_over_loopback),
+    (
+        "busybox: loopback is up and answers ping",
+        busybox::ping_over_loopback,
+    ),
     (
         "busybox: the shell reads the terminal",
         busybox::the_shell_reads_the_terminal,

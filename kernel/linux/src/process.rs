@@ -38,6 +38,7 @@ use crate::kq::{self, Op};
 use crate::limits::{self, Limit, Limits};
 use crate::locks;
 use crate::memory::{Fork, Memory, Protection, STACK_SIZE, STACK_TOP, page_down, page_up};
+use crate::netdev;
 use crate::poll::{self, PollFd};
 use crate::ring::Kq;
 
@@ -8556,6 +8557,50 @@ impl Process {
         Ok(0)
     }
 
+    /// `ioctl` on a socket: the interfaces (`lo`, see [`netdev`]) and the
+    /// urgent-data mark.
+    fn socket_ioctl(&mut self, file: &Arc<dyn File>, request: u32, argument: u64) -> Result<u64> {
+        const SIOCATMARK: u32 = 0x8905;
+        if netdev::is_interface_request(request) {
+            let mut ifreq = [0u8; netdev::IFREQ_SIZE];
+            self.memory().read(argument, &mut ifreq)?;
+            netdev::answer(request, &mut ifreq, self.shared.ids().euid == 0)?;
+            self.memory().write(argument, &ifreq)?;
+            return Ok(0);
+        }
+        match request {
+            // No urgent data is ever kept, so a stream is never at the
+            // mark; other sockets do not know the request.
+            SIOCATMARK => {
+                let stream = file
+                    .socket()
+                    .is_none_or(|socket| socket.socket().kind().is_stream());
+                if !stream {
+                    return Err(Errno::ENOTTY);
+                }
+                self.memory().write(argument, &0i32.to_le_bytes())?;
+                Ok(0)
+            }
+            netdev::SIOCGIFCONF => {
+                // `struct ifconf`: a length, then (aligned) the buffer.
+                let mut header = [0u8; 16];
+                self.memory().read(argument, &mut header)?;
+                let room = i32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
+                let buffer = u64::from_le_bytes(header[8..].try_into().expect("8 bytes"));
+                let len = if buffer == 0 {
+                    netdev::CONFIGURATION_SIZE
+                } else {
+                    let (entry, len) = netdev::configuration(room.max(0) as usize);
+                    self.memory().write(buffer, &entry[..len])?;
+                    len
+                };
+                self.memory().write(argument, &(len as i32).to_le_bytes())?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
     fn ioctl(&mut self, fd: u64, request: u64, argument: u64) -> Result<u64> {
         // The request is an unsigned int; C libraries that pass an int
         // sign-extend it, and Linux ignores the upper half.
@@ -8605,6 +8650,9 @@ impl Process {
             let mut on = [0u8; 4];
             self.memory().read(argument, &mut on)?;
             return self.files().set_nonblocking(fd, on != [0; 4]).map(|()| 0);
+        }
+        if file.socket().is_some() || file.unix().is_some() {
+            return self.socket_ioctl(&file, request as u32, argument);
         }
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {
