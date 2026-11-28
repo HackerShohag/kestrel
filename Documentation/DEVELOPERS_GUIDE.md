@@ -506,6 +506,7 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 | `ring` | `kq` queues: `kq_setup`, `kq_enter`, operations kept while their file would make them wait |
 | `futex` | `futex`: waiters keyed by their process's memory and the word's address, or by the frame for a shared mapping |
 | `locks` | Record locks: `fcntl`'s POSIX and open file description locks, with deadlock detection |
+| `aio` | Asynchronous I/O contexts (`io_setup` and the rest): requests are carried out at `io_submit` and their completions wait for `io_getevents` |
 | `lease` | File leases (`F_SETLEASE`) by inode and open file description, and breaking them: a conflicting `open` or `truncate` signals the holder and waits until it lowers the lease, at most 45 s |
 | `alarm` | `alarm` and `setitimer(ITIMER_REAL)`, kept by one kernel task |
 | `socket` | `kestrel-net`'s sockets as files, and the waiting the network stack leaves to its caller |
