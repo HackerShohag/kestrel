@@ -2,7 +2,7 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! `kestrel-net`: the network stack. IPv4, TCP and UDP, in safe Rust.
+//! `kestrel-net`: the network stack. IPv4, IPv6, TCP and UDP, in safe Rust.
 //!
 //! - [`wire`]: packet formats and checksums.
 //! - [`tcp`]: a TCP connection as a state machine.
@@ -16,6 +16,10 @@
 //! the receiving side, whose answers go out the same way, in a loop rather
 //! than by recursion. Each connection has its own lock and no two are ever
 //! held at once.
+//!
+//! One socket can be IPv6 and IPv4 at once, as on Linux: an IPv6 socket
+//! bound to `::` takes IPv4 traffic too, its peers seen as mapped
+//! addresses, unless it is IPv6-only.
 //!
 //! Every [`Socket`] operation returns at once (`EAGAIN` and
 //! `EINPROGRESS` where it would wait); the caller waits, told by
@@ -32,23 +36,36 @@ pub mod wire;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 use tcp::{State, Tcb};
-use wire::{Address, Datagram, Ipv4, PROTOCOL_TCP, PROTOCOL_UDP, Segment};
+pub use wire::{Address, mapped, v4};
+use wire::{Datagram, PROTOCOL_TCP, PROTOCOL_UDP, Packet, Segment};
 
-pub const ANY: Address = [0, 0, 0, 0];
-pub const LOOPBACK: Address = [127, 0, 0, 1];
+/// `::`, any address.
+pub const ANY: Address = [0; 16];
+/// `0.0.0.0`, any IPv4 address.
+pub const ANY4: Address = mapped([0; 4]);
+pub const LOOPBACK: Address = mapped([127, 0, 0, 1]);
+/// `::1`.
+pub const LOOPBACK6: Address = {
+    let mut address = [0; 16];
+    address[15] = 1;
+    address
+};
 /// The largest IPv4 packet, which loopback carries whole.
 pub const MTU: usize = 65535;
 /// TCP segment size on loopback.
 pub const MSS: usize = 16384;
-/// The largest UDP payload.
+/// The largest UDP payload over IPv4.
 pub const MAX_DATAGRAM: usize = MTU - 28;
+/// The largest UDP payload over IPv6, whose length field leaves out the
+/// fixed header.
+pub const MAX_DATAGRAM6: usize = MTU - 8;
 /// Datagrams a UDP socket holds before it drops new ones.
 const UDP_QUEUE: usize = 256;
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
@@ -60,21 +77,69 @@ pub struct Endpoint {
     pub port: u16,
 }
 
-/// Whether `address` is on the loopback network, 127.0.0.0/8: the only
+/// Whether `address` is on loopback, 127.0.0.0/8 or `::1`: the only
 /// interface so far.
 pub fn is_local(address: Address) -> bool {
-    address[0] == 127
+    match v4(&address) {
+        Some(v4) => v4[0] == 127,
+        None => address == LOOPBACK6,
+    }
 }
 
-/// A destination of 0.0.0.0 is this host, as Linux has it.
+/// Whether `address` is `::` or `0.0.0.0`.
+pub fn is_any(address: Address) -> bool {
+    address == ANY || address == ANY4
+}
+
+/// A destination of 0.0.0.0 (or `::`) is this host, as Linux has it.
 fn to_this_host(peer: Endpoint) -> Endpoint {
-    if peer.address == ANY {
-        Endpoint {
+    match peer.address {
+        ANY => Endpoint {
+            address: LOOPBACK6,
+            ..peer
+        },
+        ANY4 => Endpoint {
             address: LOOPBACK,
             ..peer
-        }
+        },
+        _ => peer,
+    }
+}
+
+/// The source address for sending to `peer` from a socket bound to
+/// `bound`: the loopback address of the peer's family, unless the socket
+/// is bound to one. An address of the other family cannot reach it.
+fn source_for(bound: Address, peer: Address) -> Result<Address> {
+    let peer_v4 = v4(&peer).is_some();
+    if is_any(bound) {
+        Ok(if peer_v4 { LOOPBACK } else { LOOPBACK6 })
+    } else if v4(&bound).is_some() == peer_v4 {
+        Ok(bound)
     } else {
-        peer
+        Err(Errno::ENETUNREACH)
+    }
+}
+
+/// What a listener or UDP port takes: packets for its address, or for
+/// either family's addresses when it is bound to any.
+#[derive(Clone, Copy, Debug)]
+struct Accepts {
+    address: Address,
+    v4: bool,
+    v6: bool,
+}
+
+impl Accepts {
+    fn takes(&self, destination: &Address) -> bool {
+        if is_any(self.address) {
+            if v4(destination).is_some() {
+                self.v4
+            } else {
+                self.v6
+            }
+        } else {
+            *destination == self.address
+        }
     }
 }
 
@@ -105,6 +170,9 @@ struct Connection {
 
 struct Listener {
     port: u16,
+    accepts: Accepts,
+    /// The family of the sockets it hands out.
+    family: Family,
     backlog: usize,
     queue: SpinLock<VecDeque<Arc<Connection>>>,
     /// Connections in the handshake that will join the queue.
@@ -113,6 +181,7 @@ struct Listener {
 
 struct Udp {
     local: Endpoint,
+    accepts: Accepts,
     queue: SpinLock<VecDeque<(Endpoint, Vec<u8>)>>,
 }
 
@@ -151,7 +220,8 @@ impl Stack {
 
     fn shard(&self, quad: &Quad) -> &SpinLock<BTreeMap<Quad, Arc<Connection>>> {
         // The ports spread connections; addresses on loopback differ little.
-        let hash = (u32::from(quad.1) * 31 + u32::from(quad.3)) ^ u32::from_be_bytes(quad.2);
+        let hash = (u32::from(quad.1) * 31 + u32::from(quad.3))
+            ^ u32::from_be_bytes([quad.2[12], quad.2[13], quad.2[14], quad.2[15]]);
         &self.shards[hash as usize % self.shards.len()]
     }
 
@@ -197,7 +267,7 @@ impl Stack {
         segments
             .into_iter()
             .map(|segment| {
-                Ipv4 {
+                Packet {
                     source: quad.0,
                     destination: quad.2,
                     protocol: PROTOCOL_TCP,
@@ -223,7 +293,7 @@ impl Stack {
 
     /// A packet arrived on loopback: what it sends back.
     fn receive(&self, packet: &[u8]) -> Vec<Vec<u8>> {
-        let Some(ip) = Ipv4::decode(packet) else {
+        let Some(ip) = Packet::decode(packet) else {
             return Vec::new();
         };
         if !is_local(ip.destination) {
@@ -239,7 +309,7 @@ impl Stack {
         }
     }
 
-    fn tcp_input(&self, ip: &Ipv4) -> Vec<Vec<u8>> {
+    fn tcp_input(&self, ip: &Packet) -> Vec<Vec<u8>> {
         let Some(segment) = Segment::decode(&ip.payload, ip.source, ip.destination) else {
             return Vec::new();
         };
@@ -270,6 +340,7 @@ impl Stack {
             .listeners
             .lock()
             .get(&segment.destination_port)
+            .filter(|listener| listener.accepts.takes(&ip.destination))
             .cloned();
         if let (true, Some(listener)) = (opening, listener) {
             let waiting =
@@ -333,11 +404,17 @@ impl Stack {
         }
     }
 
-    fn udp_input(&self, ip: &Ipv4) {
+    fn udp_input(&self, ip: &Packet) {
         let Some(datagram) = Datagram::decode(&ip.payload, ip.source, ip.destination) else {
             return;
         };
-        let Some(socket) = self.udp.lock().get(&datagram.destination_port).cloned() else {
+        let Some(socket) = self
+            .udp
+            .lock()
+            .get(&datagram.destination_port)
+            .filter(|socket| socket.accepts.takes(&ip.destination))
+            .cloned()
+        else {
             return;
         };
         let mut queue = socket.queue.lock();
@@ -377,6 +454,13 @@ impl Stack {
     }
 }
 
+/// The address family a socket was made in: `AF_INET` or `AF_INET6`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    V4,
+    V6,
+}
+
 /// Stream (TCP) or datagram (UDP).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -409,14 +493,19 @@ pub struct Readiness {
 pub struct Socket {
     stack: Arc<Stack>,
     kind: Kind,
+    /// `AF_INET6`, until `IPV6_ADDRFORM` makes it `AF_INET`.
+    v6: AtomicBool,
+    v6_only: AtomicBool,
     state: SpinLock<SocketState>,
 }
 
 impl Socket {
-    pub fn new(stack: Arc<Stack>, kind: Kind) -> Socket {
+    pub fn new(stack: Arc<Stack>, family: Family, kind: Kind) -> Socket {
         Socket {
             stack,
             kind,
+            v6: AtomicBool::new(family == Family::V6),
+            v6_only: AtomicBool::new(false),
             state: SpinLock::new(SocketState::Fresh { bound: None }),
         }
     }
@@ -425,17 +514,97 @@ impl Socket {
         self.kind
     }
 
-    fn accepted(stack: Arc<Stack>, connection: Arc<Connection>) -> Socket {
+    pub fn family(&self) -> Family {
+        if self.v6.load(Ordering::Relaxed) {
+            Family::V6
+        } else {
+            Family::V4
+        }
+    }
+
+    pub fn v6_only(&self) -> bool {
+        self.v6_only.load(Ordering::Relaxed)
+    }
+
+    /// `IPV6_V6ONLY`: only before the socket has an address.
+    pub fn set_v6_only(&self, on: bool) -> Result<()> {
+        if self.family() != Family::V6 {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        if !matches!(*self.state.lock(), SocketState::Fresh { bound: None }) {
+            return Err(Errno::EINVAL);
+        }
+        self.v6_only.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `IPV6_ADDRFORM`: an IPv6 socket whose peer is an IPv4 address
+    /// becomes an IPv4 socket. A stream has to be connected.
+    pub fn make_v4(&self) -> Result<()> {
+        if self.family() != Family::V6 {
+            return Err(Errno::EINVAL);
+        }
+        let state = self.state.lock();
+        let peer = match &*state {
+            SocketState::Connected(connection) => connection.quad.2,
+            SocketState::Udp {
+                peer: Some(peer), ..
+            } => peer.address,
+            _ => return Err(Errno::ENOTCONN),
+        };
+        if v4(&peer).is_none() {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        self.v6.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Any address of the socket's family.
+    fn any(&self) -> Address {
+        match self.family() {
+            Family::V4 => ANY4,
+            Family::V6 => ANY,
+        }
+    }
+
+    /// An address of the other family, or IPv4 on an IPv6-only socket, is
+    /// not the socket's to use.
+    fn check_family(&self, address: Address) -> Result<()> {
+        match (self.family(), v4(&address).is_some()) {
+            (Family::V4, false) => Err(Errno::EAFNOSUPPORT),
+            (Family::V6, true) if self.v6_only() && address != ANY4 => Err(Errno::ENETUNREACH),
+            _ => Ok(()),
+        }
+    }
+
+    /// What a socket bound to `address` takes.
+    fn accepts(&self, address: Address) -> Accepts {
+        let v6 = self.family() == Family::V6;
+        Accepts {
+            address,
+            v4: !v6 || !self.v6_only(),
+            v6,
+        }
+    }
+
+    fn accepted(stack: Arc<Stack>, connection: Arc<Connection>, family: Family) -> Socket {
         Socket {
             stack,
             kind: Kind::Stream,
+            v6: AtomicBool::new(family == Family::V6),
+            v6_only: AtomicBool::new(false),
             state: SpinLock::new(SocketState::Connected(connection)),
         }
     }
 
     /// Give the socket a local address: `bind`. Port 0 picks one.
     pub fn bind(&self, endpoint: Endpoint) -> Result<()> {
-        if endpoint.address != ANY && !is_local(endpoint.address) {
+        self.check_family(endpoint.address)
+            .map_err(|error| match error {
+                Errno::ENETUNREACH => Errno::EINVAL,
+                error => error,
+            })?;
+        if !is_any(endpoint.address) && !is_local(endpoint.address) {
             return Err(Errno::EADDRNOTAVAIL);
         }
         let mut state = self.state.lock();
@@ -476,6 +645,7 @@ impl Socket {
         };
         let socket = Arc::new(Udp {
             local: Endpoint { port, ..endpoint },
+            accepts: self.accepts(endpoint.address),
             queue: SpinLock::new(VecDeque::new()),
         });
         table.insert(port, socket.clone());
@@ -488,16 +658,18 @@ impl Socket {
             return Err(Errno::EOPNOTSUPP);
         }
         let mut state = self.state.lock();
-        let port = match *state {
+        let (address, port) = match *state {
             SocketState::Fresh {
                 bound: Some(endpoint),
-            } => endpoint.port,
-            SocketState::Fresh { bound: None } => self.stack.take_tcp_port(0)?,
+            } => (endpoint.address, endpoint.port),
+            SocketState::Fresh { bound: None } => (self.any(), self.stack.take_tcp_port(0)?),
             SocketState::Listening(_) => return Ok(()),
             _ => return Err(Errno::EINVAL),
         };
         let listener = Arc::new(Listener {
             port,
+            accepts: self.accepts(address),
+            family: self.family(),
             backlog: backlog.clamp(1, 4096),
             queue: SpinLock::new(VecDeque::new()),
             embryonic: AtomicU32::new(0),
@@ -521,13 +693,18 @@ impl Socket {
             address: connection.quad.2,
             port: connection.quad.3,
         };
-        Ok((Socket::accepted(self.stack.clone(), connection), peer))
+        let family = listener.family;
+        Ok((
+            Socket::accepted(self.stack.clone(), connection, family),
+            peer,
+        ))
     }
 
     /// Connect to `peer`. A stream returns `EINPROGRESS` at first and,
     /// called again, `EALREADY` until the handshake ends, then `Ok` (or
     /// how it failed). A datagram socket only remembers the peer.
     pub fn connect(&self, peer: Endpoint) -> Result<()> {
+        self.check_family(peer.address)?;
         let peer = to_this_host(peer);
         if !is_local(peer.address) {
             return Err(Errno::ENETUNREACH);
@@ -537,11 +714,12 @@ impl Socket {
             let socket = match &*state {
                 SocketState::Udp { socket, .. } => socket.clone(),
                 SocketState::Fresh { bound: None } => self.bind_udp(Endpoint {
-                    address: ANY,
+                    address: self.any(),
                     port: 0,
                 })?,
                 _ => return Err(Errno::EINVAL),
             };
+            source_for(socket.local.address, peer.address)?;
             *state = SocketState::Udp {
                 socket,
                 peer: Some(peer),
@@ -568,9 +746,15 @@ impl Socket {
             Some(endpoint) => endpoint.port,
             None => self.stack.take_tcp_port(0)?,
         };
-        let local_address = match bound {
-            Some(endpoint) if endpoint.address != ANY => endpoint.address,
-            _ => LOOPBACK,
+        let local_address = match source_for(bound.map_or(ANY, |bound| bound.address), peer.address)
+        {
+            Ok(address) => address,
+            Err(error) => {
+                if bound.is_none() {
+                    self.stack.release_tcp_port(local_port);
+                }
+                return Err(error);
+            }
         };
         let quad = (local_address, local_port, peer.address, peer.port);
         let now = self.stack.now();
@@ -655,13 +839,13 @@ impl Socket {
                 self.send(data)
             };
         }
-        if data.len() > MAX_DATAGRAM {
-            return Err(Errno::EMSGSIZE);
+        if let Some(peer) = peer {
+            self.check_family(peer.address)?;
         }
         let mut state = self.state.lock();
         if let SocketState::Fresh { bound: None } = *state {
             let socket = self.bind_udp(Endpoint {
-                address: ANY,
+                address: self.any(),
                 port: 0,
             })?;
             *state = SocketState::Udp { socket, peer: None };
@@ -677,17 +861,21 @@ impl Socket {
         if !is_local(peer.address) {
             return Err(Errno::ENETUNREACH);
         }
-        let source = if socket.local.address == ANY {
-            LOOPBACK
+        let source = source_for(socket.local.address, peer.address)?;
+        let most = if v4(&peer.address).is_some() {
+            MAX_DATAGRAM
         } else {
-            socket.local.address
+            MAX_DATAGRAM6
         };
+        if data.len() > most {
+            return Err(Errno::EMSGSIZE);
+        }
         let datagram = Datagram {
             source_port: socket.local.port,
             destination_port: peer.port,
             payload: data.to_vec(),
         };
-        let packet = Ipv4 {
+        let packet = Packet {
             source,
             destination: peer.address,
             protocol: PROTOCOL_UDP,
@@ -729,15 +917,63 @@ impl Socket {
         Ok(())
     }
 
+    /// A listener goes, and resets what it never accepted.
+    fn stop_listening(&self, listener: &Listener) {
+        self.stack.listeners.lock().remove(&listener.port);
+        self.stack.release_tcp_port(listener.port);
+        let waiting: Vec<Arc<Connection>> = listener.queue.lock().drain(..).collect();
+        for connection in waiting {
+            let out = connection.tcb.lock().abort();
+            self.stack.forget(&connection);
+            self.stack
+                .transmit(self.stack.encode_tcp(&connection.quad, out));
+        }
+    }
+
+    /// `connect` to `AF_UNSPEC`: a stream resets its connection (or stops
+    /// listening) and can be bound and used again; a datagram socket
+    /// forgets its peer and keeps its port.
+    pub fn disconnect(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        if let SocketState::Udp { peer, .. } = &mut *state {
+            *peer = None;
+            return Ok(());
+        }
+        let old = match &*state {
+            SocketState::Connected(_) | SocketState::Listening(_) => {
+                core::mem::replace(&mut *state, SocketState::Fresh { bound: None })
+            }
+            _ => return Ok(()),
+        };
+        drop(state);
+        match old {
+            SocketState::Connected(connection) => {
+                let out = {
+                    let mut tcb = connection.tcb.lock();
+                    let out = tcb.abort();
+                    tcb.release();
+                    out
+                };
+                self.stack.forget(&connection);
+                self.stack
+                    .transmit(self.stack.encode_tcp(&connection.quad, out));
+            }
+            SocketState::Listening(listener) => self.stop_listening(&listener),
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The local address.
     pub fn local(&self) -> Endpoint {
+        let any = Endpoint {
+            address: self.any(),
+            port: 0,
+        };
         match &*self.state.lock() {
-            SocketState::Fresh { bound } => bound.unwrap_or(Endpoint {
-                address: ANY,
-                port: 0,
-            }),
+            SocketState::Fresh { bound } => bound.unwrap_or(any),
             SocketState::Listening(listener) => Endpoint {
-                address: ANY,
+                address: listener.accepts.address,
                 port: listener.port,
             },
             SocketState::Connected(connection) => Endpoint {
@@ -745,10 +981,7 @@ impl Socket {
                 port: connection.quad.1,
             },
             SocketState::Udp { socket, .. } => socket.local,
-            SocketState::Closed => Endpoint {
-                address: ANY,
-                port: 0,
-            },
+            SocketState::Closed => any,
         }
     }
 
@@ -808,17 +1041,7 @@ impl Drop for Socket {
             } if self.kind == Kind::Stream => {
                 self.stack.release_tcp_port(endpoint.port);
             }
-            SocketState::Listening(listener) => {
-                self.stack.listeners.lock().remove(&listener.port);
-                self.stack.release_tcp_port(listener.port);
-                let waiting: Vec<Arc<Connection>> = listener.queue.lock().drain(..).collect();
-                for connection in waiting {
-                    let out = connection.tcb.lock().abort();
-                    self.stack.forget(&connection);
-                    self.stack
-                        .transmit(self.stack.encode_tcp(&connection.quad, out));
-                }
-            }
+            SocketState::Listening(listener) => self.stop_listening(&listener),
             SocketState::Connected(connection) => {
                 let now = self.stack.now();
                 let (out, finished) = {

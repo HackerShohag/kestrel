@@ -17,7 +17,7 @@ use core::time::Duration;
 
 use kestrel_core::sync::Once;
 use kestrel_core::{cpu, time};
-use kestrel_net::{Endpoint, Hooks, Kind, Socket, Stack};
+use kestrel_net::{Endpoint, Family, Hooks, Kind, Socket, Stack};
 use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, FileType, Metadata, Result};
 
@@ -99,9 +99,9 @@ pub struct SocketFile {
 }
 
 impl SocketFile {
-    pub fn new(kind: Kind) -> SocketFile {
+    pub fn new(family: Family, kind: Kind) -> SocketFile {
         SocketFile {
-            socket: Socket::new(stack().clone(), kind),
+            socket: Socket::new(stack().clone(), family, kind),
         }
     }
 

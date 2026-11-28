@@ -1857,6 +1857,74 @@ fn network(checks: &mut Checks) {
     );
 }
 
+const AF_INET6: u64 = 10;
+
+/// A `struct sockaddr_in6` for `address` and `port`.
+fn inet6(address: [u8; 16], port: u16) -> [u8; 28] {
+    let mut bytes = [0u8; 28];
+    bytes[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+    bytes[2..4].copy_from_slice(&port.to_be_bytes());
+    bytes[8..24].copy_from_slice(&address);
+    bytes
+}
+
+/// IPv6 over loopback, and one IPv6 listener taking an IPv4 client too,
+/// who shows up with a mapped address.
+fn network6(checks: &mut Checks) {
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    let mut mapped = [0u8; 16];
+    mapped[10..12].copy_from_slice(&[0xff, 0xff]);
+    mapped[12..].copy_from_slice(&[127, 0, 0, 1]);
+    let server = call(nr::SOCKET, AF_INET6, SOCK_STREAM, 0) as u64;
+    let any = inet6([0; 16], 7778);
+    let listening =
+        call(nr::BIND, server, any.as_ptr() as u64, 28) == 0 && call(nr::LISTEN, server, 8, 0) == 0;
+    let old = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let to = loopback(7778);
+    let old_connected = call(nr::CONNECT, old, to.as_ptr() as u64, 16) == 0;
+    let mut peer = [0u8; 28];
+    let mut peer_len = 28u32;
+    let accepted = syscall(
+        nr::ACCEPT4,
+        [
+            server,
+            peer.as_mut_ptr() as u64,
+            &raw mut peer_len as u64,
+            0,
+            0,
+            0,
+        ],
+    );
+    let seen_mapped = accepted >= 0 && peer_len == 28 && peer[8..24] == mapped;
+    let new = call(nr::SOCKET, AF_INET6, SOCK_STREAM, 0) as u64;
+    let to = inet6(one, 7778);
+    let new_connected = call(nr::CONNECT, new, to.as_ptr() as u64, 28) == 0;
+    let second = syscall(
+        nr::ACCEPT4,
+        [
+            server,
+            peer.as_mut_ptr() as u64,
+            &raw mut peer_len as u64,
+            0,
+            0,
+            0,
+        ],
+    );
+    let seen_six = second >= 0 && peer[8..24] == one;
+    let sent = write(new, b"six") == 3;
+    let mut buffer = [0u8; 8];
+    let got = second >= 0 && read_to_end(second as u64, 3, &mut buffer) == 3;
+    for fd in [old, new, server, accepted as u64, second as u64] {
+        call(nr::CLOSE, fd, 0, 0);
+    }
+    checks.check(
+        "ipv6 and the dual stack",
+        listening && old_connected && seen_mapped && new_connected && seen_six && sent && got,
+        "an IPv6 listener on :: did not take an IPv4 and an IPv6 client",
+    );
+}
+
 /// `setitimer` and `alarm`: `SIGALRM` comes, after the time asked.
 fn timers(checks: &mut Checks) {
     const SIGALRM: u64 = 14;
@@ -3244,6 +3312,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     rings(&mut checks);
     disk_files(&mut checks);
     network(&mut checks);
+    network6(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

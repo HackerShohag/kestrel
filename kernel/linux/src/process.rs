@@ -53,7 +53,7 @@ use crate::signal::{
 use crate::socket::SocketFile;
 use crate::stack::{self, Start};
 use crate::unix::{self, UnixSocket};
-use kestrel_net::{Endpoint, Kind};
+use kestrel_net::{Endpoint, Family, Kind};
 
 pub use crate::family::Exit;
 pub use crate::signal::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
@@ -85,15 +85,37 @@ const UNAME26: u32 = 0x0020000;
 /// `None`: not set, "kestrel" and "(none)".
 static NAMES: SpinLock<(Option<String>, Option<String>)> = SpinLock::new((None, None));
 
+/// What the socket options of an Internet socket depend on.
+#[derive(Clone, Copy)]
+struct Inet {
+    kind: Kind,
+    family: Family,
+    v6_only: bool,
+}
+
+impl Inet {
+    fn of(socket: &SocketFile) -> Inet {
+        let socket = socket.socket();
+        Inet {
+            kind: socket.kind(),
+            family: socket.family(),
+            v6_only: socket.v6_only(),
+        }
+    }
+}
+
 /// The size of socket option `name` at `level` on a socket of `kind`
 /// (`None`: a Unix stream). An option no layer knows is `ENOPROTOOPT`; a
 /// level the socket's protocols do not have is `EOPNOTSUPP` to get and
 /// `ENOPROTOOPT` to set, as Linux's IP layer answers.
-fn socket_option(level: u64, name: u64, kind: Option<Kind>, set: bool) -> Result<usize> {
+///
+/// `inet` is `None` for a Unix socket.
+fn socket_option(level: u64, name: u64, inet: Option<Inet>, set: bool) -> Result<usize> {
     const SOL_SOCKET: u64 = 1;
     const IPPROTO_IP: u64 = 0;
     const IPPROTO_TCP: u64 = 6;
     const IPPROTO_UDP: u64 = 17;
+    const IPPROTO_IPV6: u64 = 41;
     let known = |range: core::ops::RangeInclusive<u64>| {
         if range.contains(&name) {
             Ok(4)
@@ -101,6 +123,7 @@ fn socket_option(level: u64, name: u64, kind: Option<Kind>, set: bool) -> Result
             Err(Errno::ENOPROTOOPT)
         }
     };
+    let kind = inet.map(|inet| inet.kind);
     match (level, kind) {
         (SOL_SOCKET, _) => match name {
             // SO_LINGER, SO_PEERCRED, SO_RCVTIMEO and SO_SNDTIMEO
@@ -110,6 +133,9 @@ fn socket_option(level: u64, name: u64, kind: Option<Kind>, set: bool) -> Result
             _ => known(1..=80),
         },
         (IPPROTO_IP, Some(_)) => known(1..=50),
+        (IPPROTO_IPV6, Some(_)) if inet.is_some_and(|inet| inet.family == Family::V6) => {
+            known(1..=80)
+        }
         (IPPROTO_TCP, Some(Kind::Stream)) => known(1..=40),
         (IPPROTO_UDP, Some(Kind::Datagram)) => known(1..=110),
         (_, Some(_)) if set => Err(Errno::ENOPROTOOPT),
@@ -2368,7 +2394,8 @@ impl Process {
                 self.unix_call(call, a)
             }
             Call::Bind => {
-                let endpoint = self.read_sockaddr(a[1], a[2])?;
+                let family = self.family_of(a[0])?;
+                let endpoint = self.read_sockaddr(a[1], a[2], family)?;
                 // Ports below 1024 are root's (CAP_NET_BIND_SERVICE).
                 if (1..1024).contains(&endpoint.port) && self.shared.ids().euid != 0 {
                     self.with_socket(a[0], |_| Ok(()))?;
@@ -2383,24 +2410,42 @@ impl Process {
             Call::Accept => self.accept(a[0], a[1], a[2], 0),
             Call::Accept4 => self.accept(a[0], a[1], a[2], a[3]),
             Call::Connect => {
-                let peer = self.read_sockaddr(a[1], a[2])?;
+                let family = self.family_of(a[0])?;
+                // AF_UNSPEC (a family of 0) takes the peer away.
+                if (a[2] as i32) < 2 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut unspec = [0u8; 2];
+                self.memory().read(a[1], &mut unspec)?;
+                if unspec == [0, 0] {
+                    return self
+                        .with_socket(a[0], |socket| socket.socket().disconnect())
+                        .map(|()| 0);
+                }
+                let peer = self.read_sockaddr(a[1], a[2], family)?;
                 let nonblocking = self.files().nonblocking(a[0]);
                 self.with_socket(a[0], |socket| socket.connect(peer, nonblocking))
                     .map(|()| 0)
             }
             Call::Getsockname => {
-                let local = self.with_socket(a[0], |socket| Ok(socket.socket().local()))?;
+                let (local, family) = self.with_socket(a[0], |socket| {
+                    Ok((socket.socket().local(), socket.socket().family()))
+                })?;
                 self.name_room(a[1], a[2])?;
-                self.write_sockaddr(a[1], a[2], local).map(|()| 0)
+                self.write_sockaddr(a[1], a[2], local, family).map(|()| 0)
             }
             Call::Getpeername => {
-                let peer = self.with_socket(a[0], |socket| socket.socket().peer())?;
+                let (peer, family) = self.with_socket(a[0], |socket| {
+                    Ok((socket.socket().peer()?, socket.socket().family()))
+                })?;
                 self.name_room(a[1], a[2])?;
-                self.write_sockaddr(a[1], a[2], peer).map(|()| 0)
+                self.write_sockaddr(a[1], a[2], peer, family).map(|()| 0)
             }
             Call::Sendto => {
                 const MSG_OOB: u64 = 1;
-                let kind = self.with_socket(a[0], |socket| Ok(socket.socket().kind()))?;
+                let (kind, family) = self.with_socket(a[0], |socket| {
+                    Ok((socket.socket().kind(), socket.socket().family()))
+                })?;
                 // No out-of-band data on a datagram socket.
                 if kind == Kind::Datagram && a[3] & MSG_OOB != 0 {
                     return Err(Errno::EOPNOTSUPP);
@@ -2415,7 +2460,7 @@ impl Process {
                     self.memory().read(a[4], &mut raw)?;
                     None
                 } else if a[4] != 0 {
-                    Some(self.read_sockaddr(a[4], a[5])?)
+                    Some(self.read_sockaddr(a[4], a[5], family)?)
                 } else {
                     None
                 };
@@ -2431,7 +2476,8 @@ impl Process {
                 let (len, from) = self.recv_on(a[0], &mut data, a[3])?;
                 self.memory().write(a[1], &data[..len])?;
                 if let (Some(from), true) = (from, a[4] != 0) {
-                    self.write_sockaddr(a[4], a[5], from)?;
+                    let family = self.family_of(a[0])?;
+                    self.write_sockaddr(a[4], a[5], from, family)?;
                 }
                 Ok(len as u64)
             }
@@ -2445,10 +2491,31 @@ impl Process {
                 self.with_socket(a[0], |socket| socket.socket().shutdown(a[1] != 0))
                     .map(|()| 0)
             }
-            // Options are checked and accepted; they have no effect yet.
+            // Options are checked and accepted; only the IPv6 ones a
+            // dual-stack program relies on have an effect.
             Call::Setsockopt => {
-                let kind = self.with_socket(a[0], |socket| Ok(socket.socket().kind()))?;
-                self.setsockopt(Some(kind), a[1], a[2], a[3], a[4])
+                const IPPROTO_IPV6: u64 = 41;
+                const IPV6_ADDRFORM: u64 = 1;
+                const IPV6_V6ONLY: u64 = 26;
+                let inet = self.with_socket(a[0], |socket| Ok(Inet::of(socket)))?;
+                let value = self.setsockopt(Some(inet), a[1], a[2], a[3], a[4])?;
+                let int = value.get(..4).map_or(0, |bytes| {
+                    i32::from_le_bytes(bytes.try_into().expect("4 bytes"))
+                });
+                match (a[1], a[2]) {
+                    (IPPROTO_IPV6, IPV6_V6ONLY) => {
+                        self.with_socket(a[0], |socket| socket.socket().set_v6_only(int != 0))?;
+                    }
+                    (IPPROTO_IPV6, IPV6_ADDRFORM) => {
+                        // Only to AF_INET.
+                        if int != 2 {
+                            return Err(Errno::EINVAL);
+                        }
+                        self.with_socket(a[0], |socket| socket.socket().make_v4())?;
+                    }
+                    _ => {}
+                }
+                Ok(0)
             }
             Call::Getsockopt => self.getsockopt(a[0], a[1], a[2], a[3], a[4]),
             Call::KqSetup => self.kq_setup(a[0], a[1]),
@@ -4869,7 +4936,7 @@ impl Process {
                 }
                 socket.shutdown(a[1]).map(|()| 0)
             }
-            Call::Setsockopt => self.setsockopt(None, a[1], a[2], a[3], a[4]),
+            Call::Setsockopt => self.setsockopt(None, a[1], a[2], a[3], a[4]).map(|_| 0),
             Call::Getsockopt => {
                 let peer = socket.peer_credentials();
                 self.getsockopt_answer(None, None, peer, a[1], a[2], a[3], a[4])
@@ -4884,10 +4951,11 @@ impl Process {
         action(file.socket().ok_or(Errno::ENOTSOCK)?)
     }
 
-    /// `socket`: IPv4 streams (TCP) and datagrams (UDP).
+    /// `socket`: IPv4 and IPv6 streams (TCP) and datagrams (UDP).
     fn socket(&mut self, domain: u64, kind: u64, protocol: u64) -> Result<u64> {
         const AF_UNIX: u64 = 1;
         const AF_INET: u64 = 2;
+        const AF_INET6: u64 = 10;
         const SOCK_STREAM: u64 = 1;
         const SOCK_DGRAM: u64 = 2;
         const SOCK_RAW: u64 = 3;
@@ -4901,9 +4969,11 @@ impl Process {
             let socket = UnixSocket::new(unix_style(kind & 0xf));
             return self.add_file(Arc::new(socket), kind);
         }
-        if domain != AF_INET {
-            return Err(Errno::EAFNOSUPPORT);
-        }
+        let family = match domain {
+            AF_INET => Family::V4,
+            AF_INET6 => Family::V6,
+            _ => return Err(Errno::EAFNOSUPPORT),
+        };
         // SOCK_NONBLOCK and SOCK_CLOEXEC are the O_ flags of the same names.
         let (nonblocking, close_on_exec) =
             (kind & abi::O_NONBLOCK != 0, kind & abi::O_CLOEXEC != 0);
@@ -4917,56 +4987,91 @@ impl Process {
         };
         let fd = self
             .files()
-            .add(Arc::new(SocketFile::new(kind)), close_on_exec)?;
+            .add(Arc::new(SocketFile::new(family, kind)), close_on_exec)?;
         self.files().set_nonblocking(fd as u64, nonblocking)?;
         Ok(fd as u64)
     }
 
-    /// A `struct sockaddr_in` from the program.
-    fn read_sockaddr(&mut self, address: u64, len: u64) -> Result<Endpoint> {
-        const AF_INET: u16 = 2;
-        // A length below the structure's, negative, or past the largest
-        // address there is.
-        if !(16..=128).contains(&(len as i32)) {
-            return Err(Errno::EINVAL);
-        }
-        let mut bytes = [0u8; 16];
-        self.memory().read(address, &mut bytes)?;
-        if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET {
-            return Err(Errno::EAFNOSUPPORT);
-        }
-        Ok(Endpoint {
-            port: u16::from_be_bytes([bytes[2], bytes[3]]),
-            address: [bytes[4], bytes[5], bytes[6], bytes[7]],
-        })
+    /// The address family of the socket at `fd`.
+    fn family_of(&self, fd: u64) -> Result<Family> {
+        self.with_socket(fd, |socket| Ok(socket.socket().family()))
     }
 
-    /// Write `endpoint` as a `struct sockaddr_in`, cut to the length at
-    /// `len_at`, which then says 16.
-    fn write_sockaddr(&mut self, address: u64, len_at: u64, endpoint: Endpoint) -> Result<()> {
+    /// A `struct sockaddr_in` (or `sockaddr_in6`, for `family` V6) from
+    /// the program, its IPv4 address mapped.
+    fn read_sockaddr(&mut self, address: u64, len: u64, family: Family) -> Result<Endpoint> {
+        const AF_INET: u16 = 2;
+        const AF_INET6: u16 = 10;
+        // A length below the structure's (RFC 2133's 24 bytes, without
+        // the scope, for IPv6), negative, or past the largest address
+        // there is.
+        let least = match family {
+            Family::V4 => 16,
+            Family::V6 => 24,
+        };
+        if !(least..=128).contains(&(len as i32)) {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = [0u8; 24];
+        self.memory().read(address, &mut bytes[..least as usize])?;
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        match (family, u16::from_le_bytes([bytes[0], bytes[1]])) {
+            (Family::V4, AF_INET) => Ok(Endpoint {
+                port,
+                address: kestrel_net::mapped([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            }),
+            (Family::V6, AF_INET6) => Ok(Endpoint {
+                port,
+                address: bytes[8..24].try_into().expect("16 bytes"),
+            }),
+            _ => Err(Errno::EAFNOSUPPORT),
+        }
+    }
+
+    /// Write `endpoint` as a `struct sockaddr_in` (or `sockaddr_in6`), cut
+    /// to the length at `len_at`, which then says how long it is.
+    fn write_sockaddr(
+        &mut self,
+        address: u64,
+        len_at: u64,
+        endpoint: Endpoint,
+        family: Family,
+    ) -> Result<()> {
         if address == 0 || len_at == 0 {
             return Ok(());
         }
         let mut len = [0u8; 4];
         self.memory().read(len_at, &mut len)?;
-        let room = (u32::from_le_bytes(len) as usize).min(16);
-        let mut bytes = [0u8; 16];
-        bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+        let mut bytes = [0u8; 28];
         bytes[2..4].copy_from_slice(&endpoint.port.to_be_bytes());
-        bytes[4..8].copy_from_slice(&endpoint.address);
+        let size = match family {
+            Family::V4 => {
+                bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+                let v4 = kestrel_net::v4(&endpoint.address).unwrap_or([0; 4]);
+                bytes[4..8].copy_from_slice(&v4);
+                16
+            }
+            Family::V6 => {
+                bytes[..2].copy_from_slice(&10u16.to_le_bytes());
+                bytes[8..24].copy_from_slice(&endpoint.address);
+                28
+            }
+        };
+        let room = (u32::from_le_bytes(len) as usize).min(size);
         self.memory().write(address, &bytes[..room])?;
-        self.memory().write(len_at, &16u32.to_le_bytes())
+        self.memory().write(len_at, &(size as u32).to_le_bytes())
     }
 
     fn accept(&mut self, fd: u64, address: u64, len_at: u64, flags: u64) -> Result<u64> {
         let nonblocking = self.files().nonblocking(fd);
         let (socket, peer) = self.with_socket(fd, |listener| listener.accept(nonblocking))?;
+        let family = socket.socket().family();
         let new = self
             .files()
             .add(Arc::new(socket), flags & abi::O_CLOEXEC != 0)?;
         self.files()
             .set_nonblocking(new as u64, flags & abi::O_NONBLOCK != 0)?;
-        self.write_sockaddr(address, len_at, peer)?;
+        self.write_sockaddr(address, len_at, peer, family)?;
         Ok(new as u64)
     }
 
@@ -5080,7 +5185,8 @@ impl Process {
             header[8..12].try_into().expect("4 bytes"),
         ));
         let peer = if name != 0 {
-            Some(self.read_sockaddr(name, name_len)?)
+            let family = self.family_of(fd)?;
+            Some(self.read_sockaddr(name, name_len, family)?)
         } else {
             None
         };
@@ -5116,7 +5222,8 @@ impl Process {
         self.memory().read(message, &mut header)?;
         let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
         if let (Some(from), true) = (from, name != 0) {
-            self.write_sockaddr(name, user_address(message, 8)?, from)?;
+            let family = self.family_of(fd)?;
+            self.write_sockaddr(name, user_address(message, 8)?, from, family)?;
         } else {
             self.memory()
                 .write(user_address(message, 8)?, &0u32.to_le_bytes())?;
@@ -5137,14 +5244,14 @@ impl Process {
         value: u64,
         len_at: u64,
     ) -> Result<u64> {
-        let (status, kind) = self.with_socket(fd, |socket| {
-            Ok((socket.socket().connect_status(), socket.socket().kind()))
+        let (status, inet) = self.with_socket(fd, |socket| {
+            Ok((socket.socket().connect_status(), Inet::of(socket)))
         })?;
         let error = match status {
             Some(Err(Errno::ENOTCONN)) | Some(Ok(())) | None => 0,
             Some(Err(error)) => i32::from(error.0),
         };
-        self.getsockopt_answer(Some(kind), Some(error), None, level, name, value, len_at)
+        self.getsockopt_answer(Some(inet), Some(error), None, level, name, value, len_at)
     }
 
     /// The answer to `getsockopt` on a socket of `kind` (`None`: a Unix
@@ -5153,7 +5260,7 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn getsockopt_answer(
         &mut self,
-        kind: Option<Kind>,
+        inet: Option<Inet>,
         error: Option<i32>,
         peer: Option<crate::unix::Ucred>,
         level: u64,
@@ -5168,7 +5275,8 @@ impl Process {
         if len < 0 {
             return Err(Errno::EINVAL);
         }
-        let size = socket_option(level, name, kind, false)?;
+        let size = socket_option(level, name, inet, false)?;
+        let kind = inet.map(|inet| inet.kind);
         let mut answer = alloc::vec![0u8; size];
         let int =
             |answer: &mut Vec<u8>, value: i32| answer[..4].copy_from_slice(&value.to_le_bytes());
@@ -5201,7 +5309,19 @@ impl Process {
                     None => 0,
                 },
             ),
-            (SOL_SOCKET, 39) => int(&mut answer, if kind.is_some() { 2 } else { 1 }),
+            (SOL_SOCKET, 39) => int(
+                &mut answer,
+                match inet.map(|inet| inet.family) {
+                    Some(Family::V4) => 2,
+                    Some(Family::V6) => 10,
+                    None => 1,
+                },
+            ),
+            // IPV6_V6ONLY
+            (41, 26) => int(
+                &mut answer,
+                i32::from(inet.is_some_and(|inet| inet.v6_only)),
+            ),
             // Options a program may set read back as off.
             _ => {}
         }
@@ -5211,24 +5331,24 @@ impl Process {
         Ok(0)
     }
 
-    /// `setsockopt` on a socket of `kind` (`None`: a Unix stream): checked
-    /// as Linux checks it, then taken without effect.
+    /// `setsockopt` on a socket of `inet` (`None`: a Unix stream): checked
+    /// as Linux checks it, and the value read for the caller to act on.
     fn setsockopt(
         &mut self,
-        kind: Option<Kind>,
+        inet: Option<Inet>,
         level: u64,
         name: u64,
         value: u64,
         len: u64,
-    ) -> Result<u64> {
-        let size = socket_option(level, name, kind, true)?;
+    ) -> Result<Vec<u8>> {
+        let size = socket_option(level, name, inet, true)?;
         let len = len as i32;
         if len < 4.min(size as i32) || len < 0 {
             return Err(Errno::EINVAL);
         }
         let mut bytes = alloc::vec![0u8; (len as usize).min(size)];
         self.memory().read(value, &mut bytes)?;
-        Ok(0)
+        Ok(bytes)
     }
 
     /// For `getsockname`, `getpeername` and `recvfrom`: the length at
