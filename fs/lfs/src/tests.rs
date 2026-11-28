@@ -369,3 +369,140 @@ fn rename_and_attributes_survive_a_remount() {
     assert_eq!(names(&fs.root().lookup("a").unwrap()), [".", ".."]);
     assert_eq!(names(&b), [".", "..", "old", "sub"]);
 }
+
+#[test]
+fn fsync_survives_a_crash_without_a_checkpoint() {
+    let (device, disk) = disk(16 * MIB);
+    let fs = Lfs::mount(disk, 64, 4).unwrap();
+    let root = fs.root();
+    let sequence = fs.stats().sequence;
+    let a = root.create("a", FileType::Regular, 0o644, (0, 0)).unwrap();
+    a.write_at(0, b"first").unwrap();
+    a.sync().unwrap();
+    // A partial commit: no checkpoint.
+    assert_eq!(fs.stats().sequence, sequence);
+    assert_eq!(fs.stats().partials, 1);
+    // A second one, big enough to cross segments, and a new directory.
+    let big = pattern(150 * BLOCK_SIZE, 7);
+    let dir = root
+        .create("dir", FileType::Directory, 0o755, (0, 0))
+        .unwrap();
+    let b = dir.create("b", FileType::Regular, 0o600, (0, 0)).unwrap();
+    b.write_at(0, &big).unwrap();
+    a.write_at(5, b", second").unwrap();
+    b.sync().unwrap();
+    assert_eq!(fs.stats().partials, 2);
+    // Changed after the last fsync: lost in the crash.
+    a.write_at(0, b"FIRST").unwrap();
+    let after = Lfs::mount(crashed(&device), 64, 4).unwrap();
+    let root2 = after.root();
+    assert_eq!(contents(&root2.lookup("a").unwrap()), b"first, second");
+    assert_eq!(contents(&file(&root2, &["dir", "b"])), big);
+    // Mounting rolled forward and wrote a checkpoint of it.
+    assert_eq!(after.stats().sequence, sequence + 1);
+    assert_eq!(after.stats().partials, 0);
+    // So a second crash, right away, loses nothing.
+    let again = Lfs::mount(crashed(&device), 64, 4).unwrap();
+    assert_eq!(
+        contents(&again.root().lookup("a").unwrap()),
+        b"first, second"
+    );
+    // The space the dead headers took comes back.
+    drop((root2, after));
+    let root3 = again.root();
+    root3.lookup("a").unwrap().truncate(0).unwrap();
+    again.sync().unwrap();
+}
+
+#[test]
+fn a_torn_partial_commit_is_left_out() {
+    let (device, disk) = disk(16 * MIB);
+    let fs = Lfs::mount(disk, 64, 4).unwrap();
+    let root = fs.root();
+    let a = root.create("a", FileType::Regular, 0o644, (0, 0)).unwrap();
+    a.write_at(0, b"kept").unwrap();
+    a.sync().unwrap();
+    let state = fs.shared.state.lock();
+    let first_end = (state.head_segment, state.head_offset);
+    drop(state);
+    a.write_at(0, b"torn").unwrap();
+    a.sync().unwrap();
+    // Damage a block of the second partial commit (the one after its
+    // header).
+    let mut image = device.image.lock().clone();
+    let damaged = Superblock::segment_start(first_end.0) + u64::from(first_end.1) + 1;
+    image[damaged as usize * BLOCK_SIZE + 10] ^= 0xff;
+    let torn = Arc::new(Disk::new(Arc::new(MemoryDisk {
+        image: SpinLock::new(image),
+    })));
+    let after = Lfs::mount(torn, 64, 4).unwrap();
+    assert_eq!(contents(&after.root().lookup("a").unwrap()), b"kept");
+    // Undamaged, both are there.
+    let whole = Lfs::mount(crashed(&device), 64, 4).unwrap();
+    assert_eq!(contents(&whole.root().lookup("a").unwrap()), b"torn");
+}
+
+#[test]
+fn a_full_commit_after_partial_ones_ends_them() {
+    let (device, disk) = disk(16 * MIB);
+    let fs = Lfs::mount(disk, 64, 4).unwrap();
+    let root = fs.root();
+    let a = root.create("a", FileType::Regular, 0o644, (0, 0)).unwrap();
+    for round in 0..5u8 {
+        a.write_at(0, &[b'0' + round; 4]).unwrap();
+        a.sync().unwrap();
+    }
+    assert_eq!(fs.stats().partials, 5);
+    let free_before = fs.stats().free_segments;
+    fs.sync().unwrap();
+    assert_eq!(fs.stats().partials, 0);
+    // fsync after the checkpoint starts again from 0, with a new key.
+    a.write_at(0, b"next").unwrap();
+    a.sync().unwrap();
+    assert_eq!(fs.stats().partials, 1);
+    let after = Lfs::mount(crashed(&device), 64, 4).unwrap();
+    assert_eq!(contents(&after.root().lookup("a").unwrap()), b"next");
+    assert!(after.stats().free_segments + 1 >= free_before);
+}
+
+#[test]
+fn a_partial_commit_header_is_never_read_from_file_data() {
+    // A file whose data is a header with everything right (sequence
+    // number, key, number), which a full commit writes right after the
+    // last partial commit, where the next header would be; the power goes
+    // before that commit's checkpoint. The end marker the full commit
+    // wrote first keeps the forged header from being read.
+    let (device, disk) = disk(16 * MIB);
+    let fs = Lfs::mount(disk, 64, 4).unwrap();
+    let root = fs.root();
+    let a = root.create("a", FileType::Regular, 0o644, (0, 0)).unwrap();
+    // Made now, so that its data is all the full commit writes first.
+    let b = root.create("b", FileType::Regular, 0o644, (0, 0)).unwrap();
+    a.write_at(0, b"real").unwrap();
+    a.sync().unwrap();
+    let (sequence, key, slot) = {
+        let state = fs.shared.state.lock();
+        (state.sequence, state.key, state.slot)
+    };
+    let forged = Roll {
+        sequence,
+        key,
+        counter: 1,
+        blocks: 0,
+        checksum: format::checksum_blocks(core::iter::empty()),
+        next_inode: 100_000,
+        entries: Vec::new(),
+    };
+    b.write_at(0, &forged.encode()).unwrap();
+    fs.sync().unwrap();
+    // The new checkpoint never made it: the old one is put back.
+    let mut image = device.image.lock().clone();
+    let new_slot = CHECKPOINTS[1 - slot] as usize * BLOCK_SIZE;
+    image[new_slot..new_slot + BLOCK_SIZE].fill(0);
+    let torn = Arc::new(Disk::new(Arc::new(MemoryDisk {
+        image: SpinLock::new(image),
+    })));
+    let after = Lfs::mount(torn, 64, 4).unwrap();
+    assert_eq!(contents(&after.root().lookup("a").unwrap()), b"real");
+    assert!(after.shared.state.lock().next_inode < 100_000);
+}

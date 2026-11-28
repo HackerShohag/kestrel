@@ -17,6 +17,17 @@
 //! (one per block) and the inode map (512 inode addresses per block, in
 //! inode order). A checkpoint names the inode map's blocks and where the
 //! log goes on; everything a checkpoint reaches is the file system.
+//!
+//! After a checkpoint the log may hold partial commits (`fsync`): a
+//! [`Roll`] header, then the changed file blocks, indirect blocks and
+//! inodes it covers. The first one starts where the checkpoint says the
+//! log goes on, each next one right after the one before, and the log
+//! moves to the lowest free segment whenever one fills, so whoever
+//! mounts finds them where they must be and never takes file data for
+//! one. A header carries the checkpoint's sequence number and random key,
+//! its own number, and a checksum of what follows; a full commit begins
+//! with an [`end`](encode_end) marker, so that the blocks it goes on to
+//! write are never read as a header either.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -46,6 +57,12 @@ pub const MAX_NAME: usize = 255;
 
 const CHECKSUM: usize = BLOCK - 8;
 const CHECKPOINT_MAGIC: [u8; 8] = *b"KLFSCKPT";
+const ROLL_MAGIC: [u8; 8] = *b"KLFSROLL";
+const END_MAGIC: [u8; 8] = *b"KLFSREND";
+/// Where a checkpoint keeps its key: after the largest inode map list.
+const CHECKPOINT_KEY: usize = 40 + 8 * MAX_IMAP_BLOCKS;
+/// Inodes one partial commit can name.
+pub const ROLL_ENTRIES: usize = 240;
 const INODE_MAGIC: [u8; 4] = *b"INOD";
 
 /// FNV-1a, 64 bits: enough to tell a whole block from a torn or stray one.
@@ -151,6 +168,10 @@ pub struct Checkpoint {
     pub next_inode: u64,
     /// The inode map's blocks.
     pub imap: Vec<u64>,
+    /// What the partial commits after it have to carry: chosen anew with
+    /// every checkpoint, so that a block written in an earlier life of a
+    /// segment never passes for one. 0 in checkpoints from before them.
+    pub key: u64,
 }
 
 impl Checkpoint {
@@ -165,6 +186,7 @@ impl Checkpoint {
         for (index, address) in self.imap.iter().enumerate() {
             put(&mut block, 40 + 8 * index, &address.to_le_bytes());
         }
+        put(&mut block, CHECKPOINT_KEY, &self.key.to_le_bytes());
         seal(&mut block);
         block
     }
@@ -187,6 +209,7 @@ impl Checkpoint {
             imap: (0..count)
                 .map(|index| u64_at(block, 40 + 8 * index))
                 .collect(),
+            key: u64_at(block, CHECKPOINT_KEY),
         };
         let in_log = checkpoint
             .imap
@@ -198,6 +221,91 @@ impl Checkpoint {
             && in_log;
         sane.then_some(checkpoint)
     }
+}
+
+/// A partial commit's header.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Roll {
+    /// The checkpoint it follows, and that checkpoint's key.
+    pub sequence: u64,
+    pub key: u64,
+    /// Which partial commit after that checkpoint, from 0.
+    pub counter: u64,
+    /// How many blocks follow it, and their checksum.
+    pub blocks: u32,
+    pub checksum: u64,
+    pub next_inode: u64,
+    /// The inodes it writes: number and where.
+    pub entries: Vec<(u64, u64)>,
+}
+
+impl Roll {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut block = alloc::vec![0; BLOCK];
+        put(&mut block, 0, &ROLL_MAGIC);
+        put(&mut block, 8, &self.sequence.to_le_bytes());
+        put(&mut block, 16, &self.key.to_le_bytes());
+        put(&mut block, 24, &self.counter.to_le_bytes());
+        put(&mut block, 32, &self.blocks.to_le_bytes());
+        put(&mut block, 36, &(self.entries.len() as u32).to_le_bytes());
+        put(&mut block, 40, &self.next_inode.to_le_bytes());
+        put(&mut block, 48, &self.checksum.to_le_bytes());
+        for (index, (ino, address)) in self.entries.iter().take(ROLL_ENTRIES).enumerate() {
+            put(&mut block, 64 + 16 * index, &ino.to_le_bytes());
+            put(&mut block, 72 + 16 * index, &address.to_le_bytes());
+        }
+        seal(&mut block);
+        block
+    }
+
+    /// The header, or `None` for a block that is not a whole one.
+    pub fn decode(block: &[u8]) -> Option<Roll> {
+        if !sealed(block) || get::<8>(block, 0) != ROLL_MAGIC {
+            return None;
+        }
+        let count = u32_at(block, 36) as usize;
+        if count > ROLL_ENTRIES {
+            return None;
+        }
+        Some(Roll {
+            sequence: u64_at(block, 8),
+            key: u64_at(block, 16),
+            counter: u64_at(block, 24),
+            blocks: u32_at(block, 32),
+            checksum: u64_at(block, 48),
+            next_inode: u64_at(block, 40),
+            entries: (0..count)
+                .map(|index| {
+                    (
+                        u64_at(block, 64 + 16 * index),
+                        u64_at(block, 72 + 16 * index),
+                    )
+                })
+                .collect(),
+        })
+    }
+}
+
+/// The marker a full commit writes first after partial commits: no
+/// partial commit comes after it.
+pub fn encode_end(sequence: u64, key: u64) -> Vec<u8> {
+    let mut block = alloc::vec![0; BLOCK];
+    put(&mut block, 0, &END_MAGIC);
+    put(&mut block, 8, &sequence.to_le_bytes());
+    put(&mut block, 16, &key.to_le_bytes());
+    seal(&mut block);
+    block
+}
+
+/// The checksum of the blocks a partial commit covers, in order.
+pub fn checksum_blocks<'a>(blocks: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    blocks
+        .into_iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, block| {
+            block.iter().fold(hash, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        })
 }
 
 pub fn kind_code(kind: FileType) -> u8 {
@@ -384,6 +492,7 @@ mod tests {
             head_offset: 17,
             next_inode: 40,
             imap: alloc::vec![LOG_START + 5, 0],
+            key: 0x1234_5678,
         };
         let block = checkpoint.encode();
         assert_eq!(

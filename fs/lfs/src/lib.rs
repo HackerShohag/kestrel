@@ -17,8 +17,12 @@
 //! with the fewest live blocks and moves them into the next commit, which
 //! empties it.
 //!
-//! A commit happens on `fsync` or `sync`, when [`DIRTY_LIMIT`] blocks are
-//! waiting, and when space runs short. Every inode is kept in memory once
+//! A commit happens on `sync`, when [`DIRTY_LIMIT`] blocks are waiting,
+//! and when space runs short. `fsync` makes a partial commit instead: the
+//! changed blocks and inodes after a header, one sync, no inode map and no
+//! checkpoint. Mounting rolls the partial commits after the checkpoint
+//! forward (and then writes a checkpoint), stopping at the first one that
+//! is not whole. Every inode is kept in memory once
 //! the file system is mounted (mounting reads them all, which is also how
 //! it counts each segment's live blocks); file data is read through the
 //! page cache.
@@ -46,7 +50,7 @@ use kestrel_vfs::{Change, DirEntry, Errno, FileType, FsStats, Inode, Metadata, R
 
 use format::{
     BLOCK, CHECKPOINTS, Checkpoint, DIRECT, DiskInode, LOG_START, MAX_FILE_BLOCKS, MAX_IMAP_BLOCKS,
-    MAX_NAME, PER_BLOCK, ROOT, SEGMENT_BLOCKS, SUPERBLOCK, Superblock,
+    MAX_NAME, PER_BLOCK, ROLL_ENTRIES, ROOT, Roll, SEGMENT_BLOCKS, SUPERBLOCK, Superblock,
 };
 
 /// Segments kept free, so that the cleaner always has room to move live
@@ -154,6 +158,28 @@ struct State {
     dirty_blocks: usize,
     /// Segments the cleaner has emptied, for tests and statistics.
     cleaned: u64,
+    /// The key partial commits after the last checkpoint carry.
+    key: u64,
+    /// Partial commits since the last checkpoint.
+    partials: u64,
+    /// Their headers (and an end marker), which nothing points at and
+    /// which are dead once the next checkpoint is written.
+    rolled: Vec<u64>,
+    /// While a partial commit writes: the blocks it appends, in order.
+    trace: Option<Vec<u64>>,
+    /// A full commit wrote its end marker but no checkpoint yet.
+    ended: bool,
+}
+
+/// A checkpoint's key: hard to guess for whoever writes file data.
+fn fresh_key(sequence: u64) -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0x6c66_735f_6b65_7900);
+    #[cfg(target_os = "none")]
+    let noise = kestrel_core::time::now().as_nanos() as u64;
+    #[cfg(not(target_os = "none"))]
+    let noise = 0;
+    let mixed = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ noise ^ sequence;
+    format::checksum(&mixed.to_le_bytes()) | 1
 }
 
 struct Shared {
@@ -177,6 +203,8 @@ pub struct Stats {
     pub sequence: u64,
     /// Segments the cleaner has emptied since mounting.
     pub cleaned: u64,
+    /// Partial commits since the last checkpoint.
+    pub partials: u64,
 }
 
 /// Write an empty file system to `disk`: a root directory and the first
@@ -208,6 +236,7 @@ pub fn format(disk: &Disk) -> Result<()> {
         head_offset: 2,
         next_inode: ROOT + 1,
         imap: alloc::vec![LOG_START + 1],
+        key: fresh_key(1),
     };
     disk.write(LOG_START, log)?;
     disk.write(CHECKPOINTS[0], checkpoint.encode())?;
@@ -350,6 +379,9 @@ impl State {
         let address = Superblock::segment_start(self.head_segment) + u64::from(self.head_offset);
         self.head_offset += 1;
         self.usage[self.head_segment as usize] += 1;
+        if let Some(trace) = &mut self.trace {
+            trace.push(address);
+        }
         let mut block = alloc::vec![0; BLOCK];
         block[..data.len().min(BLOCK)].copy_from_slice(&data[..data.len().min(BLOCK)]);
         cache.write(address, 0, &block)?;
@@ -800,14 +832,8 @@ impl State {
         Ok(())
     }
 
-    /// Write every change to the log and a new checkpoint after it.
-    fn commit(&mut self, cache: &Cache) -> Result<()> {
-        self.commit_cleaning(cache, false)
-    }
-
-    fn commit_cleaning(&mut self, cache: &Cache, force: bool) -> Result<()> {
-        self.clean(cache, force)?;
-        // Directories become file contents.
+    /// Changed directories become their files' contents.
+    fn contents(&mut self) -> Result<()> {
         let directories: Vec<u64> = self
             .nodes
             .iter()
@@ -825,6 +851,28 @@ impl State {
             );
             self.replace(ino, &bytes)?;
         }
+        Ok(())
+    }
+
+    /// Write every change to the log and a new checkpoint after it.
+    fn commit(&mut self, cache: &Cache) -> Result<()> {
+        self.commit_cleaning(cache, false)
+    }
+
+    fn commit_cleaning(&mut self, cache: &Cache, force: bool) -> Result<()> {
+        // After partial commits, the first block of a full commit says
+        // that none follows: whatever it writes next is never taken for a
+        // partial commit's header.
+        let after_partials = self.partials > 0;
+        if after_partials && !self.ended {
+            let marker = self.append(cache, &format::encode_end(self.sequence, self.key))?;
+            self.rolled.push(marker);
+            // Until the checkpoint is written, no partial commit may
+            // follow the marker.
+            self.ended = true;
+        }
+        self.clean(cache, force)?;
+        self.contents()?;
         // Inodes with no name that nobody holds go.
         let doomed: Vec<u64> = self
             .nodes
@@ -851,7 +899,10 @@ impl State {
             .filter(|(_, node)| node.dirty || !node.data.is_empty())
             .map(|(&ino, _)| ino)
             .collect();
-        let nothing = changed.is_empty() && self.imap_dirty.is_empty() && self.freed.is_empty();
+        let nothing = changed.is_empty()
+            && self.imap_dirty.is_empty()
+            && self.freed.is_empty()
+            && !after_partials;
         if nothing {
             return Ok(());
         }
@@ -867,22 +918,170 @@ impl State {
             self.release(old);
         }
         cache.sync()?;
+        // The partial commits' headers are dead once the checkpoint is
+        // written; their segments are free after it like any other.
+        for address in core::mem::take(&mut self.rolled) {
+            self.release(address);
+        }
+        let key = fresh_key(self.sequence + 1);
         let checkpoint = Checkpoint {
             sequence: self.sequence + 1,
             head_segment: self.head_segment,
             head_offset: self.head_offset,
             next_inode: self.next_inode,
             imap: self.imap_blocks.clone(),
+            key,
         };
         let slot = 1 - self.slot;
         cache.write(CHECKPOINTS[slot], 0, &checkpoint.encode())?;
         cache.sync()?;
         self.sequence += 1;
         self.slot = slot;
+        self.key = key;
+        self.partials = 0;
+        self.ended = false;
         let freed = core::mem::take(&mut self.freed);
         self.free.extend(freed);
         self.dirty_blocks = 0;
         Ok(())
+    }
+
+    /// `fsync`: make every change durable without a checkpoint. The
+    /// changed blocks and inodes go to the log after a header that names
+    /// the inodes, and one sync makes them durable; mounting after a crash
+    /// rolls them forward. A full commit instead when there are too many
+    /// inodes for a header, when space is short, or after a full commit
+    /// failed half-way.
+    fn partial_commit(&mut self, cache: &Cache) -> Result<()> {
+        self.contents()?;
+        let changed: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.dirty || !node.data.is_empty())
+            .map(|(&ino, _)| ino)
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let room = self.needed() + SEGMENT_BLOCKS * RESERVE as u64 + 2;
+        if changed.len() > ROLL_ENTRIES || self.ended || self.available() < room {
+            return self.commit(cache);
+        }
+        // The header's place first; it is written once what it covers is.
+        let header = self.append(cache, &[])?;
+        self.trace = Some(Vec::new());
+        let written = changed
+            .iter()
+            .try_for_each(|&ino| self.write_inode(cache, ino));
+        let trace = self.trace.take().unwrap_or_default();
+        written?;
+        let mut blocks = Vec::with_capacity(trace.len());
+        for &address in &trace {
+            blocks.push(read_block(cache, address)?);
+        }
+        let roll = Roll {
+            sequence: self.sequence,
+            key: self.key,
+            counter: self.partials,
+            blocks: trace.len() as u32,
+            checksum: format::checksum_blocks(blocks.iter().map(Vec::as_slice)),
+            next_inode: self.next_inode,
+            entries: changed
+                .iter()
+                .map(|&ino| (ino, self.imap[ino as usize]))
+                .collect(),
+        };
+        cache.write(header, 0, &roll.encode())?;
+        cache.sync()?;
+        self.partials += 1;
+        self.rolled.push(header);
+        self.dirty_blocks = 0;
+        Ok(())
+    }
+
+    /// Mounting: roll the partial commits after the checkpoint forward.
+    /// Each is found where the log went on after the one before (the
+    /// lowest free segment when one filled) and applied if its header
+    /// carries this checkpoint's sequence number, key and its own number,
+    /// and the blocks after it are whole. How many were applied.
+    fn roll_forward(&mut self, cache: &Cache) -> Result<u64> {
+        let (mut segment, mut offset) = (self.head_segment, self.head_offset);
+        let mut free = self.free.clone();
+        let next = |segment: &mut u32, offset: &mut u32, free: &mut BTreeSet<u32>| {
+            if u64::from(*offset) == SEGMENT_BLOCKS {
+                *segment = free.pop_first()?;
+                *offset = 0;
+            }
+            let address = Superblock::segment_start(*segment) + u64::from(*offset);
+            *offset += 1;
+            Some(address)
+        };
+        let mut applied = 0;
+        loop {
+            let Some(header) = next(&mut segment, &mut offset, &mut free) else {
+                break;
+            };
+            let Some(roll) = Roll::decode(&read_block(cache, header)?) else {
+                break;
+            };
+            if roll.sequence != self.sequence || roll.key != self.key || roll.counter != applied {
+                break;
+            }
+            let mut addresses = Vec::new();
+            for _ in 0..roll.blocks {
+                match next(&mut segment, &mut offset, &mut free) {
+                    Some(address) => addresses.push(address),
+                    None => break,
+                }
+            }
+            if addresses.len() != roll.blocks as usize {
+                break;
+            }
+            let mut blocks = Vec::with_capacity(addresses.len());
+            for &address in &addresses {
+                blocks.push(read_block(cache, address)?);
+            }
+            if format::checksum_blocks(blocks.iter().map(Vec::as_slice)) != roll.checksum {
+                break;
+            }
+            // Every inode it names is among its blocks, and is that inode.
+            let whole = roll.entries.iter().all(|&(ino, address)| {
+                addresses
+                    .iter()
+                    .position(|&covered| covered == address)
+                    .is_some_and(|at| DiskInode::decode(&blocks[at], ino).is_ok())
+                    && (ino as usize) < MAX_IMAP_BLOCKS * PER_BLOCK
+                    && ino != 0
+            });
+            if !whole {
+                break;
+            }
+            for &(ino, address) in &roll.entries {
+                while ino as usize >= self.imap.len() {
+                    self.imap_blocks.push(0);
+                    self.imap.resize(self.imap.len() + PER_BLOCK, 0);
+                }
+                if let Some(old) = self.nodes.remove(&ino) {
+                    for &block in old.pointers.iter().chain(&old.meta) {
+                        self.release(block);
+                    }
+                }
+                let previous = core::mem::replace(&mut self.imap[ino as usize], address);
+                self.release(previous);
+                let node = self.load(cache, ino, address)?;
+                self.nodes.insert(ino, node);
+                self.imap_dirty.insert(ino as usize / PER_BLOCK);
+            }
+            self.count(header);
+            self.rolled.push(header);
+            self.next_inode = self.next_inode.max(roll.next_inode);
+            self.head_segment = segment;
+            self.head_offset = offset;
+            self.free = free.clone();
+            applied += 1;
+        }
+        self.partials = applied;
+        Ok(applied)
     }
 
     /// Append an inode's changed blocks, its indirect blocks if they
@@ -998,6 +1197,11 @@ impl Lfs {
             freed: BTreeSet::new(),
             dirty_blocks: 0,
             cleaned: 0,
+            key: checkpoint.key,
+            partials: 0,
+            rolled: Vec::new(),
+            trace: None,
+            ended: false,
         };
         if state.next_inode as usize > state.imap.len() {
             return Err(Errno::EIO);
@@ -1027,6 +1231,17 @@ impl Lfs {
         state.free = (0..superblock.segments)
             .filter(|&segment| segment != state.head_segment && state.usage[segment as usize] == 0)
             .collect();
+        // What fsync made durable after the checkpoint, then a checkpoint
+        // of it all, after which any segment without live blocks is free.
+        if state.roll_forward(&cache)? > 0 {
+            state.commit(&cache)?;
+            state.free = (0..superblock.segments)
+                .filter(|&segment| {
+                    segment != state.head_segment && state.usage[segment as usize] == 0
+                })
+                .collect();
+            state.freed.clear();
+        }
         Ok(Lfs {
             shared: Arc::new(Shared {
                 cache,
@@ -1053,6 +1268,7 @@ impl Lfs {
             inodes: state.nodes.len(),
             sequence: state.sequence,
             cleaned: state.cleaned,
+            partials: state.partials,
         }
     }
 
@@ -1248,8 +1464,9 @@ impl Inode for LfsInode {
         })
     }
 
+    /// `fsync`: a partial commit.
     fn sync(&self) -> Result<()> {
-        self.with(|state, cache| state.commit(cache))
+        self.with(|state, cache| state.partial_commit(cache))
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
