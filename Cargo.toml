@@ -10,6 +10,7 @@ members = [
     "drivers/base",
     "drivers/fbcon",
     "fs",
+    "fs/ext2",
     "fs/lfs",
     "init",
     "kernel/async",
@@ -43,6 +44,7 @@ kestrel-cap = { path = "kernel/cap" }
 kestrel-core = { path = "kernel/core" }
 kestrel-domain = { path = "kernel/domain" }
 kestrel-driver = { path = "drivers/base" }
+kestrel-ext2 = { path = "fs/ext2" }
 kestrel-lfs = { path = "fs/lfs" }
 kestrel-linux = { path = "kernel/linux" }
 kestrel-net = { path = "net" }

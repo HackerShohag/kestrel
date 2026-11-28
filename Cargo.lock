@@ -60,6 +60,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-ext2"
+version = "0.1.0"
+dependencies = [
+ "kestrel-blk",
+ "kestrel-core",
+ "kestrel-vfs",
+]
+
+[[package]]
 name = "kestrel-fbcon"
 version = "0.1.0"
 dependencies = [
