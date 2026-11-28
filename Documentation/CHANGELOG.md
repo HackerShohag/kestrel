@@ -132,6 +132,8 @@ Added
 - **Sockets**: Unix domain datagram and sequenced-packet sockets; passing open files (`SCM_RIGHTS`); `SO_PEERCRED`; `sendmmsg`, `recvmmsg`; `SHUT_RD`; `MSG_MORE` (TCP holds back a short segment, UDP sends the parts as one datagram).
 - **IPv6**: `AF_INET6` TCP and UDP sockets over `::1`. One socket serves both families as on Linux: an IPv6 socket bound to `::` takes IPv4 traffic too, its peers seen as mapped addresses (`::ffff:a.b.c.d`), unless `IPV6_V6ONLY`; `IPV6_ADDRFORM`; `connect` to `AF_UNSPEC` takes a socket's peer away. Listeners and UDP ports now check the address they were bound to.
 - **ICMP, raw and ping sockets**: the stack answers echo requests over IPv4 and IPv6. Raw sockets (root only) get a copy of every packet of their protocol and send with or without a header of their own (`IP_HDRINCL`, `IPPROTO_RAW`), with `ICMP_FILTER` and `ICMP6_FILTER`; ping sockets (`SOCK_DGRAM` with `IPPROTO_ICMP` or `IPPROTO_ICMPV6`) send echo requests and get their replies. BusyBox's `ping` and `ping6` work.
+- **Faster system calls on x86-64**: `sysretq` after a system call; FSGSBASE where the CPU has it, so that entering user mode writes the FS and GS bases only when they changed (programs may use `wrfsbase`, announced in `AT_HWCAP2`); no global lock and no other lock in the common case on the way back to the program (CPU-clock timers are counted, signal work is looked for with atomics first). A `getppid` round trip under KVM went from about 250 to 135 ns; linux-test prints the figure as `measure: getppid N ns`.
+- **TLB**: `VmSpace::gather` unmaps scattered pages with one round of flush requests; `madvise(MADV_DONTNEED)` and `mremap` use it.
 - **Interfaces**: the `SIOCGIF*` requests and `SIOCGIFCONF` describe `lo`, the one interface, which BusyBox's `ip` and `ifconfig` can bring up (it is); `SIOCATMARK`.
 - **Waiting**: edge-triggered and nested `epoll`; waits on pipes and Unix connections are woken by those files only.
 - **Core**: changing the permissions of mapped user pages in place (`VmSpace::protect`), compare-and-exchange on user memory (for futex words), CPU time per task and kicking the CPU a task runs on, `call_rcu` and `Rcu::replace_deferred`. The scheduler keeps a task's CPU affinity and lets its weight change, and a fair task whose slice ends competes with the waiting ones (two fair tasks used to take strict turns whatever their weights).
@@ -146,6 +148,7 @@ Fixed
 - `rt_sigreturn` ignored what a handler changed in its frame, which made musl's thread cancellation an endless stream of signals.
 - A CPU spinning on a spin lock answers TLB flush requests (fcntl34/36 hung the machine).
 - Many error numbers and the order of checks, as LTP's tests expect them.
+- **An NMI that came while a CPU ran a program used the program's GS base as the CPU's per-CPU area** (x86-64), and the program chooses that base. NMI, double fault and machine check now load their CPU's area from their own stack and restore GS afterwards. A self-test sends NMIs to a CPU running a program with GS base 0; the kernel used to double-fault there.
 - `sendmsg` on a stream ignores the address, as Linux's TCP does (it answered `EISCONN`); socket calls on an `O_PATH` descriptor are `EBADF`.
 
 #### 2026-11-21: milestone 4.9 (first part), threads, /proc, events and LTP
