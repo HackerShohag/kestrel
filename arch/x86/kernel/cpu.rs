@@ -32,6 +32,10 @@ pub(crate) struct ArchCpu {
     /// Tops of the stacks for this CPU's fatal exceptions. Filled in by
     /// the CPU that allocates the area, before this CPU starts.
     ist_tops: Cell<[usize; 3]>,
+    /// With FSGSBASE: the user `FS` and `GS` bases this CPU's registers
+    /// hold, so that entering a program writes them only when they differ.
+    pub(crate) user_fs_base: Cell<u64>,
+    pub(crate) user_gs_base: Cell<u64>,
 }
 
 /// Offset of [`ArchCpu::self_ptr`] from the `GS` base.
@@ -51,6 +55,8 @@ impl ArchCpu {
             user_rsp: Cell::new(0),
             tables: UnsafeCell::new(CpuTables::new()),
             ist_tops: Cell::new([0; 3]),
+            user_fs_base: Cell::new(0),
+            user_gs_base: Cell::new(0),
         }
     }
 }
@@ -115,9 +121,18 @@ pub(crate) fn protection_keys() -> bool {
     PROTECTION_KEYS.load(Ordering::Relaxed)
 }
 
+/// Whether `RDFSBASE` and its kin are on (FSGSBASE), for the kernel and
+/// for programs. Decided by the boot CPU; every other CPU has to follow.
+static FSGSBASE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn fsgsbase() -> bool {
+    FSGSBASE.load(Ordering::Relaxed)
+}
+
 /// Turn on the protection features this CPU supports: global pages,
 /// supervisor-mode execution and access prevention, user-mode instruction
-/// prevention, and protection keys for supervisor pages.
+/// prevention, and protection keys for supervisor pages. Also FSGSBASE,
+/// which is no protection but is decided the same way.
 ///
 /// Access prevention can stay on for good because the core reaches user
 /// memory only through the direct map, never through user addresses.
@@ -141,6 +156,16 @@ pub(crate) fn enable_protections() {
         if features.ecx & (1 << 31) != 0 && (boot || protection_keys()) {
             cr4 |= regs::CR4_PKS;
             PROTECTION_KEYS.store(true, Ordering::Relaxed);
+        }
+        let has_fsgsbase = features.ebx & 1 != 0;
+        if boot {
+            FSGSBASE.store(has_fsgsbase, Ordering::Relaxed);
+        } else if fsgsbase() && !has_fsgsbase {
+            // The entry code would fault on this CPU only.
+            panic!("this CPU lacks FSGSBASE, which the boot CPU has");
+        }
+        if fsgsbase() {
+            cr4 |= regs::CR4_FSGSBASE;
         }
     }
     // SAFETY: each bit is set only if CPUID reports the feature. The kernel

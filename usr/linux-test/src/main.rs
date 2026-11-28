@@ -3113,6 +3113,23 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     // the auxiliary vector.
     let argc = unsafe { *stack } as usize;
     let argument = |index: usize| c_string(unsafe { *stack.add(1 + index) } as *const u8);
+    let hwcap2 = {
+        // SAFETY: as above: past the arguments and the environment come
+        // the auxiliary vector's pairs, up to AT_NULL.
+        let mut at = unsafe { stack.add(argc + 2) };
+        while unsafe { *at } != 0 {
+            at = unsafe { at.add(1) };
+        }
+        at = unsafe { at.add(1) };
+        let mut found = 0;
+        while unsafe { *at } != 0 {
+            if unsafe { *at } == 26 {
+                found = unsafe { *at.add(1) };
+            }
+            at = unsafe { at.add(2) };
+        }
+        found
+    };
     if argc >= 2 && argument(1) == b"segv" {
         // SAFETY: deliberately not safe: the kernel has to kill us.
         unsafe { (0x10 as *mut u64).write_volatile(1) };
@@ -3416,7 +3433,28 @@ extern "C" fn program_main(stack: *const u64) -> ! {
             set && value == 0x7E57_0001,
             "%fs does not point at the TLS block",
         );
+        // With FSGSBASE (AT_HWCAP2 bit 1) a program sets its base itself,
+        // and the kernel keeps what it set.
+        if hwcap2 & 2 != 0 {
+            static mut OTHER: [u64; 2] = [0x7E57_0002, 0];
+            let other = &raw mut OTHER as u64;
+            // SAFETY: points %fs at another block of this program's.
+            unsafe { asm!("wrfsbase {}", in(reg) other) };
+            call(nr::GETPPID, 0, 0, 0);
+            let mut told = 0u64;
+            call(nr::ARCH_PRCTL, 0x1003, &raw mut told as u64, 0);
+            let kept: u64;
+            // SAFETY: reads the first word of the block %fs points at.
+            unsafe { asm!("mov {}, fs:[0]", out(reg) kept) };
+            call(nr::ARCH_PRCTL, 0x1002, base, 0);
+            checks.check(
+                "wrfsbase",
+                told == other && kept == 0x7E57_0002,
+                "a base the program set itself was lost or not reported",
+            );
+        }
     }
+    let _ = hwcap2;
     let _ = nr::ARCH_PRCTL;
     measure_system_calls();
 

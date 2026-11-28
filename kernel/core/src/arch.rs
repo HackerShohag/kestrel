@@ -34,7 +34,8 @@
 //!   `set_user_root`, `clear_user_root`, `publish_tables`,
 //!   `sync_instruction_cache`, `USER_SHARES_KERNEL_TABLES`, `DIRECT_MAP_RAM_ONLY`, and the page-table
 //!   entry format in `mm::page_table`.
-//! - **User mode** (`user`): `UserContext`, `ReturnReason`. The register
+//! - **User mode** (`user`): `UserContext`, `ReturnReason`, `hwcap2` (the
+//!   capability bits programs are told about in `AT_HWCAP2`). The register
 //!   names are the architecture's; `UserContext` has accessors for what
 //!   every architecture has (program counter, stack pointer, system call
 //!   number, arguments and result).

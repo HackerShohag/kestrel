@@ -233,6 +233,11 @@ unsafe extern "C" {
     fn user_enter(context: *mut UserContext) -> u64;
 }
 
+/// The `AT_HWCAP2` bits a program is told about: none.
+pub fn hwcap2() -> u64 {
+    0
+}
+
 impl UserContext {
     /// A context with all registers zero.
     pub fn new() -> Self {

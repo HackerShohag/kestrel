@@ -945,6 +945,7 @@ fn load_found(
         (stack::AT_GID, 0),
         (stack::AT_EGID, 0),
         (stack::AT_HWCAP, 0),
+        (stack::AT_HWCAP2, kestrel_core::arch::user::hwcap2()),
         (stack::AT_CLKTCK, 100),
         (stack::AT_SECURE, 0),
     ];

@@ -70,6 +70,7 @@ pub(crate) const CR0_NUMERIC_ERROR: usize = 1 << 5;
 pub(crate) const CR4_OSFXSR: usize = 1 << 9;
 pub(crate) const CR4_OSXMMEXCPT: usize = 1 << 10;
 pub(crate) const CR4_UMIP: usize = 1 << 11;
+pub(crate) const CR4_FSGSBASE: usize = 1 << 16;
 pub(crate) const CR4_OSXSAVE: usize = 1 << 18;
 pub(crate) const CR4_SMEP: usize = 1 << 20;
 pub(crate) const CR4_SMAP: usize = 1 << 21;
@@ -114,6 +115,54 @@ pub(crate) unsafe fn wrmsr(msr: u32, value: u64) {
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32,
              options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// The `FS` base, by `RDFSBASE`.
+///
+/// # Safety
+/// `CR4.FSGSBASE` must be on.
+pub(crate) unsafe fn read_fs_base() -> u64 {
+    let value: u64;
+    // SAFETY: the caller vouches that the instruction is enabled.
+    unsafe { asm!("rdfsbase {}", out(reg) value, options(nomem, nostack, preserves_flags)) }
+    value
+}
+
+/// Set the `FS` base, by `WRFSBASE`.
+///
+/// # Safety
+/// `CR4.FSGSBASE` must be on and `value` canonical. The kernel does not use
+/// `FS`.
+pub(crate) unsafe fn write_fs_base(value: u64) {
+    // SAFETY: the caller vouches for the instruction and the value.
+    unsafe { asm!("wrfsbase {}", in(reg) value, options(nomem, nostack, preserves_flags)) }
+}
+
+/// The user's `GS` base, which in kernel mode waits in the "kernel GS
+/// base" register for `swapgs`: swapped in, read, swapped back.
+///
+/// # Safety
+/// `CR4.FSGSBASE` must be on and interrupts masked: between the two
+/// `swapgs` `GS` is the user's. Only the exceptions that do not trust `GS`
+/// (see `trap.rs`) can arrive there.
+pub(crate) unsafe fn read_user_gs_base() -> u64 {
+    let value: u64;
+    // SAFETY: as the caller vouches; `GS` is the kernel's again after.
+    unsafe {
+        asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Set the user's `GS` base, as [`read_user_gs_base`] reads it.
+///
+/// # Safety
+/// As for [`read_user_gs_base`], and `value` canonical.
+pub(crate) unsafe fn write_user_gs_base(value: u64) {
+    // SAFETY: as the caller vouches; `GS` is the kernel's again after.
+    unsafe {
+        asm!("swapgs", "wrgsbase {}", "swapgs", in(reg) value, options(nomem, nostack, preserves_flags));
     }
 }
 

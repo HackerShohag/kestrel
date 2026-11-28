@@ -324,6 +324,12 @@ pub(crate) fn init_cpu() {
     }
 }
 
+/// The `AT_HWCAP2` bits a program is told about: FSGSBASE (bit 1) when
+/// `RDFSBASE` and its kin are open to it, as Linux says.
+pub fn hwcap2() -> u64 {
+    if super::cpu::fsgsbase() { 1 << 1 } else { 0 }
+}
+
 fn canonical(address: u64) -> bool {
     let top = address >> 47;
     top == 0 || top == u64::MAX >> 47
@@ -404,13 +410,34 @@ impl UserContext {
         let cpu = cpu::local(&irq);
         vm.activate(cpu);
         task::load_user_fpu(cpu);
-        // SAFETY: both bases were checked to be canonical. In kernel mode
-        // the user's `GS` base lives in the "kernel GS base" MSR until
-        // `swapgs`. Both are written on every entry: user code can change
-        // them behind the kernel's back by loading a segment selector.
-        unsafe {
-            regs::wrmsr(regs::MSR_FS_BASE, self.fs_base);
-            regs::wrmsr(regs::MSR_KERNEL_GS_BASE, self.gs_base);
+        let fsgsbase = super::cpu::fsgsbase();
+        if fsgsbase {
+            // The registers hold what the last program on this CPU left
+            // (read back when it came out), so most entries write nothing.
+            let arch = &cpu.arch;
+            // SAFETY: FSGSBASE is on, interrupts are masked (`irq`), and
+            // both bases were checked to be canonical. The kernel uses
+            // neither `FS` nor the user's `GS`.
+            unsafe {
+                if arch.user_fs_base.get() != self.fs_base {
+                    regs::write_fs_base(self.fs_base);
+                    arch.user_fs_base.set(self.fs_base);
+                }
+                if arch.user_gs_base.get() != self.gs_base {
+                    regs::write_user_gs_base(self.gs_base);
+                    arch.user_gs_base.set(self.gs_base);
+                }
+            }
+        } else {
+            // SAFETY: both bases were checked to be canonical. In kernel
+            // mode the user's `GS` base lives in the "kernel GS base" MSR
+            // until `swapgs`. Both are written on every entry: user code
+            // can change them behind the kernel's back by loading a
+            // segment selector, and reading them back costs as much.
+            unsafe {
+                regs::wrmsr(regs::MSR_FS_BASE, self.fs_base);
+                regs::wrmsr(regs::MSR_KERNEL_GS_BASE, self.gs_base);
+            }
         }
 
         // `sysretq` loses nothing when `rcx` and `r11` already hold what it
@@ -421,6 +448,16 @@ impl UserContext {
         // sanitised above, and `vm`, a user address space sharing the
         // kernel half, was just activated.
         let trapped = unsafe { user_enter(self, u64::from(sysret)) } != 0;
+        if fsgsbase {
+            // The program may have changed its bases (`WRFSBASE` is open to
+            // it): what it left is its context's now, and the registers'.
+            // SAFETY: FSGSBASE is on and interrupts are still masked.
+            let (fs, gs) = unsafe { (regs::read_fs_base(), regs::read_user_gs_base()) };
+            self.fs_base = fs;
+            self.gs_base = gs;
+            cpu.arch.user_fs_base.set(fs);
+            cpu.arch.user_gs_base.set(gs);
+        }
 
         // Still with interrupts masked, on whatever CPU the program ran.
         let reason = if !trapped {
