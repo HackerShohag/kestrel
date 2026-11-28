@@ -18,7 +18,7 @@
 //! which `timer_getoverrun` reports, at most `INT_MAX`.
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::{Once, SpinLock};
@@ -33,6 +33,15 @@ use crate::signal::SigInfo;
 pub const SI_TIMER: i32 = -2;
 /// The most timers a process has.
 const MAX_TIMERS: usize = 1024;
+
+/// Timers on a CPU-time clock, of every process. Changed under `TIMERS`'s
+/// lock; read without it by [`has_cpu_timers`], which every system call
+/// asks, so that it takes no lock all CPUs share while there are none.
+static CPU_CLOCK_TIMERS: AtomicUsize = AtomicUsize::new(0);
+
+fn on_cpu_clock(clock: Clock) -> bool {
+    matches!(clock, Clock::Process | Clock::Thread(_))
+}
 
 /// What a timer counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +123,9 @@ pub fn create(pid: u32, clock: Clock, notify: Option<Notify>) -> Result<i32> {
         signal: Some((crate::signal::SIGALRM, id as u64)),
         thread: None,
     });
+    if on_cpu_clock(clock) {
+        CPU_CLOCK_TIMERS.fetch_add(1, Ordering::Release);
+    }
     timers.insert(
         (pid, id),
         Timer {
@@ -131,16 +143,22 @@ pub fn create(pid: u32, clock: Clock, notify: Option<Notify>) -> Result<i32> {
 
 /// `timer_delete`.
 pub fn delete(pid: u32, id: i32) -> Result<()> {
-    TIMERS
-        .lock()
-        .remove(&(pid, id))
-        .map(|_| ())
-        .ok_or(Errno::EINVAL)
+    let timer = TIMERS.lock().remove(&(pid, id)).ok_or(Errno::EINVAL)?;
+    if on_cpu_clock(timer.clock) {
+        CPU_CLOCK_TIMERS.fetch_sub(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// The process ended or called `execve`: its timers go.
 pub fn delete_all(pid: u32) {
-    TIMERS.lock().retain(|&(owner, _), _| owner != pid);
+    TIMERS.lock().retain(|&(owner, _), timer| {
+        let gone = owner == pid;
+        if gone && on_cpu_clock(timer.clock) {
+            CPU_CLOCK_TIMERS.fetch_sub(1, Ordering::Relaxed);
+        }
+        !gone
+    });
 }
 
 /// What is left until the timer expires, and its interval.
@@ -213,12 +231,13 @@ pub fn overrun(pid: u32, id: i32) -> Result<i32> {
 
 /// Whether process `pid` has a CPU-time timer armed.
 pub fn has_cpu_timers(pid: u32) -> bool {
+    if CPU_CLOCK_TIMERS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     TIMERS
         .lock()
         .range((pid, 0)..=(pid, i32::MAX))
-        .any(|(_, timer)| {
-            timer.deadline.is_some() && matches!(timer.clock, Clock::Process | Clock::Thread(_))
-        })
+        .any(|(_, timer)| timer.deadline.is_some() && on_cpu_clock(timer.clock))
 }
 
 /// A timer is due at `now`: send its signal (unless the last one waits
