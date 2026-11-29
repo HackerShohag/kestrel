@@ -65,6 +65,7 @@ mod nr {
     pub const SHMCTL: u64 = 31;
     pub const SHMDT: u64 = 67;
     pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
     pub const GETEUID: u64 = 107;
     pub const FACCESSAT: u64 = 269;
     pub const GETRLIMIT: u64 = 97;
@@ -201,6 +202,7 @@ mod nr {
     pub const SHMCTL: u64 = 195;
     pub const SHMDT: u64 = 197;
     pub const GETUID: u64 = 174;
+    pub const GETGID: u64 = 176;
     pub const GETEUID: u64 = 175;
     pub const FACCESSAT: u64 = 48;
     pub const GETRLIMIT: u64 = 163;
@@ -2010,6 +2012,51 @@ fn uts_namespace(checks: &mut Checks) {
     );
 }
 
+/// A user namespace: IDs look as its maps say (65534 before they are
+/// written), each map is written once, and IDs it does not map cannot be
+/// taken.
+fn user_namespace(checks: &mut Checks) {
+    const CLONE_NEWUSER: u64 = 0x1000_0000;
+    const O_WRONLY: u64 = 1;
+    let child = fork();
+    if child == 0 {
+        let unshared = call(nr::UNSHARE, CLONE_NEWUSER, 0, 0) == 0;
+        let unmapped = call(nr::GETUID, 0, 0, 0) == 65534;
+        let put = |name: &str, text: &[u8]| {
+            let fd = open(name, O_WRONLY, 0);
+            let wrote = call(
+                nr::WRITE,
+                fd as u64,
+                text.as_ptr() as u64,
+                text.len() as u64,
+            );
+            call(nr::CLOSE, fd as u64, 0, 0);
+            wrote == text.len() as i64
+        };
+        let mapped = put("/proc/self/uid_map", b"1000 0 1")
+            && put("/proc/self/setgroups", b"deny")
+            && put("/proc/self/gid_map", b"2000 0 1");
+        let seen = call(nr::GETUID, 0, 0, 0) == 1000 && call(nr::GETGID, 0, 0, 0) == 2000;
+        let mut out = [0u8; 160];
+        stat("/", &mut out);
+        let owner = u32::from_le_bytes(
+            out[if cfg!(target_arch = "x86_64") { 28 } else { 24 }..][..4]
+                .try_into()
+                .unwrap(),
+        );
+        let once = !put("/proc/self/uid_map", b"0 0 1");
+        let refused = call(nr::SETUID, 5, 0, 0) == -22 && call(nr::SETUID, 1000, 0, 0) == 0;
+        exit(u64::from(
+            !(unshared && unmapped && mapped && seen && owner == 1000 && once && refused),
+        ));
+    }
+    checks.check(
+        "user namespaces",
+        wait(child) == Some(0),
+        "a user namespace did not show IDs through its maps, or let them be written twice",
+    );
+}
+
 /// A PID namespace: after `unshare(CLONE_NEWPID)` the next child is
 /// process 1 there with no parent it can see, its child is process 2, and
 /// processes outside are not there to signal.
@@ -3774,6 +3821,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     time_namespace(&mut checks);
     mount_namespace(&mut checks);
     pid_namespace(&mut checks);
+    user_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

@@ -38,23 +38,26 @@ const GLOBALS: [&str; 8] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 16] = [
+const PER_PROCESS: [(&str, FileType); 19] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
     ("exe", FileType::Symlink),
     ("fd", FileType::Directory),
     ("fdinfo", FileType::Directory),
+    ("gid_map", FileType::Regular),
     ("maps", FileType::Regular),
     ("mountinfo", FileType::Regular),
     ("mounts", FileType::Regular),
     ("ns", FileType::Directory),
+    ("setgroups", FileType::Regular),
     ("smaps", FileType::Regular),
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
     ("task", FileType::Directory),
     ("timens_offsets", FileType::Regular),
     ("timerslack_ns", FileType::Regular),
+    ("uid_map", FileType::Regular),
 ];
 
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
@@ -378,6 +381,9 @@ impl ProcInode {
                     "timerslack_ns" => {
                         let _ = writeln!(out, "{}", shared.controls().timer_slack);
                     }
+                    "uid_map" => out.push_str(&shared.namespaces().user.map_text(false)),
+                    "gid_map" => out.push_str(&shared.namespaces().user.map_text(true)),
+                    "setgroups" => out.push_str(shared.namespaces().user.setgroups_text()),
                     "timens_offsets" => {
                         let offsets = shared.namespaces().time_for_children.offsets();
                         for (name, nanos) in [
@@ -595,6 +601,30 @@ fn write_offsets(pid: u32, data: &[u8]) -> Result<usize> {
     Ok(data.len())
 }
 
+/// `/proc/<pid>/uid_map`, `gid_map` or `setgroups` written, for the
+/// process's user namespace. Root (CAP_SETUID in the namespace above) may
+/// map anything; anyone else only its own effective ID, once
+/// `setgroups` is denied for a gid map.
+fn write_user_namespace(pid: u32, file: &str, data: &[u8]) -> Result<usize> {
+    let me = family::current().ok_or(Errno::EPERM)?;
+    let namespace = process(pid)?.namespaces().user;
+    let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+    let ids = me.ids();
+    let gid = file == "gid_map";
+    let own = namespace.parent.as_ref().map_or(0, |parent| {
+        parent.shown_id(if gid { ids.egid } else { ids.euid }, gid)
+    });
+    match file {
+        "setgroups" => match text.trim() {
+            "allow" => namespace.set_setgroups(true)?,
+            "deny" => namespace.set_setgroups(false)?,
+            _ => return Err(Errno::EINVAL),
+        },
+        _ => namespace.write_map(gid, text, ids.euid == 0, own)?,
+    }
+    Ok(data.len())
+}
+
 /// The namespace `inode` stands for, if it is a `/proc/<pid>/ns/<name>`
 /// link: what opening it gives, rather than following its text.
 pub fn namespace_of(inode: &Arc<dyn Inode>) -> Option<Arc<crate::namespace::Namespace>> {
@@ -618,7 +648,14 @@ impl Inode for ProcInode {
                 (FileType::Symlink, _) => 0o777,
                 // Settings root may change.
                 (_, Node::SysFile(_)) => 0o644,
-                (_, Node::Entry(_, index)) if PER_PROCESS[index].0 == "timens_offsets" => 0o644,
+                (_, Node::Entry(_, index))
+                    if matches!(
+                        PER_PROCESS[index].0,
+                        "timens_offsets" | "uid_map" | "gid_map" | "setgroups"
+                    ) =>
+                {
+                    0o644
+                }
                 _ => 0o444,
             },
             links: 1,
@@ -654,10 +691,14 @@ impl Inode for ProcInode {
     /// of a `/proc/sys` file does on Linux. What is not a number where a
     /// number is kept is `EINVAL`.
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        if let Node::Entry(pid, index) = self.node
-            && PER_PROCESS[index].0 == "timens_offsets"
-        {
-            return write_offsets(pid, data);
+        if let Node::Entry(pid, index) = self.node {
+            match PER_PROCESS[index].0 {
+                "timens_offsets" => return write_offsets(pid, data),
+                "uid_map" | "gid_map" | "setgroups" => {
+                    return write_user_namespace(pid, PER_PROCESS[index].0, data);
+                }
+                _ => {}
+            }
         }
         let Node::SysFile(index) = self.node else {
             return Err(Errno::EINVAL);
@@ -688,7 +729,14 @@ impl Inode for ProcInode {
     fn truncate(&self, _len: u64) -> Result<()> {
         match self.node {
             Node::SysFile(_) => Ok(()),
-            Node::Entry(_, index) if PER_PROCESS[index].0 == "timens_offsets" => Ok(()),
+            Node::Entry(_, index)
+                if matches!(
+                    PER_PROCESS[index].0,
+                    "timens_offsets" | "uid_map" | "gid_map" | "setgroups"
+                ) =>
+            {
+                Ok(())
+            }
             _ => Err(Errno::EINVAL),
         }
     }

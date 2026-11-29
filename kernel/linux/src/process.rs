@@ -1350,7 +1350,7 @@ impl Process {
         // siginfo (128 bytes), then the ucontext.
         let base = top.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
         let mut frame = alloc::vec![0u8; 1152];
-        let shown = crate::namespace::info_seen_in(info, &self.pid_namespace());
+        let shown = crate::namespace::info_seen_in(info, &self.shared.namespaces());
         frame[..128].copy_from_slice(&shown.to_bytes());
         // ucontext: uc_stack (what the alternate stack is), uc_mcontext (the
         // registers of the interrupted code) and uc_sigmask (its mask),
@@ -2304,10 +2304,10 @@ impl Process {
                     ..Change::default()
                 },
             ),
-            Call::Chown => self.change(AT_FDCWD, a[0], 0, owner(a[1], a[2])),
+            Call::Chown => self.change(AT_FDCWD, a[0], 0, self.owner_change(a[1], a[2])?),
             Call::Fchown => {
                 self.not_path_only(a[0])?;
-                self.change(a[0], 0, AT_EMPTY_PATH, owner(a[1], a[2]))
+                self.change(a[0], 0, AT_EMPTY_PATH, self.owner_change(a[1], a[2])?)
             }
             Call::Setxattr
             | Call::Lsetxattr
@@ -2330,12 +2330,17 @@ impl Process {
                 self.not_path_only(a[0])?;
                 self.xattr(call)
             }
-            Call::Lchown => self.change(AT_FDCWD, a[0], AT_SYMLINK_NOFOLLOW, owner(a[1], a[2])),
+            Call::Lchown => self.change(
+                AT_FDCWD,
+                a[0],
+                AT_SYMLINK_NOFOLLOW,
+                self.owner_change(a[1], a[2])?,
+            ),
             Call::Fchownat => {
                 if a[4] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
                     return Err(Errno::EINVAL);
                 }
-                self.change(a[0], a[1], a[4], owner(a[2], a[3]))
+                self.change(a[0], a[1], a[4], self.owner_change(a[2], a[3])?)
             }
             Call::Utimensat => {
                 // A null path is the descriptor itself, but not the
@@ -2687,6 +2692,7 @@ impl Process {
             Call::Fstat => {
                 let file = self.files().get(a[0])?;
                 let metadata = file.metadata();
+                let metadata = self.shown_metadata(metadata);
                 self.memory().write(a[1], &abi::stat(&metadata))?;
                 Ok(0)
             }
@@ -2762,7 +2768,8 @@ impl Process {
                         | CLONE_THREAD
                         | CLONE_FILES
                         | CLONE_FS
-                        | CLONE_NEWNS)
+                        | CLONE_NEWNS
+                        | CLONE_NEWUSER)
                     != 0
                     && self.shared.thread_count() > 1
                 {
@@ -2847,6 +2854,7 @@ impl Process {
                     return Err(Errno::EINVAL);
                 }
                 let metadata = self.metadata_at(a[0], a[1], flags)?;
+                let metadata = self.shown_metadata(metadata);
                 self.memory().write(a[4], &abi::statx(&metadata))?;
                 Ok(0)
             }
@@ -3173,54 +3181,82 @@ impl Process {
             Call::Getpid => Ok(u64::from(self.local_id(self.shared.pid))),
             Call::Gettid => Ok(u64::from(self.local_id(self.thread.tid))),
             Call::Getppid => Ok(u64::from(self.local_id(self.shared.parent_pid()))),
-            Call::Getuid => Ok(u64::from(self.shared.ids().ruid)),
-            Call::Geteuid => Ok(u64::from(self.shared.ids().euid)),
-            Call::Getgid => Ok(u64::from(self.shared.ids().rgid)),
-            Call::Getegid => Ok(u64::from(self.shared.ids().egid)),
-            Call::Setuid => self
-                .shared
-                .with_ids(|ids| ids.setuid(a[0] as u32))
-                .map(|()| 0),
-            Call::Setgid => self
-                .shared
-                .with_ids(|ids| ids.setgid(a[0] as u32))
-                .map(|()| 0),
-            Call::Setreuid => self
-                .shared
-                .with_ids(|ids| ids.setreuid(a[0] as u32, a[1] as u32))
-                .map(|()| 0),
-            Call::Setregid => self
-                .shared
-                .with_ids(|ids| ids.setregid(a[0] as u32, a[1] as u32))
-                .map(|()| 0),
-            Call::Setresuid => self
-                .shared
-                .with_ids(|ids| ids.setresuid(a[0] as u32, a[1] as u32, a[2] as u32))
-                .map(|()| 0),
-            Call::Setresgid => self
-                .shared
-                .with_ids(|ids| ids.setresgid(a[0] as u32, a[1] as u32, a[2] as u32))
-                .map(|()| 0),
+            // User and group IDs as the process's user namespace shows
+            // them, and taken in its terms (one it maps nothing for is
+            // EINVAL).
+            Call::Getuid => Ok(u64::from(self.shown_id(self.shared.ids().ruid, false))),
+            Call::Geteuid => Ok(u64::from(self.shown_id(self.shared.ids().euid, false))),
+            Call::Getgid => Ok(u64::from(self.shown_id(self.shared.ids().rgid, true))),
+            Call::Getegid => Ok(u64::from(self.shown_id(self.shared.ids().egid, true))),
+            Call::Setuid => {
+                let uid = self.real_id(a[0], false)?;
+                self.shared.with_ids(|ids| ids.setuid(uid)).map(|()| 0)
+            }
+            Call::Setgid => {
+                let gid = self.real_id(a[0], true)?;
+                self.shared.with_ids(|ids| ids.setgid(gid)).map(|()| 0)
+            }
+            Call::Setreuid => {
+                let (r, e) = (self.real_id(a[0], false)?, self.real_id(a[1], false)?);
+                self.shared.with_ids(|ids| ids.setreuid(r, e)).map(|()| 0)
+            }
+            Call::Setregid => {
+                let (r, e) = (self.real_id(a[0], true)?, self.real_id(a[1], true)?);
+                self.shared.with_ids(|ids| ids.setregid(r, e)).map(|()| 0)
+            }
+            Call::Setresuid => {
+                let (r, e, s) = (
+                    self.real_id(a[0], false)?,
+                    self.real_id(a[1], false)?,
+                    self.real_id(a[2], false)?,
+                );
+                self.shared
+                    .with_ids(|ids| ids.setresuid(r, e, s))
+                    .map(|()| 0)
+            }
+            Call::Setresgid => {
+                let (r, e, s) = (
+                    self.real_id(a[0], true)?,
+                    self.real_id(a[1], true)?,
+                    self.real_id(a[2], true)?,
+                );
+                self.shared
+                    .with_ids(|ids| ids.setresgid(r, e, s))
+                    .map(|()| 0)
+            }
             Call::Getresuid | Call::Getresgid => {
                 let ids = self.shared.ids();
-                let values = if call == Call::Getresuid {
+                let gid = call == Call::Getresgid;
+                let values = if !gid {
                     [ids.ruid, ids.euid, ids.suid]
                 } else {
                     [ids.rgid, ids.egid, ids.sgid]
-                };
+                }
+                .map(|id| self.shown_id(id, gid));
                 for (address, value) in a[..3].iter().zip(values) {
                     self.memory().write(*address, &value.to_le_bytes())?;
                 }
                 Ok(0)
             }
-            Call::Setfsuid => Ok(u64::from(
-                self.shared.with_ids(|ids| ids.setfsuid(a[0] as u32)),
-            )),
-            Call::Setfsgid => Ok(u64::from(
-                self.shared.with_ids(|ids| ids.setfsgid(a[0] as u32)),
-            )),
+            // setfsuid cannot fail; an ID with no mapping changes nothing.
+            Call::Setfsuid => {
+                let uid = self.real_id(a[0], false).unwrap_or(u32::MAX);
+                let old = self.shared.with_ids(|ids| ids.setfsuid(uid));
+                Ok(u64::from(self.shown_id(old, false)))
+            }
+            Call::Setfsgid => {
+                let gid = self.real_id(a[0], true).unwrap_or(u32::MAX);
+                let old = self.shared.with_ids(|ids| ids.setfsgid(gid));
+                Ok(u64::from(self.shown_id(old, true)))
+            }
             Call::Getgroups => {
-                let groups = self.shared.ids().groups;
+                let groups: Vec<u32> = self
+                    .shared
+                    .ids()
+                    .groups
+                    .iter()
+                    .map(|&group| self.shown_id(group, true))
+                    .collect();
                 if a[0] == 0 {
                     return Ok(groups.len() as u64);
                 }
@@ -3241,10 +3277,17 @@ impl Process {
                 }
                 let mut bytes = alloc::vec![0u8; count as usize * 4];
                 self.memory().read(a[1], &mut bytes)?;
+                // Not in a user namespace that denies it (EPERM).
+                if !self.shared.namespaces().user.setgroups_allowed() {
+                    return Err(Errno::EPERM);
+                }
                 let groups = bytes
                     .chunks_exact(4)
-                    .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
-                    .collect();
+                    .map(|chunk| {
+                        let group = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+                        self.real_id(u64::from(group), true)
+                    })
+                    .collect::<Result<Vec<u32>>>()?;
                 self.shared
                     .with_ids(|ids| ids.setgroups(groups))
                     .map(|()| 0)
@@ -3912,7 +3955,8 @@ impl Process {
                 loop {
                     if let Some(info) = self.thread.take_signal_in(wanted) {
                         if a[1] != 0 {
-                            let info = crate::namespace::info_seen_in(info, &self.pid_namespace());
+                            let info =
+                                crate::namespace::info_seen_in(info, &self.shared.namespaces());
                             self.memory().write(a[1], &info.to_bytes())?;
                         }
                         return Ok(u64::from(info.number));
@@ -5505,6 +5549,7 @@ impl Process {
             (SOL_SOCKET, 17) => {
                 let (pid, uid, gid) = peer.unwrap_or((0, u32::MAX, u32::MAX));
                 let pid = self.local_id(pid);
+                let (uid, gid) = (self.shown_id(uid, false), self.shown_id(gid, true));
                 answer[..4].copy_from_slice(&pid.to_le_bytes());
                 answer[4..8].copy_from_slice(&uid.to_le_bytes());
                 answer[8..].copy_from_slice(&gid.to_le_bytes());
@@ -6374,7 +6419,7 @@ impl Process {
             }
             GETSIGINFO => {
                 let info = target.trace_stopped().ok_or(Errno::ESRCH)?;
-                let info = crate::namespace::info_seen_in(info, &self.pid_namespace());
+                let info = crate::namespace::info_seen_in(info, &self.shared.namespaces());
                 self.memory().write(data, &info.to_bytes())?;
                 Ok(0)
             }
@@ -7584,6 +7629,7 @@ impl Process {
 
     fn stat(&mut self, directory: u64, path: u64, out: u64, flags: u64) -> Result<u64> {
         let metadata = self.metadata_at(directory, path, flags)?;
+        let metadata = self.shown_metadata(metadata);
         self.memory().write(out, &abi::stat(&metadata))?;
         Ok(0)
     }
@@ -7635,6 +7681,42 @@ impl Process {
     /// A time on `clock` in the process's time namespace, on the kernel's.
     fn from_namespace_time(&self, clock: u64, at: Duration) -> Duration {
         shift_time(at, -self.clock_offset(clock))
+    }
+
+    /// The kernel's user (or group) ID as the process's user namespace
+    /// shows it.
+    fn shown_id(&self, global: u32, gid: bool) -> u32 {
+        self.shared.namespaces().user.shown_id(global, gid)
+    }
+
+    /// The kernel's ID for what the program calls `inside`: `-1` stays
+    /// "unchanged", one its user namespace maps nothing for is `EINVAL`.
+    fn real_id(&self, inside: u64, gid: bool) -> Result<u32> {
+        let inside = inside as u32;
+        if inside == u32::MAX {
+            return Ok(u32::MAX);
+        }
+        self.shared
+            .namespaces()
+            .user
+            .global_id(inside, gid)
+            .ok_or(Errno::EINVAL)
+    }
+
+    /// `chown`'s owner and group in the kernel's terms.
+    fn owner_change(&self, uid: u64, gid: u64) -> Result<Change> {
+        Ok(owner(
+            u64::from(self.real_id(uid, false)?),
+            u64::from(self.real_id(gid, true)?),
+        ))
+    }
+
+    /// `metadata` with its owner and group as the process's user
+    /// namespace shows them.
+    fn shown_metadata(&self, mut metadata: kestrel_vfs::Metadata) -> kestrel_vfs::Metadata {
+        metadata.uid = self.shown_id(metadata.uid, false);
+        metadata.gid = self.shown_id(metadata.gid, true);
+        metadata
     }
 
     /// The process's PID namespace.

@@ -49,7 +49,7 @@ CONFIG_AIO=y
 # CONFIG_MEMBARRIER is not set
 # CONFIG_SECCOMP is not set
 CONFIG_NAMESPACES=y
-# CONFIG_USER_NS is not set
+CONFIG_USER_NS=y
 # CONFIG_NET_NS is not set
 CONFIG_TIME_NS=y
 CONFIG_UTS_NS=y
@@ -148,6 +148,6 @@ mod tests {
         // What it says is set and not set.
         let text = alloc::string::String::from_utf8(text()).unwrap();
         assert!(text.contains("CONFIG_SYSVIPC=y\n"));
-        assert!(text.contains("# CONFIG_USER_NS is not set\n"));
+        assert!(text.contains("CONFIG_USER_NS=y\n"));
     }
 }

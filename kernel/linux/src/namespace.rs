@@ -87,13 +87,20 @@ impl Kind {
     /// that `unshare` and `clone` may make one: UTS (the names), IPC (the
     /// System V objects and POSIX message queues, which start empty), mount
     /// (a copy of the mounts, private: no propagation), PID (process and
-    /// thread IDs of their own, from 1), time
+    /// thread IDs of their own, from 1), user (how user and group IDs look,
+    /// through maps; it grants no privilege), time
     /// (offsets of the boot-based clocks), and cgroup, which hides nothing because Kestrel has no control groups
     /// to hide.
     pub fn separates(self) -> bool {
         matches!(
             self,
-            Kind::Uts | Kind::Cgroup | Kind::Ipc | Kind::Time | Kind::Mount | Kind::Pid
+            Kind::Uts
+                | Kind::Cgroup
+                | Kind::Ipc
+                | Kind::Time
+                | Kind::Mount
+                | Kind::Pid
+                | Kind::User
         )
     }
 
@@ -183,8 +190,77 @@ struct Pids {
     next: u32,
 }
 
+/// A user namespace's uid or gid map: ranges of IDs inside, the IDs of
+/// the parent namespace they are, and how many.
+#[derive(Clone, Default)]
+pub struct IdMap(alloc::vec::Vec<(u32, u32, u32)>);
+
+impl IdMap {
+    fn outside(&self, inside: u32) -> Option<u32> {
+        self.0.iter().find_map(|&(first, outside, count)| {
+            (inside.wrapping_sub(first) < count).then(|| outside + (inside - first))
+        })
+    }
+
+    fn inside(&self, outside: u32) -> Option<u32> {
+        self.0.iter().find_map(|&(first, start, count)| {
+            (outside.wrapping_sub(start) < count).then(|| first + (outside - start))
+        })
+    }
+
+    /// Lines of `inside outside count`, as `/proc/<pid>/uid_map` takes
+    /// them: at most 340, none empty, none overlapping inside or out.
+    fn parse(text: &str) -> Result<IdMap> {
+        let mut ranges = alloc::vec::Vec::new();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let numbers: alloc::vec::Vec<u32> = line
+                .split_whitespace()
+                .map(|word| word.parse().map_err(|_| Errno::EINVAL))
+                .collect::<Result<_>>()?;
+            let [inside, outside, count] = numbers[..] else {
+                return Err(Errno::EINVAL);
+            };
+            if count == 0
+                || inside.checked_add(count - 1).is_none()
+                || outside.checked_add(count - 1).is_none()
+            {
+                return Err(Errno::EINVAL);
+            }
+            ranges.push((inside, outside, count));
+        }
+        let overlap = |a: (u32, u32), b: (u32, u32)| {
+            u64::from(a.0) < u64::from(b.0) + u64::from(b.1)
+                && u64::from(b.0) < u64::from(a.0) + u64::from(a.1)
+        };
+        for (index, &(i1, o1, c1)) in ranges.iter().enumerate() {
+            for &(i2, o2, c2) in &ranges[index + 1..] {
+                if overlap((i1, c1), (i2, c2)) || overlap((o1, c1), (o2, c2)) {
+                    return Err(Errno::EINVAL);
+                }
+            }
+        }
+        if ranges.is_empty() || ranges.len() > 340 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(IdMap(ranges))
+    }
+}
+
+/// A user namespace's maps, each written once, and whether `setgroups`
+/// is allowed in it.
+struct Maps {
+    uid: Option<IdMap>,
+    gid: Option<IdMap>,
+    setgroups: bool,
+}
+
+/// The ID Linux shows for one a namespace has no number for.
+pub const OVERFLOW_ID: u32 = 65534;
+
 enum Data {
     Nothing,
+    /// `None`: the first user namespace, whose IDs are the kernel's.
+    User(Option<SpinLock<Maps>>),
     /// `None`: the first PID namespace, whose numbers are the kernel's.
     Pid(Option<SpinLock<Pids>>),
     /// `None`: the first tree.
@@ -241,11 +317,21 @@ impl Namespace {
     /// A new namespace of `from`'s kind, made by user `creator`, starting
     /// as a copy of `from` where a copy is what Linux gives (the names of
     /// a UTS namespace).
-    pub fn new_from(from: &Arc<Namespace>, creator: u32) -> Arc<Namespace> {
+    pub fn new_from(
+        from: &Arc<Namespace>,
+        creator: u32,
+        owner: Option<Arc<Namespace>>,
+    ) -> Arc<Namespace> {
         let data = match &from.data {
             Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
             // A new IPC namespace starts with no objects.
             Data::Ipc(_) => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+            // A new user namespace maps nothing until its maps are written.
+            Data::User(_) => Data::User(Some(SpinLock::new(Maps {
+                uid: None,
+                gid: None,
+                setgroups: true,
+            }))),
             // A new PID namespace starts numbering at 1.
             Data::Pid(_) => Data::Pid(Some(SpinLock::new(Pids {
                 next: 1,
@@ -266,10 +352,115 @@ impl Namespace {
             from.kind,
             NUMBERS.fetch_add(1, Ordering::Relaxed),
             parent,
-            from.owner.clone(),
+            owner.or_else(|| from.owner.clone()),
             creator,
             data,
         )
+    }
+
+    /// The kernel's user (`gid` false) or group ID as this user namespace
+    /// shows it: through every map from the first namespace down, or
+    /// [`OVERFLOW_ID`] where one has none for it.
+    pub fn shown_id(&self, global: u32, gid: bool) -> u32 {
+        self.inside_id(global, gid).unwrap_or(OVERFLOW_ID)
+    }
+
+    fn inside_id(&self, global: u32, gid: bool) -> Option<u32> {
+        let Data::User(Some(maps)) = &self.data else {
+            return Some(global);
+        };
+        let above = self.parent.as_ref()?.inside_id(global, gid)?;
+        let maps = maps.lock();
+        let map = if gid { &maps.gid } else { &maps.uid };
+        map.as_ref()?.inside(above)
+    }
+
+    /// The kernel's ID for what this user namespace calls `inside`; `None`
+    /// where it maps none.
+    pub fn global_id(&self, inside: u32, gid: bool) -> Option<u32> {
+        let Data::User(Some(maps)) = &self.data else {
+            return Some(inside);
+        };
+        let above = {
+            let maps = maps.lock();
+            let map = if gid { &maps.gid } else { &maps.uid };
+            map.as_ref()?.outside(inside)?
+        };
+        self.parent.as_ref()?.global_id(above, gid)
+    }
+
+    /// A user namespace's map, as `/proc/<pid>/uid_map` shows it.
+    pub fn map_text(&self, gid: bool) -> String {
+        let ranges = match &self.data {
+            Data::User(Some(maps)) => {
+                let maps = maps.lock();
+                let map = if gid { &maps.gid } else { &maps.uid };
+                map.clone().unwrap_or_default().0
+            }
+            _ => alloc::vec![(0, 0, u32::MAX)],
+        };
+        let mut out = String::new();
+        for (inside, outside, count) in ranges {
+            out.push_str(&alloc::format!("{inside:>10} {outside:>10} {count:>10}\n"));
+        }
+        out
+    }
+
+    /// Write a user namespace's uid or gid map, once (`EPERM` after). A
+    /// writer without privilege (`privileged` false) may only map its own
+    /// effective ID `own`, one of it, and a gid only once `setgroups` is
+    /// denied.
+    pub fn write_map(&self, gid: bool, text: &str, privileged: bool, own: u32) -> Result<()> {
+        let Data::User(Some(maps)) = &self.data else {
+            return Err(Errno::EPERM);
+        };
+        let map = IdMap::parse(text)?;
+        let mut maps = maps.lock();
+        if !privileged
+            && (map.0.len() != 1 || map.0[0].1 != own || map.0[0].2 != 1 || (gid && maps.setgroups))
+        {
+            return Err(Errno::EPERM);
+        }
+        let slot = if gid { &mut maps.gid } else { &mut maps.uid };
+        if slot.is_some() {
+            return Err(Errno::EPERM);
+        }
+        *slot = Some(map);
+        Ok(())
+    }
+
+    /// Whether `setgroups` may be called in this user namespace (and above).
+    pub fn setgroups_allowed(&self) -> bool {
+        let here = match &self.data {
+            Data::User(Some(maps)) => maps.lock().setgroups,
+            _ => true,
+        };
+        here && self
+            .parent
+            .as_ref()
+            .is_none_or(|parent| parent.setgroups_allowed())
+    }
+
+    /// What `/proc/<pid>/setgroups` shows.
+    pub fn setgroups_text(&self) -> &'static str {
+        if self.setgroups_allowed() {
+            "allow\n"
+        } else {
+            "deny\n"
+        }
+    }
+
+    /// `/proc/<pid>/setgroups` written: only before the gid map is.
+    pub fn set_setgroups(&self, allow: bool) -> Result<()> {
+        let Data::User(Some(maps)) = &self.data else {
+            return Err(Errno::EPERM);
+        };
+        let mut maps = maps.lock();
+        if maps.gid.is_some() {
+            return Err(Errno::EPERM);
+        }
+        maps.setgroups = allow;
+        Ok(())
     }
 
     /// Whether `inner` is this namespace or nested in it.
@@ -448,6 +639,7 @@ impl Set {
                         Kind::Ipc => Data::Ipc(Arc::new(crate::ipc::Space::new())),
                         Kind::Mount => Data::Mount(None),
                         Kind::Pid => Data::Pid(None),
+                        Kind::User => Data::User(None),
                         Kind::Time => Data::Time(SpinLock::new(Offsets {
                             entered: true,
                             ..Offsets::default()
@@ -534,13 +726,19 @@ impl Set {
         if kinds.clone().any(|kind| !kind.separates()) {
             return Err(Errno::EINVAL);
         }
-        for kind in kinds {
+        // A new user namespace first: the others made with it are its.
+        let user = (flags & Kind::User.flag() != 0)
+            .then(|| Namespace::new_from(&self.user, creator, None));
+        if let Some(user) = &user {
+            self.user = user.clone();
+        }
+        for kind in kinds.filter(|&kind| kind != Kind::User) {
             let from = match kind {
                 Kind::Pid => self.pid_for_children.clone(),
                 Kind::Time => self.time_for_children.clone(),
                 _ => self.get(kind).clone(),
             };
-            self.enter(Namespace::new_from(&from, creator));
+            self.enter(Namespace::new_from(&from, creator, user.clone()));
         }
         Ok(())
     }
@@ -565,16 +763,17 @@ impl Set {
 /// `info` as a process in PID namespace `namespace` receives it: the
 /// sender's (or child's) number there, 0 for one outside. Only the codes
 /// whose `si_pid` is a process carry one (a POSIX timer's holds its ID).
-pub fn info_seen_in(
-    mut info: crate::signal::SigInfo,
-    namespace: &Namespace,
-) -> crate::signal::SigInfo {
+pub fn info_seen_in(mut info: crate::signal::SigInfo, set: &Set) -> crate::signal::SigInfo {
+    let namespace = &set.pid;
     use crate::signal::{SI_QUEUE, SI_TKILL, SI_USER, SIGCHLD};
     const SI_MESGQ: i32 = -3;
     let carries =
         matches!(info.code, SI_USER | SI_QUEUE | SI_TKILL | SI_MESGQ) || info.number == SIGCHLD;
     if carries && info.pid != 0 {
         info.pid = namespace.local_pid(info.pid).unwrap_or(0);
+    }
+    if carries {
+        info.uid = set.user.shown_id(info.uid, false);
     }
     info
 }

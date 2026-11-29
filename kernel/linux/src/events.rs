@@ -209,7 +209,7 @@ impl SignalFd {
                 break;
             };
             let info = match thread.process() {
-                Some(process) => crate::namespace::info_seen_in(info, &process.namespaces().pid),
+                Some(process) => crate::namespace::info_seen_in(info, &process.namespaces()),
                 None => info,
             };
             record.fill(0);
