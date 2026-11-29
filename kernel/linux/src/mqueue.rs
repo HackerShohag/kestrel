@@ -17,7 +17,6 @@
 //! `msg_max` messages and `msgsize_max` bytes each for those who are not
 //! root.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -68,7 +67,7 @@ pub struct Notification {
     pub signal: Option<(u8, u64)>,
 }
 
-struct Queue {
+pub struct Queue {
     attributes: Attributes,
     uid: u32,
     gid: u32,
@@ -81,8 +80,6 @@ struct Queue {
     receivers: SpinLock<usize>,
     changed: WaitQueue,
 }
-
-static QUEUES: SpinLock<BTreeMap<String, Arc<Queue>>> = SpinLock::new(BTreeMap::new());
 
 fn limit(name: &str, default: u64) -> u64 {
     crate::procfs::sys_number("fs/mqueue", name).unwrap_or(default)
@@ -123,6 +120,7 @@ fn allowed(queue: &Queue, ids: &Ids, want: u16) -> bool {
 /// it is. `read`, `write`: how it is opened. Says whether it was made.
 #[allow(clippy::too_many_arguments)]
 pub fn open(
+    space: &crate::ipc::Space,
     name: &str,
     create: bool,
     exclusive: bool,
@@ -134,7 +132,7 @@ pub fn open(
 ) -> Result<(MessageQueue, bool)> {
     check_name(name)?;
     let mut made = false;
-    let mut queues = QUEUES.lock();
+    let mut queues = space.message_queues.lock();
     let queue = match queues.get(name) {
         Some(_) if create && exclusive => return Err(Errno::EEXIST),
         Some(queue) => {
@@ -189,14 +187,14 @@ pub fn open(
 
 /// A queue `open` just made goes again: its descriptor could not be
 /// had.
-pub fn unmake(name: &str) {
-    QUEUES.lock().remove(name);
+pub fn unmake(space: &crate::ipc::Space, name: &str) {
+    space.message_queues.lock().remove(name);
 }
 
 /// `mq_unlink`: the name goes; the queue lives on while it is open.
-pub fn unlink(name: &str, ids: &Ids) -> Result<()> {
+pub fn unlink(space: &crate::ipc::Space, name: &str, ids: &Ids) -> Result<()> {
     check_name(name)?;
-    let mut queues = QUEUES.lock();
+    let mut queues = space.message_queues.lock();
     let queue = queues.get(name).ok_or(Errno::ENOENT)?;
     // As for a file in a world-writable directory owned by root: the
     // owner (or root) may take the name away.

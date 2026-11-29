@@ -135,6 +135,8 @@ mod nr {
     pub const CHROOT: u64 = 161;
     pub const PTRACE: u64 = 101;
     pub const MQ_OPEN: u64 = 240;
+    pub const MSGGET: u64 = 68;
+    pub const MSGCTL: u64 = 71;
     pub const MQ_UNLINK: u64 = 241;
     pub const MQ_TIMEDSEND: u64 = 242;
     pub const MQ_TIMEDRECEIVE: u64 = 243;
@@ -268,6 +270,8 @@ mod nr {
     pub const CHROOT: u64 = 51;
     pub const PTRACE: u64 = 117;
     pub const MQ_OPEN: u64 = 180;
+    pub const MSGGET: u64 = 186;
+    pub const MSGCTL: u64 = 187;
     pub const MQ_UNLINK: u64 = 181;
     pub const MQ_TIMEDSEND: u64 = 182;
     pub const MQ_TIMEDRECEIVE: u64 = 183;
@@ -2004,6 +2008,41 @@ fn uts_namespace(checks: &mut Checks) {
     );
 }
 
+/// An IPC namespace: a child that makes one sees neither its parent's
+/// System V message queue nor its POSIX one, and what it makes there is
+/// not its parent's.
+fn ipc_namespace(checks: &mut Checks) {
+    const CLONE_NEWIPC: u64 = 0x800_0000;
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const O_RDWR: u64 = 2;
+    const O_CREAT: u64 = 0o100;
+    const ENOENT: i64 = -2;
+    const KEY: u64 = 0x4b45_5354;
+    let name = b"kestrel-ns\0";
+    let queue = call(nr::MSGGET, KEY, IPC_CREAT | 0o600, 0);
+    let posix = call(nr::MQ_OPEN, name.as_ptr() as u64, O_CREAT | O_RDWR, 0o600);
+    let child = fork();
+    if child == 0 {
+        let unshared = call(nr::UNSHARE, CLONE_NEWIPC, 0, 0) == 0;
+        let hidden = call(nr::MSGGET, KEY, 0, 0) == ENOENT
+            && call(nr::MQ_OPEN, name.as_ptr() as u64, O_RDWR, 0) == ENOENT;
+        let own = call(nr::MSGGET, KEY, IPC_CREAT | 0o600, 0);
+        let made = own >= 0 && call(nr::MSGCTL, own as u64, IPC_RMID, 0) == 0;
+        exit(u64::from(!(unshared && hidden && made)));
+    }
+    let status = wait(child);
+    let kept = call(nr::MSGGET, KEY, 0, 0) == queue;
+    call(nr::MSGCTL, queue as u64, IPC_RMID, 0);
+    call(nr::CLOSE, posix as u64, 0, 0);
+    call(nr::MQ_UNLINK, name.as_ptr() as u64, 0, 0);
+    checks.check(
+        "ipc namespaces",
+        queue >= 0 && posix >= 0 && status == Some(0) && kept,
+        "an IPC namespace showed its parent's message queues, or changed them",
+    );
+}
+
 /// Asynchronous I/O: a write and a read submitted together complete, the
 /// read signalling an eventfd, and the context is gone once destroyed.
 fn asynchronous_io(checks: &mut Checks) {
@@ -3604,6 +3643,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     leases(&mut checks);
     asynchronous_io(&mut checks);
     uts_namespace(&mut checks);
+    ipc_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

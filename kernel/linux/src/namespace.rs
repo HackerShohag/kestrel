@@ -84,10 +84,12 @@ impl Kind {
     }
 
     /// Whether a new namespace of this kind separates something here, so
-    /// that `unshare` and `clone` may make one. Cgroup namespaces hide
-    /// nothing because Kestrel has no control groups to hide.
+    /// that `unshare` and `clone` may make one: UTS (the names), IPC (the
+    /// System V objects and POSIX message queues, which start empty), and
+    /// cgroup, which hides nothing because Kestrel has no control groups
+    /// to hide.
     pub fn separates(self) -> bool {
-        matches!(self, Kind::Uts | Kind::Cgroup)
+        matches!(self, Kind::Uts | Kind::Cgroup | Kind::Ipc)
     }
 
     /// The number Linux gives the first namespace of the kind.
@@ -121,6 +123,7 @@ pub struct Names {
 enum Data {
     Nothing,
     Uts(SpinLock<Names>),
+    Ipc(Arc<crate::ipc::Space>),
 }
 
 pub struct Namespace {
@@ -173,6 +176,8 @@ impl Namespace {
     pub fn new_from(from: &Arc<Namespace>, creator: u32) -> Arc<Namespace> {
         let data = match &from.data {
             Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
+            // A new IPC namespace starts with no objects.
+            Data::Ipc(_) => Data::Ipc(Arc::new(crate::ipc::Space::new())),
             Data::Nothing => Data::Nothing,
         };
         let parent = matches!(from.kind, Kind::Pid | Kind::User).then(|| from.clone());
@@ -201,13 +206,21 @@ impl Namespace {
     pub fn names(&self) -> Names {
         match &self.data {
             Data::Uts(names) => names.lock().clone(),
-            Data::Nothing => Names::default(),
+            _ => Names::default(),
         }
     }
 
     pub fn set_names(&self, change: impl FnOnce(&mut Names)) {
         if let Data::Uts(names) = &self.data {
             change(&mut names.lock());
+        }
+    }
+
+    /// The System V objects and message queues, of an IPC namespace.
+    pub fn ipc_space(&self) -> Arc<crate::ipc::Space> {
+        match &self.data {
+            Data::Ipc(space) => space.clone(),
+            _ => unreachable!("only an IPC namespace has IPC objects"),
         }
     }
 
@@ -243,6 +256,7 @@ impl Set {
                 let make = |kind: Kind| {
                     let data = match kind {
                         Kind::Uts => Data::Uts(SpinLock::new(Names::default())),
+                        Kind::Ipc => Data::Ipc(Arc::new(crate::ipc::Space::new())),
                         _ => Data::Nothing,
                     };
                     Namespace::make(kind, kind.initial_number(), None, None, 0, data)

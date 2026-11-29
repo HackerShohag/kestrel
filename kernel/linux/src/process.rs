@@ -353,10 +353,11 @@ pub struct Group {
     personality: AtomicU32,
     /// `getrlimit` and the rest.
     limits: SpinLock<Limits>,
-    /// System V shared memory attached: where, how long, which segment.
-    shm: SpinLock<Vec<(u64, u64, i32)>>,
+    /// System V shared memory attached: where, how long, which segment
+    /// of which IPC namespace.
+    shm: SpinLock<Vec<(u64, u64, i32, Arc<crate::ipc::Space>)>>,
     /// System V semaphore changes to take back at exit (`SEM_UNDO`).
-    sem_undo: SpinLock<Vec<(i32, u16, i32)>>,
+    sem_undo: SpinLock<Vec<(Arc<crate::ipc::Space>, (i32, u16, i32))>>,
     /// `ITIMER_VIRTUAL`, `ITIMER_PROF` and where `RLIMIT_CPU` stands.
     cpu_timers: SpinLock<CpuTimers>,
     /// Asynchronous I/O contexts (`io_setup`).
@@ -402,10 +403,12 @@ impl Drop for Group {
     /// The process's memory goes, and with it its attachments.
     fn drop(&mut self) {
         let now = wall_clock().as_secs();
-        for &(_, _, id) in self.shm.get_mut().iter() {
-            crate::ipc::detach(id, 0, now);
+        for (_, _, id, space) in self.shm.get_mut().iter() {
+            space.detach(*id, 0, now);
         }
-        crate::ipc::undo(self.sem_undo.get_mut());
+        for (space, adjustment) in self.sem_undo.get_mut().iter() {
+            space.undo(&[*adjustment]);
+        }
     }
 }
 
@@ -1531,8 +1534,8 @@ impl Process {
             *group.limits.lock() = limits;
             // The child has the parent's shared memory attached too.
             let shm = self.group.shm.lock().clone();
-            for &(_, _, id) in &shm {
-                crate::ipc::attached_again(id);
+            for (_, _, id, space) in &shm {
+                space.attached_again(*id);
             }
             *group.shm.lock() = shm;
             // CLONE_PARENT: a sibling, the caller's parent's child.
@@ -1907,8 +1910,8 @@ impl Process {
         drop(self.group.aio.clear());
         let attached = core::mem::take(&mut *self.group.shm.lock());
         let now = wall_clock().as_secs();
-        for (_, _, id) in attached {
-            crate::ipc::detach(id, self.shared.pid, now);
+        for (_, _, id, space) in attached {
+            space.detach(id, self.shared.pid, now);
         }
         self.clear_tid = 0;
         Ok(0)
@@ -2831,39 +2834,43 @@ impl Process {
             Call::OpenTree => self.open_tree(a[0], a[1], a[2]),
             Call::MoveMount => self.move_mount(a),
             Call::MountSetattr => self.mount_setattr(a),
-            Call::Shmget => crate::ipc::shmget(
-                a[0] as i32,
-                a[1],
-                a[2],
-                &self.shared.ids(),
-                self.shared.pid,
-                wall_clock().as_secs(),
-            )
-            .map(|id| id as u64),
+            Call::Shmget => self
+                .ipc()
+                .shmget(
+                    a[0] as i32,
+                    a[1],
+                    a[2],
+                    &self.shared.ids(),
+                    self.shared.pid,
+                    wall_clock().as_secs(),
+                )
+                .map(|id| id as u64),
             Call::Shmat => self.shmat(a[0] as i32, a[1], a[2]),
             Call::Shmdt => {
                 let attachment = {
                     let mut shm = self.group.shm.lock();
                     let index = shm
                         .iter()
-                        .position(|&(at, _, _)| at == a[0])
+                        .position(|&(at, _, _, _)| at == a[0])
                         .ok_or(Errno::EINVAL)?;
                     shm.remove(index)
                 };
-                let (at, len, id) = attachment;
+                let (at, len, id, space) = attachment;
                 self.memory().unmap(at, len)?;
-                crate::ipc::detach(id, self.shared.pid, wall_clock().as_secs());
+                space.detach(id, self.shared.pid, wall_clock().as_secs());
                 Ok(0)
             }
             Call::Shmctl => self.shmctl(a[0] as i32, a[1], a[2]),
-            Call::Semget => crate::ipc::semget(
-                a[0] as i32,
-                a[1],
-                a[2],
-                &self.shared.ids(),
-                wall_clock().as_secs(),
-            )
-            .map(|id| id as u64),
+            Call::Semget => self
+                .ipc()
+                .semget(
+                    a[0] as i32,
+                    a[1],
+                    a[2],
+                    &self.shared.ids(),
+                    wall_clock().as_secs(),
+                )
+                .map(|id| id as u64),
             Call::Semop | Call::Semtimedop => {
                 let timeout = if call == Call::Semtimedop && a[3] != 0 {
                     Some(time::now().saturating_add(self.timespec(a[3])?))
@@ -2873,13 +2880,15 @@ impl Process {
                 self.semop(a[0] as i32, a[1], a[2], timeout)
             }
             Call::Semctl => self.semctl(a[0] as i32, a[1], a[2], a[3]),
-            Call::Msgget => crate::ipc::msgget(
-                a[0] as i32,
-                a[1],
-                &self.shared.ids(),
-                wall_clock().as_secs(),
-            )
-            .map(|id| id as u64),
+            Call::Msgget => self
+                .ipc()
+                .msgget(
+                    a[0] as i32,
+                    a[1],
+                    &self.shared.ids(),
+                    wall_clock().as_secs(),
+                )
+                .map(|id| id as u64),
             Call::Msgsnd => {
                 if (a[2] as i64) < 0 {
                     return Err(Errno::EINVAL);
@@ -2889,16 +2898,17 @@ impl Process {
                 self.memory().read(a[1], &mut kind)?;
                 let mut text = alloc::vec![0u8; len];
                 self.memory().read(user_address(a[1], 8)?, &mut text)?;
-                crate::ipc::msgsnd(
-                    a[0] as i32,
-                    i64::from_le_bytes(kind),
-                    text,
-                    a[3] & crate::ipc::IPC_NOWAIT as u64 != 0,
-                    &self.shared.ids(),
-                    self.shared.pid,
-                    wall_clock().as_secs(),
-                )
-                .map(|()| 0)
+                self.ipc()
+                    .msgsnd(
+                        a[0] as i32,
+                        i64::from_le_bytes(kind),
+                        text,
+                        a[3] & crate::ipc::IPC_NOWAIT as u64 != 0,
+                        &self.shared.ids(),
+                        self.shared.pid,
+                        wall_clock().as_secs(),
+                    )
+                    .map(|()| 0)
             }
             Call::Msgrcv => {
                 if (a[2] as i64) < 0 {
@@ -2909,7 +2919,7 @@ impl Process {
                 if a[4] & crate::ipc::MSG_COPY != 0 {
                     return Err(Errno::ENOSYS);
                 }
-                let (kind, text) = crate::ipc::msgrcv(
+                let (kind, text) = self.ipc().msgrcv(
                     a[0] as i32,
                     a[2] as usize,
                     a[3] as i64,
@@ -3598,7 +3608,7 @@ impl Process {
             Call::MqOpen => self.mq_open(a[0], a[1], a[2], a[3]),
             Call::MqUnlink => {
                 let name = self.path(a[0])?;
-                crate::mqueue::unlink(&name, &self.shared.ids()).map(|()| 0)
+                crate::mqueue::unlink(&self.ipc(), &name, &self.shared.ids()).map(|()| 0)
             }
             Call::MqTimedsend => {
                 // In Linux's order: the timeout, the priority, the
@@ -6397,6 +6407,7 @@ impl Process {
         };
         let mode = (mode as u32 & 0o777 & !self.umask()) as u16;
         let (queue, made) = crate::mqueue::open(
+            &self.ipc(),
             &name,
             create,
             flags & O_EXCL != 0,
@@ -6412,7 +6423,7 @@ impl Process {
         // Linux's message queue descriptors are close-on-exec.
         let added = self.add_file(Arc::new(queue), flags | abi::O_CLOEXEC);
         if added.is_err() && made {
-            crate::mqueue::unmake(&name);
+            crate::mqueue::unmake(&self.ipc(), &name);
         }
         added
     }
@@ -7509,6 +7520,12 @@ impl Process {
         self.vfs.stat_as(&self.creds(), &base, &path, follow)
     }
 
+    /// The System V objects and message queues of the process's IPC
+    /// namespace.
+    fn ipc(&self) -> Arc<crate::ipc::Space> {
+        self.shared.namespaces().ipc.ipc_space()
+    }
+
     /// `setns`: join the namespace that `fd` is open on (`nstype` 0, or
     /// its kind's flag). Root's (CAP_SYS_ADMIN).
     fn setns(&mut self, fd: u64, nstype: u64) -> Result<u64> {
@@ -7962,9 +7979,11 @@ impl Process {
             address
         };
         let read_only = flags & SHM_RDONLY != 0;
+        let space = self.ipc();
         let now = wall_clock().as_secs();
         let (frames, _) =
-            crate::ipc::attach(id, read_only, &self.shared.ids(), self.shared.pid, now)?;
+            self.ipc()
+                .attach(id, read_only, &self.shared.ids(), self.shared.pid, now)?;
         let len = frames.len() as u64 * PAGE;
         let attached = (|| {
             if address != 0 {
@@ -7978,11 +7997,11 @@ impl Process {
         })();
         match attached {
             Ok(at) => {
-                self.group.shm.lock().push((at, len, id));
+                self.group.shm.lock().push((at, len, id, space));
                 Ok(at)
             }
             Err(error) => {
-                crate::ipc::detach(id, self.shared.pid, now);
+                space.detach(id, self.shared.pid, now);
                 Err(error)
             }
         }
@@ -8009,7 +8028,7 @@ impl Process {
                 flags: i16::from_le_bytes([op[4], op[5]]),
             })
             .collect();
-        let undo = crate::ipc::semop(
+        let undo = self.ipc().semop(
             id,
             &ops,
             deadline,
@@ -8017,7 +8036,11 @@ impl Process {
             self.shared.pid,
             wall_clock().as_secs(),
         )?;
-        self.group.sem_undo.lock().extend(undo);
+        let space = self.ipc();
+        self.group.sem_undo.lock().extend(
+            undo.into_iter()
+                .map(|adjustment| (space.clone(), adjustment)),
+        );
         Ok(0)
     }
 
@@ -8053,7 +8076,7 @@ impl Process {
             ipc::GETALL => SemControl::GetAll,
             ipc::SETVAL => SemControl::SetValue(index, argument as i32),
             ipc::SETALL => {
-                let count = ipc::sem_count(id)?;
+                let count = self.ipc().sem_count(id)?;
                 let mut bytes = alloc::vec![0u8; count * 2];
                 self.memory().read(argument, &mut bytes)?;
                 SemControl::SetAll(
@@ -8064,13 +8087,13 @@ impl Process {
                 )
             }
             ipc::IPC_INFO | ipc::SEM_INFO => {
-                let (bytes, highest) = ipc::sem_info(command == ipc::SEM_INFO);
+                let (bytes, highest) = self.ipc().sem_info(command == ipc::SEM_INFO);
                 self.memory().write(argument, &bytes)?;
                 return Ok(highest as u64);
             }
             _ => return Err(Errno::EINVAL),
         };
-        match ipc::semctl(id, control, &ids, pid, now)? {
+        match self.ipc().semctl(id, control, &ids, pid, now)? {
             SemAnswer::Number(value) => Ok(value),
             SemAnswer::Stat(bytes) => {
                 self.memory().write(argument, &bytes)?;
@@ -8101,8 +8124,10 @@ impl Process {
             ipc::IPC_STAT | ipc::MSG_STAT | 13 => {
                 // MSG_STAT_ANY (13) looks whatever the permissions.
                 let any = command == 13;
-                let bytes =
-                    ipc::msgctl(id, MsgControl::Stat { any }, &ids, now)?.expect("stat answers");
+                let bytes = self
+                    .ipc()
+                    .msgctl(id, MsgControl::Stat { any }, &ids, now)?
+                    .expect("stat answers");
                 self.memory().write(buffer, &bytes)?;
                 Ok(if command == ipc::IPC_STAT {
                     0
@@ -8116,22 +8141,26 @@ impl Process {
                 let word =
                     |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
                 let limit = u64::from_le_bytes(bytes[88..96].try_into().expect("8 bytes"));
-                ipc::msgctl(
-                    id,
-                    MsgControl::Set {
-                        uid: word(4),
-                        gid: word(8),
-                        mode: word(20) as u16,
-                        limit: limit as usize,
-                    },
-                    &ids,
-                    now,
-                )
-                .map(|_| 0)
+                self.ipc()
+                    .msgctl(
+                        id,
+                        MsgControl::Set {
+                            uid: word(4),
+                            gid: word(8),
+                            mode: word(20) as u16,
+                            limit: limit as usize,
+                        },
+                        &ids,
+                        now,
+                    )
+                    .map(|_| 0)
             }
-            ipc::IPC_RMID => ipc::msgctl(id, MsgControl::Remove, &ids, now).map(|_| 0),
+            ipc::IPC_RMID => self
+                .ipc()
+                .msgctl(id, MsgControl::Remove, &ids, now)
+                .map(|_| 0),
             ipc::IPC_INFO | ipc::MSG_INFO => {
-                let (bytes, highest) = ipc::msg_info(command == ipc::MSG_INFO);
+                let (bytes, highest) = self.ipc().msg_info(command == ipc::MSG_INFO);
                 self.memory().write(buffer, &bytes)?;
                 Ok(highest as u64)
             }
@@ -8147,8 +8176,10 @@ impl Process {
         match command & !ipc::IPC_64 {
             ipc::IPC_STAT | ipc::SHM_STAT | ipc::SHM_STAT_ANY => {
                 let any = command & !ipc::IPC_64 == ipc::SHM_STAT_ANY;
-                let bytes =
-                    ipc::shmctl(id, Control::Stat { any }, &ids, now)?.expect("stat answers");
+                let bytes = self
+                    .ipc()
+                    .shmctl(id, Control::Stat { any }, &ids, now)?
+                    .expect("stat answers");
                 self.memory().write(buffer, &bytes)?;
                 // SHM_STAT names the segment by index, and answers its ID.
                 Ok(if command & !ipc::IPC_64 == ipc::IPC_STAT {
@@ -8162,30 +8193,33 @@ impl Process {
                 self.memory().read(buffer, &mut bytes)?;
                 let word =
                     |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-                ipc::shmctl(
-                    id,
-                    Control::Set {
-                        uid: word(4),
-                        gid: word(8),
-                        mode: word(20) as u16,
-                    },
-                    &ids,
-                    now,
-                )
-                .map(|_| 0)
+                self.ipc()
+                    .shmctl(
+                        id,
+                        Control::Set {
+                            uid: word(4),
+                            gid: word(8),
+                            mode: word(20) as u16,
+                        },
+                        &ids,
+                        now,
+                    )
+                    .map(|_| 0)
             }
-            ipc::IPC_RMID => ipc::shmctl(id, Control::Remove, &ids, now).map(|_| 0),
+            ipc::IPC_RMID => self.ipc().shmctl(id, Control::Remove, &ids, now).map(|_| 0),
             ipc::SHM_LOCK | ipc::SHM_UNLOCK => {
                 let lock = command & !ipc::IPC_64 == ipc::SHM_LOCK;
-                ipc::shmctl(id, Control::Lock { lock }, &ids, now).map(|_| 0)
+                self.ipc()
+                    .shmctl(id, Control::Lock { lock }, &ids, now)
+                    .map(|_| 0)
             }
             ipc::IPC_INFO => {
-                let (bytes, highest) = ipc::shm_info_limits();
+                let (bytes, highest) = self.ipc().shm_info_limits();
                 self.memory().write(buffer, &bytes)?;
                 Ok(highest as u64)
             }
             ipc::SHM_INFO => {
-                let (bytes, highest) = ipc::shm_info_usage();
+                let (bytes, highest) = self.ipc().shm_info_usage();
                 self.memory().write(buffer, &bytes)?;
                 Ok(highest as u64)
             }

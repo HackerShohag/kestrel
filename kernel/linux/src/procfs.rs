@@ -335,9 +335,9 @@ impl ProcInode {
             },
             Node::SysvIpcFile(index) => {
                 out = match SYSV_IPC[index] {
-                    "msg" => crate::ipc::msg_table(),
-                    "sem" => crate::ipc::sem_table(),
-                    _ => crate::ipc::shm_table(),
+                    "msg" => current_ipc().msg_table(),
+                    "sem" => current_ipc().sem_table(),
+                    _ => current_ipc().shm_table(),
                 }
             }
             Node::ThreadStat(pid, tid) => {
@@ -518,6 +518,14 @@ impl ProcInode {
             _ => {}
         }
     }
+}
+
+/// The IPC objects of the reader's namespace, which `/proc/sysvipc` shows.
+fn current_ipc() -> Arc<crate::ipc::Space> {
+    family::current()
+        .map_or_else(crate::namespace::Set::initial, |me| me.namespaces())
+        .ipc
+        .ipc_space()
 }
 
 /// The namespace `inode` stands for, if it is a `/proc/<pid>/ns/<name>`
