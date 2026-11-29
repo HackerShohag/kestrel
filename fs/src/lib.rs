@@ -422,6 +422,26 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_has_mounts_of_its_own() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/a");
+        mkdir(&vfs, &root, "/b");
+        vfs.mount(&root, "/a", ramfs::new()).unwrap();
+        write(&vfs, &root, "/a/seen", b"both");
+        let copy = vfs.copy();
+        // What was mounted is in both; what is mounted after, in one.
+        assert_eq!(read(&copy, &root, "/a/seen"), b"both");
+        copy.mount(&root, "/b", ramfs::new()).unwrap();
+        write(&copy, &root, "/b/only", b"copy");
+        assert_eq!(vfs.stat(&root, "/b/only", true).err(), Some(Errno::ENOENT));
+        vfs.unmount_as(&crate::permission::ROOT, &root, "/a")
+            .unwrap();
+        assert_eq!(vfs.stat(&root, "/a/seen", true).err(), Some(Errno::ENOENT));
+        assert_eq!(read(&copy, &root, "/a/seen"), b"both");
+        assert_eq!(copy.mounts().len(), 3);
+    }
+
+    #[test]
     fn mounts_are_crossed_both_ways() {
         let (vfs, root) = tree();
         mkdir(&vfs, &root, "/mnt");

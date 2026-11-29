@@ -137,6 +137,17 @@ impl Vfs {
         self.root.clone()
     }
 
+    /// Another view of the same tree, with a copy of the mounts: what a new
+    /// mount namespace sees. Mounting and unmounting in one leave the other
+    /// as it was; the file systems themselves are shared.
+    pub fn copy(&self) -> Vfs {
+        Vfs {
+            root: self.root.clone(),
+            mounts: SpinLock::new(self.mounts.lock().clone()),
+            expiring: SpinLock::new(Vec::new()),
+        }
+    }
+
     /// Mount the file system whose root directory is `root` on the
     /// directory at `path`.
     pub fn mount(&self, start: &Arc<Location>, path: &str, root: Arc<dyn Inode>) -> Result<()> {
