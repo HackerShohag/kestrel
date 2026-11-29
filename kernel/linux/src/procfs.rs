@@ -38,7 +38,7 @@ const GLOBALS: [&str; 8] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 14] = [
+const PER_PROCESS: [(&str, FileType); 15] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
@@ -48,6 +48,7 @@ const PER_PROCESS: [(&str, FileType); 14] = [
     ("maps", FileType::Regular),
     ("mountinfo", FileType::Regular),
     ("mounts", FileType::Regular),
+    ("ns", FileType::Directory),
     ("smaps", FileType::Regular),
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
@@ -139,6 +140,8 @@ enum Node {
     ThreadStat(u32, u32),
     /// `/proc/<pid>/task/<tid>/comm`.
     ThreadComm(u32, u32),
+    /// `/proc/<pid>/ns/<name>`, one of `namespace::LINKS`.
+    NsLink(u32, usize),
 }
 
 /// A thread's state as `stat` shows it: running in user mode, or in a
@@ -293,7 +296,7 @@ impl ProcInode {
             | Node::ThreadStat(..)
             | Node::ThreadComm(..) => FileType::Regular,
             Node::Thread(..) => FileType::Directory,
-            Node::SelfLink | Node::Fd(..) => FileType::Symlink,
+            Node::SelfLink | Node::Fd(..) | Node::NsLink(..) => FileType::Symlink,
             Node::FdInfo(..) => FileType::Regular,
             Node::Global(_) => FileType::Regular,
             Node::Entry(_, index) => PER_PROCESS[index].1,
@@ -314,6 +317,7 @@ impl ProcInode {
             Node::Entry(pid, index) => u64::from(pid) << 16 | (1 + index as u64),
             Node::Fd(pid, fd) => u64::from(pid) << 16 | 0x8000 | fd as u64,
             Node::FdInfo(pid, fd) => u64::from(pid) << 16 | 0x4000 | fd as u64,
+            Node::NsLink(pid, index) => u64::from(pid) << 16 | 0x2000 | index as u64,
             Node::Thread(_, tid) => 1 << 62 | u64::from(tid) << 2,
             Node::ThreadStat(_, tid) => 1 << 62 | u64::from(tid) << 2 | 1,
             Node::ThreadComm(_, tid) => 1 << 62 | u64::from(tid) << 2 | 2,
@@ -516,6 +520,17 @@ impl ProcInode {
     }
 }
 
+/// The namespace `inode` stands for, if it is a `/proc/<pid>/ns/<name>`
+/// link: what opening it gives, rather than following its text.
+pub fn namespace_of(inode: &Arc<dyn Inode>) -> Option<Arc<crate::namespace::Namespace>> {
+    let proc = inode.as_any().downcast_ref::<ProcInode>()?;
+    let Node::NsLink(pid, index) = proc.node else {
+        return None;
+    };
+    let shared = process(pid).ok()?;
+    Some(shared.namespaces().links()[index].1.clone())
+}
+
 impl Inode for ProcInode {
     fn metadata(&self) -> Metadata {
         let kind = self.kind();
@@ -678,6 +693,14 @@ impl Inode for ProcInode {
                     .ok_or(Errno::ENOENT)?;
                 Ok(self.at(Node::Fd(pid, fd)))
             }
+            Node::Entry(pid, index) if PER_PROCESS[index].0 == "ns" => {
+                let link = crate::namespace::LINKS
+                    .iter()
+                    .position(|&link| link == name)
+                    .ok_or(Errno::ENOENT)?;
+                process(pid)?;
+                Ok(self.at(Node::NsLink(pid, link)))
+            }
             Node::Entry(pid, index) if PER_PROCESS[index].0 == "task" => {
                 let tid: u32 = name.parse().map_err(|_| Errno::ENOENT)?;
                 process(pid)?
@@ -769,6 +792,15 @@ impl Inode for ProcInode {
                     ));
                 }
             }
+            Node::Entry(pid, slot) if PER_PROCESS[slot].0 == "ns" => {
+                for (index, name) in crate::namespace::LINKS.iter().enumerate() {
+                    entries.push((
+                        String::from(*name),
+                        u64::from(pid) << 16 | 0x2000 | index as u64,
+                        FileType::Symlink,
+                    ));
+                }
+            }
             Node::Entry(pid, slot) if PER_PROCESS[slot].0 == "task" => {
                 for (tid, _) in process(pid)?.thread_calls() {
                     entries.push((
@@ -815,6 +847,7 @@ impl Inode for ProcInode {
                     _ => Err(Errno::EINVAL),
                 }
             }
+            Node::NsLink(pid, index) => Ok(process(pid)?.namespaces().links()[index].1.link_text()),
             Node::Fd(pid, fd) => {
                 let files = process(pid)?
                     .inspect()

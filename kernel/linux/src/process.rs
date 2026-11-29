@@ -82,10 +82,6 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 /// `personality`'s flag for programs that want a 2.6 version number.
 const UNAME26: u32 = 0x0020000;
-/// The host and domain names (`uname`, `sethostname`, `setdomainname`).
-/// `None`: not set, "kestrel" and "(none)".
-static NAMES: SpinLock<(Option<String>, Option<String>)> = SpinLock::new((None, None));
-
 /// What the socket options of an Internet socket depend on.
 #[derive(Clone, Copy)]
 struct Inet {
@@ -1473,6 +1469,23 @@ impl Process {
         {
             return Err(Errno::EINVAL);
         }
+        // New namespaces for a new process: privileged (CAP_SYS_ADMIN),
+        // never for a thread, and only of the kinds kept apart.
+        let new_namespaces = flags & crate::namespace::all_flags();
+        let namespaces = if new_namespaces != 0 {
+            const CLONE_NEWUSER: u64 = 0x1000_0000;
+            if thread {
+                return Err(Errno::EINVAL);
+            }
+            if self.shared.ids().euid != 0 && new_namespaces & !CLONE_NEWUSER != 0 {
+                return Err(Errno::EPERM);
+            }
+            let mut set = self.shared.namespaces().for_child();
+            set.unshare(new_namespaces, self.shared.ids().euid)?;
+            Some(set)
+        } else {
+            None
+        };
         let mut context = self.context.clone();
         context.set_syscall_result(0);
         if stack != 0 {
@@ -1529,6 +1542,13 @@ impl Process {
                 self.shared.clone()
             };
             let shared = Shared::new_child_with_id(&parent, id);
+            // Its namespaces are the caller's (also with CLONE_PARENT),
+            // new ones where asked for.
+            shared.set_namespaces(
+                namespaces
+                    .clone()
+                    .unwrap_or_else(|| self.shared.namespaces().for_child()),
+            );
             // The signal the parent gets when it ends: clone's low byte.
             shared
                 .exit_signal
@@ -2661,13 +2681,15 @@ impl Process {
                 if flags & !known != 0 {
                     return Err(Errno::EINVAL);
                 }
-                // Namespaces take privilege (CAP_SYS_ADMIN), and Kestrel
-                // has none to give a process of its own (EINVAL).
+                // Namespaces take privilege (CAP_SYS_ADMIN); the kinds
+                // that cannot be kept apart yet are EINVAL (see
+                // `namespace::Kind::separates`).
+                let mut set = self.shared.namespaces();
                 if flags & namespaces != 0 {
                     if self.shared.ids().euid != 0 && flags & !CLONE_NEWUSER & namespaces != 0 {
                         return Err(Errno::EPERM);
                     }
-                    return Err(Errno::EINVAL);
+                    set.unshare(flags & namespaces, self.shared.ids().euid)?;
                 }
                 // What a process alone shares with nobody: memory, signal
                 // actions, threads, files and the file-system context.
@@ -2678,8 +2700,10 @@ impl Process {
                 {
                     return Err(Errno::EINVAL);
                 }
+                self.shared.set_namespaces(set);
                 Ok(0)
             }
+            Call::Setns => self.setns(a[0], a[1]),
             Call::Chroot => {
                 // Found and searchable (ENOENT, ENOTDIR, EACCES), then root's
                 // (CAP_SYS_CHROOT: EPERM), in Linux's order.
@@ -3049,9 +3073,10 @@ impl Process {
                 } else {
                     abi::RELEASE
                 };
-                let (host, domain) = NAMES.lock().clone();
-                let host = host.unwrap_or_else(|| String::from("kestrel"));
-                let domain = domain.unwrap_or_else(|| String::from("(none)"));
+                // The names are the UTS namespace's.
+                let names = self.shared.namespaces().uts.names();
+                let host = names.host.unwrap_or_else(|| String::from("kestrel"));
+                let domain = names.domain.unwrap_or_else(|| String::from("(none)"));
                 let fields = [
                     "Linux",
                     host.as_str(),
@@ -3678,12 +3703,13 @@ impl Process {
                 let mut name = alloc::vec![0u8; a[1] as usize];
                 self.memory().read(a[0], &mut name)?;
                 let name = String::from_utf8_lossy(&name).into_owned();
-                let mut names = NAMES.lock();
-                if call == Call::Sethostname {
-                    names.0 = Some(name);
-                } else {
-                    names.1 = Some(name);
-                }
+                self.shared.namespaces().uts.set_names(|names| {
+                    if call == Call::Sethostname {
+                        names.host = Some(name);
+                    } else {
+                        names.domain = Some(name);
+                    }
+                });
                 Ok(0)
             }
             Call::Flock => {
@@ -7378,6 +7404,21 @@ impl Process {
     fn open(&mut self, directory: u64, path: u64, flags: u64, mode: u64) -> Result<u64> {
         let path = self.path(path)?;
         let base = self.base(directory, &path)?;
+        // `/proc/<pid>/ns/<name>`: the namespace itself, not what the
+        // link's text says.
+        if flags & abi::O_PATH == 0
+            && let Ok(found) = self.vfs.resolve_as(&self.creds(), &base, &path, false)
+            && let Some(namespace) = crate::procfs::namespace_of(found.inode())
+        {
+            if flags & abi::O_NOFOLLOW != 0 {
+                return Err(Errno::ELOOP);
+            }
+            let file = Arc::new(crate::namespace::NsFile(namespace));
+            return self
+                .files()
+                .add(file, flags & abi::O_CLOEXEC != 0)
+                .map(|fd| fd as u64);
+        }
         // Leases on the file are broken before the open (and its
         // truncation) happens.
         if flags & abi::O_PATH == 0
@@ -7456,12 +7497,33 @@ impl Process {
             return Ok(file.metadata());
         }
         let base = self.base(directory, &path)?;
-        self.vfs.stat_as(
-            &self.creds(),
-            &base,
-            &path,
-            flags & AT_SYMLINK_NOFOLLOW == 0,
-        )
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        // A namespace link followed is the namespace (its inode number
+        // tells namespaces apart).
+        if follow
+            && let Ok(found) = self.vfs.resolve_as(&self.creds(), &base, &path, false)
+            && let Some(namespace) = crate::procfs::namespace_of(found.inode())
+        {
+            return Ok(crate::namespace::NsFile(namespace).metadata());
+        }
+        self.vfs.stat_as(&self.creds(), &base, &path, follow)
+    }
+
+    /// `setns`: join the namespace that `fd` is open on (`nstype` 0, or
+    /// its kind's flag). Root's (CAP_SYS_ADMIN).
+    fn setns(&mut self, fd: u64, nstype: u64) -> Result<u64> {
+        let file = self.files().get(fd)?;
+        let namespace = file.namespace().cloned().ok_or(Errno::EINVAL)?;
+        if nstype != 0 && crate::namespace::Kind::from_flag(nstype) != Some(namespace.kind) {
+            return Err(Errno::EINVAL);
+        }
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let mut set = self.shared.namespaces();
+        set.enter(namespace);
+        self.shared.set_namespaces(set);
+        Ok(0)
     }
 
     fn getdents(&mut self, fd: u64, out: u64, size: u64) -> Result<u64> {
@@ -8839,6 +8901,31 @@ impl Process {
         Ok(0)
     }
 
+    /// `ioctl` on a namespace file: its type, its owner's user ID (of a
+    /// user namespace), or a new descriptor for its owner or parent.
+    fn namespace_ioctl(
+        &mut self,
+        namespace: Arc<crate::namespace::Namespace>,
+        request: u32,
+        argument: u64,
+    ) -> Result<u64> {
+        use crate::namespace::{Kind, NS_GET_NSTYPE, NS_GET_OWNER_UID, NsFile};
+        match request {
+            NS_GET_NSTYPE => Ok(namespace.kind.flag()),
+            NS_GET_OWNER_UID if namespace.kind == Kind::User => {
+                self.memory()
+                    .write(argument, &namespace.creator.to_le_bytes())?;
+                Ok(0)
+            }
+            NS_GET_OWNER_UID => Err(Errno::EINVAL),
+            _ => {
+                let related = NsFile(namespace).related(request)?;
+                let fd = self.files().add(Arc::new(NsFile(related)), true)?;
+                Ok(fd as u64)
+            }
+        }
+    }
+
     /// `ioctl` on a socket: the interfaces (`lo`, see [`netdev`]) and the
     /// urgent-data mark.
     fn socket_ioctl(&mut self, file: &Arc<dyn File>, request: u32, argument: u64) -> Result<u64> {
@@ -8935,6 +9022,10 @@ impl Process {
         }
         if file.socket().is_some() || file.unix().is_some() {
             return self.socket_ioctl(&file, request as u32, argument);
+        }
+        if let Some(namespace) = file.namespace() {
+            let namespace = namespace.clone();
+            return self.namespace_ioctl(namespace, request as u32, argument);
         }
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {

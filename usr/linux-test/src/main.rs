@@ -38,6 +38,9 @@ mod nr {
     pub const NANOSLEEP: u64 = 35;
     pub const EXIT_GROUP: u64 = 231;
     pub const UNAME: u64 = 63;
+    pub const UNSHARE: u64 = 272;
+    pub const SETNS: u64 = 308;
+    pub const SETHOSTNAME: u64 = 170;
     pub const FCNTL: u64 = 72;
     pub const RT_SIGTIMEDWAIT: u64 = 128;
     pub const GETCWD: u64 = 79;
@@ -168,6 +171,9 @@ mod nr {
     pub const NANOSLEEP: u64 = 101;
     pub const EXIT_GROUP: u64 = 94;
     pub const UNAME: u64 = 160;
+    pub const UNSHARE: u64 = 97;
+    pub const SETNS: u64 = 268;
+    pub const SETHOSTNAME: u64 = 161;
     pub const FCNTL: u64 = 25;
     pub const RT_SIGTIMEDWAIT: u64 = 137;
     pub const GETCWD: u64 = 17;
@@ -1935,6 +1941,69 @@ fn network6(checks: &mut Checks) {
     );
 }
 
+/// The host name as `uname` says it.
+fn node_name() -> [u8; 65] {
+    let mut name = [0u8; 6 * 65];
+    call(nr::UNAME, name.as_mut_ptr() as u64, 0, 0);
+    name[65..130].try_into().unwrap()
+}
+
+/// A UTS namespace: a child that makes one names its host apart from its
+/// parent, sees another `/proc/self/ns/uts`, and comes back with
+/// `setns`. Kinds that cannot be kept apart yet are refused.
+fn uts_namespace(checks: &mut Checks) {
+    const CLONE_NEWUTS: u64 = 0x400_0000;
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    let before = node_name();
+    let link = |out: &mut [u8; 64]| {
+        let mut buffer = [0u8; 128];
+        syscall(
+            nr::READLINKAT,
+            [
+                AT_FDCWD,
+                path("/proc/self/ns/uts", &mut buffer),
+                out.as_mut_ptr() as u64,
+                64,
+                0,
+                0,
+            ],
+        )
+    };
+    let number = || {
+        let mut out = [0u8; 160];
+        stat("/proc/self/ns/uts", &mut out);
+        u64::from_le_bytes(out[8..16].try_into().unwrap())
+    };
+    let child = fork();
+    if child == 0 {
+        let mut old_link = [0u8; 64];
+        let old_len = link(&mut old_link);
+        let old_number = number();
+        let old = open("/proc/self/ns/uts", 0, 0);
+        let refused = call(nr::UNSHARE, CLONE_NEWNET, 0, 0) == -22;
+        let unshared = call(nr::UNSHARE, CLONE_NEWUTS, 0, 0) == 0;
+        let named = call(nr::SETHOSTNAME, b"inside".as_ptr() as u64, 6, 0) == 0;
+        let inside = &node_name()[..7] == b"inside\0";
+        let mut new_link = [0u8; 64];
+        let new_len = link(&mut new_link);
+        let moved =
+            new_len > 0 && (new_len, new_link) != (old_len, old_link) && number() != old_number;
+        let back = old >= 0
+            && call(nr::SETNS, old as u64, CLONE_NEWUTS, 0) == 0
+            && node_name() == before
+            && number() == old_number;
+        exit(u64::from(
+            !(refused && unshared && named && inside && moved && back),
+        ));
+    }
+    let status = wait(child);
+    checks.check(
+        "uts namespaces",
+        status == Some(0) && node_name() == before,
+        "a UTS namespace did not keep its host name apart, or setns did not bring the child back",
+    );
+}
+
 /// Asynchronous I/O: a write and a read submitted together complete, the
 /// read signalling an eventfd, and the context is gone once destroyed.
 fn asynchronous_io(checks: &mut Checks) {
@@ -3534,6 +3603,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     ping_socket(&mut checks);
     leases(&mut checks);
     asynchronous_io(&mut checks);
+    uts_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

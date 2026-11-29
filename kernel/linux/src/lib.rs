@@ -77,6 +77,8 @@ pub mod mountapi;
 #[cfg(target_os = "none")]
 pub mod mqueue;
 #[cfg(target_os = "none")]
+pub mod namespace;
+#[cfg(target_os = "none")]
 pub mod pagecache;
 #[cfg(target_os = "none")]
 pub mod pidfd;

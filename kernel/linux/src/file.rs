@@ -158,6 +158,12 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The namespace this is (`/proc/<pid>/ns/<name>` opened), for
+    /// `setns` and the `NS_GET_*` `ioctl`s.
+    fn namespace(&self) -> Option<&Arc<crate::namespace::Namespace>> {
+        None
+    }
+
     /// The eventfd this is, for asynchronous I/O that signals one.
     fn eventfd(&self) -> Option<&crate::events::EventFd> {
         None

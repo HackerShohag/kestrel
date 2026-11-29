@@ -247,6 +247,8 @@ pub struct Shared {
     children_changed: WaitQueue,
     /// Who it is: user and group IDs.
     ids: SpinLock<Ids>,
+    /// Its namespaces.
+    namespaces: SpinLock<crate::namespace::Set>,
     /// Its nice value (`setpriority`), -20 to 19. Kept and reported; the
     /// scheduling policy does not weigh it yet.
     pub nice: core::sync::atomic::AtomicI32,
@@ -645,6 +647,11 @@ impl Shared {
             inspect: SpinLock::new(None),
             command: SpinLock::new(Command::default()),
             ids: SpinLock::new(ids),
+            namespaces: SpinLock::new(
+                parent.map_or_else(crate::namespace::Set::initial, |parent| {
+                    parent.namespaces().for_child()
+                }),
+            ),
             nice: core::sync::atomic::AtomicI32::new(
                 parent.map_or(0, |parent| parent.nice.load(Ordering::Relaxed)),
             ),
@@ -933,6 +940,15 @@ impl Shared {
         for thread in threads {
             thread.wake();
         }
+    }
+
+    /// Its namespaces.
+    pub fn namespaces(&self) -> crate::namespace::Set {
+        self.namespaces.lock().clone()
+    }
+
+    pub fn set_namespaces(&self, set: crate::namespace::Set) {
+        *self.namespaces.lock() = set;
     }
 
     /// How the process ends, once `exit_group` was called.

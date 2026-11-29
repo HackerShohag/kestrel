@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Namespaces: which instance of a shared thing a process sees.
+//!
+//! Every process has a [`Set`], one namespace of each [`Kind`], inherited
+//! by its children (the PID and time namespaces through their "for
+//! children" members, as on Linux), changed by `unshare`, `clone`'s
+//! `CLONE_NEW*` flags and `setns`. `/proc/<pid>/ns/<name>` shows them as
+//! links (`uts:[4026531838]`); opening one gives an [`NsFile`], which
+//! `setns` takes and the `NS_GET_*` `ioctl`s ask about.
+//!
+//! A kind is offered (`unshare` and `clone` accept it) only once a new
+//! namespace of it really separates something; [`Kind::separates`] says
+//! which. Saying yes to a namespace that still shares everything would
+//! mislead the program.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kestrel_core::sync::{Once, SpinLock};
+use kestrel_vfs::{Errno, FileType, Metadata, Result};
+
+use crate::file::File;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Cgroup,
+    Ipc,
+    Mount,
+    Net,
+    Pid,
+    Time,
+    User,
+    Uts,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 8] = [
+        Kind::Cgroup,
+        Kind::Ipc,
+        Kind::Mount,
+        Kind::Net,
+        Kind::Pid,
+        Kind::Time,
+        Kind::User,
+        Kind::Uts,
+    ];
+
+    /// Its name in `/proc/<pid>/ns`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Cgroup => "cgroup",
+            Kind::Ipc => "ipc",
+            Kind::Mount => "mnt",
+            Kind::Net => "net",
+            Kind::Pid => "pid",
+            Kind::Time => "time",
+            Kind::User => "user",
+            Kind::Uts => "uts",
+        }
+    }
+
+    /// Its `CLONE_NEW*` flag, which is also its type for `setns` and
+    /// `NS_GET_NSTYPE`.
+    pub fn flag(self) -> u64 {
+        match self {
+            Kind::Time => 0x80,
+            Kind::Mount => 0x2_0000,
+            Kind::Cgroup => 0x200_0000,
+            Kind::Uts => 0x400_0000,
+            Kind::Ipc => 0x800_0000,
+            Kind::User => 0x1000_0000,
+            Kind::Pid => 0x2000_0000,
+            Kind::Net => 0x4000_0000,
+        }
+    }
+
+    pub fn from_flag(flag: u64) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|kind| kind.flag() == flag)
+    }
+
+    /// Whether a new namespace of this kind separates something here, so
+    /// that `unshare` and `clone` may make one. Cgroup namespaces hide
+    /// nothing because Kestrel has no control groups to hide.
+    pub fn separates(self) -> bool {
+        matches!(self, Kind::Uts | Kind::Cgroup)
+    }
+
+    /// The number Linux gives the first namespace of the kind.
+    fn initial_number(self) -> u64 {
+        match self {
+            Kind::Time => 4026531834,
+            Kind::Cgroup => 4026531835,
+            Kind::Pid => 4026531836,
+            Kind::User => 4026531837,
+            Kind::Uts => 4026531838,
+            Kind::Ipc => 4026531839,
+            Kind::Net => 4026531840,
+            Kind::Mount => 4026531841,
+        }
+    }
+}
+
+/// All the `CLONE_NEW*` flags.
+pub fn all_flags() -> u64 {
+    Kind::ALL.iter().fold(0, |flags, kind| flags | kind.flag())
+}
+
+/// The host and domain names; `None`: never set ("kestrel", "(none)").
+#[derive(Clone, Default)]
+pub struct Names {
+    pub host: Option<String>,
+    pub domain: Option<String>,
+}
+
+/// What a namespace keeps apart, by kind.
+enum Data {
+    Nothing,
+    Uts(SpinLock<Names>),
+}
+
+pub struct Namespace {
+    pub kind: Kind,
+    /// Its inode number in `/proc/<pid>/ns`, unique among namespaces.
+    pub number: u64,
+    /// For the nested kinds (PID and user namespaces): the one it was made
+    /// in; `None` for the first.
+    pub parent: Option<Arc<Namespace>>,
+    /// The user namespace that owns it; `None` for the first user
+    /// namespace and for the others while user namespaces are not made.
+    pub owner: Option<Arc<Namespace>>,
+    /// The effective user that made it (`NS_GET_OWNER_UID` of a user
+    /// namespace).
+    pub creator: u32,
+    data: Data,
+}
+
+/// Every namespace alive, by number, for `/proc` and `setns`.
+static REGISTRY: SpinLock<BTreeMap<u64, Weak<Namespace>>> = SpinLock::new(BTreeMap::new());
+/// Numbers for namespaces after the first of each kind.
+static NUMBERS: AtomicU64 = AtomicU64::new(4026532096);
+
+impl Namespace {
+    fn make(
+        kind: Kind,
+        number: u64,
+        parent: Option<Arc<Namespace>>,
+        owner: Option<Arc<Namespace>>,
+        creator: u32,
+        data: Data,
+    ) -> Arc<Namespace> {
+        let namespace = Arc::new(Namespace {
+            kind,
+            number,
+            parent,
+            owner,
+            creator,
+            data,
+        });
+        let mut registry = REGISTRY.lock();
+        registry.retain(|_, weak| weak.strong_count() > 0);
+        registry.insert(number, Arc::downgrade(&namespace));
+        namespace
+    }
+
+    /// A new namespace of `from`'s kind, made by user `creator`, starting
+    /// as a copy of `from` where a copy is what Linux gives (the names of
+    /// a UTS namespace).
+    pub fn new_from(from: &Arc<Namespace>, creator: u32) -> Arc<Namespace> {
+        let data = match &from.data {
+            Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
+            Data::Nothing => Data::Nothing,
+        };
+        let parent = matches!(from.kind, Kind::Pid | Kind::User).then(|| from.clone());
+        Namespace::make(
+            from.kind,
+            NUMBERS.fetch_add(1, Ordering::Relaxed),
+            parent,
+            from.owner.clone(),
+            creator,
+            data,
+        )
+    }
+
+    /// How deep it is nested: 0 for the first.
+    pub fn level(&self) -> usize {
+        let mut level = 0;
+        let mut at = self.parent.as_ref();
+        while let Some(parent) = at {
+            level += 1;
+            at = parent.parent.as_ref();
+        }
+        level
+    }
+
+    /// The host and domain names, of a UTS namespace.
+    pub fn names(&self) -> Names {
+        match &self.data {
+            Data::Uts(names) => names.lock().clone(),
+            Data::Nothing => Names::default(),
+        }
+    }
+
+    pub fn set_names(&self, change: impl FnOnce(&mut Names)) {
+        if let Data::Uts(names) = &self.data {
+            change(&mut names.lock());
+        }
+    }
+
+    /// How `/proc/<pid>/ns/<name>` shows it.
+    pub fn link_text(&self) -> String {
+        alloc::format!("{}:[{}]", self.kind.name(), self.number)
+    }
+}
+
+/// A process's namespaces.
+#[derive(Clone)]
+pub struct Set {
+    pub cgroup: Arc<Namespace>,
+    pub ipc: Arc<Namespace>,
+    pub mount: Arc<Namespace>,
+    pub net: Arc<Namespace>,
+    pub pid: Arc<Namespace>,
+    /// Where its children go (`unshare(CLONE_NEWPID)` changes only this).
+    pub pid_for_children: Arc<Namespace>,
+    pub time: Arc<Namespace>,
+    pub time_for_children: Arc<Namespace>,
+    pub user: Arc<Namespace>,
+    pub uts: Arc<Namespace>,
+}
+
+impl Set {
+    /// The namespaces of the first process, and of every one that never
+    /// asked for others.
+    pub fn initial() -> Set {
+        static INITIAL: Once<Set> = Once::new();
+        INITIAL
+            .call_once(|| {
+                let make = |kind: Kind| {
+                    let data = match kind {
+                        Kind::Uts => Data::Uts(SpinLock::new(Names::default())),
+                        _ => Data::Nothing,
+                    };
+                    Namespace::make(kind, kind.initial_number(), None, None, 0, data)
+                };
+                let pid = make(Kind::Pid);
+                let time = make(Kind::Time);
+                Set {
+                    cgroup: make(Kind::Cgroup),
+                    ipc: make(Kind::Ipc),
+                    mount: make(Kind::Mount),
+                    net: make(Kind::Net),
+                    pid_for_children: pid.clone(),
+                    pid,
+                    time_for_children: time.clone(),
+                    time,
+                    user: make(Kind::User),
+                    uts: make(Kind::Uts),
+                }
+            })
+            .clone()
+    }
+
+    /// The namespace of `kind` the process is in.
+    pub fn get(&self, kind: Kind) -> &Arc<Namespace> {
+        match kind {
+            Kind::Cgroup => &self.cgroup,
+            Kind::Ipc => &self.ipc,
+            Kind::Mount => &self.mount,
+            Kind::Net => &self.net,
+            Kind::Pid => &self.pid,
+            Kind::Time => &self.time,
+            Kind::User => &self.user,
+            Kind::Uts => &self.uts,
+        }
+    }
+
+    /// Put the process into `namespace`. For the PID and time kinds that
+    /// is where its children go; it stays where it is, as on Linux.
+    pub fn enter(&mut self, namespace: Arc<Namespace>) {
+        match namespace.kind {
+            Kind::Cgroup => self.cgroup = namespace,
+            Kind::Ipc => self.ipc = namespace,
+            Kind::Mount => self.mount = namespace,
+            Kind::Net => self.net = namespace,
+            Kind::Pid => self.pid_for_children = namespace,
+            Kind::Time => self.time_for_children = namespace,
+            Kind::User => self.user = namespace,
+            Kind::Uts => self.uts = namespace,
+        }
+    }
+
+    /// What a child starts with: this, in the "for children" PID and time
+    /// namespaces.
+    pub fn for_child(&self) -> Set {
+        Set {
+            pid: self.pid_for_children.clone(),
+            time: self.time_for_children.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// `unshare` or `clone` with `flags`: new namespaces of the kinds
+    /// asked for, made by user `creator`. `EINVAL` for a kind that cannot
+    /// be kept apart yet (see [`Kind::separates`]).
+    pub fn unshare(&mut self, flags: u64, creator: u32) -> Result<()> {
+        let kinds = Kind::ALL
+            .into_iter()
+            .filter(|kind| flags & kind.flag() != 0);
+        if kinds.clone().any(|kind| !kind.separates()) {
+            return Err(Errno::EINVAL);
+        }
+        for kind in kinds {
+            let from = match kind {
+                Kind::Pid => self.pid_for_children.clone(),
+                Kind::Time => self.time_for_children.clone(),
+                _ => self.get(kind).clone(),
+            };
+            self.enter(Namespace::new_from(&from, creator));
+        }
+        Ok(())
+    }
+
+    /// The links of `/proc/<pid>/ns`, in order: name and namespace.
+    pub fn links(&self) -> [(&'static str, &Arc<Namespace>); 10] {
+        [
+            ("cgroup", &self.cgroup),
+            ("ipc", &self.ipc),
+            ("mnt", &self.mount),
+            ("net", &self.net),
+            ("pid", &self.pid),
+            ("pid_for_children", &self.pid_for_children),
+            ("time", &self.time),
+            ("time_for_children", &self.time_for_children),
+            ("user", &self.user),
+            ("uts", &self.uts),
+        ]
+    }
+}
+
+/// The names of the links in `/proc/<pid>/ns`, as [`Set::links`] orders
+/// them.
+pub const LINKS: [&str; 10] = [
+    "cgroup",
+    "ipc",
+    "mnt",
+    "net",
+    "pid",
+    "pid_for_children",
+    "time",
+    "time_for_children",
+    "user",
+    "uts",
+];
+
+/// The device number of the namespace file system (`nsfs`).
+pub const DEVICE: u64 = 4;
+
+/// An open namespace: what opening `/proc/<pid>/ns/<name>` gives.
+pub struct NsFile(pub Arc<Namespace>);
+
+/// The `ioctl`s on a namespace file.
+pub const NS_GET_USERNS: u32 = 0xb701;
+pub const NS_GET_PARENT: u32 = 0xb702;
+pub const NS_GET_NSTYPE: u32 = 0xb703;
+pub const NS_GET_OWNER_UID: u32 = 0xb704;
+
+impl NsFile {
+    /// What `NS_GET_USERNS` and `NS_GET_PARENT` answer: the namespace to
+    /// open, or `EPERM` where there is none to show (the first ones),
+    /// `EINVAL` for a kind that does not nest.
+    pub fn related(&self, request: u32) -> Result<Arc<Namespace>> {
+        match request {
+            // A user namespace's owner is its parent, which the first one
+            // does not have.
+            NS_GET_USERNS if self.0.kind == Kind::User => self.0.parent.clone().ok_or(Errno::EPERM),
+            NS_GET_USERNS => Ok(self
+                .0
+                .owner
+                .clone()
+                .unwrap_or_else(|| Set::initial().user.clone())),
+            NS_GET_PARENT if !matches!(self.0.kind, Kind::Pid | Kind::User) => Err(Errno::EINVAL),
+            NS_GET_PARENT => self.0.parent.clone().ok_or(Errno::EPERM),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+}
+
+impl File for NsFile {
+    fn read(&self, _buffer: &mut [u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _data: &[u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            device: DEVICE,
+            inode: self.0.number,
+            kind: FileType::Regular,
+            permissions: 0o444,
+            links: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            rdev: (0, 0),
+            times: kestrel_vfs::Times::default(),
+        }
+    }
+
+    fn namespace(&self) -> Option<&Arc<Namespace>> {
+        Some(&self.0)
+    }
+}
