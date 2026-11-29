@@ -22,7 +22,7 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kestrel_core::sync::{Once, SpinLock};
-use kestrel_vfs::{Errno, FileType, Metadata, Result};
+use kestrel_vfs::{Errno, FileType, Metadata, Result, Vfs};
 
 use crate::file::File;
 
@@ -85,11 +85,15 @@ impl Kind {
 
     /// Whether a new namespace of this kind separates something here, so
     /// that `unshare` and `clone` may make one: UTS (the names), IPC (the
-    /// System V objects and POSIX message queues, which start empty), time
+    /// System V objects and POSIX message queues, which start empty), mount
+    /// (a copy of the mounts, private: no propagation), time
     /// (offsets of the boot-based clocks), and cgroup, which hides nothing because Kestrel has no control groups
     /// to hide.
     pub fn separates(self) -> bool {
-        matches!(self, Kind::Uts | Kind::Cgroup | Kind::Ipc | Kind::Time)
+        matches!(
+            self,
+            Kind::Uts | Kind::Cgroup | Kind::Ipc | Kind::Time | Kind::Mount
+        )
     }
 
     /// The number Linux gives the first namespace of the kind.
@@ -131,8 +135,47 @@ pub struct Offsets {
     entered: bool,
 }
 
+/// A mount namespace's tree: the one the kernel booted with, or a copy
+/// with mounts of its own ([`Vfs::copy`]).
+#[derive(Clone)]
+pub enum VfsRef {
+    Static(&'static Vfs),
+    Shared(Arc<Vfs>),
+}
+
+impl core::ops::Deref for VfsRef {
+    type Target = Vfs;
+
+    fn deref(&self) -> &Vfs {
+        match self {
+            VfsRef::Static(vfs) => vfs,
+            VfsRef::Shared(vfs) => vfs,
+        }
+    }
+}
+
+/// The tree the first mount namespace is, as the first process started
+/// was given it.
+static INITIAL_VFS: Once<&'static Vfs> = Once::new();
+
+/// The tree the kernel booted with, where devices publish themselves
+/// (`/sys`, `/proc` are the same file systems in every mount namespace).
+pub fn initial_vfs() -> &'static Vfs {
+    INITIAL_VFS
+        .get()
+        .expect("a process started before its tree is asked for")
+}
+
+/// Note the tree processes start in; whether it is the first one's (a
+/// process started on another gets a mount namespace of its own).
+pub fn started_in(vfs: &'static Vfs) -> bool {
+    core::ptr::eq(*INITIAL_VFS.call_once(|| vfs), vfs)
+}
+
 enum Data {
     Nothing,
+    /// `None`: the first tree.
+    Mount(Option<VfsRef>),
     Uts(SpinLock<Names>),
     Ipc(Arc<crate::ipc::Space>),
     Time(SpinLock<Offsets>),
@@ -190,6 +233,8 @@ impl Namespace {
             Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
             // A new IPC namespace starts with no objects.
             Data::Ipc(_) => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+            // A new mount namespace starts with a copy of the mounts.
+            Data::Mount(_) => Data::Mount(Some(VfsRef::Shared(Arc::new(from.vfs().copy())))),
             // A new time namespace starts with its parent's offsets, which
             // can change until a process enters it.
             Data::Time(offsets) => Data::Time(SpinLock::new(Offsets {
@@ -239,6 +284,32 @@ impl Namespace {
         match &self.data {
             Data::Ipc(space) => space.clone(),
             _ => unreachable!("only an IPC namespace has IPC objects"),
+        }
+    }
+
+    /// A mount namespace for a process started on `vfs`, which is not
+    /// the first tree.
+    pub fn new_mount(vfs: &'static Vfs) -> Arc<Namespace> {
+        Namespace::make(
+            Kind::Mount,
+            NUMBERS.fetch_add(1, Ordering::Relaxed),
+            None,
+            None,
+            0,
+            Data::Mount(Some(VfsRef::Static(vfs))),
+        )
+    }
+
+    /// The tree, of a mount namespace.
+    pub fn vfs(&self) -> VfsRef {
+        match &self.data {
+            Data::Mount(Some(vfs)) => vfs.clone(),
+            Data::Mount(None) => VfsRef::Static(
+                INITIAL_VFS
+                    .get()
+                    .expect("a process started before its mount namespace is used"),
+            ),
+            _ => unreachable!("only a mount namespace has a tree"),
         }
     }
 
@@ -309,6 +380,7 @@ impl Set {
                     let data = match kind {
                         Kind::Uts => Data::Uts(SpinLock::new(Names::default())),
                         Kind::Ipc => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+                        Kind::Mount => Data::Mount(None),
                         Kind::Time => Data::Time(SpinLock::new(Offsets {
                             entered: true,
                             ..Offsets::default()

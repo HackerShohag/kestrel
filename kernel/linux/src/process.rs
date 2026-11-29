@@ -346,7 +346,8 @@ pub struct Program<'a> {
 /// taken for one step and never across a wait: a thread blocked in `read`
 /// holds nothing the others need.
 pub struct Group {
-    vfs: &'static Vfs,
+    /// The tree of its mount namespace, for naming its files.
+    vfs: SpinLock<crate::namespace::VfsRef>,
     memory: SpinLock<Memory>,
     files: SpinLock<Files>,
     cwd: SpinLock<Arc<Location>>,
@@ -420,7 +421,7 @@ impl Drop for Group {
 
 impl Group {
     fn new(
-        vfs: &'static Vfs,
+        vfs: crate::namespace::VfsRef,
         memory: Memory,
         files: Files,
         cwd: Arc<Location>,
@@ -428,7 +429,7 @@ impl Group {
         umask: u32,
     ) -> Arc<Group> {
         Arc::new(Group {
-            vfs,
+            vfs: SpinLock::new(vfs),
             memory: SpinLock::new(memory),
             files: SpinLock::new(files),
             cwd: SpinLock::new(cwd),
@@ -475,7 +476,7 @@ impl family::Inspect for Group {
         let files = self.files.lock().entries();
         files
             .into_iter()
-            .map(|(fd, file)| (fd, file.describe(self.vfs)))
+            .map(|(fd, file)| (fd, file.describe(&self.vfs.lock().clone())))
             .collect()
     }
 
@@ -518,7 +519,10 @@ impl family::Inspect for Group {
 
     fn cwd(&self) -> String {
         let cwd = self.cwd.lock().clone();
-        self.vfs.path_of(&cwd).unwrap_or_else(|_| String::from("/"))
+        self.vfs
+            .lock()
+            .path_of(&cwd)
+            .unwrap_or_else(|_| String::from("/"))
     }
 
     fn region_use(&self) -> alloc::collections::BTreeMap<u64, (u64, bool)> {
@@ -563,7 +567,8 @@ fn publish(shared: &Shared, group: &Arc<Group>, path: &str, arguments: &[&[u8]])
 
 /// A thread of a process; a process starts as one.
 pub struct Process {
-    vfs: &'static Vfs,
+    /// The tree of its mount namespace.
+    vfs: crate::namespace::VfsRef,
     group: Arc<Group>,
     /// The address space, to run in without the memory's lock.
     vm: VmSpace,
@@ -816,7 +821,7 @@ fn read_registers(context: &mut UserContext, uc: &[u8]) -> u64 {
 /// Load the program at `path` into a new address space: an ELF executable,
 /// or a script whose `#!` line names its interpreter.
 fn load(
-    vfs: &'static Vfs,
+    vfs: &Vfs,
     creds: &Credentials,
     cwd: &Arc<Location>,
     path: &str,
@@ -841,7 +846,7 @@ fn load(
 /// program is called (what a script's interpreter is given).
 #[allow(clippy::too_many_arguments)]
 fn load_found(
-    vfs: &'static Vfs,
+    vfs: &Vfs,
     creds: &Credentials,
     cwd: &Arc<Location>,
     location: Arc<Location>,
@@ -1004,6 +1009,7 @@ impl Process {
     /// Load the program `program.path` (resolved from `cwd`) into a new
     /// process, ready to run. It has no parent: nobody waits for it.
     pub fn start(vfs: &'static Vfs, cwd: Arc<Location>, program: Program<'_>) -> Result<Process> {
+        let first_tree = crate::namespace::started_in(vfs);
         let loaded = load(
             vfs,
             &kestrel_vfs::permission::ROOT,
@@ -1014,10 +1020,23 @@ impl Process {
             0,
         )?;
         let shared = Shared::new_root();
+        if !first_tree {
+            let mut set = shared.namespaces();
+            set.mount = crate::namespace::Namespace::new_mount(vfs);
+            shared.set_namespaces(set);
+        }
+        let vfs = shared.namespaces().mount.vfs();
         let thread = shared.new_thread(0);
         let vm = loaded.memory.vm.clone();
         let actions = [Action::default(); signal::NSIG as usize];
-        let group = Group::new(vfs, loaded.memory, program.files, cwd, actions, 0o022);
+        let group = Group::new(
+            vfs.clone(),
+            loaded.memory,
+            program.files,
+            cwd,
+            actions,
+            0o022,
+        );
         publish(&shared, &group, program.path, program.arguments);
         Ok(Process {
             vfs,
@@ -1529,7 +1548,10 @@ impl Process {
             let vm = memory.vm.clone();
             let files = self.files().clone();
             let actions = *self.group.actions.lock();
-            let group = Group::new(self.vfs, memory, files, self.cwd(), actions, self.umask());
+            let tree = namespaces
+                .as_ref()
+                .map_or_else(|| self.vfs.clone(), |set| set.mount.vfs());
+            let group = Group::new(tree, memory, files, self.cwd(), actions, self.umask());
             // The child has the same root.
             let root = self.group.root.lock().clone();
             *group.root.lock() = root;
@@ -1574,8 +1596,9 @@ impl Process {
         // As nice as the thread that made it.
         child_thread.set_nice(self.thread.nice());
         let id = u64::from(child_thread.tid);
+        let tree = group.vfs.lock().clone();
         let child = Process {
-            vfs: self.vfs,
+            vfs: tree,
             group,
             vm,
             context,
@@ -1861,8 +1884,9 @@ impl Process {
         let environment = self.string_list(environment)?;
         let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
         let environment: Vec<&[u8]> = environment.iter().map(Vec::as_slice).collect();
+        let tree = self.vfs.clone();
         let loaded = load_found(
-            self.vfs,
+            &tree,
             &self.creds(),
             &self.cwd(),
             location,
@@ -2706,15 +2730,26 @@ impl Process {
                 // actions, threads, files and the file-system context.
                 // Another thread would have to be split off, which is not
                 // done (EINVAL).
-                if flags & (CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES | CLONE_FS) != 0
+                // A new mount namespace takes the file-system context
+                // with it (CLONE_FS), as on Linux.
+                if flags
+                    & (CLONE_VM
+                        | CLONE_SIGHAND
+                        | CLONE_THREAD
+                        | CLONE_FILES
+                        | CLONE_FS
+                        | CLONE_NEWNS)
+                    != 0
                     && self.shared.thread_count() > 1
                 {
                     return Err(Errno::EINVAL);
                 }
                 self.shared.set_namespaces(set);
+                self.follow_mount_namespace();
                 Ok(0)
             }
             Call::Setns => self.setns(a[0], a[1]),
+            Call::PivotRoot => self.pivot_root(a[0], a[1]),
             Call::Chroot => {
                 // Found and searchable (ENOENT, ENOTDIR, EACCES), then root's
                 // (CAP_SYS_CHROOT: EPERM), in Linux's order.
@@ -4925,7 +4960,7 @@ impl Process {
                 let name = self.read_sockaddr_un(a[1], a[2])?;
                 let permissions = (0o777 & !self.umask()) as u16;
                 socket
-                    .bind(self.vfs, &self.creds(), &self.cwd(), name, permissions)
+                    .bind(&self.vfs, &self.creds(), &self.cwd(), name, permissions)
                     .map(|()| 0)
             }
             Call::Listen => socket.listen(a[1] as usize).map(|()| 0),
@@ -4939,7 +4974,7 @@ impl Process {
             Call::Connect => {
                 let name = self.read_sockaddr_un(a[1], a[2])?;
                 socket
-                    .connect(self.vfs, &self.creds(), &self.cwd(), name)
+                    .connect(&self.vfs, &self.creds(), &self.cwd(), name)
                     .map(|()| 0)
             }
             Call::Getsockname => {
@@ -4990,7 +5025,7 @@ impl Process {
                 let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
                 let quiet = flags & MSG_NOSIGNAL != 0;
                 let (creds, cwd) = (self.creds(), self.cwd());
-                let to = to.map(|name| ((self.vfs, &creds, &cwd), name));
+                let to = to.map(|name| ((&*self.vfs, &creds, &cwd), name));
                 socket
                     .send_message(to, &data, rights, nonblocking, quiet)
                     .map(|len| len as u64)
@@ -7554,10 +7589,61 @@ impl Process {
         shift_time(at, -self.clock_offset(clock))
     }
 
+    /// Look at files through the process's mount namespace's tree, after
+    /// `unshare` or `setns` may have changed it.
+    fn follow_mount_namespace(&mut self) {
+        let vfs = self.shared.namespaces().mount.vfs();
+        *self.group.vfs.lock() = vfs.clone();
+        self.vfs = vfs;
+    }
+
     /// The System V objects and message queues of the process's IPC
     /// namespace.
     fn ipc(&self) -> Arc<crate::ipc::Space> {
         self.shared.namespaces().ipc.ipc_space()
+    }
+
+    /// `pivot_root`: the caller's root (its `chroot` root, or the tree's)
+    /// is mounted at `put_old`, and `new_root`, the root of another mount,
+    /// becomes the caller's root (and its working directory, if that was
+    /// the old root). Other processes of the namespace keep their roots,
+    /// where Linux moves those at the old root too.
+    fn pivot_root(&mut self, new_root: u64, put_old: u64) -> Result<u64> {
+        if self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let (new_path, old_path) = (self.path(new_root)?, self.path(put_old)?);
+        let (creds, cwd) = (self.creds(), self.cwd());
+        let new = self.vfs.resolve_as(&creds, &cwd, &new_path, true)?;
+        let old = self.vfs.resolve_as(&creds, &cwd, &old_path, true)?;
+        if new.inode().kind() != FileType::Directory || old.inode().kind() != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let root = self
+            .group
+            .root
+            .lock()
+            .as_ref()
+            .map_or_else(|| self.vfs.root(), |root| root.0.clone());
+        let device = |location: &Location| location.inode().metadata().device;
+        // Both on file systems other than the root's.
+        if device(&new) == device(&root) || device(&old) == device(&root) {
+            return Err(Errno::EBUSY);
+        }
+        // put_old under new_root, and new_root a mount's root.
+        let (new_at, old_at) = (self.vfs.path_of(&new)?, self.vfs.path_of(&old)?);
+        let under = old_at == new_at
+            || old_at.starts_with(&new_at) && old_at.as_bytes().get(new_at.len()) == Some(&b'/');
+        if !under || self.vfs.flags_at(&self.vfs.root(), &new_at).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        self.vfs
+            .mount(&self.vfs.root(), &old_at, root.inode().clone())?;
+        if cwd.is(&root) {
+            *self.group.cwd.lock() = new.clone();
+        }
+        *self.group.root.lock() = Some(kestrel_vfs::Root(new));
+        Ok(0)
     }
 
     /// `setns`: join the namespace that `fd` is open on (`nstype` 0, or
@@ -7571,9 +7657,15 @@ impl Process {
         if self.shared.ids().euid != 0 {
             return Err(Errno::EPERM);
         }
+        // A mount namespace is the whole process's file-system view: not
+        // for one thread of several (EINVAL), as on Linux.
+        if namespace.kind == crate::namespace::Kind::Mount && self.shared.thread_count() > 1 {
+            return Err(Errno::EINVAL);
+        }
         let mut set = self.shared.namespaces();
         set.join(namespace);
         self.shared.set_namespaces(set);
+        self.follow_mount_namespace();
         Ok(0)
     }
 
@@ -7632,12 +7724,15 @@ impl Process {
         let cwd = self.cwd();
         const MS_RDONLY: u64 = 1;
         let point = self.vfs.resolve_as(&self.creds(), &cwd, &target, true)?;
+        // The VFS takes the place by its path in the whole tree: the
+        // caller's may be inside a chroot.
+        let (top, at) = (self.vfs.root(), self.vfs.path_of(&point)?);
         // The flags a mount keeps: read-only, nosuid, nodev, noexec,
         // nosymfollow.
         // ... and how access times go (noatime, nodiratime, strictatime).
         let kept = (flags & (MS_RDONLY | 2 | 4 | 8 | 0x100 | 0x400 | 0x800 | 1 << 24)) as u32;
         if flags & MS_REMOUNT != 0 {
-            return self.vfs.set_flags(&cwd, &target, kept).map(|()| 0);
+            return self.vfs.set_flags(&top, &at, kept).map(|()| 0);
         }
         if flags & PROPAGATION != 0 {
             return Ok(0);
@@ -7665,7 +7760,7 @@ impl Process {
                     };
                     Self::new_tmpfs(core::str::from_utf8(&options).unwrap_or(""))
                 }
-                b"proc" => crate::procfs::new(self.vfs),
+                b"proc" => crate::procfs::new(crate::namespace::initial_vfs()),
                 b"ext2" => {
                     let source = self.path(source)?;
                     self.mount_ext2(&source)?
@@ -7673,7 +7768,7 @@ impl Process {
                 _ => return Err(Errno::ENODEV),
             }
         };
-        self.vfs.mount_flags(&cwd, &target, root, kept).map(|()| 0)
+        self.vfs.mount_flags(&top, &at, root, kept).map(|()| 0)
     }
 
     /// The root of the ext2 file system on the block device at `source`:
@@ -7767,7 +7862,7 @@ impl Process {
                 };
                 let root = match kind {
                     mountapi::Kind::Tmpfs => Self::new_tmpfs(&context.options()),
-                    mountapi::Kind::Proc => crate::procfs::new(self.vfs),
+                    mountapi::Kind::Proc => crate::procfs::new(crate::namespace::initial_vfs()),
                     mountapi::Kind::Ext2 => {
                         let source = context.source().ok_or(Errno::EINVAL)?;
                         self.mount_ext2(&source)?
@@ -8892,10 +8987,16 @@ impl Process {
         const BLKGETSIZE64: u64 = 0x8008_1272;
         if file.loop_control() {
             return match request {
-                LOOP_CTL_GET_FREE => crate::loopdev::free(self.vfs).map(u64::from),
-                LOOP_CTL_ADD => crate::loopdev::add(self.vfs, argument as u32).map(|()| argument),
+                LOOP_CTL_GET_FREE => {
+                    crate::loopdev::free(crate::namespace::initial_vfs()).map(u64::from)
+                }
+                LOOP_CTL_ADD => {
+                    crate::loopdev::add(crate::namespace::initial_vfs(), argument as u32)
+                        .map(|()| argument)
+                }
                 LOOP_CTL_REMOVE => {
-                    crate::loopdev::remove(self.vfs, argument as u32).map(|()| argument)
+                    crate::loopdev::remove(crate::namespace::initial_vfs(), argument as u32)
+                        .map(|()| argument)
                 }
                 _ => Err(Errno::ENOTTY),
             };
@@ -8911,7 +9012,7 @@ impl Process {
         match request {
             LOOP_SET_FD => {
                 let (backing, writable) = backing(self, argument)?;
-                device.bind(self.vfs, backing, writable, None, 0)?;
+                device.bind(crate::namespace::initial_vfs(), backing, writable, None, 0)?;
             }
             LOOP_CONFIGURE => {
                 // struct loop_config: fd, block_size, loop_info64.
@@ -8921,12 +9022,18 @@ impl Process {
                 let block_size = u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
                 let info = crate::loopdev::Info::from_bytes(&raw[8..]);
                 let (backing, writable) = backing(self, u64::from(fd))?;
-                device.bind(self.vfs, backing, writable, Some(&info), block_size)?;
+                device.bind(
+                    crate::namespace::initial_vfs(),
+                    backing,
+                    writable,
+                    Some(&info),
+                    block_size,
+                )?;
             }
-            LOOP_CLR_FD => device.unbind(self.vfs)?,
+            LOOP_CLR_FD => device.unbind(crate::namespace::initial_vfs())?,
             LOOP_CHANGE_FD => {
                 let (backing, _) = backing(self, argument)?;
-                device.change(self.vfs, backing)?;
+                device.change(crate::namespace::initial_vfs(), backing)?;
             }
             LOOP_SET_STATUS | LOOP_SET_STATUS64 => {
                 let info = if request == LOOP_SET_STATUS64 {
@@ -8938,7 +9045,7 @@ impl Process {
                     self.memory().read(argument, &mut raw)?;
                     crate::loopdev::Info::from_old_bytes(&raw)
                 };
-                device.set_status(self.vfs, &info)?;
+                device.set_status(crate::namespace::initial_vfs(), &info)?;
             }
             LOOP_GET_STATUS64 => {
                 let out = device.status(&file.metadata())?;
@@ -8948,8 +9055,10 @@ impl Process {
                 let out = device.old_status(&file.metadata())?;
                 self.memory().write(argument, &out)?;
             }
-            LOOP_SET_CAPACITY => device.refresh(self.vfs)?,
-            LOOP_SET_DIRECT_IO => device.set_direct(self.vfs, argument != 0)?,
+            LOOP_SET_CAPACITY => device.refresh(crate::namespace::initial_vfs())?,
+            LOOP_SET_DIRECT_IO => {
+                device.set_direct(crate::namespace::initial_vfs(), argument != 0)?
+            }
             LOOP_SET_BLOCK_SIZE => device.set_block_size(argument)?,
             BLKGETSIZE64 => self
                 .memory()

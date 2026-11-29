@@ -187,6 +187,7 @@ pub enum Call {
     Ppoll,
     Sendfile,
     Setns,
+    PivotRoot,
     /// Asynchronous I/O.
     IoSetup,
     IoDestroy,
@@ -316,6 +317,7 @@ pub fn call(number: u64) -> Option<Call> {
         285 => Fallocate,
         284 => Eventfd,
         308 => Setns,
+        155 => PivotRoot,
         206 => IoSetup,
         207 => IoDestroy,
         208 => IoGetevents,
@@ -588,6 +590,7 @@ pub fn call(number: u64) -> Option<Call> {
     use Call::*;
     Some(match number {
         268 => Setns,
+        41 => PivotRoot,
         0 => IoSetup,
         1 => IoDestroy,
         2 => IoSubmit,

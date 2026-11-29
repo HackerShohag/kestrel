@@ -372,8 +372,9 @@ impl ProcInode {
                     "comm" => {
                         let _ = writeln!(out, "{}", comm(&shared));
                     }
-                    "mounts" => mounts(self.vfs, false, &mut out),
-                    "mountinfo" => mounts(self.vfs, true, &mut out),
+                    // The process's mount namespace's.
+                    "mounts" => mounts(&shared.namespaces().mount.vfs(), false, &mut out),
+                    "mountinfo" => mounts(&shared.namespaces().mount.vfs(), true, &mut out),
                     "timerslack_ns" => {
                         let _ = writeln!(out, "{}", shared.controls().timer_slack);
                     }
@@ -483,7 +484,11 @@ impl ProcInode {
 
     fn global(&self, name: &str, out: &mut String) {
         match name {
-            "mounts" => mounts(self.vfs, false, out),
+            // The reader's mount namespace's.
+            "mounts" => match family::current() {
+                Some(me) => mounts(&me.namespaces().mount.vfs(), false, out),
+                None => mounts(self.vfs, false, out),
+            },
             "meminfo" => {
                 let frames = mm::frame::stats();
                 let total = frames.total * 4;

@@ -51,6 +51,7 @@ mod nr {
     pub const OPENAT: u64 = 257;
     pub const MKDIRAT: u64 = 258;
     pub const UMOUNT2: u64 = 166;
+    pub const MOUNT: u64 = 165;
     pub const FSOPEN: u64 = 430;
     pub const PIDFD_OPEN: u64 = 434;
     pub const FSCONFIG: u64 = 431;
@@ -186,6 +187,7 @@ mod nr {
     pub const OPENAT: u64 = 56;
     pub const MKDIRAT: u64 = 34;
     pub const UMOUNT2: u64 = 39;
+    pub const MOUNT: u64 = 40;
     pub const FSOPEN: u64 = 430;
     pub const PIDFD_OPEN: u64 = 434;
     pub const FSCONFIG: u64 = 431;
@@ -2008,6 +2010,53 @@ fn uts_namespace(checks: &mut Checks) {
     );
 }
 
+/// A mount namespace: what a child mounts in one, and writes there, its
+/// parent does not see.
+fn mount_namespace(checks: &mut Checks) {
+    const CLONE_NEWNS: u64 = 0x2_0000;
+    const O_WRONLY: u64 = 1;
+    const O_CREAT: u64 = 0o100;
+    let mut buffer = [0u8; 128];
+    call(
+        nr::MKDIRAT,
+        AT_FDCWD,
+        path("/tmp/mntns", &mut buffer),
+        0o755,
+    );
+    let child = fork();
+    if child == 0 {
+        let unshared = call(nr::UNSHARE, CLONE_NEWNS, 0, 0) == 0;
+        let mut target = [0u8; 128];
+        let mounted = syscall(
+            nr::MOUNT,
+            [
+                b"none\0".as_ptr() as u64,
+                path("/tmp/mntns", &mut target),
+                b"tmpfs\0".as_ptr() as u64,
+                0,
+                0,
+                0,
+            ],
+        ) == 0;
+        let file = open("/tmp/mntns/inside", O_CREAT | O_WRONLY, 0o600);
+        let wrote = file >= 0 && write(file as u64, b"x") == 1;
+        exit(u64::from(!(unshared && mounted && wrote)));
+    }
+    let status = wait(child);
+    let unseen = open("/tmp/mntns/inside", 0, 0) == -2;
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/mntns", &mut buffer),
+        0x200,
+    );
+    checks.check(
+        "mount namespaces",
+        status == Some(0) && unseen,
+        "a mount made in a child's mount namespace was seen by its parent",
+    );
+}
+
 /// A time namespace: children made after `unshare(CLONE_NEWTIME)` see the
 /// monotonic clock as far ahead as `/proc/self/timens_offsets` said,
 /// which they can no longer change, and `setns` takes it back.
@@ -3689,6 +3738,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     uts_namespace(&mut checks);
     ipc_namespace(&mut checks);
     time_namespace(&mut checks);
+    mount_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);
