@@ -9393,6 +9393,34 @@ impl Process {
             let namespace = namespace.clone();
             return self.namespace_ioctl(namespace, request as u32, argument);
         }
+        // FS_IOC_GETFLAGS and FS_IOC_SETFLAGS, and their 32-bit forms: an
+        // int either way.
+        const GETFLAGS: [u64; 2] = [0x8008_6601, 0x8004_6601];
+        const SETFLAGS: [u64; 2] = [0x4008_6602, 0x4004_6602];
+        if let Some(open) = file.vfs()
+            && (GETFLAGS.contains(&request) || SETFLAGS.contains(&request))
+        {
+            let inode = open.inode().clone();
+            if GETFLAGS.contains(&request) {
+                let flags = inode.attribute_flags().ok_or(Errno::ENOTTY)?;
+                self.memory().write(argument, &flags.to_le_bytes())?;
+                return Ok(0);
+            }
+            let mut flags = [0u8; 4];
+            self.memory().read(argument, &mut flags)?;
+            let flags = u32::from_le_bytes(flags);
+            let old = inode.attribute_flags().ok_or(Errno::ENOTTY)?;
+            // The owner's (or CAP_FOWNER), and immutable and append-only
+            // only root's (CAP_LINUX_IMMUTABLE).
+            let ids = self.shared.ids();
+            let owner = inode.metadata().uid;
+            if ids.euid != 0
+                && (ids.fsuid != owner || (flags ^ old) & kestrel_vfs::inode::ATTRIBUTE_FLAGS != 0)
+            {
+                return Err(Errno::EPERM);
+            }
+            return inode.set_attribute_flags(flags).map(|()| 0);
+        }
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
         match request {
             TCGETS => {
