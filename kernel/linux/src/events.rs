@@ -208,6 +208,10 @@ impl SignalFd {
             let Some(info) = thread.take_signal_in(self.wanted()) else {
                 break;
             };
+            let info = match thread.process() {
+                Some(process) => crate::namespace::info_seen_in(info, &process.namespaces().pid),
+                None => info,
+            };
             record.fill(0);
             record[..4].copy_from_slice(&u32::from(info.number).to_le_bytes());
             record[8..12].copy_from_slice(&info.code.to_le_bytes());

@@ -1452,7 +1452,9 @@ fn group_exists(group: u32) -> bool {
 }
 
 /// `kill`: `pid` above 0 is one process, 0 the sender's group, -1 every
-/// process but the sender, below -1 group `-pid`. Signal 0 only checks.
+/// process but the sender, below -1 group `-pid`; numbers as the sender's
+/// PID namespace has them, and only processes it shows. Signal 0 only
+/// checks.
 /// The receivers get the sender's pid and real user ID (`SI_USER`).
 /// `EPERM` when there were processes but the sender may signal none.
 pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
@@ -1461,6 +1463,8 @@ pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
     }
     let me = sender.ids();
     let info = SigInfo::from_process(number, signal::SI_USER, sender.pid, me.ruid);
+    let namespace = sender.namespaces().pid;
+    let global = |local: u32| namespace.global_pid(local).ok_or(Errno::ESRCH);
     let group = |group: u32| {
         if signal_group_info(group, info, Some(&me)) {
             Ok(())
@@ -1472,7 +1476,8 @@ pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
     };
     match pid {
         pid if pid > 0 => {
-            let target = u32::try_from(pid).ok().and_then(find).ok_or(Errno::ESRCH)?;
+            let local = u32::try_from(pid).map_err(|_| Errno::ESRCH)?;
+            let target = find(global(local)?).ok_or(Errno::ESRCH)?;
             if !me.may_signal(&target.ids()) {
                 return Err(Errno::EPERM);
             }
@@ -1484,7 +1489,9 @@ pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
             let everyone: Vec<Arc<Shared>> =
                 TABLE.lock().values().filter_map(Weak::upgrade).collect();
             let mut sent = false;
-            for process in everyone.iter().filter(|process| process.pid != sender.pid) {
+            for process in everyone.iter().filter(|process| {
+                process.pid != sender.pid && namespace.local_pid(process.pid).is_some()
+            }) {
                 if me.may_signal(&process.ids()) {
                     process.send_info(info);
                     sent = true;
@@ -1492,6 +1499,6 @@ pub fn kill(sender: &Shared, pid: i64, number: u8) -> Result<()> {
             }
             if sent { Ok(()) } else { Err(Errno::ESRCH) }
         }
-        pid => group(u32::try_from(-pid).map_err(|_| Errno::EINVAL)?),
+        pid => group(global(u32::try_from(-pid).map_err(|_| Errno::EINVAL)?)?),
     }
 }

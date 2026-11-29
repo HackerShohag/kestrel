@@ -86,13 +86,14 @@ impl Kind {
     /// Whether a new namespace of this kind separates something here, so
     /// that `unshare` and `clone` may make one: UTS (the names), IPC (the
     /// System V objects and POSIX message queues, which start empty), mount
-    /// (a copy of the mounts, private: no propagation), time
+    /// (a copy of the mounts, private: no propagation), PID (process and
+    /// thread IDs of their own, from 1), time
     /// (offsets of the boot-based clocks), and cgroup, which hides nothing because Kestrel has no control groups
     /// to hide.
     pub fn separates(self) -> bool {
         matches!(
             self,
-            Kind::Uts | Kind::Cgroup | Kind::Ipc | Kind::Time | Kind::Mount
+            Kind::Uts | Kind::Cgroup | Kind::Ipc | Kind::Time | Kind::Mount | Kind::Pid
         )
     }
 
@@ -172,8 +173,20 @@ pub fn started_in(vfs: &'static Vfs) -> bool {
     core::ptr::eq(*INITIAL_VFS.call_once(|| vfs), vfs)
 }
 
+/// A PID namespace's numbers: the process and thread IDs it shows, for
+/// the kernel's (global) ones, and the next to give out. The first PID
+/// namespace has none: its numbers are the kernel's.
+#[derive(Default)]
+struct Pids {
+    to_global: BTreeMap<u32, u32>,
+    to_local: BTreeMap<u32, u32>,
+    next: u32,
+}
+
 enum Data {
     Nothing,
+    /// `None`: the first PID namespace, whose numbers are the kernel's.
+    Pid(Option<SpinLock<Pids>>),
     /// `None`: the first tree.
     Mount(Option<VfsRef>),
     Uts(SpinLock<Names>),
@@ -233,6 +246,11 @@ impl Namespace {
             Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
             // A new IPC namespace starts with no objects.
             Data::Ipc(_) => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+            // A new PID namespace starts numbering at 1.
+            Data::Pid(_) => Data::Pid(Some(SpinLock::new(Pids {
+                next: 1,
+                ..Pids::default()
+            }))),
             // A new mount namespace starts with a copy of the mounts.
             Data::Mount(_) => Data::Mount(Some(VfsRef::Shared(Arc::new(from.vfs().copy())))),
             // A new time namespace starts with its parent's offsets, which
@@ -252,6 +270,18 @@ impl Namespace {
             creator,
             data,
         )
+    }
+
+    /// Whether `inner` is this namespace or nested in it.
+    pub fn contains(&self, inner: &Namespace) -> bool {
+        let mut at = Some(inner);
+        while let Some(namespace) = at {
+            if core::ptr::eq(namespace, self) {
+                return true;
+            }
+            at = namespace.parent.as_deref();
+        }
+        false
     }
 
     /// How deep it is nested: 0 for the first.
@@ -298,6 +328,42 @@ impl Namespace {
             0,
             Data::Mount(Some(VfsRef::Static(vfs))),
         )
+    }
+
+    /// The number the kernel's process or thread ID `global` has in this
+    /// PID namespace; `None` if the process is not in it or below it.
+    pub fn local_pid(&self, global: u32) -> Option<u32> {
+        match &self.data {
+            Data::Pid(None) => Some(global),
+            Data::Pid(Some(pids)) => pids.lock().to_local.get(&global).copied(),
+            _ => None,
+        }
+    }
+
+    /// The kernel's ID for what this PID namespace calls `local`.
+    pub fn global_pid(&self, local: u32) -> Option<u32> {
+        match &self.data {
+            Data::Pid(None) => Some(local),
+            Data::Pid(Some(pids)) => pids.lock().to_global.get(&local).copied(),
+            _ => None,
+        }
+    }
+
+    /// A process or thread with the kernel's ID `global` is made in this
+    /// PID namespace: it gets a number here and in every namespace above.
+    /// Numbers are not taken back: the kernel's are never reused either.
+    pub fn add_pid(&self, global: u32) {
+        let mut at = Some(self);
+        while let Some(namespace) = at {
+            if let Data::Pid(Some(pids)) = &namespace.data {
+                let mut pids = pids.lock();
+                let local = pids.next;
+                pids.next += 1;
+                pids.to_global.insert(local, global);
+                pids.to_local.insert(global, local);
+            }
+            at = namespace.parent.as_deref();
+        }
     }
 
     /// The tree, of a mount namespace.
@@ -381,6 +447,7 @@ impl Set {
                         Kind::Uts => Data::Uts(SpinLock::new(Names::default())),
                         Kind::Ipc => Data::Ipc(Arc::new(crate::ipc::Space::new())),
                         Kind::Mount => Data::Mount(None),
+                        Kind::Pid => Data::Pid(None),
                         Kind::Time => Data::Time(SpinLock::new(Offsets {
                             entered: true,
                             ..Offsets::default()
@@ -495,6 +562,23 @@ impl Set {
     }
 }
 
+/// `info` as a process in PID namespace `namespace` receives it: the
+/// sender's (or child's) number there, 0 for one outside. Only the codes
+/// whose `si_pid` is a process carry one (a POSIX timer's holds its ID).
+pub fn info_seen_in(
+    mut info: crate::signal::SigInfo,
+    namespace: &Namespace,
+) -> crate::signal::SigInfo {
+    use crate::signal::{SI_QUEUE, SI_TKILL, SI_USER, SIGCHLD};
+    const SI_MESGQ: i32 = -3;
+    let carries =
+        matches!(info.code, SI_USER | SI_QUEUE | SI_TKILL | SI_MESGQ) || info.number == SIGCHLD;
+    if carries && info.pid != 0 {
+        info.pid = namespace.local_pid(info.pid).unwrap_or(0);
+    }
+    info
+}
+
 /// The names of the links in `/proc/<pid>/ns`, as [`Set::links`] orders
 /// them.
 pub const LINKS: [&str; 10] = [
@@ -523,10 +607,26 @@ pub const NS_GET_NSTYPE: u32 = 0xb703;
 pub const NS_GET_OWNER_UID: u32 = 0xb704;
 
 impl NsFile {
-    /// What `NS_GET_USERNS` and `NS_GET_PARENT` answer: the namespace to
-    /// open, or `EPERM` where there is none to show (the first ones),
-    /// `EINVAL` for a kind that does not nest.
-    pub fn related(&self, request: u32) -> Result<Arc<Namespace>> {
+    /// What `NS_GET_USERNS` and `NS_GET_PARENT` answer, for a caller in
+    /// namespaces `caller`: the namespace to open, or `EPERM` where there
+    /// is none to show (the first ones) or it is not within the caller's
+    /// own namespace of that kind, `EINVAL` for a kind that does not nest.
+    pub fn related(&self, request: u32, caller: &Set) -> Result<Arc<Namespace>> {
+        let related = self.related_any(request)?;
+        let own = match related.kind {
+            Kind::Pid => &caller.pid,
+            Kind::User => &caller.user,
+            _ => return Ok(related),
+        };
+        // Only what is within the caller's own namespace of the kind.
+        if own.contains(&related) {
+            Ok(related)
+        } else {
+            Err(Errno::EPERM)
+        }
+    }
+
+    fn related_any(&self, request: u32) -> Result<Arc<Namespace>> {
         match request {
             // A user namespace's owner is its parent, which the first one
             // does not have.

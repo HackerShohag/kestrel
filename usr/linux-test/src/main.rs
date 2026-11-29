@@ -2010,6 +2010,40 @@ fn uts_namespace(checks: &mut Checks) {
     );
 }
 
+/// A PID namespace: after `unshare(CLONE_NEWPID)` the next child is
+/// process 1 there with no parent it can see, its child is process 2, and
+/// processes outside are not there to signal.
+fn pid_namespace(checks: &mut Checks) {
+    const CLONE_NEWPID: u64 = 0x2000_0000;
+    const ESRCH: i64 = -3;
+    let helper = fork();
+    if helper == 0 {
+        let me = call(nr::GETPID, 0, 0, 0);
+        let unshared = call(nr::UNSHARE, CLONE_NEWPID, 0, 0) == 0;
+        let still = call(nr::GETPID, 0, 0, 0) == me;
+        let first = fork();
+        if first == 0 {
+            let one = call(nr::GETPID, 0, 0, 0) == 1 && call(nr::GETPPID, 0, 0, 0) == 0;
+            let second = fork();
+            if second == 0 {
+                let two = call(nr::GETPID, 0, 0, 0) == 2 && call(nr::GETPPID, 0, 0, 0) == 1;
+                exit(u64::from(!two));
+            }
+            let reaped = second == 2 && wait(2) == Some(0);
+            // The helper outside, by its number there, is nobody here.
+            let hidden = me <= 2 || call(nr::KILL, me as u64, 0, 0) == ESRCH;
+            exit(u64::from(!(one && reaped && hidden)));
+        }
+        let outside = first > 2 && wait(first) == Some(0);
+        exit(u64::from(!(unshared && still && outside)));
+    }
+    checks.check(
+        "pid namespaces",
+        wait(helper) == Some(0),
+        "a PID namespace did not number its processes from 1, or showed what is outside",
+    );
+}
+
 /// A mount namespace: what a child mounts in one, and writes there, its
 /// parent does not see.
 fn mount_namespace(checks: &mut Checks) {
@@ -3739,6 +3773,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     ipc_namespace(&mut checks);
     time_namespace(&mut checks);
     mount_namespace(&mut checks);
+    pid_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

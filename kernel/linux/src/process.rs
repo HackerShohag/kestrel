@@ -1134,6 +1134,16 @@ impl Process {
             }
             locks::release(locks::Owner::Process(shared.pid), None);
             crate::posixtimer::delete_all(shared.pid);
+            // A PID namespace ends with its first process: the others in it
+            // (and below) are killed, as on Linux.
+            let namespace = shared.namespaces().pid;
+            if namespace.parent.is_some() && namespace.local_pid(shared.pid) == Some(1) {
+                for process in family::all() {
+                    if process.pid != shared.pid && namespace.local_pid(process.pid).is_some() {
+                        process.send(signal::SIGKILL);
+                    }
+                }
+            }
             shared.exit(exit);
         }
         exit
@@ -1340,7 +1350,8 @@ impl Process {
         // siginfo (128 bytes), then the ucontext.
         let base = top.checked_sub(128 + 1152).ok_or(Errno::EFAULT)? & !15;
         let mut frame = alloc::vec![0u8; 1152];
-        frame[..128].copy_from_slice(&info.to_bytes());
+        let shown = crate::namespace::info_seen_in(info, &self.pid_namespace());
+        frame[..128].copy_from_slice(&shown.to_bytes());
         // ucontext: uc_stack (what the alternate stack is), uc_mcontext (the
         // registers of the interrupted code) and uc_sigmask (its mask),
         // where each architecture has them. `rt_sigreturn` takes the
@@ -1535,9 +1546,21 @@ impl Process {
         // first (CLONE_PARENT_SETTID), so that a child with the memory
         // as it is now sees it too.
         let id = family::new_tid();
+        // Numbered in its PID namespace and every one above: a thread in
+        // the caller's, a process in the one the caller's children go to
+        // (or the new one).
+        let child_namespace = if thread {
+            self.pid_namespace()
+        } else {
+            namespaces.as_ref().map_or_else(
+                || self.shared.namespaces().pid_for_children,
+                |set| set.pid.clone(),
+            )
+        };
+        child_namespace.add_pid(id);
         if flags & CLONE_PARENT_SETTID != 0 {
             self.memory()
-                .write(parent_tid, &(id as u32).to_le_bytes())?;
+                .write(parent_tid, &self.local_id(id).to_le_bytes())?;
         }
         // Without CLONE_THREAD (fork, vfork, posix_spawn's CLONE_VM |
         // CLONE_VFORK): a new process with a copy of everything.
@@ -1623,9 +1646,9 @@ impl Process {
         };
         let vfork = child.vfork.clone();
         if flags & CLONE_CHILD_SETTID != 0 {
-            child
-                .memory()
-                .write(child_tid, &(id as u32).to_le_bytes())?;
+            // As the child sees itself.
+            let own = child_namespace.local_pid(id as u32).unwrap_or(0);
+            child.memory().write(child_tid, &own.to_le_bytes())?;
         }
         let spawned = kestrel_sched::spawn_like(
             if thread {
@@ -1650,7 +1673,7 @@ impl Process {
         if let Some(vfork) = vfork {
             vfork.wait();
         }
-        Ok(id)
+        Ok(u64::from(self.local_id(id as u32)))
     }
 
     /// `clone3`: `clone` with its arguments in a `struct clone_args`
@@ -1732,8 +1755,8 @@ impl Process {
         if flags & !abi::O_NONBLOCK != 0 || pid as i32 <= 0 {
             return Err(Errno::EINVAL);
         }
-        let process = family::find(pid as u32).ok_or_else(|| {
-            if family::find_thread(pid as u32).is_some() {
+        let process = self.find_local(pid as u32).ok_or_else(|| {
+            if self.find_thread_local(pid as u32).is_some() {
                 Errno::EINVAL
             } else {
                 Errno::ESRCH
@@ -1969,7 +1992,8 @@ impl Process {
             memory.read(at, &mut bytes).ok()?;
             Some(u64::from_le_bytes(bytes))
         };
-        let tid = self.thread.tid;
+        // Futex words hold TIDs as the program sees them.
+        let tid = self.local_id(self.thread.tid);
         let release = |process: &mut Process, lock: u64| {
             let mut memory = process.memory();
             let mut bytes = [0u8; 4];
@@ -3144,9 +3168,11 @@ impl Process {
                 self.memory().write(a[0], &name)?;
                 Ok(0)
             }
-            Call::Getpid => Ok(u64::from(self.shared.pid)),
-            Call::Gettid => Ok(u64::from(self.thread.tid)),
-            Call::Getppid => Ok(u64::from(self.shared.parent_pid())),
+            // As the process's PID namespace numbers them; a parent outside
+            // it is 0.
+            Call::Getpid => Ok(u64::from(self.local_id(self.shared.pid))),
+            Call::Gettid => Ok(u64::from(self.local_id(self.thread.tid))),
+            Call::Getppid => Ok(u64::from(self.local_id(self.shared.parent_pid()))),
             Call::Getuid => Ok(u64::from(self.shared.ids().ruid)),
             Call::Geteuid => Ok(u64::from(self.shared.ids().euid)),
             Call::Getgid => Ok(u64::from(self.shared.ids().rgid)),
@@ -3225,7 +3251,7 @@ impl Process {
             }
             Call::SetTidAddress => {
                 self.clear_tid = a[0];
-                Ok(u64::from(self.thread.tid))
+                Ok(u64::from(self.local_id(self.thread.tid)))
             }
             Call::Futex => self.futex(a),
             Call::Msync => {
@@ -3518,7 +3544,7 @@ impl Process {
                 let thread = if a[0] as u32 == 0 {
                     self.thread.clone()
                 } else {
-                    family::find_thread(a[0] as u32).ok_or(Errno::ESRCH)?
+                    self.find_thread_local(a[0] as u32).ok_or(Errno::ESRCH)?
                 };
                 // Another user's thread's list is not to be read
                 // (PTRACE_MODE_READ).
@@ -3632,10 +3658,11 @@ impl Process {
                 if a[0] as i32 == i32::MIN {
                     return Err(Errno::ESRCH);
                 }
-                let which = i64::from(a[0] as i32);
+                let which = self.global_which(i64::from(a[0] as i32))?;
                 match self.shared.wait(which, options | WEXITED)? {
                     None => Ok(0),
                     Some((pid, _, event)) => {
+                        let pid = self.local_id(pid);
                         if a[1] != 0 {
                             self.memory().write(a[1], &event.status().to_le_bytes())?;
                         }
@@ -3804,9 +3831,9 @@ impl Process {
                 if tid as i32 <= 0 || group.is_some_and(|group| group as i32 <= 0) {
                     return Err(Errno::EINVAL);
                 }
-                let thread = family::find_thread(tid as u32).ok_or(Errno::ESRCH)?;
+                let thread = self.find_thread_local(tid as u32).ok_or(Errno::ESRCH)?;
                 let process = thread.process().ok_or(Errno::ESRCH)?;
-                if group.is_some_and(|group| group as u32 != process.pid) {
+                if group.is_some_and(|group| group as u32 != self.local_id(process.pid)) {
                     return Err(Errno::ESRCH);
                 }
                 if number > u64::from(signal::NSIG) {
@@ -3841,8 +3868,9 @@ impl Process {
                 self.memory().read(address, &mut bytes)?;
                 let info = signal::SigInfo::from_bytes(number as u8, &bytes);
                 // A thread's ID names its process too.
-                let target = family::find(group as u32)
-                    .or_else(|| family::find_thread(group as u32)?.process())
+                let target = self
+                    .find_local(group as u32)
+                    .or_else(|| self.find_thread_local(group as u32)?.process())
                     .ok_or(Errno::ESRCH)?;
                 // Only the kernel and a process itself may claim a code of
                 // kill or tkill, as on Linux.
@@ -3857,7 +3885,7 @@ impl Process {
                 let queued = match tid {
                     None => target.send_info(info),
                     Some(tid) => {
-                        let thread = family::find_thread(tid as u32).ok_or(Errno::ESRCH)?;
+                        let thread = self.find_thread_local(tid as u32).ok_or(Errno::ESRCH)?;
                         if thread
                             .process()
                             .is_none_or(|process| process.pid != target.pid)
@@ -3884,6 +3912,7 @@ impl Process {
                 loop {
                     if let Some(info) = self.thread.take_signal_in(wanted) {
                         if a[1] != 0 {
+                            let info = crate::namespace::info_seen_in(info, &self.pid_namespace());
                             self.memory().write(a[1], &info.to_bytes())?;
                         }
                         return Ok(u64::from(info.number));
@@ -3934,7 +3963,8 @@ impl Process {
                 }
                 let target = match a[0] as u32 {
                     0 => self.shared.clone(),
-                    pid => family::find(pid)
+                    pid => self
+                        .find_local(pid)
                         .filter(|target| {
                             target.pid == self.shared.pid || self.shared.is_parent_of(target)
                         })
@@ -3951,7 +3981,11 @@ impl Process {
                 }
                 // Into an existing group of the same session, or a new one
                 // of its own.
-                let group = if a[1] == 0 { target.pid } else { a[1] as u32 };
+                let group = if a[1] == 0 {
+                    target.pid
+                } else {
+                    self.global_id(a[1] as u32).ok_or(Errno::EPERM)?
+                };
                 let session = self.shared.session();
                 if group != target.pid
                     && !family::all()
@@ -3963,17 +3997,19 @@ impl Process {
                 target.set_group(group).map(|()| 0)
             }
             Call::Getpgid => match a[0] as u32 {
-                0 => Ok(u64::from(self.shared.group())),
-                pid => family::find(pid)
-                    .map(|target| u64::from(target.group()))
+                0 => Ok(u64::from(self.local_id(self.shared.group()))),
+                pid => self
+                    .find_local(pid)
+                    .map(|target| u64::from(self.local_id(target.group())))
                     .ok_or(Errno::ESRCH),
             },
-            Call::Getpgrp => Ok(u64::from(self.shared.group())),
+            Call::Getpgrp => Ok(u64::from(self.local_id(self.shared.group()))),
             Call::Setsid => self.shared.new_session().map(u64::from),
             Call::Getsid => match a[0] as u32 {
-                0 => Ok(u64::from(self.shared.session())),
-                pid => family::find(pid)
-                    .map(|target| u64::from(target.session()))
+                0 => Ok(u64::from(self.local_id(self.shared.session()))),
+                pid => self
+                    .find_local(pid)
+                    .map(|target| u64::from(self.local_id(target.session())))
                     .ok_or(Errno::ESRCH),
             },
             Call::Umask => {
@@ -4434,10 +4470,10 @@ impl Process {
             }
             Call::Prlimit64 => {
                 let target: Arc<dyn family::Inspect> =
-                    if a[0] == 0 || a[0] == u64::from(self.shared.pid) {
+                    if a[0] == 0 || a[0] == u64::from(self.local_id(self.shared.pid)) {
                         self.group.clone()
                     } else {
-                        family::find(a[0] as u32)
+                        self.find_local(a[0] as u32)
                             .and_then(|shared| shared.inspect())
                             .ok_or(Errno::ESRCH)?
                     };
@@ -5468,6 +5504,7 @@ impl Process {
             // SO_PEERCRED: who is at the other end of a Unix connection.
             (SOL_SOCKET, 17) => {
                 let (pid, uid, gid) = peer.unwrap_or((0, u32::MAX, u32::MAX));
+                let pid = self.local_id(pid);
                 answer[..4].copy_from_slice(&pid.to_le_bytes());
                 answer[4..8].copy_from_slice(&uid.to_le_bytes());
                 answer[8..].copy_from_slice(&gid.to_le_bytes());
@@ -6265,7 +6302,7 @@ impl Process {
             self.shared.set_tracer((parent != 0).then_some(parent));
             return Ok(0);
         }
-        let target = family::find(pid as u32).ok_or(Errno::ESRCH)?;
+        let target = self.find_local(pid as u32).ok_or(Errno::ESRCH)?;
         if matches!(request, ATTACH | SEIZE) {
             if target.pid == self.shared.pid || target.tracer().is_some() {
                 return Err(Errno::EPERM);
@@ -6337,6 +6374,7 @@ impl Process {
             }
             GETSIGINFO => {
                 let info = target.trace_stopped().ok_or(Errno::ESRCH)?;
+                let info = crate::namespace::info_seen_in(info, &self.pid_namespace());
                 self.memory().write(data, &info.to_bytes())?;
                 Ok(0)
             }
@@ -6367,7 +6405,11 @@ impl Process {
             id if id < 0 && id & 3 != 3 => {
                 let pid = !(id >> 3) as u32;
                 if id & 4 != 0 {
-                    let thread = if pid == 0 { self.thread.tid } else { pid };
+                    let thread = if pid == 0 {
+                        self.thread.tid
+                    } else {
+                        self.global_id(pid).ok_or(Errno::EINVAL)?
+                    };
                     let ours = family::find_thread(thread)
                         .and_then(|thread| thread.process())
                         .is_some_and(|process| process.pid == self.shared.pid);
@@ -6375,7 +6417,7 @@ impl Process {
                         return Err(Errno::EINVAL);
                     }
                     Clock::Thread(thread)
-                } else if pid == 0 || pid == self.shared.pid {
+                } else if pid == 0 || self.global_id(pid) == Some(self.shared.pid) {
                     Clock::Process
                 } else {
                     return Err(Errno::EINVAL);
@@ -6404,7 +6446,8 @@ impl Process {
                 },
                 SIGEV_THREAD_ID if valid => {
                     // A thread of this process.
-                    let ours = family::find_thread(tid as u32)
+                    let ours = self
+                        .find_thread_local(tid as u32)
                         .and_then(|thread| thread.process())
                         .is_some_and(|process| process.pid == self.shared.pid);
                     if !ours {
@@ -6686,7 +6729,7 @@ impl Process {
                     let thread = if pid == 0 {
                         Some(self.thread.clone())
                     } else {
-                        family::find_thread(pid).filter(|thread| {
+                        self.find_thread_local(pid).filter(|thread| {
                             thread.process().is_some_and(|p| p.pid == self.shared.pid)
                         })
                     };
@@ -6694,7 +6737,7 @@ impl Process {
                 } else if pid == 0 {
                     Some(self.shared.times())
                 } else {
-                    family::find(pid).map(|process| process.times())
+                    self.find_local(pid).map(|process| process.times())
                 };
                 match times {
                     Some(times) if id & 3 == 1 => {
@@ -6723,7 +6766,7 @@ impl Process {
                 Some(kestrel_core::task::Task::current()),
             ));
         }
-        let thread = family::find_thread(id as u32).ok_or(Errno::ESRCH)?;
+        let thread = self.find_thread_local(id as u32).ok_or(Errno::ESRCH)?;
         let process = thread.process().ok_or(Errno::ESRCH)?;
         Ok((process, thread.task()))
     }
@@ -6731,9 +6774,10 @@ impl Process {
     fn affinity_target(&self, id: u64) -> Result<Arc<Shared>> {
         match id as u32 {
             0 => Ok(self.shared.clone()),
-            id => family::find_thread(id)
+            id => self
+                .find_thread_local(id)
                 .and_then(|thread| thread.process())
-                .or_else(|| family::find(id))
+                .or_else(|| self.find_local(id))
                 .ok_or(Errno::ESRCH),
         }
     }
@@ -6886,9 +6930,9 @@ impl Process {
         let id = id as u32 as i32;
         let which = match kind {
             P_ALL => -1,
-            P_PID if id > 0 => i64::from(id),
+            P_PID if id > 0 => self.global_which(i64::from(id))?,
             P_PGID if id == 0 => 0,
-            P_PGID if id > 0 => -i64::from(id),
+            P_PGID if id > 0 => self.global_which(-i64::from(id))?,
             P_PIDFD => {
                 let process = self.pidfd_process(id as u32 as u64)?;
                 i64::from(process.pid)
@@ -6912,7 +6956,7 @@ impl Process {
             let mut out = [0u8; 128];
             if let Some((pid, uid, event)) = found {
                 let (code, status) = event.code_and_status();
-                out = signal::SigInfo::child(code, pid, uid, status).to_bytes();
+                out = signal::SigInfo::child(code, self.local_id(pid), uid, status).to_bytes();
             }
             self.memory().write(info, &out)?;
         }
@@ -7026,15 +7070,19 @@ impl Process {
         if who == 0 {
             return Ok(self.thread.clone());
         }
-        family::find_thread(who).ok_or(Errno::ESRCH)
+        self.find_thread_local(who).ok_or(Errno::ESRCH)
     }
 
     fn priority_targets(&self, which: u64, who: u32) -> Result<Vec<Arc<Shared>>> {
         let targets: Vec<Arc<Shared>> = match which {
             0 if who == 0 => alloc::vec![self.shared.clone()],
-            0 => family::find(who).into_iter().collect(),
+            0 => self.find_local(who).into_iter().collect(),
             1 => {
-                let group = if who == 0 { self.shared.group() } else { who };
+                let group = if who == 0 {
+                    self.shared.group()
+                } else {
+                    self.global_id(who).ok_or(Errno::ESRCH)?
+                };
                 family::all()
                     .into_iter()
                     .filter(|process| process.group() == group)
@@ -7587,6 +7635,51 @@ impl Process {
     /// A time on `clock` in the process's time namespace, on the kernel's.
     fn from_namespace_time(&self, clock: u64, at: Duration) -> Duration {
         shift_time(at, -self.clock_offset(clock))
+    }
+
+    /// The process's PID namespace.
+    fn pid_namespace(&self) -> Arc<crate::namespace::Namespace> {
+        self.shared.namespaces().pid
+    }
+
+    /// The number the process's PID namespace shows for the kernel's ID
+    /// `global`: 0 for a process outside it, as Linux answers.
+    fn local_id(&self, global: u32) -> u32 {
+        self.pid_namespace().local_pid(global).unwrap_or(0)
+    }
+
+    /// The kernel's ID for the process (or thread) the program calls
+    /// `local`, if its PID namespace shows one.
+    fn global_id(&self, local: u32) -> Option<u32> {
+        self.pid_namespace().global_pid(local)
+    }
+
+    /// The process the program calls `local`.
+    fn find_local(&self, local: u32) -> Option<Arc<Shared>> {
+        family::find(self.global_id(local)?)
+    }
+
+    /// The thread the program calls `local`.
+    fn find_thread_local(&self, local: u32) -> Option<Arc<family::Thread>> {
+        family::find_thread(self.global_id(local)?)
+    }
+
+    /// `wait4`'s and `waitid`'s child selector in the kernel's numbers: a
+    /// child or group the namespace does not show has nobody to wait for
+    /// (`ECHILD`).
+    fn global_which(&self, which: i64) -> Result<i64> {
+        let global = |local: i64| {
+            u32::try_from(local)
+                .ok()
+                .and_then(|local| self.global_id(local))
+                .map(i64::from)
+                .ok_or(Errno::ECHILD)
+        };
+        match which {
+            which if which > 0 => global(which),
+            which if which < -1 => Ok(-global(-which)?),
+            which => Ok(which),
+        }
     }
 
     /// Look at files through the process's mount namespace's tree, after
@@ -8821,11 +8914,11 @@ impl Process {
         let file = self.files().get(fd)?;
         if let Some((kind, id)) = owner {
             let exists = match kind {
-                F_OWNER_TID => family::find_thread(id as u32).is_some(),
+                F_OWNER_TID => self.find_thread_local(id as u32).is_some(),
                 F_OWNER_PGRP => family::all()
                     .iter()
-                    .any(|process| process.group() == id as u32),
-                _ => family::find(id as u32).is_some(),
+                    .any(|process| Some(process.group()) == self.global_id(id as u32)),
+                _ => self.find_local(id as u32).is_some(),
             };
             if !exists {
                 return Err(Errno::ESRCH);
@@ -8872,7 +8965,9 @@ impl Process {
             state.signal,
         )?;
         if lease.is_some() {
-            change_owner(&file, |owner| owner.owner = Some((F_OWNER_PID, pid as i32)));
+            // As the caller numbers itself (F_GETOWN reports it so).
+            let own = self.local_id(pid) as i32;
+            change_owner(&file, |owner| owner.owner = Some((F_OWNER_PID, own)));
         }
         Ok(0)
     }
@@ -8944,7 +9039,7 @@ impl Process {
                     };
                     out[16..24].copy_from_slice(&len.to_le_bytes());
                     let holder = match lock.owner {
-                        locks::Owner::Process(pid) => pid as i32,
+                        locks::Owner::Process(pid) => self.local_id(pid) as i32,
                         locks::Owner::Description(_) => -1,
                     };
                     out[24..28].copy_from_slice(&holder.to_le_bytes());
@@ -9096,7 +9191,7 @@ impl Process {
             }
             NS_GET_OWNER_UID => Err(Errno::EINVAL),
             _ => {
-                let related = NsFile(namespace).related(request)?;
+                let related = NsFile(namespace).related(request, &self.shared.namespaces())?;
                 let fd = self.files().add(Arc::new(NsFile(related)), true)?;
                 Ok(fd as u64)
             }
@@ -9228,11 +9323,15 @@ impl Process {
             TIOCSPGRP => {
                 let mut group = [0u8; 4];
                 self.memory().read(argument, &mut group)?;
-                terminal.set_foreground(u32::from_le_bytes(group));
+                let group = self
+                    .global_id(u32::from_le_bytes(group))
+                    .ok_or(Errno::EPERM)?;
+                terminal.set_foreground(group);
                 Ok(0)
             }
             TIOCGPGRP => {
-                let group = terminal.foreground().unwrap_or_else(|| self.shared.group());
+                let group =
+                    self.local_id(terminal.foreground().unwrap_or_else(|| self.shared.group()));
                 self.memory().write(argument, &group.to_le_bytes())?;
                 Ok(0)
             }
