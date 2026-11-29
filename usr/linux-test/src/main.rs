@@ -2008,6 +2008,50 @@ fn uts_namespace(checks: &mut Checks) {
     );
 }
 
+/// A time namespace: children made after `unshare(CLONE_NEWTIME)` see the
+/// monotonic clock as far ahead as `/proc/self/timens_offsets` said,
+/// which they can no longer change, and `setns` takes it back.
+fn time_namespace(checks: &mut Checks) {
+    const CLONE_NEWTIME: u64 = 0x80;
+    const O_WRONLY: u64 = 1;
+    const SECOND: u64 = 1_000_000_000;
+    let first = open("/proc/self/ns/time", 0, 0);
+    let unshared = call(nr::UNSHARE, CLONE_NEWTIME, 0, 0) == 0;
+    let set_offset = |text: &[u8]| {
+        let fd = open("/proc/self/timens_offsets", O_WRONLY, 0);
+        let wrote = call(
+            nr::WRITE,
+            fd as u64,
+            text.as_ptr() as u64,
+            text.len() as u64,
+        );
+        call(nr::CLOSE, fd as u64, 0, 0);
+        wrote
+    };
+    let before = monotonic();
+    let offset = set_offset(b"1 1000 0") == 8;
+    let unmoved = monotonic() - before < SECOND;
+    let child = fork();
+    if child == 0 {
+        let ahead = monotonic().wrapping_sub(before);
+        let shifted = (1000 * SECOND..1001 * SECOND).contains(&ahead);
+        let fixed = set_offset(b"1 5 0") == -13;
+        let back = first >= 0
+            && call(nr::SETNS, first as u64, CLONE_NEWTIME, 0) == 0
+            && monotonic().wrapping_sub(before) < SECOND;
+        exit(u64::from(!(shifted && fixed && back)));
+    }
+    let status = wait(child);
+    // Later children are made in the first namespace again.
+    let restored = call(nr::SETNS, first as u64, CLONE_NEWTIME, 0) == 0;
+    call(nr::CLOSE, first as u64, 0, 0);
+    checks.check(
+        "time namespaces",
+        unshared && offset && unmoved && status == Some(0) && restored,
+        "a time namespace's child did not see its offset, or could still change it",
+    );
+}
+
 /// An IPC namespace: a child that makes one sees neither its parent's
 /// System V message queue nor its POSIX one, and what it makes there is
 /// not its parent's.
@@ -3644,6 +3688,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     asynchronous_io(&mut checks);
     uts_namespace(&mut checks);
     ipc_namespace(&mut checks);
+    time_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

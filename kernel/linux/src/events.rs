@@ -295,16 +295,17 @@ impl Timer {
 /// read, waiting for the first.
 pub struct TimerFd {
     timer: SpinLock<Timer>,
-    /// The realtime clock's settings are points in its time; the kernel
-    /// keeps them on the monotonic one, `realtime` apart.
-    realtime: Duration,
+    /// Absolute settings are points in the timer's clock's time; the
+    /// kernel keeps them on its monotonic clock, `shift` nanoseconds
+    /// behind (the realtime clock's epoch, or a time namespace's offset).
+    shift: i64,
 }
 
 impl TimerFd {
-    pub fn new(realtime: Duration) -> TimerFd {
+    pub fn new(shift: i64) -> TimerFd {
         TimerFd {
             timer: SpinLock::new(Timer::default()),
-            realtime,
+            shift,
         }
     }
 
@@ -317,7 +318,10 @@ impl TimerFd {
         let deadline = if value.is_zero() {
             None
         } else if absolute {
-            Some(value.saturating_sub(self.realtime))
+            let at = value.as_nanos() as i128 - i128::from(self.shift);
+            Some(Duration::from_nanos(
+                at.clamp(0, i128::from(u64::MAX)) as u64
+            ))
         } else {
             Some(now.saturating_add(value))
         };

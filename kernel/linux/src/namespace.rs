@@ -85,11 +85,11 @@ impl Kind {
 
     /// Whether a new namespace of this kind separates something here, so
     /// that `unshare` and `clone` may make one: UTS (the names), IPC (the
-    /// System V objects and POSIX message queues, which start empty), and
-    /// cgroup, which hides nothing because Kestrel has no control groups
+    /// System V objects and POSIX message queues, which start empty), time
+    /// (offsets of the boot-based clocks), and cgroup, which hides nothing because Kestrel has no control groups
     /// to hide.
     pub fn separates(self) -> bool {
-        matches!(self, Kind::Uts | Kind::Cgroup | Kind::Ipc)
+        matches!(self, Kind::Uts | Kind::Cgroup | Kind::Ipc | Kind::Time)
     }
 
     /// The number Linux gives the first namespace of the kind.
@@ -120,10 +120,22 @@ pub struct Names {
 }
 
 /// What a namespace keeps apart, by kind.
+/// A time namespace's clocks: how far its `CLOCK_MONOTONIC` and
+/// `CLOCK_BOOTTIME` (and their variants) are ahead of the kernel's, in
+/// nanoseconds, and whether a process has entered it, after which they
+/// are fixed.
+#[derive(Clone, Copy, Default)]
+pub struct Offsets {
+    pub monotonic: i64,
+    pub boottime: i64,
+    entered: bool,
+}
+
 enum Data {
     Nothing,
     Uts(SpinLock<Names>),
     Ipc(Arc<crate::ipc::Space>),
+    Time(SpinLock<Offsets>),
 }
 
 pub struct Namespace {
@@ -178,6 +190,12 @@ impl Namespace {
             Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
             // A new IPC namespace starts with no objects.
             Data::Ipc(_) => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+            // A new time namespace starts with its parent's offsets, which
+            // can change until a process enters it.
+            Data::Time(offsets) => Data::Time(SpinLock::new(Offsets {
+                entered: false,
+                ..*offsets.lock()
+            })),
             Data::Nothing => Data::Nothing,
         };
         let parent = matches!(from.kind, Kind::Pid | Kind::User).then(|| from.clone());
@@ -224,6 +242,40 @@ impl Namespace {
         }
     }
 
+    /// The clock offsets, of a time namespace (zero for any other).
+    pub fn offsets(&self) -> Offsets {
+        match &self.data {
+            Data::Time(offsets) => *offsets.lock(),
+            _ => Offsets::default(),
+        }
+    }
+
+    /// A process enters the time namespace: its offsets are fixed.
+    pub fn enter_time(&self) {
+        if let Data::Time(offsets) = &self.data {
+            offsets.lock().entered = true;
+        }
+    }
+
+    /// Set the offset of `clock` (`CLOCK_MONOTONIC` 1 or `CLOCK_BOOTTIME`
+    /// 7) to `nanos`: `EACCES` once a process has entered the namespace,
+    /// `EINVAL` for another clock.
+    pub fn set_offset(&self, clock: u64, nanos: i64) -> Result<()> {
+        let Data::Time(offsets) = &self.data else {
+            return Err(Errno::EINVAL);
+        };
+        let mut offsets = offsets.lock();
+        if offsets.entered {
+            return Err(Errno::EACCES);
+        }
+        match clock {
+            1 => offsets.monotonic = nanos,
+            7 => offsets.boottime = nanos,
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(())
+    }
+
     /// How `/proc/<pid>/ns/<name>` shows it.
     pub fn link_text(&self) -> String {
         alloc::format!("{}:[{}]", self.kind.name(), self.number)
@@ -257,6 +309,10 @@ impl Set {
                     let data = match kind {
                         Kind::Uts => Data::Uts(SpinLock::new(Names::default())),
                         Kind::Ipc => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+                        Kind::Time => Data::Time(SpinLock::new(Offsets {
+                            entered: true,
+                            ..Offsets::default()
+                        })),
                         _ => Data::Nothing,
                     };
                     Namespace::make(kind, kind.initial_number(), None, None, 0, data)
@@ -308,9 +364,20 @@ impl Set {
         }
     }
 
+    /// Join `namespace` with `setns`: like [`Set::enter`], but a time
+    /// namespace applies to the caller itself at once, as on Linux.
+    pub fn join(&mut self, namespace: Arc<Namespace>) {
+        if namespace.kind == Kind::Time {
+            namespace.enter_time();
+            self.time = namespace.clone();
+        }
+        self.enter(namespace);
+    }
+
     /// What a child starts with: this, in the "for children" PID and time
-    /// namespaces.
+    /// namespaces (whose offsets are then fixed).
     pub fn for_child(&self) -> Set {
+        self.time_for_children.enter_time();
         Set {
             pid: self.pid_for_children.clone(),
             time: self.time_for_children.clone(),

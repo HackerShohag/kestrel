@@ -38,7 +38,7 @@ const GLOBALS: [&str; 8] = [
     "uptime",
     "version",
 ];
-const PER_PROCESS: [(&str, FileType); 15] = [
+const PER_PROCESS: [(&str, FileType); 16] = [
     ("cmdline", FileType::Regular),
     ("comm", FileType::Regular),
     ("cwd", FileType::Symlink),
@@ -53,6 +53,7 @@ const PER_PROCESS: [(&str, FileType); 15] = [
     ("stat", FileType::Regular),
     ("status", FileType::Regular),
     ("task", FileType::Directory),
+    ("timens_offsets", FileType::Regular),
     ("timerslack_ns", FileType::Regular),
 ];
 
@@ -376,6 +377,20 @@ impl ProcInode {
                     "timerslack_ns" => {
                         let _ = writeln!(out, "{}", shared.controls().timer_slack);
                     }
+                    "timens_offsets" => {
+                        let offsets = shared.namespaces().time_for_children.offsets();
+                        for (name, nanos) in [
+                            ("monotonic", offsets.monotonic),
+                            ("boottime", offsets.boottime),
+                        ] {
+                            let _ = writeln!(
+                                out,
+                                "{name:<10} {:>10} {:>9}",
+                                nanos.div_euclid(1_000_000_000),
+                                nanos.rem_euclid(1_000_000_000)
+                            );
+                        }
+                    }
                     "status" => {
                         let state = match process_state(&shared) {
                             'Z' => "Z (zombie)",
@@ -488,7 +503,11 @@ impl ProcInode {
                 }
             }
             "uptime" => {
-                let now = time::now();
+                // As the reader's time namespace has it.
+                let offset =
+                    family::current().map_or(0, |me| me.namespaces().time.offsets().boottime);
+                let moved = time::now().as_nanos() as i128 + i128::from(offset);
+                let now = core::time::Duration::from_nanos(moved.max(0) as u64);
                 let _ = writeln!(
                     out,
                     "{}.{:02} 0.00",
@@ -528,6 +547,49 @@ fn current_ipc() -> Arc<crate::ipc::Space> {
         .ipc_space()
 }
 
+/// `/proc/<pid>/timens_offsets` written: lines of a clock (its number or
+/// name) and an offset in seconds and nanoseconds, for the time namespace
+/// the process's children go into. Root's (CAP_SYS_TIME).
+fn write_offsets(pid: u32, data: &[u8]) -> Result<usize> {
+    if family::current().is_some_and(|me| me.ids().euid != 0) {
+        return Err(Errno::EPERM);
+    }
+    let namespace = process(pid)?.namespaces().time_for_children;
+    let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut words = line.split_whitespace();
+        let clock = match words.next() {
+            Some("monotonic") => 1,
+            Some("boottime") => 7,
+            Some(number) => number.parse::<u64>().map_err(|_| Errno::EINVAL)?,
+            None => return Err(Errno::EINVAL),
+        };
+        let seconds: i64 = words
+            .next()
+            .ok_or(Errno::EINVAL)?
+            .parse()
+            .map_err(|_| Errno::EINVAL)?;
+        let nanos: i64 = words
+            .next()
+            .ok_or(Errno::EINVAL)?
+            .parse()
+            .map_err(|_| Errno::EINVAL)?;
+        if !(0..1_000_000_000).contains(&nanos) {
+            return Err(Errno::EINVAL);
+        }
+        let total = seconds
+            .checked_mul(1_000_000_000)
+            .and_then(|total| total.checked_add(nanos))
+            .ok_or(Errno::ERANGE)?;
+        // The namespace's clock may not start out negative, as on Linux.
+        if (time::now().as_nanos() as i128) + i128::from(total) < 0 {
+            return Err(Errno::ERANGE);
+        }
+        namespace.set_offset(clock, total)?;
+    }
+    Ok(data.len())
+}
+
 /// The namespace `inode` stands for, if it is a `/proc/<pid>/ns/<name>`
 /// link: what opening it gives, rather than following its text.
 pub fn namespace_of(inode: &Arc<dyn Inode>) -> Option<Arc<crate::namespace::Namespace>> {
@@ -551,6 +613,7 @@ impl Inode for ProcInode {
                 (FileType::Symlink, _) => 0o777,
                 // Settings root may change.
                 (_, Node::SysFile(_)) => 0o644,
+                (_, Node::Entry(_, index)) if PER_PROCESS[index].0 == "timens_offsets" => 0o644,
                 _ => 0o444,
             },
             links: 1,
@@ -586,6 +649,11 @@ impl Inode for ProcInode {
     /// of a `/proc/sys` file does on Linux. What is not a number where a
     /// number is kept is `EINVAL`.
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        if let Node::Entry(pid, index) = self.node
+            && PER_PROCESS[index].0 == "timens_offsets"
+        {
+            return write_offsets(pid, data);
+        }
         let Node::SysFile(index) = self.node else {
             return Err(Errno::EINVAL);
         };
@@ -615,6 +683,7 @@ impl Inode for ProcInode {
     fn truncate(&self, _len: u64) -> Result<()> {
         match self.node {
             Node::SysFile(_) => Ok(()),
+            Node::Entry(_, index) if PER_PROCESS[index].0 == "timens_offsets" => Ok(()),
             _ => Err(Errno::EINVAL),
         }
     }

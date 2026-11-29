@@ -82,6 +82,12 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 /// `personality`'s flag for programs that want a 2.6 version number.
 const UNAME26: u32 = 0x0020000;
+/// `at` moved by `nanos`, never below zero.
+fn shift_time(at: Duration, nanos: i64) -> Duration {
+    let moved = at.as_nanos() as i128 + i128::from(nanos);
+    Duration::from_nanos(moved.clamp(0, i128::from(u64::MAX)) as u64)
+}
+
 /// What the socket options of an Internet socket depend on.
 #[derive(Clone, Copy)]
 struct Inet {
@@ -1483,9 +1489,11 @@ impl Process {
             if self.shared.ids().euid != 0 && new_namespaces & !CLONE_NEWUSER != 0 {
                 return Err(Errno::EPERM);
             }
-            let mut set = self.shared.namespaces().for_child();
+            // Made as unshare makes them, then the child's view: a new
+            // PID or time namespace is the child's own.
+            let mut set = self.shared.namespaces();
             set.unshare(new_namespaces, self.shared.ids().euid)?;
-            Some(set)
+            Some(set.for_child())
         } else {
             None
         };
@@ -3239,17 +3247,18 @@ impl Process {
             Call::TimerfdCreate => {
                 // CLOCK_REALTIME and CLOCK_REALTIME_ALARM count from the
                 // epoch; the others from boot.
-                let realtime = if matches!(a[0], 0 | 8) {
-                    realtime_base()
+                // A time namespace's clocks run ahead of the kernel's.
+                let shift = if matches!(a[0], 0 | 8) {
+                    realtime_base().as_nanos() as i64
                 } else {
-                    Duration::ZERO
+                    self.clock_offset(a[0])
                 };
                 if !matches!(a[0], 0 | 1 | 7 | 8 | 9)
                     || a[1] & !(abi::O_CLOEXEC | abi::O_NONBLOCK) != 0
                 {
                     return Err(Errno::EINVAL);
                 }
-                self.add_file(Arc::new(TimerFd::new(realtime)), a[1])
+                self.add_file(Arc::new(TimerFd::new(shift)), a[1])
             }
             Call::TimerfdSettime => {
                 const TFD_TIMER_ABSTIME: u64 = 1;
@@ -4143,7 +4152,10 @@ impl Process {
             Call::Sysinfo => {
                 let mut info = [0u8; 112];
                 let frames = kestrel_core::mm::frame::stats();
-                info[..8].copy_from_slice(&time::now().as_secs().to_le_bytes());
+                // Rounded up, as Linux does.
+                let uptime = self.to_namespace_time(7, time::now());
+                let seconds = uptime.as_secs() + u64::from(uptime.subsec_nanos() > 0);
+                info[..8].copy_from_slice(&seconds.to_le_bytes());
                 info[32..40].copy_from_slice(&(frames.total as u64 * 4096).to_le_bytes());
                 info[40..48].copy_from_slice(&(frames.free as u64 * 4096).to_le_bytes());
                 let processes = family::processes().len() as u16;
@@ -4322,7 +4334,7 @@ impl Process {
             Call::ClockGettime => {
                 let now = match a[0] {
                     0 | 5 | 8 | 11 => wall_clock(),
-                    1 | 4 | 6 | 7 | 9 => time::now(),
+                    1 | 4 | 6 | 7 | 9 => self.to_namespace_time(a[0], time::now()),
                     id => self.cpu_clock(id).unwrap_or(Err(Errno::EINVAL))?,
                 };
                 let mut out = [0u8; 16];
@@ -4363,12 +4375,12 @@ impl Process {
                     // ends the sleep early.
                     self.sleep_for(duration, a[3])
                 } else {
-                    let epoch = if matches!(a[0], 0 | 5 | 8 | 11) {
-                        realtime_base()
+                    let target = if matches!(a[0], 0 | 5 | 8 | 11) {
+                        duration.saturating_sub(realtime_base())
                     } else {
-                        Duration::ZERO
+                        self.from_namespace_time(a[0], duration)
                     };
-                    self.sleep_until(duration.saturating_sub(epoch))
+                    self.sleep_until(target)
                 }
             }
             Call::SchedYield => {
@@ -7520,6 +7532,28 @@ impl Process {
         self.vfs.stat_as(&self.creds(), &base, &path, follow)
     }
 
+    /// How far the process's time namespace has `clock` ahead of the
+    /// kernel's, in nanoseconds: the monotonic offset for the monotonic
+    /// clocks (1, 4, 6), the boot-time one for 7 and 9, none for others.
+    fn clock_offset(&self, clock: u64) -> i64 {
+        let offsets = self.shared.namespaces().time.offsets();
+        match clock {
+            1 | 4 | 6 => offsets.monotonic,
+            7 | 9 => offsets.boottime,
+            _ => 0,
+        }
+    }
+
+    /// The kernel's `at` on `clock` as the process's time namespace has it.
+    fn to_namespace_time(&self, clock: u64, at: Duration) -> Duration {
+        shift_time(at, self.clock_offset(clock))
+    }
+
+    /// A time on `clock` in the process's time namespace, on the kernel's.
+    fn from_namespace_time(&self, clock: u64, at: Duration) -> Duration {
+        shift_time(at, -self.clock_offset(clock))
+    }
+
     /// The System V objects and message queues of the process's IPC
     /// namespace.
     fn ipc(&self) -> Arc<crate::ipc::Space> {
@@ -7538,7 +7572,7 @@ impl Process {
             return Err(Errno::EPERM);
         }
         let mut set = self.shared.namespaces();
-        set.enter(namespace);
+        set.join(namespace);
         self.shared.set_namespaces(set);
         Ok(0)
     }
