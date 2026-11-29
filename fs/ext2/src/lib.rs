@@ -40,6 +40,7 @@ use core::time::Duration;
 use kestrel_blk::cache::Cache;
 use kestrel_blk::{BLOCK_SIZE as PAGE, Disk};
 use kestrel_core::sync::SpinLock;
+use kestrel_vfs::inode::{ATTRIBUTE_FLAGS, FS_IMMUTABLE_FL, fixed_by, write_allowed};
 use kestrel_vfs::{Change, DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times};
 
 use format::{
@@ -919,6 +920,10 @@ impl Ext2Inode {
             if directory.links == 0 {
                 return Err(Errno::ENOENT);
             }
+            // Nothing is added to an immutable directory.
+            if directory.flags & FS_IMMUTABLE_FL != 0 {
+                return Err(Errno::EPERM);
+            }
             if fs.find(state, &mut directory, name)?.is_some() {
                 return Err(Errno::EEXIST);
             }
@@ -1019,6 +1024,7 @@ impl Inode for Ext2Inode {
                 FileType::Directory => return Err(Errno::EISDIR),
                 _ => return Err(Errno::EINVAL),
             }
+            write_allowed(inode.flags, offset, inode.size)?;
             let wrote = fs.write_data(state, self.number, &mut inode, offset, data);
             if wrote.as_ref().is_ok_and(|&count| count > 0) {
                 let time = now();
@@ -1038,6 +1044,7 @@ impl Inode for Ext2Inode {
                 FileType::Directory => return Err(Errno::EISDIR),
                 _ => return Err(Errno::EINVAL),
             }
+            fixed_by(inode.flags)?;
             let resized = fs.resize(state, &mut inode, len);
             let time = now();
             inode.mtime = time;
@@ -1132,7 +1139,11 @@ impl Inode for Ext2Inode {
             if directory.kind() != FileType::Directory {
                 return Err(Errno::ENOTDIR);
             }
+            if directory.flags & FS_IMMUTABLE_FL != 0 {
+                return Err(Errno::EPERM);
+            }
             let mut target = fs.read_inode(state, child)?;
+            fixed_by(target.flags)?;
             if target.kind() == FileType::Directory {
                 return Err(Errno::EPERM);
             }
@@ -1176,8 +1187,10 @@ impl Inode for Ext2Inode {
             if parent.kind() != FileType::Directory {
                 return Err(Errno::ENOTDIR);
             }
+            fixed_by(parent.flags)?;
             let entry = fs.find(state, &mut parent, name)?.ok_or(Errno::ENOENT)?;
             let mut child = fs.read_inode(state, entry.inode)?;
+            fixed_by(child.flags)?;
             let is_directory = child.kind() == FileType::Directory;
             match (directory, is_directory) {
                 (true, false) => return Err(Errno::ENOTDIR),
@@ -1260,6 +1273,7 @@ impl Inode for Ext2Inode {
     fn set_attributes(&self, change: &Change) -> Result<()> {
         self.change(|fs, state| {
             let mut inode = fs.read_inode(state, self.number)?;
+            fixed_by(inode.flags)?;
             let mut permissions = inode.mode & 0o7777;
             let (mut uid, mut gid) = (inode.uid, inode.gid);
             let mut times = Times {
@@ -1302,6 +1316,8 @@ impl Inode for Ext2Inode {
             }
             let child = entry.inode;
             let mut moved = fs.read_inode(state, child)?;
+            fixed_by(from.flags)?;
+            fixed_by(moved.flags)?;
             let kind = moved.kind();
             let moving_directory = kind == FileType::Directory;
             // The same directory's inode is read again after each change.
@@ -1309,12 +1325,17 @@ impl Inode for Ext2Inode {
             if to.kind() != FileType::Directory {
                 return Err(Errno::ENOTDIR);
             }
+            if to.flags & FS_IMMUTABLE_FL != 0 {
+                return Err(Errno::EPERM);
+            }
             let existing = fs.find(state, &mut to, new_name)?;
             let time = now();
             match existing {
                 Some(existing) if existing.inode == child => return Ok(()),
                 Some(existing) => {
                     let mut replaced = fs.read_inode(state, existing.inode)?;
+                    fixed_by(replaced.flags)?;
+                    fixed_by(to.flags)?;
                     match (moving_directory, replaced.kind() == FileType::Directory) {
                         (true, false) => return Err(Errno::ENOTDIR),
                         (false, true) => return Err(Errno::EISDIR),
@@ -1368,6 +1389,27 @@ impl Inode for Ext2Inode {
     /// Linux's ext2 has no `fallocate`.
     fn can_allocate(&self) -> bool {
         false
+    }
+
+    /// The attribute flags are `i_flags`' immutable and append-only bits,
+    /// which have the same values; the others ext2 keeps (the htree index
+    /// mark among them) are not shown or changed.
+    fn attribute_flags(&self) -> Option<u32> {
+        let mut state = self.fs.state.lock();
+        let inode = self.fs.read_inode(&mut state, self.number).ok()?;
+        Some(inode.flags & ATTRIBUTE_FLAGS)
+    }
+
+    fn set_attribute_flags(&self, flags: u32) -> Result<()> {
+        if flags & !ATTRIBUTE_FLAGS != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.change(|fs, state| {
+            let mut inode = fs.read_inode(state, self.number)?;
+            inode.flags = (inode.flags & !ATTRIBUTE_FLAGS) | flags;
+            inode.ctime = now();
+            fs.write_inode(state, self.number, &inode)
+        })
     }
 
     fn sync(&self) -> Result<()> {

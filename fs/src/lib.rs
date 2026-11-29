@@ -422,6 +422,62 @@ mod tests {
     }
 
     #[test]
+    fn immutable_and_append_only_files() {
+        use crate::inode::{FS_APPEND_FL, FS_IMMUTABLE_FL};
+        use crate::vfs::OpenOptions;
+        let (vfs, root) = tree();
+        write(&vfs, &root, "/fixed", b"old");
+        write(&vfs, &root, "/log", b"one");
+        mkdir(&vfs, &root, "/shut");
+        let inode = |path: &str| vfs.resolve(&root, path, true).unwrap().inode().clone();
+        assert_eq!(
+            inode("/fixed").set_attribute_flags(0x80),
+            Err(Errno::EOPNOTSUPP)
+        );
+        inode("/fixed")
+            .set_attribute_flags(FS_IMMUTABLE_FL)
+            .unwrap();
+        inode("/log").set_attribute_flags(FS_APPEND_FL).unwrap();
+        inode("/shut").set_attribute_flags(FS_IMMUTABLE_FL).unwrap();
+        assert_eq!(inode("/log").attribute_flags(), Some(FS_APPEND_FL));
+        let writing = OpenOptions {
+            write: true,
+            ..OpenOptions::default()
+        };
+        let appending = OpenOptions {
+            append: true,
+            ..writing
+        };
+        let perm = Some(Errno::EPERM);
+        assert_eq!(vfs.open(&root, "/fixed", writing).err(), perm);
+        assert_eq!(vfs.open(&root, "/log", writing).err(), perm);
+        assert!(vfs.open(&root, "/log", appending).is_ok());
+        assert_eq!(inode("/fixed").write_at(0, b"x").err(), perm);
+        assert_eq!(inode("/log").write_at(0, b"x").err(), perm);
+        assert_eq!(inode("/log").write_at(3, b"two"), Ok(3));
+        assert_eq!(inode("/fixed").truncate(0).err(), perm);
+        assert_eq!(vfs.unlink(&root, "/fixed", false).err(), perm);
+        assert_eq!(vfs.unlink(&root, "/log", false).err(), perm);
+        assert_eq!(vfs.rename(&root, "/fixed", &root, "/moved").err(), perm);
+        assert_eq!(vfs.link(&root, "/log", "/again").err(), perm);
+        assert_eq!(
+            vfs.open(
+                &root,
+                "/shut/new",
+                OpenOptions {
+                    create: true,
+                    ..writing
+                }
+            )
+            .err(),
+            perm
+        );
+        // Cleared, it is an ordinary file again.
+        inode("/fixed").set_attribute_flags(0).unwrap();
+        assert!(vfs.unlink(&root, "/fixed", false).is_ok());
+    }
+
+    #[test]
     fn a_copy_has_mounts_of_its_own() {
         let (vfs, root) = tree();
         mkdir(&vfs, &root, "/a");

@@ -590,6 +590,16 @@ impl Vfs {
             {
                 self.writable(metadata.device)?;
             }
+            // An immutable file is not opened to write, an append-only one
+            // only to append (EPERM, before permissions, as on Linux).
+            let flags = location.inode.attribute_flags().unwrap_or(0);
+            if writes
+                && (flags & crate::inode::FS_IMMUTABLE_FL != 0
+                    || (flags & crate::inode::FS_APPEND_FL != 0
+                        && (!options.append || options.truncate)))
+            {
+                return Err(Errno::EPERM);
+            }
             let want = if options.read { READ } else { 0 } | if writes { WRITE } else { 0 };
             creds.check(&metadata, want)?;
         }

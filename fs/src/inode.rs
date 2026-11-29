@@ -177,6 +177,39 @@ pub struct DirEntry {
     pub kind: FileType,
 }
 
+/// `FS_IMMUTABLE_FL`: nothing about the inode may change, nor may it be
+/// written, removed, renamed or linked to; in a directory nothing may be
+/// added or removed.
+pub const FS_IMMUTABLE_FL: u32 = 0x10;
+/// `FS_APPEND_FL`: the file may only grow at its end, and the inode is
+/// otherwise as immutable; in a directory entries may be added, not
+/// removed.
+pub const FS_APPEND_FL: u32 = 0x20;
+/// The attribute flags (`chattr`) Kestrel's file systems keep and honour.
+pub const ATTRIBUTE_FLAGS: u32 = FS_IMMUTABLE_FL | FS_APPEND_FL;
+
+/// `EPERM` if attribute flags `flags` keep the inode as it is: what an
+/// immutable or append-only inode refuses (its attributes, truncation,
+/// its removal and renaming, links to it).
+pub fn fixed_by(flags: u32) -> Result<()> {
+    if flags & ATTRIBUTE_FLAGS != 0 {
+        Err(Errno::EPERM)
+    } else {
+        Ok(())
+    }
+}
+
+/// `EPERM` if attribute flags `flags` refuse a write at `offset` of a
+/// file `size` long: none to an immutable file, none but at the end to an
+/// append-only one.
+pub fn write_allowed(flags: u32, offset: u64, size: u64) -> Result<()> {
+    if flags & FS_IMMUTABLE_FL != 0 || (flags & FS_APPEND_FL != 0 && offset < size) {
+        Err(Errno::EPERM)
+    } else {
+        Ok(())
+    }
+}
+
 /// A file, directory, link or device node of some file system. Every
 /// operation has a default that fails the way Linux does for an inode of
 /// the wrong kind, so a file system implements what applies.
@@ -277,6 +310,20 @@ pub trait Inode: Send + Sync {
 
     /// Whether `fallocate` works on this file system: some, as Linux's
     /// ext2, do not have it at all (`EOPNOTSUPP`).
+    /// The attribute flags (`FS_IOC_GETFLAGS`); `None` for a file system
+    /// that keeps none (`ENOTTY`).
+    fn attribute_flags(&self) -> Option<u32> {
+        None
+    }
+
+    /// Set the attribute flags (`FS_IOC_SETFLAGS`): `ENOTTY` for a file
+    /// system that keeps none, `EOPNOTSUPP` for flags it does not honour
+    /// (anything outside [`ATTRIBUTE_FLAGS`]). Who may is the caller's to
+    /// check.
+    fn set_attribute_flags(&self, _flags: u32) -> Result<()> {
+        Err(Errno::ENOTTY)
+    }
+
     fn can_allocate(&self) -> bool {
         true
     }

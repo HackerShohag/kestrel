@@ -485,3 +485,39 @@ fn an_image_another_mkfs_made() {
     check_counts(&device);
     std::fs::write(&path, &*device.image.lock()).unwrap();
 }
+
+#[test]
+fn immutable_and_append_only_flags_are_kept_on_disk() {
+    use kestrel_vfs::inode::{FS_APPEND_FL, FS_IMMUTABLE_FL};
+    let (device, disk) = disk(4 << 20, 1024);
+    let root = mount(disk).unwrap();
+    let fixed = root
+        .create("fixed", FileType::Regular, 0o644, (0, 0))
+        .unwrap();
+    let log = root
+        .create("log", FileType::Regular, 0o644, (0, 0))
+        .unwrap();
+    log.write_at(0, b"one").unwrap();
+    assert_eq!(fixed.set_attribute_flags(0x80), Err(Errno::EOPNOTSUPP));
+    fixed.set_attribute_flags(FS_IMMUTABLE_FL).unwrap();
+    log.set_attribute_flags(FS_APPEND_FL).unwrap();
+    let perm = Err(Errno::EPERM);
+    assert_eq!(fixed.write_at(0, b"x"), perm.map(|()| 0));
+    assert_eq!(log.write_at(0, b"x"), perm.map(|()| 0));
+    assert_eq!(log.write_at(3, b"two"), Ok(3));
+    assert_eq!(log.truncate(0), perm);
+    assert_eq!(root.unlink("fixed", false), perm);
+    assert_eq!(root.unlink("log", false), perm);
+    assert_eq!(root.link("again", &fixed), perm);
+    // Kept on disk: still there after a remount.
+    let root = again(&device);
+    let fixed = root.lookup("fixed").unwrap();
+    assert_eq!(fixed.attribute_flags(), Some(FS_IMMUTABLE_FL));
+    assert_eq!(
+        root.lookup("log").unwrap().attribute_flags(),
+        Some(FS_APPEND_FL)
+    );
+    fixed.set_attribute_flags(0).unwrap();
+    assert!(root.unlink("fixed", false).is_ok());
+    check_counts(&device);
+}

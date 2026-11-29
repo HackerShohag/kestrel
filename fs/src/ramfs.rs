@@ -13,7 +13,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kestrel_core::sync::SpinLock;
 
 use crate::errno::{Errno, Result};
-use crate::inode::{Change, DirEntry, FileType, FsStats, Inode, Metadata, Times, clock};
+use crate::inode::{
+    ATTRIBUTE_FLAGS, Change, DirEntry, FS_IMMUTABLE_FL, FileType, FsStats, Inode, Metadata, Times,
+    clock, fixed_by, write_allowed,
+};
 use crate::sparse::Sparse;
 
 /// The longest name a directory entry may have.
@@ -58,6 +61,8 @@ struct State {
     /// Set when a directory is being removed: nothing can be added to it
     /// any more.
     removed: bool,
+    /// Attribute flags (`chattr`).
+    flags: u32,
 }
 
 /// A file, directory, link or node of a RAM file system.
@@ -143,6 +148,7 @@ impl RamInode {
                 times: Times::now(),
                 links: if kind == FileType::Directory { 2 } else { 1 },
                 removed: false,
+                flags: 0,
             }),
             this: this.clone(),
         })
@@ -173,11 +179,19 @@ impl RamInode {
     }
 
     /// Add `child` as `name` to this directory.
+    fn flags(&self) -> u32 {
+        self.state.lock().flags
+    }
+
     fn insert(&self, name: &str, child: Arc<RamInode>) -> Result<()> {
         Self::check_name(name)?;
         let mut state = self.state.lock();
         if state.removed {
             return Err(Errno::ENOENT);
+        }
+        // Nothing is added to an immutable directory.
+        if state.flags & FS_IMMUTABLE_FL != 0 {
+            return Err(Errno::EPERM);
         }
         let Content::Directory { entries, .. } = &mut state.content else {
             return Err(Errno::ENOTDIR);
@@ -232,9 +246,11 @@ impl Inode for RamInode {
 
     fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         let mut state = self.state.lock();
+        let flags = state.flags;
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
         };
+        write_allowed(flags, offset, data.len())?;
         // Pages a write adds count against the file system's limit.
         let growth = data.growth(offset, bytes.len());
         if growth > 0 {
@@ -255,6 +271,7 @@ impl Inode for RamInode {
 
     fn truncate(&self, len: u64) -> Result<()> {
         let mut state = self.state.lock();
+        fixed_by(state.flags)?;
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
         };
@@ -310,6 +327,7 @@ impl Inode for RamInode {
         if target.kind == FileType::Directory {
             return Err(Errno::EPERM);
         }
+        fixed_by(target.flags())?;
         self.insert(name, target.clone())?;
         let mut state = target.state.lock();
         state.links += 1;
@@ -319,8 +337,11 @@ impl Inode for RamInode {
 
     fn unlink(&self, name: &str, directory: bool) -> Result<()> {
         // Never two inodes' locks at once: the child is checked under its
-        // own lock, then the name removed under the parent's.
+        // own lock, then the name removed under the parent's. Neither may
+        // be immutable or append-only.
+        fixed_by(self.flags())?;
         let child = self.lookup_own(name)?;
+        fixed_by(child.flags())?;
         match (directory, child.kind == FileType::Directory) {
             (true, false) => return Err(Errno::ENOTDIR),
             (false, true) => return Err(Errno::EISDIR),
@@ -368,6 +389,7 @@ impl Inode for RamInode {
 
     fn set_attributes(&self, change: &Change) -> Result<()> {
         let mut state = self.state.lock();
+        fixed_by(state.flags)?;
         let State {
             permissions,
             uid,
@@ -376,6 +398,20 @@ impl Inode for RamInode {
             ..
         } = &mut *state;
         change.apply(permissions, uid, gid, times);
+        Ok(())
+    }
+
+    fn attribute_flags(&self) -> Option<u32> {
+        Some(self.flags())
+    }
+
+    fn set_attribute_flags(&self, flags: u32) -> Result<()> {
+        if flags & !ATTRIBUTE_FLAGS != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut state = self.state.lock();
+        state.flags = flags;
+        state.times.changed = clock();
         Ok(())
     }
 
@@ -409,6 +445,17 @@ impl Inode for RamInode {
         let child = self.lookup_own(name)?;
         if target.inode == self.inode && name == new_name {
             return Ok(());
+        }
+        // Out of a directory entries may leave, of an inode that may move,
+        // into one that takes entries.
+        fixed_by(self.flags())?;
+        fixed_by(child.flags())?;
+        if target.flags() & FS_IMMUTABLE_FL != 0 {
+            return Err(Errno::EPERM);
+        }
+        if let Ok(existing) = target.lookup_own(new_name) {
+            fixed_by(existing.flags())?;
+            fixed_by(target.flags())?;
         }
         let moving_directory = child.kind == FileType::Directory;
         if let Ok(existing) = target.lookup_own(new_name) {
@@ -462,6 +509,9 @@ impl Inode for RamInode {
         let (first, second) = (self.lookup_own(name)?, target.lookup_own(other)?);
         if Arc::ptr_eq(&first, &second) {
             return Ok(());
+        }
+        for inode in [self, &target, &first, &second] {
+            fixed_by(inode.flags())?;
         }
         let same = target.inode == self.inode;
         let (first_directory, second_directory) = (
