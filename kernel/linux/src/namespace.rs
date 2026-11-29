@@ -88,7 +88,8 @@ impl Kind {
     /// System V objects and POSIX message queues, which start empty), mount
     /// (a copy of the mounts, private: no propagation), PID (process and
     /// thread IDs of their own, from 1), user (how user and group IDs look,
-    /// through maps; it grants no privilege), time
+    /// through maps; it grants no privilege), network (a stack of its own,
+    /// loopback down at first), time
     /// (offsets of the boot-based clocks), and cgroup, which hides nothing because Kestrel has no control groups
     /// to hide.
     pub fn separates(self) -> bool {
@@ -101,6 +102,7 @@ impl Kind {
                 | Kind::Mount
                 | Kind::Pid
                 | Kind::User
+                | Kind::Net
         )
     }
 
@@ -259,6 +261,8 @@ pub const OVERFLOW_ID: u32 = 65534;
 
 enum Data {
     Nothing,
+    /// A network namespace's stack.
+    Net(Arc<kestrel_net::Stack>),
     /// `None`: the first user namespace, whose IDs are the kernel's.
     User(Option<SpinLock<Maps>>),
     /// `None`: the first PID namespace, whose numbers are the kernel's.
@@ -326,6 +330,8 @@ impl Namespace {
             Data::Uts(names) => Data::Uts(SpinLock::new(names.lock().clone())),
             // A new IPC namespace starts with no objects.
             Data::Ipc(_) => Data::Ipc(Arc::new(crate::ipc::Space::new())),
+            // A new network namespace has a stack of its own, loopback down.
+            Data::Net(_) => Data::Net(crate::socket::new_stack()),
             // A new user namespace maps nothing until its maps are written.
             Data::User(_) => Data::User(Some(SpinLock::new(Maps {
                 uid: None,
@@ -557,6 +563,14 @@ impl Namespace {
         }
     }
 
+    /// The network stack, of a network namespace.
+    pub fn stack(&self) -> Arc<kestrel_net::Stack> {
+        match &self.data {
+            Data::Net(stack) => stack.clone(),
+            _ => unreachable!("only a network namespace has a stack"),
+        }
+    }
+
     /// The tree, of a mount namespace.
     pub fn vfs(&self) -> VfsRef {
         match &self.data {
@@ -640,6 +654,7 @@ impl Set {
                         Kind::Mount => Data::Mount(None),
                         Kind::Pid => Data::Pid(None),
                         Kind::User => Data::User(None),
+                        Kind::Net => Data::Net(crate::socket::stack().clone()),
                         Kind::Time => Data::Time(SpinLock::new(Offsets {
                             entered: true,
                             ..Offsets::default()

@@ -198,6 +198,9 @@ pub struct Stack {
     ping: SpinLock<BTreeMap<u16, Arc<Udp>>>,
     raw: SpinLock<BTreeMap<u32, Arc<raw::Raw>>>,
     next_raw: AtomicU32,
+    /// Whether loopback is up: a stack made for a new network namespace
+    /// starts with it down, as on Linux, and reaches nothing then.
+    up: AtomicBool,
     /// TCP ports in use: bound, listening, or the local port of an outgoing
     /// connection.
     tcp_ports: SpinLock<BTreeSet<u16>>,
@@ -218,6 +221,7 @@ impl Stack {
             ping: SpinLock::new(BTreeMap::new()),
             raw: SpinLock::new(BTreeMap::new()),
             next_raw: AtomicU32::new(0),
+            up: AtomicBool::new(true),
             tcp_ports: SpinLock::new(BTreeSet::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
             next_id: AtomicU32::new(0x1234_5678),
@@ -227,6 +231,22 @@ impl Stack {
 
     fn now(&self) -> Duration {
         (self.hooks.now)()
+    }
+
+    /// Whether loopback is up (`IFF_UP`).
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::Acquire)
+    }
+
+    /// Bring loopback up or down. Down, nothing is sent or received.
+    pub fn set_up(&self, up: bool) {
+        self.up.store(up, Ordering::Release);
+    }
+
+    /// Whether a packet for `address` gets anywhere: an address of this
+    /// host, while loopback is up.
+    fn reachable(&self, address: Address) -> bool {
+        self.is_up() && is_local(address)
     }
 
     fn shard(&self, quad: &Quad) -> &SpinLock<BTreeMap<Quad, Arc<Connection>>> {
@@ -307,7 +327,7 @@ impl Stack {
         let Some(ip) = Packet::decode(packet) else {
             return Vec::new();
         };
-        if !is_local(ip.destination) {
+        if !self.reachable(ip.destination) {
             return Vec::new();
         }
         self.raw_input(&ip, packet);
@@ -800,7 +820,7 @@ impl Socket {
     pub fn connect(&self, peer: Endpoint) -> Result<()> {
         self.check_family(peer.address)?;
         let peer = to_this_host(peer);
-        if !is_local(peer.address) {
+        if !self.stack.reachable(peer.address) {
             return Err(Errno::ENETUNREACH);
         }
         let mut state = self.state.lock();
@@ -976,7 +996,7 @@ impl Socket {
                 .map(|peer| to_this_host(peer).address)
                 .or(connected)
                 .ok_or(Errno::EDESTADDRREQ)?;
-            if !is_local(peer) {
+            if !self.stack.reachable(peer) {
                 return Err(Errno::ENETUNREACH);
             }
             return self.stack.send_raw(&raw, data, peer);
@@ -996,7 +1016,7 @@ impl Socket {
             return Err(Errno::EINVAL);
         };
         let peer = to_this_host(peer.or(*connected).ok_or(Errno::EDESTADDRREQ)?);
-        if !is_local(peer.address) {
+        if !self.stack.reachable(peer.address) {
             return Err(Errno::ENETUNREACH);
         }
         let source = source_for(socket.local.address, peer.address)?;

@@ -468,3 +468,23 @@ fn more_is_coming() {
     assert_eq!(&buffer[..len], b"part one, two");
     assert_eq!(b.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
 }
+
+#[test]
+fn a_stack_whose_loopback_is_down_reaches_nothing() {
+    let stack = stack();
+    stack.set_up(false);
+    assert!(!stack.is_up());
+    let server = listening(&stack, 7500, 8);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(client.connect(at(7500)), Err(Errno::ENETUNREACH));
+    let udp = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    assert_eq!(
+        udp.send_to(b"x", Some(at(7501)), false),
+        Err(Errno::ENETUNREACH)
+    );
+    // Up again, it works.
+    stack.set_up(true);
+    let again = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(again.connect(at(7500)), Ok(()));
+    drop(server);
+}

@@ -1958,10 +1958,9 @@ fn node_name() -> [u8; 65] {
 
 /// A UTS namespace: a child that makes one names its host apart from its
 /// parent, sees another `/proc/self/ns/uts`, and comes back with
-/// `setns`. Kinds that cannot be kept apart yet are refused.
+/// `setns`.
 fn uts_namespace(checks: &mut Checks) {
     const CLONE_NEWUTS: u64 = 0x400_0000;
-    const CLONE_NEWNET: u64 = 0x4000_0000;
     let before = node_name();
     let link = |out: &mut [u8; 64]| {
         let mut buffer = [0u8; 128];
@@ -1988,7 +1987,6 @@ fn uts_namespace(checks: &mut Checks) {
         let old_len = link(&mut old_link);
         let old_number = number();
         let old = open("/proc/self/ns/uts", 0, 0);
-        let refused = call(nr::UNSHARE, CLONE_NEWNET, 0, 0) == -22;
         let unshared = call(nr::UNSHARE, CLONE_NEWUTS, 0, 0) == 0;
         let named = call(nr::SETHOSTNAME, b"inside".as_ptr() as u64, 6, 0) == 0;
         let inside = &node_name()[..7] == b"inside\0";
@@ -2000,15 +1998,52 @@ fn uts_namespace(checks: &mut Checks) {
             && call(nr::SETNS, old as u64, CLONE_NEWUTS, 0) == 0
             && node_name() == before
             && number() == old_number;
-        exit(u64::from(
-            !(refused && unshared && named && inside && moved && back),
-        ));
+        exit(u64::from(!(unshared && named && inside && moved && back)));
     }
     let status = wait(child);
     checks.check(
         "uts namespaces",
         status == Some(0) && node_name() == before,
         "a UTS namespace did not keep its host name apart, or setns did not bring the child back",
+    );
+}
+
+/// A network namespace: a stack of its own whose loopback starts down
+/// (nothing is reachable), and, once up, without its parent's listeners.
+fn network_namespace(checks: &mut Checks) {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const SIOCGIFFLAGS: u64 = 0x8913;
+    const SIOCSIFFLAGS: u64 = 0x8914;
+    const ENETUNREACH: i64 = -101;
+    const ECONNREFUSED: i64 = -111;
+    let server = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let address = loopback(7790);
+    let listening = call(nr::BIND, server, address.as_ptr() as u64, 16) == 0
+        && call(nr::LISTEN, server, 8, 0) == 0;
+    let child = fork();
+    if child == 0 {
+        let unshared = call(nr::UNSHARE, CLONE_NEWNET, 0, 0) == 0;
+        let first = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+        let unreachable = call(nr::CONNECT, first, address.as_ptr() as u64, 16) == ENETUNREACH;
+        let mut ifreq = [0u8; 40];
+        ifreq[..2].copy_from_slice(b"lo");
+        let down = call(nr::IOCTL, first, SIOCGIFFLAGS, ifreq.as_mut_ptr() as u64) == 0
+            && ifreq[16] & 1 == 0;
+        ifreq[16] |= 1;
+        let up = call(nr::IOCTL, first, SIOCSIFFLAGS, ifreq.as_mut_ptr() as u64) == 0;
+        let second = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+        let apart = call(nr::CONNECT, second, address.as_ptr() as u64, 16) == ECONNREFUSED;
+        exit(u64::from(!(unshared && unreachable && down && up && apart)));
+    }
+    let status = wait(child);
+    let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let still = call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0;
+    call(nr::CLOSE, client, 0, 0);
+    call(nr::CLOSE, server, 0, 0);
+    checks.check(
+        "network namespaces",
+        listening && status == Some(0) && still,
+        "a network namespace shared its parent's stack, or its loopback was not down at first",
     );
 }
 
@@ -3822,6 +3857,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     mount_namespace(&mut checks);
     pid_namespace(&mut checks);
     user_namespace(&mut checks);
+    network_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
     system_files(&mut checks);

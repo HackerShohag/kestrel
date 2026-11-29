@@ -5226,9 +5226,14 @@ impl Process {
             (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _, _) => return Err(Errno::EPROTONOSUPPORT),
             _ => return Err(Errno::EINVAL),
         };
-        let fd = self
-            .files()
-            .add(Arc::new(SocketFile::new(family, kind)), close_on_exec)?;
+        let fd = self.files().add(
+            Arc::new(SocketFile::new(
+                self.shared.namespaces().net.stack(),
+                family,
+                kind,
+            )),
+            close_on_exec,
+        )?;
         self.files().set_nonblocking(fd as u64, nonblocking)?;
         Ok(fd as u64)
     }
@@ -9287,7 +9292,14 @@ impl Process {
         if netdev::is_interface_request(request) {
             let mut ifreq = [0u8; netdev::IFREQ_SIZE];
             self.memory().read(argument, &mut ifreq)?;
-            netdev::answer(request, &mut ifreq, self.shared.ids().euid == 0)?;
+            let stack = self.shared.namespaces().net.stack();
+            netdev::answer(
+                request,
+                &mut ifreq,
+                self.shared.ids().euid == 0,
+                stack.is_up(),
+                |up| stack.set_up(up),
+            )?;
             self.memory().write(argument, &ifreq)?;
             return Ok(0);
         }

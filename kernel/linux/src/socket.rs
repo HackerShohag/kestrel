@@ -11,8 +11,8 @@
 //! `MSG_DONTWAIT` tries once. TCP's timers run on a kernel task that
 //! sleeps until the earliest deadline, and not at all while there is none.
 
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::Once;
@@ -28,7 +28,9 @@ use crate::signal::SIGPIPE;
 
 static STACK: Once<Arc<Stack>> = Once::new();
 static TIMERS: WaitQueue = WaitQueue::new();
-static ARMED: AtomicBool = AtomicBool::new(false);
+/// Bumped whenever some stack arms a timer: every stack's timer task
+/// looks again when it changes.
+static ARMS: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> Duration {
     time::now()
@@ -39,43 +41,56 @@ fn changed() {
 }
 
 fn timer_armed() {
-    ARMED.store(true, Ordering::Release);
+    ARMS.fetch_add(1, Ordering::Release);
     TIMERS.wake_all();
 }
 
-/// The network stack, made (with its timer task) on first use.
-pub fn stack() -> &'static Arc<Stack> {
-    STACK.call_once(|| {
-        let stack = Stack::new(
-            cpu::present_count(),
-            Hooks {
-                now,
-                changed,
-                timer_armed,
-            },
-        );
-        let timers = stack.clone();
-        let started = kestrel_sched::spawn("net timers", move || {
-            loop {
-                ARMED.store(false, Ordering::Release);
-                let next = timers.run_timers();
-                let armed = || ARMED.load(Ordering::Acquire).then_some(());
-                match next {
-                    Some(deadline) => {
-                        let wait = deadline.saturating_sub(time::now());
-                        if !wait.is_zero() {
-                            let _ = TIMERS.wait_until_timeout(wait, armed);
-                        }
-                    }
-                    None => TIMERS.wait_until(armed),
-                }
+/// A stack with its timer task, which holds it weakly and ends with it.
+fn make_stack() -> Arc<Stack> {
+    let stack = Stack::new(
+        cpu::present_count(),
+        Hooks {
+            now,
+            changed,
+            timer_armed,
+        },
+    );
+    let timers: Weak<Stack> = Arc::downgrade(&stack);
+    let started = kestrel_sched::spawn("net timers", move || {
+        loop {
+            let seen = ARMS.load(Ordering::Acquire);
+            let Some(stack) = timers.upgrade() else {
+                return;
+            };
+            let next = stack.run_timers();
+            drop(stack);
+            let armed = || (ARMS.load(Ordering::Acquire) != seen).then_some(());
+            // Without a deadline, now and then to see whether the stack
+            // is gone.
+            let wait = next.map_or(Duration::from_secs(1), |deadline| {
+                deadline.saturating_sub(time::now())
+            });
+            if !wait.is_zero() {
+                let _ = TIMERS.wait_until_timeout(wait, armed);
             }
-        });
-        if started.is_none() {
-            kestrel_core::warn!("net: no task for TCP timers; retransmission will not happen");
         }
-        stack
-    })
+    });
+    if started.is_none() {
+        kestrel_core::warn!("net: no task for TCP timers; retransmission will not happen");
+    }
+    stack
+}
+
+/// The network stack of the first network namespace, made on first use.
+pub fn stack() -> &'static Arc<Stack> {
+    STACK.call_once(make_stack)
+}
+
+/// A stack for a new network namespace: its loopback starts down.
+pub fn new_stack() -> Arc<Stack> {
+    let stack = make_stack();
+    stack.set_up(false);
+    stack
 }
 
 /// Try `op`; while it would wait and `block` says to, wait until `ready`
@@ -99,9 +114,10 @@ pub struct SocketFile {
 }
 
 impl SocketFile {
-    pub fn new(family: Family, kind: Kind) -> SocketFile {
+    /// A socket on `stack`, its creator's network namespace's.
+    pub fn new(stack: Arc<Stack>, family: Family, kind: Kind) -> SocketFile {
         SocketFile {
-            socket: Socket::new(stack().clone(), family, kind),
+            socket: Socket::new(stack, family, kind),
         }
     }
 
