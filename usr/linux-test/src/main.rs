@@ -2533,6 +2533,38 @@ fn spawn(run: extern "C" fn(u64) -> i32, index: usize) -> i64 {
     }
 }
 
+/// What a child that shares the memory (`CLONE_VM`) writes.
+static VM_WORD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn write_shared(value: u64) -> i32 {
+    VM_WORD.store(value, core::sync::atomic::Ordering::Release);
+    0
+}
+
+/// `CLONE_VM` without `CLONE_THREAD` (`vfork`, `posix_spawn`): a new
+/// process in the very memory of its parent, which sees what it wrote.
+fn shared_memory_process(checks: &mut Checks) {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_VFORK: u64 = 0x4000;
+    const SIGCHLD: u64 = 17;
+    // SAFETY: the last stack is free once the threads test has joined its
+    // sleeper; the top two words hand the function and its argument to
+    // `thread_clone`.
+    let child = unsafe {
+        let stack = &raw mut STACKS[THREADS] as *mut u64;
+        let top = stack.add(4096);
+        top.sub(1).write(0x5eed);
+        top.sub(2).write(write_shared as usize as u64);
+        thread_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, top.sub(2) as u64, 0, 0, 0)
+    };
+    let status = if child > 0 { wait(child) } else { None };
+    checks.check(
+        "clone_vm shares memory",
+        status == Some(0) && VM_WORD.load(core::sync::atomic::Ordering::Acquire) == 0x5eed,
+        "a CLONE_VM child's write did not reach its parent",
+    );
+}
+
 /// Wait for thread `index` to end, as `pthread_join` does.
 fn join(index: usize) {
     use core::sync::atomic::Ordering;
@@ -3860,6 +3892,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     network_namespace(&mut checks);
     timers(&mut checks);
     threads(&mut checks);
+    shared_memory_process(&mut checks);
     system_files(&mut checks);
     event_files(&mut checks);
     unix_sockets(&mut checks);

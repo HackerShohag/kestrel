@@ -348,7 +348,9 @@ pub struct Program<'a> {
 pub struct Group {
     /// The tree of its mount namespace, for naming its files.
     vfs: SpinLock<crate::namespace::VfsRef>,
-    memory: SpinLock<Memory>,
+    /// Its memory: its own, or (`CLONE_VM` without `CLONE_THREAD`, as
+    /// `vfork` and `posix_spawn` do) its parent's, until it runs a program.
+    memory: SpinLock<Arc<SpinLock<Memory>>>,
     files: SpinLock<Files>,
     cwd: SpinLock<Arc<Location>>,
     /// Its root directory (`chroot`), `None` for the file system's.
@@ -422,7 +424,7 @@ impl Drop for Group {
 impl Group {
     fn new(
         vfs: crate::namespace::VfsRef,
-        memory: Memory,
+        memory: Arc<SpinLock<Memory>>,
         files: Files,
         cwd: Arc<Location>,
         actions: [Action; signal::NSIG as usize],
@@ -446,8 +448,8 @@ impl Group {
     }
 
     /// The memory, for `futex`, whose keys are addresses in it.
-    pub fn memory(&self) -> &SpinLock<Memory> {
-        &self.memory
+    pub fn memory(&self) -> Arc<SpinLock<Memory>> {
+        self.memory.lock().clone()
     }
 }
 
@@ -482,13 +484,13 @@ impl family::Inspect for Group {
 
     fn peek(&self, address: u64) -> Result<u64> {
         let mut word = [0u8; 8];
-        self.memory.lock().read(address, &mut word)?;
+        self.memory().lock().read(address, &mut word)?;
         Ok(u64::from_le_bytes(word))
     }
 
     fn poke(&self, address: u64, value: u64) -> Result<()> {
         // As a debugger writes code: what the program may only read too.
-        self.memory.lock().fill(address, &value.to_le_bytes())
+        self.memory().lock().fill(address, &value.to_le_bytes())
     }
 
     fn fd_info(&self, fd: usize) -> Option<String> {
@@ -526,16 +528,17 @@ impl family::Inspect for Group {
     }
 
     fn region_use(&self) -> alloc::collections::BTreeMap<u64, (u64, bool)> {
-        self.memory.lock().usage()
+        self.memory().lock().usage()
     }
 
     fn memory_use(&self) -> (u64, u64) {
-        let memory = self.memory.lock();
+        let memory = self.memory();
+        let memory = memory.lock();
         (memory.mapped(), memory.locked())
     }
 
     fn maps(&self) -> Vec<(u64, u64, [u8; 4])> {
-        let regions = self.memory.lock().regions();
+        let regions = self.memory().lock().regions();
         regions
             .into_iter()
             .map(|(start, end, protection, shared)| {
@@ -570,6 +573,9 @@ pub struct Process {
     /// The tree of its mount namespace.
     vfs: crate::namespace::VfsRef,
     group: Arc<Group>,
+    /// The group's memory, held here so that it is reached without the
+    /// group's lock; `execve` replaces both.
+    memory: Arc<SpinLock<Memory>>,
     /// The address space, to run in without the memory's lock.
     vm: VmSpace,
     context: UserContext,
@@ -1029,9 +1035,10 @@ impl Process {
         let thread = shared.new_thread(0);
         let vm = loaded.memory.vm.clone();
         let actions = [Action::default(); signal::NSIG as usize];
+        let memory = Arc::new(SpinLock::new(loaded.memory));
         let group = Group::new(
             vfs.clone(),
-            loaded.memory,
+            memory.clone(),
             program.files,
             cwd,
             actions,
@@ -1041,6 +1048,7 @@ impl Process {
         Ok(Process {
             vfs,
             group,
+            memory,
             vm,
             context: loaded.context,
             shared,
@@ -1055,7 +1063,7 @@ impl Process {
     }
 
     fn memory(&self) -> SpinLockGuard<'_, Memory> {
-        self.group.memory.lock()
+        self.memory.lock()
     }
 
     fn files(&self) -> SpinLockGuard<'_, Files> {
@@ -1567,8 +1575,14 @@ impl Process {
         let (group, shared, vm) = if thread {
             (self.group.clone(), self.shared.clone(), self.vm.clone())
         } else {
-            let memory = self.memory().duplicate()?;
-            let vm = memory.vm.clone();
+            // CLONE_VM: the very memory, else a copy-on-write copy.
+            let (memory, vm) = if flags & CLONE_VM != 0 {
+                (self.memory.clone(), self.vm.clone())
+            } else {
+                let copy = self.memory().duplicate()?;
+                let vm = copy.vm.clone();
+                (Arc::new(SpinLock::new(copy)), vm)
+            };
             let files = self.files().clone();
             let actions = *self.group.actions.lock();
             let tree = namespaces
@@ -1620,9 +1634,11 @@ impl Process {
         child_thread.set_nice(self.thread.nice());
         let id = u64::from(child_thread.tid);
         let tree = group.vfs.lock().clone();
+        let memory = group.memory();
         let child = Process {
             vfs: tree,
             group,
+            memory,
             vm,
             context,
             shared: shared.clone(),
@@ -1943,7 +1959,10 @@ impl Process {
         // Its robust futexes are in the old program's memory.
         self.release_robust_futexes();
         self.vm = loaded.memory.vm.clone();
-        *self.group.memory.lock() = loaded.memory;
+        // Memory of its own, also when it shared its parent's.
+        let fresh = Arc::new(SpinLock::new(loaded.memory));
+        *self.group.memory.lock() = fresh.clone();
+        self.memory = fresh;
         // A vfork child's parent goes on.
         if let Some(vfork) = self.vfork.take() {
             vfork.release();
@@ -2255,11 +2274,11 @@ impl Process {
                 } else {
                     Mode::Wait
                 };
-                io::execute(&self.group.memory, &self.group.files, &op, mode)
+                io::execute(&self.memory, &self.group.files, &op, mode)
                     .unwrap_or(Err(Errno::EAGAIN))
             }
             Call::Fsync => io::execute(
-                &self.group.memory,
+                &self.memory,
                 &self.group.files,
                 &Op::Fsync { fd: a[0] },
                 Mode::Wait,
@@ -2660,7 +2679,7 @@ impl Process {
                 );
                 queue.enter(
                     self.shared.pid,
-                    &self.group.memory,
+                    &self.memory,
                     &self.group.files,
                     submit,
                     complete,
@@ -8896,7 +8915,7 @@ impl Process {
                         offset: Some(offset + moved),
                     }
                 };
-                let step = io::execute(&self.group.memory, &self.group.files, &op, Mode::Wait)
+                let step = io::execute(&self.memory, &self.group.files, &op, Mode::Wait)
                     .expect("waiting gives a result")?;
                 moved += step;
                 if step < u64::from(len) {

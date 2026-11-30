@@ -42,9 +42,13 @@ struct Waiter {
 static WAITERS: SpinLock<BTreeMap<Key, VecDeque<Arc<Waiter>>>> = SpinLock::new(BTreeMap::new());
 
 fn key(group: &Group, address: u64) -> Key {
-    match group.memory().lock().shared_frame(address) {
+    // Private words by the memory they are in, which processes sharing
+    // it (CLONE_VM) share.
+    let memory = group.memory();
+    let frame = memory.lock().shared_frame(address);
+    match frame {
         Some(physical) => (SHARED, physical),
-        None => (group as *const Group as usize, address),
+        None => (Arc::as_ptr(&memory) as *const u8 as usize, address),
     }
 }
 
