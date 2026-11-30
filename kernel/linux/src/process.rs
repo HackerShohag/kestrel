@@ -9682,18 +9682,38 @@ impl Process {
     fn arch_prctl(&mut self, code: u64, address: u64) -> Result<u64> {
         #[cfg(not(target_arch = "aarch64"))]
         {
+            const ARCH_SET_GS: u64 = 0x1001;
             const ARCH_SET_FS: u64 = 0x1002;
             const ARCH_GET_FS: u64 = 0x1003;
+            const ARCH_GET_GS: u64 = 0x1004;
+            const ARCH_GET_CPUID: u64 = 0x1011;
+            const ARCH_SET_CPUID: u64 = 0x1012;
+            // Linux's TASK_SIZE_MAX: a base past user space is refused.
+            const USER_TOP: u64 = (1 << 47) - 4096;
             match code {
+                ARCH_SET_FS | ARCH_SET_GS if address >= USER_TOP => Err(Errno::EPERM),
                 ARCH_SET_FS => {
                     self.context.fs_base = address;
                     Ok(0)
                 }
-                ARCH_GET_FS => {
-                    let base = self.context.fs_base;
+                ARCH_SET_GS => {
+                    self.context.gs_base = address;
+                    Ok(0)
+                }
+                ARCH_GET_FS | ARCH_GET_GS => {
+                    let base = if code == ARCH_GET_FS {
+                        self.context.fs_base
+                    } else {
+                        self.context.gs_base
+                    };
                     self.memory().write(address, &base.to_le_bytes())?;
                     Ok(0)
                 }
+                // CPUID always works: Kestrel does not make it fault, so
+                // it cannot be turned off (ENODEV, as on a CPU without
+                // CPUID faulting).
+                ARCH_GET_CPUID => Ok(1),
+                ARCH_SET_CPUID => Err(Errno::ENODEV),
                 _ => Err(Errno::EINVAL),
             }
         }
