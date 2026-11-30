@@ -64,6 +64,8 @@ fastboot set_active a
 
 (or `b`: whichever `current-slot` showed before the attempt). A second attempt in the same fastboot session also behaves differently from a first; use `fastboot reboot bootloader` between attempts.
 
+Once (2026-11-30) the boot loader answered `fastboot boot` with `FAILED (remote: 'Failed to load/authenticate boot image: Load Error')` for an image it booted after `fastboot reboot bootloader`; the slot had not changed. So restart into fastboot mode before reading anything more into that message.
+
 ## What is still unverified
 
 - **Other units and systems.** One phone has been tried. Hardware revisions and systems other than OxygenOS may carry other overlays.
