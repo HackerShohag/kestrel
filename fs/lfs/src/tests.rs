@@ -48,10 +48,15 @@ fn disk(blocks: u64) -> (Arc<MemoryDisk>, Arc<Disk>) {
 
 /// A fresh disk holding what `device` holds now.
 fn crashed(device: &MemoryDisk) -> Arc<Disk> {
+    copy(device).1
+}
+
+/// The same, with the device, to see what is written to the copy.
+fn copy(device: &MemoryDisk) -> (Arc<MemoryDisk>, Arc<Disk>) {
     let copy = Arc::new(MemoryDisk {
         image: SpinLock::new(device.image.lock().clone()),
     });
-    Arc::new(Disk::new(copy))
+    (copy.clone(), Arc::new(Disk::new(copy)))
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -505,4 +510,214 @@ fn a_partial_commit_header_is_never_read_from_file_data() {
     let after = Lfs::mount(torn, 64, 4).unwrap();
     assert_eq!(contents(&after.root().lookup("a").unwrap()), b"real");
     assert!(after.shared.state.lock().next_inode < 100_000);
+}
+
+/// Live blocks per segment counted the slow way, from every inode, as
+/// mounting without a usage table counts them. Right after a commit it is
+/// what the usage table says.
+fn recount(fs: &Lfs) -> Vec<u32> {
+    let state = fs.shared.state.lock();
+    let cache = &fs.shared.cache;
+    let mut blocks: Vec<u64> = state
+        .imap_blocks
+        .iter()
+        .chain(&state.usage_blocks)
+        .chain(core::iter::once(&state.usage_index))
+        .chain(&state.rolled)
+        .copied()
+        .collect();
+    for ino in ROOT..state.imap.len() as u64 {
+        let address = state.imap[ino as usize];
+        if address == 0 {
+            continue;
+        }
+        let node = state.load(cache, ino, address).unwrap();
+        blocks.extend(node.pointers.iter().chain(&node.meta));
+        blocks.push(address);
+    }
+    let mut usage = alloc::vec![0u32; state.superblock.segments as usize];
+    for address in blocks {
+        if let Some(segment) = state.superblock.segment_of(address) {
+            usage[segment as usize] += 1;
+        }
+    }
+    usage
+}
+
+fn usage(fs: &Lfs) -> Vec<u32> {
+    fs.shared.state.lock().usage.clone()
+}
+
+#[test]
+fn the_usage_table_matches_the_inodes() {
+    let (device, disk) = disk(LOG_START + 24 * SEGMENT_BLOCKS);
+    let fs = Lfs::mount(disk, 64, 2).unwrap();
+    assert_eq!(usage(&fs), recount(&fs));
+    let root = fs.root();
+    let docs = root
+        .create("docs", FileType::Directory, 0o755, (0, 0))
+        .unwrap();
+    for index in 0..20u8 {
+        let name = alloc::format!("f{index}");
+        let file = docs
+            .create(&name, FileType::Regular, 0o644, (0, 0))
+            .unwrap();
+        file.write_at(0, &pattern(usize::from(index) * 3000, index))
+            .unwrap();
+    }
+    // Past the direct blocks.
+    let large = root
+        .create("large", FileType::Regular, 0o644, (0, 0))
+        .unwrap();
+    large.write_at(0, &pattern(2 << 20, 1)).unwrap();
+    fs.sync().unwrap();
+    assert_eq!(usage(&fs), recount(&fs));
+
+    docs.unlink("f3", false).unwrap();
+    docs.rename("f4", &root, "moved").unwrap();
+    large.truncate(5000).unwrap();
+    docs.lookup("f5").unwrap().sync().unwrap();
+    fs.sync().unwrap();
+    assert_eq!(usage(&fs), recount(&fs));
+
+    // Rewriting makes the cleaner run, which reads every inode; the table
+    // stays right and the inodes nobody holds leave memory again.
+    // A file that only grows leaves live blocks in every segment between
+    // the dead ones of the file rewritten (see the cleaner's tests).
+    let keep = root
+        .create("keep", FileType::Regular, 0o644, (0, 0))
+        .unwrap();
+    for round in 0..80u8 {
+        large.write_at(0, &pattern(150 << 10, round)).unwrap();
+        keep.write_at(u64::from(round) * BLOCK as u64, &pattern(BLOCK, round))
+            .unwrap();
+        fs.sync().unwrap();
+        assert_eq!(usage(&fs), recount(&fs), "round {round}");
+    }
+    drop(keep);
+    assert!(fs.stats().cleaned > 0, "the cleaner never ran");
+    let stats = fs.stats();
+    assert!(stats.loaded < stats.inodes);
+    drop((docs, large, root));
+
+    // Mounting reads the table, and only the root.
+    let table = usage(&fs);
+    let (device, disk) = copy(&device);
+    let after = Lfs::mount(disk, 64, 2).unwrap();
+    assert_eq!(usage(&after), table);
+    assert_eq!(after.stats().loaded, 1);
+    assert_eq!(after.stats().inodes, stats.inodes);
+    assert_eq!(after.stats().free_segments, stats.free_segments);
+    assert_eq!(
+        contents(&file(&after.root(), &["moved"])),
+        pattern(4 * 3000, 4)
+    );
+    assert_eq!(
+        after.root().lookup("docs").unwrap().lookup("f3").err(),
+        Some(Errno::ENOENT)
+    );
+    assert_eq!(after.stats().loaded, 3);
+
+    // Partial commits rolled forward are counted too.
+    let note = after
+        .root()
+        .create("note", FileType::Regular, 0o644, (0, 0))
+        .unwrap();
+    note.write_at(0, &pattern(50_000, 3)).unwrap();
+    note.sync().unwrap();
+    file(&after.root(), &["moved"]).truncate(10).unwrap();
+    file(&after.root(), &["moved"]).sync().unwrap();
+    let rolled = Lfs::mount(crashed(&device), 64, 2).unwrap();
+    assert_eq!(usage(&rolled), recount(&rolled));
+    assert_eq!(
+        contents(&file(&rolled.root(), &["note"])),
+        pattern(50_000, 3)
+    );
+    assert_eq!(contents(&file(&rolled.root(), &["moved"])).len(), 10);
+}
+
+#[test]
+fn open_files_without_a_name_go_after_a_crash() {
+    for count in [3, MAX_ORPHANS + 5] {
+        let (device, disk) = disk(16 * MIB);
+        let fs = Lfs::mount(disk, 64, 2).unwrap();
+        let root = fs.root();
+        root.create("stays", FileType::Regular, 0o644, (0, 0))
+            .unwrap();
+        let mut open = Vec::new();
+        for index in 0..count {
+            let name = alloc::format!("o{index}");
+            let file = root
+                .create(&name, FileType::Regular, 0o644, (0, 0))
+                .unwrap();
+            file.write_at(0, &pattern(20_000, index as u8)).unwrap();
+            root.unlink(&name, false).unwrap();
+            open.push(file);
+        }
+        fs.sync().unwrap();
+        // Still there for whoever has them open.
+        assert_eq!(fs.stats().inodes, count + 2);
+        assert_eq!(contents(&open[0]), pattern(20_000, 0));
+
+        // The power goes while they are open.
+        let (device, disk) = copy(&device);
+        let after = Lfs::mount(disk, 64, 2).unwrap();
+        assert_eq!(after.stats().inodes, count + 2);
+        if count > MAX_ORPHANS {
+            // Too many to list: mounting read every inode.
+            assert_eq!(after.stats().loaded, count + 2);
+        }
+        after.sync().unwrap();
+        assert_eq!(after.stats().inodes, 2);
+        assert_eq!(usage(&after), recount(&after));
+        let again = Lfs::mount(crashed(&device), 64, 2).unwrap();
+        assert_eq!(again.stats().inodes, 2);
+        assert_eq!(again.stats().loaded, 1);
+        assert_eq!(names(&again.root()), [".", "..", "stays"]);
+    }
+}
+
+#[test]
+fn a_file_system_without_a_usage_table_still_mounts() {
+    let (device, disk) = disk(16 * MIB);
+    let fs = Lfs::mount(disk, 64, 2).unwrap();
+    let root = fs.root();
+    for index in 0..5u8 {
+        root.create(
+            &alloc::format!("f{index}"),
+            FileType::Regular,
+            0o644,
+            (0, 0),
+        )
+        .unwrap()
+        .write_at(0, &pattern(10_000, index))
+        .unwrap();
+    }
+    fs.sync().unwrap();
+    // Take the table out of the newest checkpoint, as one written before
+    // there was a table would be.
+    {
+        let mut image = device.image.lock();
+        let superblock = Superblock::decode(&image[..BLOCK_SIZE], 16 * MIB).unwrap();
+        let slot = CHECKPOINTS[fs.shared.state.lock().slot] as usize * BLOCK_SIZE;
+        let mut checkpoint =
+            Checkpoint::decode(&image[slot..slot + BLOCK_SIZE], &superblock).unwrap();
+        checkpoint.usage = 0;
+        checkpoint.orphans = Some(Vec::new());
+        image[slot..slot + BLOCK_SIZE].copy_from_slice(&checkpoint.encode());
+    }
+    let (device, disk) = copy(&device);
+    let old = Lfs::mount(disk, 64, 2).unwrap();
+    assert_eq!(old.stats().loaded, 6);
+    assert_eq!(contents(&file(&old.root(), &["f4"])), pattern(10_000, 4));
+    // The usage table is written with the next checkpoint.
+    old.root()
+        .create("new", FileType::Regular, 0o644, (0, 0))
+        .unwrap();
+    old.sync().unwrap();
+    assert_eq!(usage(&old), recount(&old));
+    let new = Lfs::mount(crashed(&device), 64, 2).unwrap();
+    assert_eq!(new.stats().loaded, 1);
+    assert_eq!(new.stats().inodes, 7);
+    assert_eq!(usage(&new), recount(&new));
 }

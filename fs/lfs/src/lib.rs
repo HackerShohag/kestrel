@@ -22,10 +22,15 @@
 //! changed blocks and inodes after a header, one sync, no inode map and no
 //! checkpoint. Mounting rolls the partial commits after the checkpoint
 //! forward (and then writes a checkpoint), stopping at the first one that
-//! is not whole. Every inode is kept in memory once
-//! the file system is mounted (mounting reads them all, which is also how
-//! it counts each segment's live blocks); file data is read through the
-//! page cache.
+//! is not whole.
+//!
+//! Each checkpoint carries a segment usage table (live blocks per
+//! segment) and the inodes that were open with no name left, so mounting
+//! reads neither every inode nor more than the root. Inodes are read when
+//! a name leads to them and dropped from memory after a commit once
+//! nothing holds them and nothing about them waits to be written. The
+//! cleaner, which has to find every live block of a segment, reads them
+//! all. File data is read through the page cache.
 //!
 //! The format is in [`format`]. The file system's state is behind one
 //! lock, so no operation ever holds two inodes' locks.
@@ -50,7 +55,8 @@ use kestrel_vfs::{Change, DirEntry, Errno, FileType, FsStats, Inode, Metadata, R
 
 use format::{
     BLOCK, CHECKPOINTS, Checkpoint, DIRECT, DiskInode, LOG_START, MAX_FILE_BLOCKS, MAX_IMAP_BLOCKS,
-    MAX_NAME, PER_BLOCK, ROLL_ENTRIES, ROOT, Roll, SEGMENT_BLOCKS, SUPERBLOCK, Superblock,
+    MAX_NAME, MAX_ORPHANS, PER_BLOCK, ROLL_ENTRIES, ROOT, Roll, SEGMENT_BLOCKS, SUPERBLOCK,
+    Superblock, USAGE_PER_BLOCK,
 };
 
 /// Segments kept free, so that the cleaner always has room to move live
@@ -149,6 +155,10 @@ struct State {
     handles: BTreeMap<u64, Weak<LfsInode>>,
     /// Live blocks in each segment.
     usage: Vec<u32>,
+    /// Where the last checkpoint's usage table is, and the block naming
+    /// them (0 before the first table).
+    usage_blocks: Vec<u64>,
+    usage_index: u64,
     /// Segments the log may move to.
     free: BTreeSet<u32>,
     /// Segments emptied since the last checkpoint, which still reaches
@@ -198,7 +208,10 @@ pub struct Lfs {
 pub struct Stats {
     pub segments: u32,
     pub free_segments: u32,
+    /// Inodes in use.
     pub inodes: usize,
+    /// Of them, those in memory.
+    pub loaded: usize,
     /// The sequence number of the last checkpoint.
     pub sequence: u64,
     /// Segments the cleaner has emptied since mounting.
@@ -228,15 +241,33 @@ pub fn format(disk: &Disk) -> Result<()> {
     };
     let mut imap = alloc::vec![0u64; PER_BLOCK];
     imap[ROOT as usize] = LOG_START;
+    // The log starts with the root, the inode map, the usage table and
+    // the block that names the table's blocks.
+    let table = superblock.usage_blocks();
+    let addresses: Vec<u64> = (0..table as u64)
+        .map(|index| LOG_START + 2 + index)
+        .collect();
+    let index = LOG_START + 2 + table as u64;
+    let length = index + 1 - LOG_START;
+    let mut usage = alloc::vec![0u32; superblock.segments as usize];
+    for address in LOG_START..=index {
+        usage[superblock.segment_of(address).ok_or(Errno::ENOSPC)? as usize] += 1;
+    }
     let mut log = root.encode();
     log.extend_from_slice(&format::encode_addresses(&imap));
+    for part in usage.chunks(USAGE_PER_BLOCK) {
+        log.extend_from_slice(&format::encode_usage(part));
+    }
+    log.extend_from_slice(&format::encode_addresses(&addresses));
     let checkpoint = Checkpoint {
         sequence: 1,
-        head_segment: 0,
-        head_offset: 2,
+        head_segment: (length / SEGMENT_BLOCKS) as u32,
+        head_offset: (length % SEGMENT_BLOCKS) as u32,
         next_inode: ROOT + 1,
         imap: alloc::vec![LOG_START + 1],
         key: fresh_key(1),
+        usage: index,
+        orphans: Some(Vec::new()),
     };
     disk.write(LOG_START, log)?;
     disk.write(CHECKPOINTS[0], checkpoint.encode())?;
@@ -267,9 +298,8 @@ impl State {
         address == 0 || self.superblock.segment_of(address).is_some()
     }
 
-    /// Read inode `ino` from `address`, with its indirect blocks; count
-    /// its blocks as live.
-    fn load(&mut self, cache: &Cache, ino: u64, address: u64) -> Result<Node> {
+    /// Read inode `ino` from `address`, with its indirect blocks.
+    fn load(&self, cache: &Cache, ino: u64, address: u64) -> Result<Node> {
         let disk = DiskInode::decode(&read_block(cache, address)?, ino)?;
         let blocks = disk.size.div_ceil(BLOCK as u64) as usize;
         if blocks > MAX_FILE_BLOCKS {
@@ -318,13 +348,6 @@ impl State {
         {
             return Err(Errno::EIO);
         }
-        for &address in pointers
-            .iter()
-            .chain(&meta)
-            .chain(core::iter::once(&address))
-        {
-            self.count(address);
-        }
         Ok(Node {
             kind: disk.kind,
             permissions: disk.permissions,
@@ -345,6 +368,55 @@ impl State {
             meta_dirty: false,
             dir_dirty: false,
         })
+    }
+
+    /// Count the blocks of `node`, an inode at `address`, as live.
+    fn count_node(&mut self, node: &Node, address: u64) {
+        for &block in node.pointers.iter().chain(&node.meta) {
+            self.count(block);
+        }
+        self.count(address);
+    }
+
+    /// Have inode `ino` in memory, reading it if it is not.
+    fn ensure(&mut self, cache: &Cache, ino: u64) -> Result<()> {
+        if self.nodes.contains_key(&ino) {
+            return Ok(());
+        }
+        // A name never leads to a free inode.
+        let address = *self.imap.get(ino as usize).ok_or(Errno::EIO)?;
+        if address == 0 || ino >= self.next_inode {
+            return Err(Errno::EIO);
+        }
+        let node = self.load(cache, ino, address)?;
+        self.nodes.insert(ino, node);
+        Ok(())
+    }
+
+    /// Have every inode in use in memory.
+    fn load_all(&mut self, cache: &Cache) -> Result<()> {
+        for ino in ROOT..self.imap.len() as u64 {
+            if self.imap[ino as usize] != 0 {
+                self.ensure(cache, ino)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the inodes nothing holds and nothing about which waits to be
+    /// written (the root stays).
+    fn evict(&mut self) {
+        self.handles.retain(|_, handle| handle.strong_count() > 0);
+        let handles = &self.handles;
+        self.nodes.retain(|ino, node| {
+            *ino == ROOT
+                || handles.contains_key(ino)
+                || node.links == 0
+                || node.dirty
+                || node.meta_dirty
+                || node.dir_dirty
+                || !node.data.is_empty()
+        });
     }
 
     fn count(&mut self, address: u64) {
@@ -396,7 +468,7 @@ impl State {
     /// Blocks the next commit writes, at most.
     fn needed(&self) -> u64 {
         let nodes: u64 = self.nodes.values().map(Node::commit_blocks).sum();
-        nodes + self.imap_blocks.len() as u64 + 1
+        nodes + self.imap_blocks.len() as u64 + self.superblock.usage_blocks() as u64 + 2
     }
 
     fn node(&self, ino: u64) -> Result<&Node> {
@@ -564,6 +636,7 @@ impl State {
 
     /// A directory's entries, read in on first use.
     fn entries(&mut self, cache: &Cache, ino: u64) -> Result<&mut Entries> {
+        self.ensure(cache, ino)?;
         let node = self.node(ino)?;
         if node.kind != FileType::Directory {
             return Err(Errno::ENOTDIR);
@@ -585,10 +658,13 @@ impl State {
     }
 
     fn lookup(&mut self, cache: &Cache, directory: u64, name: &str) -> Result<u64> {
-        self.entries(cache, directory)?
+        let ino = self
+            .entries(cache, directory)?
             .get(name)
             .map(|&(ino, _)| ino)
-            .ok_or(Errno::ENOENT)
+            .ok_or(Errno::ENOENT)?;
+        self.ensure(cache, ino)?;
+        Ok(ino)
     }
 
     fn create(
@@ -666,6 +742,7 @@ impl State {
             .entries(cache, directory)?
             .get(name)
             .ok_or(Errno::ENOENT)?;
+        self.ensure(cache, child)?;
         match (want_directory, kind == FileType::Directory) {
             (true, false) => return Err(Errno::ENOTDIR),
             (false, true) => return Err(Errno::EISDIR),
@@ -706,6 +783,7 @@ impl State {
         if from == to && name == new_name {
             return Ok(());
         }
+        self.ensure(cache, child)?;
         let moving_directory = kind == FileType::Directory;
         if let Some(&(existing, existing_kind)) = self.entries(cache, to)?.get(new_name) {
             if existing == child {
@@ -797,6 +875,8 @@ impl State {
 
     /// Mark every live block of segment `victim` for the next commit.
     fn clean_segment(&mut self, cache: &Cache, victim: u32) -> Result<()> {
+        // Which file a block belongs to only its inode says.
+        self.load_all(cache)?;
         self.cleaned += 1;
         let superblock = self.superblock;
         let inside = |address: u64| address != 0 && superblock.segment_of(address) == Some(victim);
@@ -917,12 +997,19 @@ impl State {
             let old = core::mem::replace(&mut self.imap_blocks[index], address);
             self.release(old);
         }
-        cache.sync()?;
         // The partial commits' headers are dead once the checkpoint is
         // written; their segments are free after it like any other.
         for address in core::mem::take(&mut self.rolled) {
             self.release(address);
         }
+        let usage = self.write_usage(cache)?;
+        cache.sync()?;
+        let orphans: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.links == 0)
+            .map(|(&ino, _)| ino)
+            .collect();
         let key = fresh_key(self.sequence + 1);
         let checkpoint = Checkpoint {
             sequence: self.sequence + 1,
@@ -931,6 +1018,8 @@ impl State {
             next_inode: self.next_inode,
             imap: self.imap_blocks.clone(),
             key,
+            usage,
+            orphans: (orphans.len() <= MAX_ORPHANS).then_some(orphans),
         };
         let slot = 1 - self.slot;
         cache.write(CHECKPOINTS[slot], 0, &checkpoint.encode())?;
@@ -943,6 +1032,54 @@ impl State {
         let freed = core::mem::take(&mut self.freed);
         self.free.extend(freed);
         self.dirty_blocks = 0;
+        self.evict();
+        Ok(())
+    }
+
+    /// Append the segment usage table and the block naming its blocks;
+    /// where that block is. The table's own blocks are placed first, so
+    /// that it counts them.
+    fn write_usage(&mut self, cache: &Cache) -> Result<u64> {
+        let mut addresses = Vec::with_capacity(self.superblock.usage_blocks());
+        for _ in 0..self.superblock.usage_blocks() {
+            addresses.push(self.append(cache, &[])?);
+        }
+        let index = self.append(cache, &[])?;
+        for old in core::mem::replace(&mut self.usage_blocks, addresses.clone()) {
+            self.release(old);
+        }
+        let old = core::mem::replace(&mut self.usage_index, index);
+        self.release(old);
+        for (part, &address) in self.usage.chunks(USAGE_PER_BLOCK).zip(&addresses) {
+            cache.write(address, 0, &format::encode_usage(part))?;
+        }
+        cache.write(index, 0, &format::encode_addresses(&addresses))?;
+        Ok(index)
+    }
+
+    /// Read the usage table the checkpoint names at `index`.
+    fn read_usage(&mut self, cache: &Cache, index: u64) -> Result<()> {
+        let addresses = format::decode_addresses(&read_block(cache, index)?);
+        let addresses = &addresses[..self.superblock.usage_blocks()];
+        if !addresses
+            .iter()
+            .all(|&address| address != 0 && self.in_log(address))
+        {
+            return Err(Errno::EIO);
+        }
+        for (part, &address) in self.usage.chunks_mut(USAGE_PER_BLOCK).zip(addresses) {
+            let block = format::decode_usage(&read_block(cache, address)?);
+            part.copy_from_slice(&block[..part.len()]);
+        }
+        if self
+            .usage
+            .iter()
+            .any(|&live| u64::from(live) > SEGMENT_BLOCKS)
+        {
+            return Err(Errno::EIO);
+        }
+        self.usage_blocks = addresses.to_vec();
+        self.usage_index = index;
         Ok(())
     }
 
@@ -1058,14 +1195,21 @@ impl State {
                     self.imap_blocks.push(0);
                     self.imap.resize(self.imap.len() + PER_BLOCK, 0);
                 }
-                if let Some(old) = self.nodes.remove(&ino) {
+                let previous = self.imap[ino as usize];
+                let old = match self.nodes.remove(&ino) {
+                    Some(old) => Some(old),
+                    None if previous != 0 => Some(self.load(cache, ino, previous)?),
+                    None => None,
+                };
+                if let Some(old) = old {
                     for &block in old.pointers.iter().chain(&old.meta) {
                         self.release(block);
                     }
                 }
-                let previous = core::mem::replace(&mut self.imap[ino as usize], address);
+                self.imap[ino as usize] = address;
                 self.release(previous);
                 let node = self.load(cache, ino, address)?;
+                self.count_node(&node, address);
                 self.nodes.insert(ino, node);
                 self.imap_dirty.insert(ino as usize / PER_BLOCK);
             }
@@ -1190,6 +1334,8 @@ impl Lfs {
             nodes: BTreeMap::new(),
             handles: BTreeMap::new(),
             usage: alloc::vec![0; superblock.segments as usize],
+            usage_blocks: Vec::new(),
+            usage_index: 0,
             free: BTreeSet::new(),
             freed: BTreeSet::new(),
             dirty_blocks: 0,
@@ -1203,24 +1349,46 @@ impl Lfs {
         if state.next_inode as usize > state.imap.len() {
             return Err(Errno::EIO);
         }
+        // Without a usage table, reading every inode is how the live
+        // blocks are counted.
+        let table = checkpoint.usage != 0;
+        if table {
+            state.read_usage(&cache, checkpoint.usage)?;
+        }
         for (index, &address) in checkpoint.imap.iter().enumerate() {
             if address == 0 {
                 continue;
             }
-            state.count(address);
+            if !table {
+                state.count(address);
+            }
             let addresses = format::decode_addresses(&read_block(&cache, address)?);
             state.imap[index * PER_BLOCK..(index + 1) * PER_BLOCK].copy_from_slice(&addresses);
         }
         for ino in 1..state.imap.len() as u64 {
             let address = state.imap[ino as usize];
-            if address == 0 {
-                continue;
-            }
-            if !state.in_log(address) || ino >= state.next_inode {
+            if address != 0 && (!state.in_log(address) || ino >= state.next_inode) {
                 return Err(Errno::EIO);
             }
-            let node = state.load(&cache, ino, address)?;
-            state.nodes.insert(ino, node);
+        }
+        match (table, &checkpoint.orphans) {
+            (true, Some(orphans)) => {
+                state.ensure(&cache, ROOT)?;
+                for &ino in orphans {
+                    state.ensure(&cache, ino)?;
+                }
+            }
+            (true, None) => state.load_all(&cache)?,
+            (false, _) => {
+                for ino in 1..state.imap.len() as u64 {
+                    let address = state.imap[ino as usize];
+                    if address != 0 {
+                        let node = state.load(&cache, ino, address)?;
+                        state.count_node(&node, address);
+                        state.nodes.insert(ino, node);
+                    }
+                }
+            }
         }
         if state.node(ROOT).map(|root| root.kind) != Ok(FileType::Directory) {
             return Err(Errno::EIO);
@@ -1262,7 +1430,13 @@ impl Lfs {
         Stats {
             segments: state.superblock.segments,
             free_segments: state.free.len() as u32,
-            inodes: state.nodes.len(),
+            inodes: state.imap.iter().filter(|&&address| address != 0).count()
+                + state
+                    .nodes
+                    .keys()
+                    .filter(|&&ino| state.imap[ino as usize] == 0)
+                    .count(),
+            loaded: state.nodes.len(),
             sequence: state.sequence,
             cleaned: state.cleaned,
             partials: state.partials,
