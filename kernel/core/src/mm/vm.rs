@@ -219,6 +219,12 @@ pub(crate) struct VmInner {
     tables: SpinLock<Tables>,
     /// Physical address of the top-level table.
     root: usize,
+    /// A number no other address space ever has, for the CPUs' tags.
+    number: u64,
+    /// Bumped by every flush of its translations. A CPU that caches them
+    /// under a tag knows which generation they are of; an older one is
+    /// stale (see `activate`).
+    generation: AtomicU64,
     /// CPUs that have this address space loaded, one bit per CPU index.
     active: AtomicU64,
     /// Set when the last [`VmSpace`] handle is gone. CPUs that still have
@@ -284,6 +290,8 @@ impl VmSpace {
                     frames: BTreeMap::new(),
                 }),
                 root,
+                number: NUMBERS.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
                 active: AtomicU64::new(0),
                 retired: AtomicBool::new(false),
             });
@@ -518,6 +526,16 @@ impl VmSpace {
     }
 
     /// Load this address space on the calling CPU, if it is not already.
+    ///
+    /// Where the CPU tags its cached translations by address space, those
+    /// of the spaces it ran recently survive the switch, and switching
+    /// back keeps them, but only if no flush happened since: a CPU that
+    /// does not have a space loaded is not asked to flush it, so it learns
+    /// of a flush from the space's generation. The space is announced
+    /// before the generation is read, and `flush` bumps the generation
+    /// before it reads who has the space loaded: either the flush sees
+    /// this CPU and asks it, or this CPU sees the new generation and drops
+    /// the tag's translations as it loads the tables.
     pub(crate) fn activate(&self, cpu: &CpuLocal) {
         let bit = 1u64 << cpu.index();
         let current = cpu.active_vm.take();
@@ -531,9 +549,22 @@ impl VmSpace {
         // Announce first, load second: see `flush` for why the order and
         // the sequentially consistent operations matter.
         self.inner.active.fetch_or(bit, Ordering::SeqCst);
+        let generation = self.inner.generation.load(Ordering::SeqCst);
+        let number = self.inner.number;
+        let (tag, keep) = match cpu.tagged.iter().position(|slot| slot.get().0 == number) {
+            Some(tag) => (tag, cpu.tagged[tag].get().1 == generation),
+            None => {
+                let tag = cpu.next_tag.get();
+                cpu.next_tag.set((tag + 1) % TAGS);
+                (tag, false)
+            }
+        };
+        cpu.tagged[tag].set((number, generation));
         // SAFETY: the tables share the kernel half, so everything the
-        // kernel is using stays mapped at the same addresses.
-        unsafe { arch::set_user_root(self.inner.root) };
+        // kernel is using stays mapped at the same addresses. The tag's
+        // translations are kept only when they are this space's and of
+        // its current generation (see above); otherwise they go.
+        unsafe { arch::set_user_root(self.inner.root, tag + 1, keep) };
         cpu.active_vm.set(Some(self.inner.clone()));
         if let Some(previous) = current {
             previous.active.fetch_and(!bit, Ordering::SeqCst);
@@ -553,6 +584,9 @@ impl VmSpace {
         // read-modify-write drains the store buffer first, so either that
         // CPU's announcement is seen here or its page walks see the new
         // entry.
+        // Bumping the generation first tells the CPUs that have the space
+        // cached under a tag but not loaded (see `activate`).
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
         let active = self.inner.active.fetch_or(0, Ordering::SeqCst);
         if active & (1 << cpu.index()) != 0 {
             // Page by page while that is cheaper than dropping everything.
@@ -617,6 +651,14 @@ impl Drop for Gather<'_> {
         self.frames.clear();
     }
 }
+
+/// Tags per CPU: the address spaces whose translations a CPU keeps when it
+/// switches away (x86-64's PCIDs, AArch64's ASIDs, 1 to 8, where the CPU
+/// has them; see `activate`). Tag 0 is the kernel's own tables.
+pub(crate) const TAGS: usize = 8;
+
+/// Numbers of address spaces; 0 is no space.
+static NUMBERS: AtomicU64 = AtomicU64::new(1);
 
 /// Up to this many pages are flushed one by one on the local CPU; beyond
 /// it, dropping the whole cache is cheaper.
@@ -727,12 +769,30 @@ fn retire(inner: &Arc<VmInner>) {
     drop(released);
 }
 
+/// Drop the calling CPU's cached translations of the address space it has
+/// loaded, and note that its tag is now up to date with the generation
+/// read before the flush (every change that generation stands for is in
+/// the tables by then).
+fn flush_loaded(cpu: &CpuLocal) {
+    let current = cpu.active_vm.take();
+    let seen = current
+        .as_ref()
+        .map(|current| (current.number, current.generation.load(Ordering::SeqCst)));
+    cpu.active_vm.set(current);
+    arch::flush_all();
+    if let Some((number, generation)) = seen
+        && let Some(slot) = cpu.tagged.iter().find(|slot| slot.get().0 == number)
+    {
+        slot.set((number, generation));
+    }
+}
+
 /// Serve the flush requests made to the calling CPU so far.
 pub(crate) fn handle_flush_request(cpu: &CpuLocal) {
     let requested = cpu.flush_requested.load(Ordering::SeqCst);
     if cpu.flush_done.load(Ordering::SeqCst) < requested {
         let released = evict_if_retired(cpu);
-        arch::flush_all();
+        flush_loaded(cpu);
         serve_kernel_flush(cpu);
         cpu.flush_done.fetch_max(requested, Ordering::SeqCst);
         // Possibly the last reference: the space is freed here, with
@@ -776,7 +836,7 @@ pub(crate) fn serve_flush_while_spinning() {
         }
         cpu.released_vm.set(evict_if_retired(cpu));
     }
-    arch::flush_all();
+    flush_loaded(cpu);
     serve_kernel_flush(cpu);
     cpu.flush_done.fetch_max(requested, Ordering::SeqCst);
 }

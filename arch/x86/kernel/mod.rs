@@ -103,14 +103,26 @@ pub(crate) unsafe fn set_kernel_root(root: usize) {
     unsafe { regs::write_cr3(root) }
 }
 
-/// Load the user address space whose top-level table is at `root`.
+/// Load the user address space whose top-level table is at `root`, its
+/// translations cached under `tag` (1 to `mm::vm::TAGS`, the PCID). With
+/// `keep`, what the CPU caches under the tag stays; otherwise it goes.
+/// Without PCIDs every switch drops the user translations, whatever `keep`
+/// says.
 ///
 /// # Safety
 /// The tables must also map the kernel's half exactly as the kernel's own
-/// tables do.
-pub(crate) unsafe fn set_user_root(root: usize) {
-    // SAFETY: forwarded from the caller.
-    unsafe { regs::write_cr3(root) }
+/// tables do. With `keep`, the translations cached under `tag` must be
+/// this space's and up to date.
+pub(crate) unsafe fn set_user_root(root: usize, tag: usize, keep: bool) {
+    const NO_FLUSH: usize = 1 << 63;
+    let value = if cpu::pcid() {
+        root | tag | if keep { NO_FLUSH } else { 0 }
+    } else {
+        root
+    };
+    // SAFETY: forwarded from the caller; the tag fits the 12 bits PCIDs
+    // have.
+    unsafe { regs::write_cr3(value) }
 }
 
 /// Go back to the kernel's own tables: no user address space is loaded.
@@ -175,8 +187,10 @@ pub(crate) fn flush_page(vaddr: usize) {
     unsafe { asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags)) }
 }
 
-/// Drop every cached translation of user pages on this CPU. Kernel pages
-/// are mapped global and stay cached.
+/// Drop every cached translation of user pages on this CPU (with PCIDs,
+/// those of the loaded address space's tag; the others' are dealt with
+/// when they are loaded again, see `mm::vm::VmSpace::activate`). Kernel
+/// pages are mapped global and stay cached.
 pub(crate) fn flush_all() {
     // SAFETY: reloading the same table root changes no mapping.
     unsafe { regs::write_cr3(regs::read_cr3()) }

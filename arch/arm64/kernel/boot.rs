@@ -62,10 +62,12 @@ use crate::sync::IrqGuard;
 // read-write, memory attribute 0; 0x405 the same for device memory
 // (attribute 1, not shareable); 0x60 in the top 16 bits forbids execution.
 // MAIR 0x4404ff: attribute 0 is write-back cached memory, attribute 1 device
-// memory, attribute 2 normal memory that is not cached (write-combining). TCR 0xb5103510: 48-bit halves, 4 KiB pages, cached and inner
-// shareable table walks; the physical address size is copied in from the
-// feature register, capped at 48 bits. SCTLR 0x100d: MMU, data and
-// instruction caches, stack alignment checking.
+// memory, attribute 2 normal memory that is not cached (write-combining).
+// TCR 0xb5103510: 48-bit halves, 4 KiB pages, cached and inner shareable
+// table walks, 8-bit address-space identifiers taken from TTBR0 (A1 and AS
+// clear); the physical address size is copied in from the feature
+// register, capped at 48 bits. SCTLR 0x100d: MMU, data and instruction
+// caches, stack alignment checking.
 global_asm!(
     r#"
 .section .text.entry, "ax"

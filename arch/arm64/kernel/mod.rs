@@ -136,20 +136,39 @@ pub(crate) unsafe fn set_kernel_root(root: usize) {
     }
 }
 
-/// Load the user address space whose top-level table is at `root`.
+/// Load the user address space whose top-level table is at `root`, its
+/// translations cached under address-space identifier `tag` (1 to
+/// `mm::vm::TAGS`; TCR_EL1 takes the identifier from TTBR0_EL1, 8 bits
+/// wide). With `keep`, what the CPU caches under the tag stays; otherwise
+/// it goes.
 ///
 /// # Safety
-/// The table must be the root of a user address space.
-pub(crate) unsafe fn set_user_root(root: usize) {
+/// The table must be the root of a user address space. With `keep`, the
+/// translations cached under `tag` must be this space's and up to date.
+pub(crate) unsafe fn set_user_root(root: usize, tag: usize, keep: bool) {
     // SAFETY: forwarded from the caller; the kernel's half has its own
-    // tables and is not affected.
-    unsafe { regs::write_ttbr0_el1(root as u64) };
+    // tables and is not affected. Table and identifier change in one
+    // write, so no walk pairs the one with the other's predecessor.
+    unsafe { regs::write_ttbr0_el1(root as u64 | (tag as u64) << ASID_SHIFT) };
     regs::isb();
-    flush_all();
+    if !keep {
+        flush_all();
+    }
+}
+
+/// Where TTBR0_EL1 and the operand of `tlbi` hold the address-space
+/// identifier.
+const ASID_SHIFT: u32 = 48;
+
+/// The address-space identifier the CPU tags user translations with now,
+/// placed where `tlbi` expects it.
+fn current_asid() -> u64 {
+    regs::read_ttbr0_el1() & (0xFFFF << ASID_SHIFT)
 }
 
 /// Leave the user half of the address space empty: no user address space
-/// is loaded.
+/// is loaded. The empty table goes with identifier 0, which no user
+/// address space has.
 ///
 /// # Safety
 /// Nothing may be using user addresses on this CPU.
@@ -319,22 +338,24 @@ pub(crate) fn flush_page(vaddr: usize) {
     // tables again.
     unsafe {
         asm!("dsb ishst", "tlbi vae1, {page}", "dsb nsh", "isb",
-             page = in(reg) (vaddr >> 12) & 0xFFF_FFFF_FFFF,
+             page = in(reg) current_asid() | ((vaddr >> 12) & 0xFFF_FFFF_FFFF) as u64,
              options(nostack, preserves_flags));
     }
 }
 
-/// Drop every cached translation of user pages on this CPU. Kernel pages
-/// are mapped global and stay cached; user pages all carry address-space
-/// identifier 0, which is what this invalidates.
+/// Drop every cached translation of user pages on this CPU: those under
+/// the loaded address space's identifier (the others' are dealt with when
+/// they are loaded again, see `mm::vm::VmSpace::activate`). Kernel pages
+/// are mapped global and stay cached.
 pub(crate) fn flush_all() {
     // SAFETY: as in `flush_page`.
     unsafe {
         asm!(
             "dsb ishst",
-            "tlbi aside1, xzr",
+            "tlbi aside1, {asid}",
             "dsb nsh",
             "isb",
+            asid = in(reg) current_asid(),
             options(nostack, preserves_flags)
         );
     }

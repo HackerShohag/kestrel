@@ -66,6 +66,12 @@ pub(crate) struct CpuLocal {
     /// to be freed at the next point where freeing is safe (see
     /// `mm::vm::serve_flush_while_spinning`).
     pub(crate) released_vm: Cell<Option<Arc<VmInner>>>,
+    /// The address spaces whose translations this CPU may still cache,
+    /// one per tag (`mm::vm::TAGS`): the space's number and the flush
+    /// generation those translations are up to date with.
+    pub(crate) tagged: [Cell<(u64, u64)>; crate::mm::vm::TAGS],
+    /// The tag to give to the next space that has none here.
+    pub(crate) next_tag: Cell<usize>,
     /// Number of translation-cache flushes other CPUs have asked for.
     pub(crate) flush_requested: AtomicU64,
     /// Number of those requests that have been served.
@@ -111,6 +117,8 @@ impl CpuLocal {
             report_requested: AtomicBool::new(false),
             active_vm: Cell::new(None),
             released_vm: Cell::new(None),
+            tagged: [const { Cell::new((0, 0)) }; crate::mm::vm::TAGS],
+            next_tag: Cell::new(0),
             flush_requested: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),
             kernel_flush_seen: AtomicU64::new(0),

@@ -32,7 +32,8 @@ pub(crate) fn read_cr2() -> usize {
     value
 }
 
-/// Physical address of the active top-level page table.
+/// Physical address of the active top-level page table, with PCIDs on its
+/// tag in the low 12 bits.
 pub(crate) fn read_cr3() -> usize {
     let value: usize;
     // SAFETY: reading a control register has no side effect.
@@ -71,6 +72,7 @@ pub(crate) const CR4_OSFXSR: usize = 1 << 9;
 pub(crate) const CR4_OSXMMEXCPT: usize = 1 << 10;
 pub(crate) const CR4_UMIP: usize = 1 << 11;
 pub(crate) const CR4_FSGSBASE: usize = 1 << 16;
+pub(crate) const CR4_PCIDE: usize = 1 << 17;
 pub(crate) const CR4_OSXSAVE: usize = 1 << 18;
 pub(crate) const CR4_SMEP: usize = 1 << 20;
 pub(crate) const CR4_SMAP: usize = 1 << 21;

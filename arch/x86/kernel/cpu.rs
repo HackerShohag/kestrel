@@ -129,6 +129,14 @@ pub(crate) fn fsgsbase() -> bool {
     FSGSBASE.load(Ordering::Relaxed)
 }
 
+/// Whether translations are tagged by address space (PCIDs), so that a
+/// switch need not drop them. Decided by the boot CPU like FSGSBASE.
+static PCID: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pcid() -> bool {
+    PCID.load(Ordering::Relaxed)
+}
+
 /// Turn on the protection features this CPU supports: global pages,
 /// supervisor-mode execution and access prevention, user-mode instruction
 /// prevention, and protection keys for supervisor pages. Also FSGSBASE,
@@ -140,6 +148,18 @@ pub(crate) fn enable_protections() {
     // Control-flow enforcement stays off whatever the firmware left: its
     // exception is one of `trap::STRAY`.
     let mut cr4 = (regs::read_cr4() | regs::CR4_GLOBAL_PAGES) & !regs::CR4_CET;
+    let boot = crate::cpu::online_count() == 0;
+    // PCIDs can be turned on only while CR3 names PCID 0, as the kernel's
+    // tables do here.
+    let has_pcid = regs::cpuid(1, 0).ecx & (1 << 17) != 0;
+    if boot {
+        PCID.store(has_pcid, Ordering::Relaxed);
+    } else if pcid() && !has_pcid {
+        panic!("this CPU lacks PCIDs, which the boot CPU has");
+    }
+    if pcid() {
+        cr4 |= regs::CR4_PCIDE;
+    }
     if regs::cpuid_max() >= 7 {
         let features = regs::cpuid(7, 0);
         if features.ebx & (1 << 7) != 0 {
@@ -151,8 +171,7 @@ pub(crate) fn enable_protections() {
         if features.ecx & (1 << 2) != 0 {
             cr4 |= regs::CR4_UMIP;
         }
-        // The boot CPU runs first, before any other CPU reads the flag.
-        let boot = crate::cpu::online_count() == 0;
+        // The boot CPU runs first, before any other CPU reads the flags.
         if features.ecx & (1 << 31) != 0 && (boot || protection_keys()) {
             cr4 |= regs::CR4_PKS;
             PROTECTION_KEYS.store(true, Ordering::Relaxed);
