@@ -199,6 +199,18 @@ pub fn fixed_by(flags: u32) -> Result<()> {
     }
 }
 
+/// `EPERM` if attribute flags `flags` refuse `change`: any change of an
+/// immutable inode; of an append-only one, its mode or owners (its times
+/// may be set to now, which callers check, as Linux does).
+pub fn change_allowed(flags: u32, change: &Change) -> Result<()> {
+    let owners = change.permissions.is_some() || change.uid.is_some() || change.gid.is_some();
+    if flags & FS_IMMUTABLE_FL != 0 || (flags & FS_APPEND_FL != 0 && owners) {
+        Err(Errno::EPERM)
+    } else {
+        Ok(())
+    }
+}
+
 /// `EPERM` if attribute flags `flags` refuse a write at `offset` of a
 /// file `size` long: none to an immutable file, none but at the end to an
 /// append-only one.

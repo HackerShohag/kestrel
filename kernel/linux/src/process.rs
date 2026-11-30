@@ -2374,6 +2374,10 @@ impl Process {
                 if a[1] == 0 && a[0] == AT_FDCWD {
                     return Err(Errno::EFAULT);
                 }
+                // The descriptor itself cannot be "not followed".
+                if a[1] == 0 && a[3] & AT_SYMLINK_NOFOLLOW != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let (change, explicit) = self.times_change(a[2])?;
                 // A null path: the descriptor itself (`futimens`).
                 let flags = if a[1] == 0 {
@@ -2883,7 +2887,22 @@ impl Process {
                 }
                 let metadata = self.metadata_at(a[0], a[1], flags)?;
                 let metadata = self.shown_metadata(metadata);
-                self.memory().write(a[4], &abi::statx(&metadata))?;
+                let mut out = abi::statx(&metadata);
+                // stx_attributes and stx_attributes_mask: the immutable and
+                // append-only bits (the same values as the flags), where
+                // the file system keeps them.
+                if let Some(flags) = self
+                    .change_target(a[0], a[1], flags)
+                    .ok()
+                    .and_then(|inode| inode.attribute_flags())
+                {
+                    let mask = u64::from(kestrel_vfs::inode::ATTRIBUTE_FLAGS);
+                    let attributes = u64::from_le_bytes(out[8..16].try_into().expect("8 bytes"));
+                    out[8..16].copy_from_slice(&(attributes | u64::from(flags)).to_le_bytes());
+                    let known = u64::from_le_bytes(out[56..64].try_into().expect("8 bytes"));
+                    out[56..64].copy_from_slice(&(known | mask).to_le_bytes());
+                }
+                self.memory().write(a[4], &out)?;
                 Ok(0)
             }
             Call::Getdents64 => self.getdents(a[0], a[1], a[2]),
@@ -4654,7 +4673,18 @@ impl Process {
                 change.permissions = Some(bits);
             }
         }
-        if (change.accessed.is_some() || change.modified.is_some()) && !creds.owns(&metadata) {
+        let times = change.accessed.is_some() || change.modified.is_some();
+        // Nothing to change (both times omitted): done, whatever the file.
+        if !times && change.permissions.is_none() && change.uid.is_none() && change.gid.is_none() {
+            return Ok(0);
+        }
+        // An append-only file's times may only both be set to now.
+        let flags = inode.attribute_flags().unwrap_or(0);
+        let touch = change.accessed.is_some() && change.modified.is_some() && !explicit;
+        if times && !touch && flags & kestrel_vfs::inode::FS_APPEND_FL != 0 {
+            return Err(Errno::EPERM);
+        }
+        if times && !creds.owns(&metadata) {
             if explicit {
                 return Err(Errno::EPERM);
             }

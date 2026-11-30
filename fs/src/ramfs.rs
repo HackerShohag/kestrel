@@ -15,7 +15,7 @@ use kestrel_core::sync::SpinLock;
 use crate::errno::{Errno, Result};
 use crate::inode::{
     ATTRIBUTE_FLAGS, Change, DirEntry, FS_IMMUTABLE_FL, FileType, FsStats, Inode, Metadata, Times,
-    clock, fixed_by, write_allowed,
+    change_allowed, clock, fixed_by, write_allowed,
 };
 use crate::sparse::Sparse;
 
@@ -389,7 +389,7 @@ impl Inode for RamInode {
 
     fn set_attributes(&self, change: &Change) -> Result<()> {
         let mut state = self.state.lock();
-        fixed_by(state.flags)?;
+        change_allowed(state.flags, change)?;
         let State {
             permissions,
             uid,

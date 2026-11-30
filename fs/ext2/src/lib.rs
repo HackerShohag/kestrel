@@ -40,7 +40,9 @@ use core::time::Duration;
 use kestrel_blk::cache::Cache;
 use kestrel_blk::{BLOCK_SIZE as PAGE, Disk};
 use kestrel_core::sync::SpinLock;
-use kestrel_vfs::inode::{ATTRIBUTE_FLAGS, FS_IMMUTABLE_FL, fixed_by, write_allowed};
+use kestrel_vfs::inode::{
+    ATTRIBUTE_FLAGS, FS_IMMUTABLE_FL, change_allowed, fixed_by, write_allowed,
+};
 use kestrel_vfs::{Change, DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times};
 
 use format::{
@@ -1275,7 +1277,7 @@ impl Inode for Ext2Inode {
     fn set_attributes(&self, change: &Change) -> Result<()> {
         self.change(|fs, state| {
             let mut inode = fs.read_inode(state, self.number)?;
-            fixed_by(inode.flags)?;
+            change_allowed(inode.flags, change)?;
             let mut permissions = inode.mode & 0o7777;
             let (mut uid, mut gid) = (inode.uid, inode.gid);
             let mut times = Times {
