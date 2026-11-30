@@ -117,7 +117,7 @@ The build passed the self-test on the OnePlus 6 (102 tests; the PCI ones are not
 
 #### 2026-11-23: milestone 4.9 (second part), most of Linux's system calls
 
-Measured with LTP's own list of system call tests (`runtest/syscalls`, 1338 entries on x86-64, 1256 on AArch64): **91.2% pass on x86-64** (897 passed, 87 failed, 354 not applicable; LTP built with musl) at a92e080, and **90.4% on AArch64** (872 passed, 93 failed, 291 not applicable; built with glibc) at 279e1b6. Both are above the 90% the milestone asks for. The milestone stays open for the work it still owes: loop devices, an ext2 file system, a lockup detector, IPv6 and ICMP, and the rest listed in the developer's guide.
+Measured with LTP's own list of system call tests (`runtest/syscalls`, 1338 entries on x86-64, 1256 on AArch64): **91.2% pass on x86-64** (897 passed, 87 failed, 354 not applicable; LTP built with musl) at a92e080, and **90.4% on AArch64** (872 passed, 93 failed, 291 not applicable; built with glibc) at 279e1b6. Both are above the 90% the milestone asks for. With the rest of the work listed below, the runs of 2026-11-30 give **92.9% on x86-64** (961 passed, 74 failed, 303 not applicable) and **93.0% on AArch64** (924 passed, 70 failed, 262 not applicable); no test hangs the machine on either. The milestone stays open for the work it still owes: loop devices, an ext2 file system, a lockup detector, IPv6 and ICMP, and the rest listed in the developer's guide.
 
 Added
 
