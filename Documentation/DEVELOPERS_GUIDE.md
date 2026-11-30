@@ -37,7 +37,7 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 
 Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
-**Stages 1, 2 and 3 are complete; Stage 4 is in progress.** Its milestones put the path to the exit gate first; the gate itself (4.5, BusyBox's shell) passes on both architectures in QEMU:
+**Stages 1, 2, 3 and 4 are complete.** Stage 4's milestones put the path to the exit gate first; the gate itself (4.5, BusyBox's shell) passes on both architectures in QEMU:
 
 | # | Milestone | State |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 4.6 | `kq`: native submission and completion rings | done |
 | 4.7 | Block layer on a RAM disk, page cache, a log-structured file system | done |
 | 4.8 | TCP/IP on loopback, sockets | done |
-| 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; the rest of the Linux ABI LTP tests; LTP at 90% | in progress (LTP 91.2% x86-64, 90.4% AArch64; loop devices, ext2 and the deferred list left) |
+| 4.9 | `/proc`, `/sys`, `/dev`, `futex`, `epoll`, `eventfd`, `timerfd`; the rest of the Linux ABI LTP tests; LTP at 90% | done (LTP 93.1% x86-64, 93.6% AArch64) |
 
 Stage 3's milestones:
 
@@ -1068,7 +1068,7 @@ What is known to be missing, and what it waits for. Each item is done when its p
 - Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), ext4 (Stage 5; ext2 is there), inode flags other than immutable and append-only (and those on lfs), GPT and logical partitions (loop devices read MBR primaries only), `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, `io_uring` (Linux's asynchronous I/O, `io_setup` and the rest, is there).
 - Network: network cards (Stage 5), multicast (group membership, so LTP's accept02 fails), IPv6 extension headers and control messages (`IPV6_HOPLIMIT` and the like). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options other than `IPV6_V6ONLY`, `IPV6_ADDRFORM`, `IP_HDRINCL` and the ICMP filters are accepted without effect.
 - Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
-- LTP (91.2% of the system call tests pass on x86-64, 90.4% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
+- LTP (93.1% of the system call tests pass on x86-64, 93.6% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. sysinfo03 fails when its batch has just booted: it sets a time namespace's boot clock 10 s back, which Kestrel refuses, as Linux does, while the machine has been up for less than 10 s. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
 - Kernel: the PCID path (x86-64) is untested, since neither the development machine's CPU nor QEMU's emulation has PCIDs (ASIDs on AArch64 run under QEMU). On AArch64 the lockup detector can say which CPU is stuck but not where (no NMI).
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: segment summaries for lfs (its cleaner reads every inode to find a segment's live blocks), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.

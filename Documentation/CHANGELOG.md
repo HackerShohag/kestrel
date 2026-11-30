@@ -115,9 +115,18 @@ The build passed the self-test on the OnePlus 6 (102 tests; the PCI ones are not
 
 ### Stage 4: I/O stacks and the Linux ABI
 
+#### 2026-11-30: milestone 4.9 done, and with it Stage 4
+
+Every item deferred to 4.9 is done, and LTP's system call tests pass at **93.1% on x86-64** (964 passed, 72 failed, 302 not applicable, under KVM) and **93.6% on AArch64** (929 passed, 64 failed, 263 not applicable), above the 90% the milestone asks for; no test hangs the machine. The last pieces, described with the rest of 4.9 below: namespaces of all eight kinds, inode flags, asynchronous I/O, `CLONE_VM` without `CLONE_THREAD`, loop device partitions, translations tagged by address space (PCIDs and ASIDs), and the lfs segment usage table.
+
+- The x86-64 PCID path has not run yet: neither the development machine's CPU nor QEMU's emulation has PCIDs. ASIDs run on AArch64 in QEMU and on the phone.
+- What is still missing is listed in the developer's guide ("What is not there yet"); none of it is needed by the milestone.
+
+The build passed the self-test on the OnePlus 6 (109 tests, read over the USB console), the test that guards address-space tags among them.
+
 #### 2026-11-23: milestone 4.9 (second part), most of Linux's system calls
 
-Measured with LTP's own list of system call tests (`runtest/syscalls`, 1338 entries on x86-64, 1256 on AArch64): **91.2% pass on x86-64** (897 passed, 87 failed, 354 not applicable; LTP built with musl) at a92e080, and **90.4% on AArch64** (872 passed, 93 failed, 291 not applicable; built with glibc) at 279e1b6. Both are above the 90% the milestone asks for. With the rest of the work listed below, the runs of 2026-11-30 give **92.9% on x86-64** (961 passed, 74 failed, 303 not applicable) and **93.0% on AArch64** (924 passed, 70 failed, 262 not applicable); no test hangs the machine on either. The milestone stays open for the work it still owes: loop devices, an ext2 file system, a lockup detector, IPv6 and ICMP, and the rest listed in the developer's guide.
+Measured with LTP's own list of system call tests (`runtest/syscalls`, 1338 entries on x86-64, 1256 on AArch64): **91.2% pass on x86-64** (897 passed, 87 failed, 354 not applicable; LTP built with musl) at a92e080, and **90.4% on AArch64** (872 passed, 93 failed, 291 not applicable; built with glibc) at 279e1b6. Both are above the 90% the milestone asks for. With the rest of the work listed below, the runs of 2026-11-30 give **92.9% on x86-64** (961 passed, 74 failed, 303 not applicable) and **93.0% on AArch64** (924 passed, 70 failed, 262 not applicable); no test hangs the machine on either. The milestone stayed open until the deferred work was done (2026-11-30, above).
 
 Added
 
