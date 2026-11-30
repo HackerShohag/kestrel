@@ -137,7 +137,7 @@ Added
 - **Shared memory between processes**: `CLONE_VM` without `CLONE_THREAD` (`vfork`, `posix_spawn`) runs the child in its parent's memory until it calls `execve`; futexes in it are the same for both.
 - **Inode flags**: `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`; immutable and append-only files and directories on tmpfs and ext2 (kept in `i_flags`), refused what Linux refuses them.
 - **Asynchronous I/O**: `io_setup`, `io_submit`, `io_getevents`, `io_pgetevents`, `io_cancel`, `io_destroy`; requests are carried out when submitted and can signal an eventfd (`IOCB_FLAG_RESFD`).
-- **TLB**: `VmSpace::gather` unmaps scattered pages with one round of flush requests; `madvise(MADV_DONTNEED)` and `mremap` use it.
+- **TLB**: `VmSpace::gather` unmaps scattered pages with one round of flush requests; `madvise(MADV_DONTNEED)` and `mremap` use it. Translations are tagged by address space, PCIDs on x86-64 (where CPUID reports them) and ASIDs on AArch64: each CPU keeps the last eight address spaces' translations across switches, and a flush generation per space tells it whether they are still good when it switches back.
 - **Interfaces**: the `SIOCGIF*` requests and `SIOCGIFCONF` describe `lo`, the one interface, which BusyBox's `ip` and `ifconfig` can bring up (it is); `SIOCATMARK`.
 - **Waiting**: edge-triggered and nested `epoll`; waits on pipes and Unix connections are woken by those files only.
 - **Core**: changing the permissions of mapped user pages in place (`VmSpace::protect`), compare-and-exchange on user memory (for futex words), CPU time per task and kicking the CPU a task runs on, `call_rcu` and `Rcu::replace_deferred`. The scheduler keeps a task's CPU affinity and lets its weight change, and a fair task whose slice ends competes with the waiting ones (two fair tasks used to take strict turns whatever their weights).
@@ -437,7 +437,7 @@ Changed
 
 Known limits on AArch64
 
-- System errors (SError) stay masked. There are no address-space identifiers: the user half of the translation cache is flushed on every address-space switch. Addresses in the device tree are not translated through `ranges`, which is fine while device nodes sit under the root.
+- System errors (SError) stay masked. There are no address-space identifiers: the user half of the translation cache is flushed on every address-space switch (added in 4.9). Addresses in the device tree are not translated through `ranges`, which is fine while device nodes sit under the root.
 - No serial console on the phone, on purpose; see the board's README.
 
 ### Follow-ups to Stage 2
