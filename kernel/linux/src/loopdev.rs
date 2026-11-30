@@ -13,13 +13,17 @@
 //! `ro`, and while bound `loop/backing_file`, `offset`, `sizelimit`,
 //! `autoclear`, `partscan`, `dio`) is written there at each change.
 //!
-//! Partitions are not scanned: `LO_FLAGS_PARTSCAN` is kept and reported,
-//! no `loopNpM` devices appear.
+//! With `LO_FLAGS_PARTSCAN` (and on `BLKRRPART`) the device's MBR
+//! partition table is read: each primary partition becomes `/dev/loopNpM`,
+//! a block device of Linux's extended major (259) that reads and writes
+//! that part of the device, and `/sys/block/loopN/loopNpM` says where it
+//! is. GPT tables and logical partitions are not read.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::vfs::{OpenFile, OpenOptions};
@@ -40,6 +44,210 @@ const LO_FLAGS_DIRECT_IO: u32 = 16;
 /// What `LOOP_SET_STATUS` may set and clear.
 const SETTABLE: u32 = LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN;
 const CLEARABLE: u32 = LO_FLAGS_AUTOCLEAR;
+
+/// Partitions' major: Linux's `BLOCK_EXT_MAJOR`, minors handed out in turn.
+pub const PARTITION_MAJOR: u32 = 259;
+static NEXT_PARTITION: AtomicU32 = AtomicU32::new(0);
+
+/// A partition of a loop device: its number there, and its bytes.
+struct Partition {
+    device: Arc<Loop>,
+    number: u32,
+    start: u64,
+    length: u64,
+}
+
+static PARTITIONS: SpinLock<BTreeMap<u32, Arc<Partition>>> = SpinLock::new(BTreeMap::new());
+
+/// The primary partitions an MBR in `sector` names: number, first sector
+/// and sectors. Empty entries, extended ones (whose logical partitions are
+/// not read) and GPT's protective one are left out.
+fn primary_partitions(sector: &[u8; 512]) -> Vec<(u32, u64, u64)> {
+    if sector[510..512] != [0x55, 0xAA] {
+        return Vec::new();
+    }
+    (0..4)
+        .filter_map(|index| {
+            let entry = &sector[446 + 16 * index..][..16];
+            let start = u32::from_le_bytes(entry[8..12].try_into().expect("4 bytes"));
+            let count = u32::from_le_bytes(entry[12..16].try_into().expect("4 bytes"));
+            let usable = !matches!(entry[4], 0 | 0x05 | 0x0f | 0x85 | 0xee) && count > 0;
+            usable.then_some((index as u32 + 1, u64::from(start), u64::from(count)))
+        })
+        .collect()
+}
+
+/// Take away loop device `index`'s partitions: their nodes, `/sys`
+/// entries and records.
+fn drop_partitions(vfs: &Vfs, index: u32) {
+    let gone: Vec<Arc<Partition>> = {
+        let mut partitions = PARTITIONS.lock();
+        let minors: Vec<u32> = partitions
+            .iter()
+            .filter(|(_, partition)| partition.device.index == index)
+            .map(|(&minor, _)| minor)
+            .collect();
+        minors
+            .into_iter()
+            .filter_map(|minor| partitions.remove(&minor))
+            .collect()
+    };
+    let root = vfs.root();
+    for partition in gone {
+        let name = alloc::format!("loop{index}p{}", partition.number);
+        let _ = vfs.unlink(&root, &alloc::format!("/dev/{name}"), false);
+        remove_tree(vfs, &alloc::format!("/sys/block/loop{index}/{name}"));
+    }
+}
+
+/// Read loop device `index`'s partition table again: its partitions are
+/// what the table says now.
+pub fn scan(vfs: &Vfs, index: u32) -> Result<()> {
+    let device = device(index)?;
+    drop_partitions(vfs, index);
+    let mut sector = [0u8; 512];
+    if device.read_at(0, &mut sector)? < 512 {
+        return Ok(());
+    }
+    let size = device.size();
+    let root = vfs.root();
+    for (number, first, count) in primary_partitions(&sector) {
+        let start = first * 512;
+        if start >= size {
+            continue;
+        }
+        let length = (count * 512).min(size - start);
+        let minor = NEXT_PARTITION.fetch_add(1, Ordering::Relaxed);
+        PARTITIONS.lock().insert(
+            minor,
+            Arc::new(Partition {
+                device: device.clone(),
+                number,
+                start,
+                length,
+            }),
+        );
+        let name = alloc::format!("loop{index}p{number}");
+        let node = alloc::format!("/dev/{name}");
+        let _ = vfs.unlink(&root, &node, false);
+        vfs.make_node(
+            &root,
+            &node,
+            FileType::BlockDevice,
+            0o660,
+            (PARTITION_MAJOR, minor),
+        )?;
+        let directory = alloc::format!("/sys/block/loop{index}/{name}");
+        let _ = vfs.make_node(&root, &directory, FileType::Directory, 0o755, (0, 0));
+        for (file, text) in [
+            ("partition", alloc::format!("{number}\n")),
+            ("start", alloc::format!("{first}\n")),
+            ("size", alloc::format!("{}\n", length / 512)),
+            ("dev", alloc::format!("{PARTITION_MAJOR}:{minor}\n")),
+        ] {
+            write_file(vfs, &alloc::format!("{directory}/{file}"), &text);
+        }
+    }
+    Ok(())
+}
+
+/// `BLKRRPART` on loop device `index`: only for one scanned for partitions
+/// (`EINVAL` otherwise, as Linux says for a disk without them).
+pub fn rescan(vfs: &Vfs, index: u32) -> Result<()> {
+    let scans = device(index)?
+        .binding
+        .lock()
+        .as_ref()
+        .is_some_and(|binding| binding.flags & LO_FLAGS_PARTSCAN != 0);
+    if !scans {
+        return Err(Errno::EINVAL);
+    }
+    scan(vfs, index)
+}
+
+/// `/dev/loopNpM` opened.
+pub struct PartitionFile {
+    partition: Arc<Partition>,
+    node: OpenFile,
+    position: SpinLock<u64>,
+}
+
+/// Open partition `minor` through `node`.
+pub fn open_partition(minor: u32, node: OpenFile) -> Result<Arc<dyn File>> {
+    let partition = PARTITIONS.lock().get(&minor).cloned().ok_or(Errno::ENXIO)?;
+    Ok(Arc::new(PartitionFile {
+        partition,
+        node,
+        position: SpinLock::new(0),
+    }))
+}
+
+impl PartitionFile {
+    /// How much of `len` bytes at `offset` lies in the partition.
+    fn within(&self, offset: u64, len: usize) -> usize {
+        (len as u64).min(self.partition.length.saturating_sub(offset)) as usize
+    }
+}
+
+impl File for PartitionFile {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        let at = *self.position.lock();
+        let read = self.read_at(at, buffer)?;
+        *self.position.lock() = at + read as u64;
+        Ok(read)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        let at = *self.position.lock();
+        let wrote = self.write_at(at, data)?;
+        *self.position.lock() = at + wrote as u64;
+        Ok(wrote)
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let len = self.within(offset, buffer.len());
+        self.partition
+            .device
+            .read_at(self.partition.start + offset, &mut buffer[..len])
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let len = self.within(offset, data.len());
+        if len == 0 && !data.is_empty() {
+            return Err(Errno::ENOSPC);
+        }
+        self.partition
+            .device
+            .write_at(self.partition.start + offset, &data[..len])
+    }
+
+    fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
+        let mut position = self.position.lock();
+        let base = match whence {
+            Whence::Start => 0,
+            Whence::Current => *position as i64,
+            Whence::End => self.partition.length as i64,
+            _ => return Err(Errno::EINVAL),
+        };
+        let at = base
+            .checked_add(offset)
+            .filter(|&at| at >= 0)
+            .ok_or(Errno::EINVAL)?;
+        *position = at as u64;
+        Ok(*position)
+    }
+
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            size: self.partition.length,
+            ..self.node.inode().metadata()
+        }
+    }
+
+    fn vfs(&self) -> Option<&OpenFile> {
+        Some(&self.node)
+    }
+}
 
 /// A bound device's file and how it is used.
 #[derive(Clone)]
@@ -381,6 +589,9 @@ impl Loop {
         // asks mounted file systems, which may read through this device.
         drop(binding);
         publish(vfs, self.index, Some(&new));
+        if new.flags & LO_FLAGS_PARTSCAN != 0 {
+            scan(vfs, self.index)?;
+        }
         Ok(())
     }
 
@@ -392,6 +603,7 @@ impl Loop {
             return Err(Errno::ENXIO);
         }
         drop(old);
+        drop_partitions(vfs, self.index);
         publish(vfs, self.index, None);
         Ok(())
     }
@@ -436,6 +648,10 @@ impl Loop {
         let now = current.clone();
         drop(binding);
         publish(vfs, self.index, Some(&now));
+        // Asked for partitions now: they are read.
+        if now.flags & LO_FLAGS_PARTSCAN != 0 && previous & LO_FLAGS_PARTSCAN == 0 {
+            scan(vfs, self.index)?;
+        }
         Ok(())
     }
 

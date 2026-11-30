@@ -115,6 +115,7 @@ mod nr {
     pub const GETRUSAGE: u64 = 98;
     pub const ALARM: u64 = 37;
     pub const PREAD64: u64 = 17;
+    pub const PWRITE64: u64 = 18;
     pub const SYNC: u64 = 162;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXECVE: u64 = 59;
@@ -252,6 +253,7 @@ mod nr {
     pub const GETRUSAGE: u64 = 165;
     pub const ALARM: u64 = u64::MAX;
     pub const PREAD64: u64 = 67;
+    pub const PWRITE64: u64 = 68;
     pub const SYNC: u64 = 81;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const EXECVE: u64 = 221;
@@ -3210,6 +3212,112 @@ fn loop_devices(checks: &mut Checks) {
     );
 }
 
+/// Loop device partitions: with `LO_FLAGS_PARTSCAN` the MBR's partitions
+/// become `/dev/loopNpM`, reading their part of the file; `BLKRRPART`
+/// reads the table again; unbinding takes them away.
+fn loop_partitions(checks: &mut Checks) {
+    const LOOP_SET_FD: u64 = 0x4C00;
+    const LOOP_CLR_FD: u64 = 0x4C01;
+    const LOOP_SET_STATUS64: u64 = 0x4C04;
+    const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+    const BLKRRPART: u64 = 0x125F;
+    const LO_FLAGS_PARTSCAN: u32 = 8;
+    let entry = |number: usize, start: u32, count: u32, image: &mut [u8]| {
+        let at = 446 + 16 * (number - 1);
+        image[at + 4] = 0x83;
+        image[at + 8..at + 12].copy_from_slice(&start.to_le_bytes());
+        image[at + 12..at + 16].copy_from_slice(&count.to_le_bytes());
+    };
+    let mut image = [0u8; 32 * 1024];
+    entry(1, 8, 16, &mut image);
+    image[510..512].copy_from_slice(&[0x55, 0xAA]);
+    image[4096..4101].copy_from_slice(b"part1");
+    let file = open("/tmp/linux-test-parts", 0o102, 0o644);
+    let filled = file >= 0 && write(file as u64, &image) == image.len() as i64;
+    let control = open("/dev/loop-control", 2, 0);
+    let index = call(nr::IOCTL, control as u64, LOOP_CTL_GET_FREE, 0);
+    if !(0..10).contains(&index) {
+        checks.check("loop partitions", false, "no free loop device");
+        return;
+    }
+    let digit = b'0' + index as u8;
+    let name = |suffix: &[u8]| {
+        let mut path = [0u8; 32];
+        path[..9].copy_from_slice(b"/dev/loop");
+        path[9] = digit;
+        path[10..10 + suffix.len()].copy_from_slice(suffix);
+        path
+    };
+    let device_path = name(b"");
+    let device = open(core::str::from_utf8(&device_path[..10]).unwrap(), 2, 0);
+    let bound = device >= 0 && call(nr::IOCTL, device as u64, LOOP_SET_FD, file as u64) == 0;
+    let mut info = [0u8; 232];
+    info[52..56].copy_from_slice(&LO_FLAGS_PARTSCAN.to_le_bytes());
+    let scanned = call(
+        nr::IOCTL,
+        device as u64,
+        LOOP_SET_STATUS64,
+        info.as_ptr() as u64,
+    ) == 0;
+    let first = name(b"p1");
+    let partition = open(core::str::from_utf8(&first[..12]).unwrap(), 0, 0);
+    let mut got = [0u8; 5];
+    let read = partition >= 0
+        && call(nr::READ, partition as u64, got.as_mut_ptr() as u64, 5) == 5
+        && &got == b"part1";
+    call(nr::CLOSE, partition as u64, 0, 0);
+    let mut sys = *b"/sys/block/loopX/loopXp1/start";
+    sys[15] = digit;
+    sys[21] = digit;
+    let mut start = [0u8; 8];
+    let placed =
+        slurp(core::str::from_utf8(&sys).unwrap(), &mut start) == 2 && &start[..2] == b"8\n";
+    // A second partition, then the table read again.
+    entry(2, 40, 8, &mut image);
+    let rewritten = syscall(
+        nr::PWRITE64,
+        [
+            file as u64,
+            image[446..462 + 16].as_ptr() as u64,
+            32,
+            446,
+            0,
+            0,
+        ],
+    ) == 32;
+    let rescanned = call(nr::IOCTL, device as u64, BLKRRPART, 0) == 0;
+    let second = name(b"p2");
+    let both = open(core::str::from_utf8(&second[..12]).unwrap(), 0, 0);
+    let added = both >= 0;
+    call(nr::CLOSE, both as u64, 0, 0);
+    let cleared = call(nr::IOCTL, device as u64, LOOP_CLR_FD, 0) == 0;
+    let gone = open(core::str::from_utf8(&first[..12]).unwrap(), 0, 0) == -2;
+    for fd in [file, control, device] {
+        call(nr::CLOSE, fd as u64, 0, 0);
+    }
+    let mut buffer = [0u8; 128];
+    call(
+        nr::UNLINKAT,
+        AT_FDCWD,
+        path("/tmp/linux-test-parts", &mut buffer),
+        0,
+    );
+    checks.check(
+        "loop partitions",
+        filled
+            && bound
+            && scanned
+            && read
+            && placed
+            && rewritten
+            && rescanned
+            && added
+            && cleared
+            && gone,
+        "a loop device's partitions were not found, read, rescanned or taken away",
+    );
+}
+
 /// A pidfd: readable once its process has ended, and `waitid` with
 /// `P_PIDFD` collects that process.
 fn pidfds(checks: &mut Checks) {
@@ -3904,6 +4012,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     mount_api(&mut checks);
     pidfds(&mut checks);
     loop_devices(&mut checks);
+    loop_partitions(&mut checks);
     shared_memory(&mut checks);
     fifos(&mut checks);
     limits(&mut checks);

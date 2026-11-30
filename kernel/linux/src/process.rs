@@ -7674,6 +7674,9 @@ impl Process {
             FileType::BlockDevice if metadata.rdev.0 == crate::loopdev::MAJOR => {
                 crate::loopdev::open(metadata.rdev.1, file)?
             }
+            FileType::BlockDevice if metadata.rdev.0 == crate::loopdev::PARTITION_MAJOR => {
+                crate::loopdev::open_partition(metadata.rdev.1, file)?
+            }
             FileType::BlockDevice => crate::blockdev::open(metadata.rdev, file)?,
             FileType::Fifo => {
                 let access = flags & 3;
@@ -9233,6 +9236,7 @@ impl Process {
         const BLKSSZGET: u64 = 0x1268;
         const BLKBSZGET: u64 = 0x8008_1270;
         const BLKGETSIZE64: u64 = 0x8008_1272;
+        const BLKRRPART: u64 = 0x125F;
         if file.loop_control() {
             return match request {
                 LOOP_CTL_GET_FREE => {
@@ -9321,6 +9325,7 @@ impl Process {
                 .memory()
                 .write(argument, &device.block_size().to_le_bytes())?,
             BLKFLSBUF => {}
+            BLKRRPART => crate::loopdev::rescan(crate::namespace::initial_vfs(), device.index)?,
             _ => return Err(Errno::ENOTTY),
         }
         Ok(0)
