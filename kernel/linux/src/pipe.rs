@@ -200,6 +200,10 @@ impl Pipe {
         self.data.lock().len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// How many more bytes fit.
     pub fn room(&self) -> usize {
         self.capacity().saturating_sub(self.len())

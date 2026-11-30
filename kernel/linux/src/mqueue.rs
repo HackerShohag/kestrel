@@ -136,7 +136,7 @@ pub fn open(
     let queue = match queues.get(name) {
         Some(_) if create && exclusive => return Err(Errno::EEXIST),
         Some(queue) => {
-            let want = u16::from(read) * 4 | u16::from(write) * 2;
+            let want = (u16::from(read) * 4) | (u16::from(write) * 2);
             if !allowed(queue, ids, want) {
                 return Err(Errno::EACCES);
             }

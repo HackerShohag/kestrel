@@ -169,8 +169,7 @@ fn kept(inode: &Arc<dyn Inode>) -> Option<Arc<Pages>> {
         return None;
     }
     // Bound first: the cache lock is not held while the pages are used.
-    let pages = CACHE.lock().get(&key(inode)).and_then(Weak::upgrade);
-    pages
+    CACHE.lock().get(&key(inode)).and_then(Weak::upgrade)
 }
 
 /// `buffer` was just read from `inode` at `offset`: what mappings wrote

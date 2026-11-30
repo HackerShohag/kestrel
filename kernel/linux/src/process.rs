@@ -88,6 +88,13 @@ fn shift_time(at: Duration, nanos: i64) -> Duration {
     Duration::from_nanos(moved.clamp(0, i128::from(u64::MAX)) as u64)
 }
 
+/// System V shared memory attached: where, how long, which segment, of
+/// which IPC namespace.
+type Attachment = (u64, u64, i32, Arc<crate::ipc::Space>);
+/// A semaphore change to take back at exit: the namespace, then the set,
+/// the semaphore and the change.
+type Adjustment = (Arc<crate::ipc::Space>, (i32, u16, i32));
+
 /// What the socket options of an Internet socket depend on.
 #[derive(Clone, Copy)]
 struct Inet {
@@ -231,8 +238,8 @@ struct DescriptionState {
 
 /// By the description's address, with a weak reference to know it is
 /// still the same description.
-static DESCRIPTIONS: SpinLock<BTreeMap<usize, (Weak<dyn File>, DescriptionState)>> =
-    SpinLock::new(BTreeMap::new());
+type Descriptions = BTreeMap<usize, (Weak<dyn File>, DescriptionState)>;
+static DESCRIPTIONS: SpinLock<Descriptions> = SpinLock::new(BTreeMap::new());
 
 fn description_key(file: &Arc<dyn File>) -> usize {
     Arc::as_ptr(file) as *const u8 as usize
@@ -364,9 +371,9 @@ pub struct Group {
     limits: SpinLock<Limits>,
     /// System V shared memory attached: where, how long, which segment
     /// of which IPC namespace.
-    shm: SpinLock<Vec<(u64, u64, i32, Arc<crate::ipc::Space>)>>,
+    shm: SpinLock<Vec<Attachment>>,
     /// System V semaphore changes to take back at exit (`SEM_UNDO`).
-    sem_undo: SpinLock<Vec<(Arc<crate::ipc::Space>, (i32, u16, i32))>>,
+    sem_undo: SpinLock<Vec<Adjustment>>,
     /// `ITIMER_VIRTUAL`, `ITIMER_PROF` and where `RLIMIT_CPU` stands.
     cpu_timers: SpinLock<CpuTimers>,
     /// Asynchronous I/O contexts (`io_setup`).
@@ -815,8 +822,8 @@ fn read_registers(context: &mut UserContext, uc: &[u8]) -> u64 {
         let at = 184 + index * 8;
         u64::from_le_bytes(uc[at..at + 8].try_into().expect("8 bytes"))
     };
-    for index in 0..31 {
-        context.x[index] = word(index);
+    for (index, register) in context.x.iter_mut().enumerate() {
+        *register = word(index);
     }
     context.sp = word(31);
     context.pc = word(32);
@@ -2634,8 +2641,10 @@ impl Process {
                 });
                 let words = |count: usize| {
                     let mut blocked = [0u32; 8];
-                    for (word, bytes) in blocked.iter_mut().zip(value.chunks_exact(4)).take(count) {
-                        *word = u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+                    for (word, bytes) in
+                        blocked.iter_mut().zip(value.as_chunks::<4>().0).take(count)
+                    {
+                        *word = u32::from_le_bytes(*bytes);
                     }
                     blocked
                 };
@@ -3301,9 +3310,11 @@ impl Process {
                     return Err(Errno::EPERM);
                 }
                 let groups = bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|chunk| {
-                        let group = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+                        let group = u32::from_le_bytes(*chunk);
                         self.real_id(u64::from(group), true)
                     })
                     .collect::<Result<Vec<u32>>>()?;
@@ -4512,7 +4523,7 @@ impl Process {
                     let target = if matches!(a[0], 0 | 5 | 8 | 11) {
                         duration.saturating_sub(realtime_base())
                     } else {
-                        self.from_namespace_time(a[0], duration)
+                        self.to_kernel_time(a[0], duration)
                     };
                     self.sleep_until(target)
                 }
@@ -4977,8 +4988,8 @@ impl Process {
                 return Err(Errno::EINVAL);
             }
             if (level, kind) == (SOL_SOCKET, SCM_RIGHTS) {
-                for fd in bytes[at + 16..at + len].chunks_exact(4) {
-                    let fd = i32::from_le_bytes(fd.try_into().expect("4 bytes"));
+                for fd in bytes[at + 16..at + len].as_chunks::<4>().0 {
+                    let fd = i32::from_le_bytes(*fd);
                     if fd < 0 {
                         return Err(Errno::EBADF);
                     }
@@ -5606,7 +5617,7 @@ impl Process {
             // ICMP_FILTER, ICMP6_FILTER
             (255, 1) | (58, 1) => {
                 let blocked = inet.and_then(|inet| inet.icmp_filter).unwrap_or([0; 8]);
-                for (bytes, word) in answer.chunks_exact_mut(4).zip(blocked) {
+                for (bytes, word) in answer.as_chunks_mut::<4>().0.iter_mut().zip(blocked) {
                     bytes.copy_from_slice(&word.to_le_bytes());
                 }
             }
@@ -5917,7 +5928,7 @@ impl Process {
         }
         let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
         // Something to copy, or the end.
-        if source.len() == 0 {
+        if source.is_empty() {
             if source.ended() {
                 return Ok(0);
             }
@@ -5925,9 +5936,9 @@ impl Process {
                 return Err(Errno::EAGAIN);
             }
             poll::wait_for_change(None, || {
-                source.len() > 0 || source.ended() || family::interrupted()
+                !source.is_empty() || source.ended() || family::interrupted()
             });
-            if source.len() == 0 {
+            if source.is_empty() {
                 return if source.ended() {
                     Ok(0)
                 } else {
@@ -6421,7 +6432,7 @@ impl Process {
                 .map_err(|_| Errno::EIO),
             // struct user: aligned offsets within it; nothing is kept in it.
             PEEKUSER | POKEUSER => {
-                if address >= USER_SIZE || address % 8 != 0 {
+                if !(0..USER_SIZE).contains(&address) || !address.is_multiple_of(8) {
                     return Err(Errno::EIO);
                 }
                 if request == PEEKUSER {
@@ -6646,7 +6657,7 @@ impl Process {
         self.memory().read(address, &mut size)?;
         let size = match u32::from_le_bytes(size) {
             0 => VERSION_0,
-            size if size < VERSION_0 || size > 4096 => {
+            size if !(VERSION_0..=4096).contains(&size) => {
                 // Linux says how large it wants it.
                 self.memory().write(address, &VERSION_0.to_le_bytes())?;
                 return Err(Errno::E2BIG);
@@ -7703,7 +7714,7 @@ impl Process {
     }
 
     /// A time on `clock` in the process's time namespace, on the kernel's.
-    fn from_namespace_time(&self, clock: u64, at: Duration) -> Duration {
+    fn to_kernel_time(&self, clock: u64, at: Duration) -> Duration {
         shift_time(at, -self.clock_offset(clock))
     }
 
@@ -8349,7 +8360,9 @@ impl Process {
         let mut bytes = alloc::vec![0u8; count as usize * 6];
         self.memory().read(address, &mut bytes)?;
         let ops: Vec<crate::ipc::SemOp> = bytes
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|op| crate::ipc::SemOp {
                 number: u16::from_le_bytes([op[0], op[1]]),
                 op: i16::from_le_bytes([op[2], op[3]]),
@@ -8409,7 +8422,9 @@ impl Process {
                 self.memory().read(argument, &mut bytes)?;
                 SemControl::SetAll(
                     bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|value| i32::from(u16::from_le_bytes([value[0], value[1]])))
                         .collect(),
                 )
@@ -8943,7 +8958,9 @@ impl Process {
         let mut raw = alloc::vec![0u8; count as usize * 16];
         self.memory().read(at, &mut raw)?;
         Ok(raw
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|pair| {
                 let word =
                     |at: usize| u64::from_le_bytes(pair[at..at + 8].try_into().expect("8 bytes"));

@@ -709,7 +709,6 @@ impl Inode for ProcInode {
         let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
         let numeric = SYS[index]
             .2
-            .trim()
             .split_whitespace()
             .all(|word| word.parse::<i64>().is_ok());
         if numeric

@@ -111,8 +111,10 @@ pub fn mount(disk: Arc<Disk>) -> Result<Arc<dyn Inode>> {
     let mut table = alloc::vec![0u8; sb.groups() as usize * GROUP_DESCRIPTOR_SIZE];
     read_through(&cache, descriptors_at, &mut table)?;
     let groups: Vec<Group> = table
-        .chunks_exact(GROUP_DESCRIPTOR_SIZE)
-        .map(Group::parse)
+        .as_chunks::<GROUP_DESCRIPTOR_SIZE>()
+        .0
+        .iter()
+        .map(|descriptor| Group::parse(descriptor))
         .collect();
     let blocks = sb.blocks_count;
     let table_blocks =
@@ -1395,8 +1397,8 @@ impl Inode for Ext2Inode {
     /// which have the same values; the others ext2 keeps (the htree index
     /// mark among them) are not shown or changed.
     fn attribute_flags(&self) -> Option<u32> {
-        let mut state = self.fs.state.lock();
-        let inode = self.fs.read_inode(&mut state, self.number).ok()?;
+        let state = self.fs.state.lock();
+        let inode = self.fs.read_inode(&state, self.number).ok()?;
         Some(inode.flags & ATTRIBUTE_FLAGS)
     }
 

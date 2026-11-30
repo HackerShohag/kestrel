@@ -313,9 +313,15 @@ pub struct UnixSocket {
     datagram: Option<Datagram>,
 }
 
+/// What finds a socket's name: the tree, as whom, and from where.
+pub type Lookup<'a> = (&'a Vfs, &'a Credentials, &'a Arc<Location>);
+
 /// Where a datagram socket's datagrams wait: each with its sender's name.
+/// A datagram waiting: its bytes, its sender's name, the files it passes.
+type Letter = (Vec<u8>, Name, Option<Rights>);
+
 struct Mailbox {
-    queue: SpinLock<VecDeque<(Vec<u8>, Name, Option<Rights>)>>,
+    queue: SpinLock<VecDeque<Letter>>,
     /// `SHUT_RD`: reads find the end once the queue is empty.
     read_shut: AtomicBool,
     /// The socket is closed: sends to it are refused.
@@ -875,7 +881,7 @@ impl UnixSocket {
     /// `creds`). A connection takes no name.
     pub fn send_message(
         &self,
-        to: Option<((&Vfs, &Credentials, &Arc<Location>), Name)>,
+        to: Option<(Lookup<'_>, Name)>,
         data: &[u8],
         rights: Option<Rights>,
         nonblocking: bool,

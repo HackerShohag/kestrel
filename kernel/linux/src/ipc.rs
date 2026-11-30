@@ -328,6 +328,12 @@ pub struct Space {
         SpinLock<BTreeMap<alloc::string::String, alloc::sync::Arc<crate::mqueue::Queue>>>,
 }
 
+impl Default for Space {
+    fn default() -> Space {
+        Space::new()
+    }
+}
+
 impl Space {
     pub fn new() -> Space {
         Space {
@@ -1012,6 +1018,7 @@ impl Space {
 
     /// `msgsnd`: queue a message of type `kind`, waiting for room unless
     /// `nowait` (`EAGAIN`).
+    #[allow(clippy::too_many_arguments)]
     pub fn msgsnd(
         &self,
         id: i32,
@@ -1055,6 +1062,7 @@ impl Space {
     /// below 0: the lowest type up to `-kind`), waiting unless `IPC_NOWAIT`
     /// (`ENOMSG`). One longer than `size` is `E2BIG`, or cut with
     /// `MSG_NOERROR`.
+    #[allow(clippy::too_many_arguments)]
     pub fn msgrcv(
         &self,
         id: i32,

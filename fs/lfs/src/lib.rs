@@ -1017,10 +1017,7 @@ impl State {
             Some(address)
         };
         let mut applied = 0;
-        loop {
-            let Some(header) = next(&mut segment, &mut offset, &mut free) else {
-                break;
-            };
+        while let Some(header) = next(&mut segment, &mut offset, &mut free) {
             let Some(roll) = Roll::decode(&read_block(cache, header)?) else {
                 break;
             };
