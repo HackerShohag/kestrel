@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-rfl"
+description = "The API of Linux's Rust kernel crate, implemented on Kestrel, for Linux's Rust drivers and translated ones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Drivers say `use kernel::prelude::*`, as they do in Linux.
+[lib]
+name = "kernel"
+doctest = false
+
+[dependencies]
+kestrel-core.workspace = true
+macros = { package = "kestrel-rfl-macros", path = "../macros" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+kestrel-async.workspace = true
+kestrel-sched.workspace = true

@@ -23,6 +23,8 @@ members = [
     "lib/bootinfo",
     "mm",
     "net",
+    "rust/kernel",
+    "rust/macros",
     "tools/xtask",
     "usr/linux-test",
     "usr/selftest",
@@ -48,6 +50,8 @@ kestrel-ext2 = { path = "fs/ext2" }
 kestrel-lfs = { path = "fs/lfs" }
 kestrel-linux = { path = "kernel/linux" }
 kestrel-net = { path = "net" }
+# Linux's Rust drivers name the crate `kernel`.
+kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }

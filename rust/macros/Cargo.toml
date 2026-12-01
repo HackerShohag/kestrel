@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-rfl-macros"
+description = "The procedural macros of kestrel-rfl: fmt!, #[pin_data], #[pinned_drop], #[vtable]"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "macros"
+proc-macro = true
+doctest = false

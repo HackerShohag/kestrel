@@ -54,6 +54,7 @@ check:
 	cargo test -p kestrel-ext2
 	cargo test -p kestrel-net
 	cargo test -p kestrel-linux
+	cargo test -p kestrel-rfl
 	cargo test -p xtask
 
 clean:
