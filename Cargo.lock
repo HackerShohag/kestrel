@@ -147,6 +147,14 @@ name = "kestrel-rfl-macros"
 version = "0.1.0"
 
 [[package]]
+name = "kestrel-rtc"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-samples"
 version = "0.1.0"
 dependencies = [

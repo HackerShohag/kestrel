@@ -9,6 +9,7 @@ members = [
     "block",
     "drivers/base",
     "drivers/fbcon",
+    "drivers/rtc",
     "fs",
     "fs/ext2",
     "fs/lfs",
@@ -54,6 +55,7 @@ kestrel-net = { path = "net" }
 # Linux's Rust drivers name the crate `kernel`.
 kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
+kestrel-rtc = { path = "drivers/rtc" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }

@@ -22,6 +22,13 @@ D: The API of Linux's Rust kernel crate (Linux 7.3.5, rust/kernel), whose names
 D: and signatures kestrel-rfl (rust/kernel here) implements on Kestrel, so that
 D: Linux's Rust drivers build on it. The implementation is Kestrel's own.
 
+N: Deepak Saxena, Mian Yousaf Kaukab and the other authors of Linux's PL031 driver
+E: dsaxena@plexity.net
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/rtc/rtc-pl031.c
+D: drivers/rtc/src/rtc_pl031.rs is translated from Linux 7.3.5's
+D: drivers/rtc/rtc-pl031.c. Copyright 2006 MontaVista Software, Inc.;
+D: Copyright 2010 ST-Ericsson AB.
+
 N: The authors of the Linux device trees for the OnePlus 6 and 6T
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
 D: The hardware description that arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.dts
