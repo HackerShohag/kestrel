@@ -208,6 +208,14 @@ pub(crate) fn flush_kernel_all() {
     }
 }
 
+/// Whether the CPU is AMD's or Hygon's: CPUID's vendor string starts with
+/// "Auth" (AuthenticAMD) or "Hygo" (HygonGenuine). Some devices behave
+/// differently there (the CMOS clock's register A, for one).
+pub fn cpu_is_amd() -> bool {
+    let start = regs::cpuid(0, 0).ebx;
+    start == u32::from_le_bytes(*b"Auth") || start == u32::from_le_bytes(*b"Hygo")
+}
+
 /// Raise a breakpoint exception. The trap handler counts it and returns.
 pub fn breakpoint() {
     // SAFETY: vector 3 is handled by `trap::trap_dispatch`, which returns to
