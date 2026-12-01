@@ -25,6 +25,7 @@ members = [
     "net",
     "rust/kernel",
     "rust/macros",
+    "samples/rust",
     "tools/xtask",
     "usr/linux-test",
     "usr/selftest",
