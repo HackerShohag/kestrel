@@ -162,7 +162,7 @@ pub fn a_driver_binds_and_unbinds() -> Result<(), String> {
     let bound = bus
         .devices()
         .into_iter()
-        .find(|(found, _, _)| &**found == name);
+        .find(|(found, _, _)| **found == *name);
     check!(
         bound.as_ref().and_then(|(_, _, driver)| *driver) == Some("pl031-selftest"),
         "the driver did not bind"
