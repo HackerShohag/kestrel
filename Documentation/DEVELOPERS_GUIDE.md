@@ -42,7 +42,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | # | Milestone | State |
 | --- | --- | --- |
 | 5.1 | Driver model (`kestrel-driver`): PCI matching and probe, typed registers and DMA memory, interrupts; Linux 7.3.5 as the translation reference | done |
-| 5.2 | `kestrel-rfl` foundation: devices, properties, the platform bus over the device tree, `IoMem`, interrupts, `Devres`, initialisers, locks, printing | in progress |
+| 5.2 | `kestrel-rfl` foundation: devices, properties, the platform bus over the device tree, `IoMem`, interrupts, `Devres`, initialisers, locks, printing | done |
 | 5.3 | RTC class, PL031 and CMOS, a real wall clock | todo |
 | 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | todo |
 | 5.5 | Phone: regulators, power domains, pin control and GPIO | todo |
@@ -211,6 +211,10 @@ kernel/
   domain/               kestrel-domain: isolation domains
   linux/                kestrel-linux: the Linux ABI
 mm/                     kestrel-mem: memory policy
+rust/
+  kernel/               kestrel-rfl (crate name `kernel`): Linux's Rust driver API on Kestrel
+  macros/               its procedural macros (fmt!, #[pin_data], #[vtable])
+samples/rust/           Linux's Rust driver samples, unchanged, as tests of kestrel-rfl
 drivers/
   base/                 kestrel-driver: the driver model (typed registers and DMA memory, PCI drivers)
   fbcon/                kestrel-fbcon: text console on a framebuffer
@@ -413,6 +417,56 @@ pci::probe(&[&EDU_DRIVER]);                                     // claims matchi
 | `pci` | `PciDriver`, `PciMatch`, `probe` (claim every matching function nobody holds; the first driver whose probe succeeds keeps it), `bound`, `bound_device` (lend the driver's device out), `unbind`; `interrupt` (MSI, else INTx) and `next_interrupt` (a future) |
 
 The self-test's edu driver (`init/src/selftest/driver.rs`) is a complete example.
+
+### rust/kernel (kestrel-rfl)
+
+The API of Linux's Rust `kernel` crate (Linux 7.3.5), implemented on Kestrel, in safe code. Its crate name is `kernel`, so a driver says `use kernel::prelude::*` as it does in Linux. Linux's Rust drivers build against it with small patches, and drivers translated from C are written against it too, so that every driver looks like a Linux Rust driver. [driver-status.md](driver-status.md) lists which drivers exist.
+
+What it has so far: errors with Linux's numbers (`EINVAL`, `EPROBE_DEFER`, ...); `KBox`, `KVec` and the allocation flags; `CStr` (Rust's, written `c"..."`), `CString`, and `fmt!`, which every printing macro uses; `pr_info!` and the rest, `dev_info!` and the rest; initialisers (`PinInit`, `Init`, `pin_init!`, `try_pin_init!`, `#[pin_data]`, `#[pinned_drop]`); `Arc`, `ARef`, `Mutex`, `SpinLock`, `new_mutex!`; devices in their contexts (`Device<Normal>`, `Device<Bound>`, `Device<Core>`); device tree properties (`FwNode`: `property_read`, `children`, `property_get_reference_args`, ...); OF and ACPI ID tables; platform devices and drivers (`platform::Driver`, `module_platform_driver!`); `Devres`; mapped registers (`IoMem`, the `Io` trait, `read_poll_timeout`); interrupt handlers (`irq::Registration`, `ThreadedRegistration`); `Delta`, `Instant`, `fsleep`, `udelay`.
+
+A platform driver:
+
+```rust
+use kernel::{device::Core, io::Io, of, platform, prelude::*};
+
+struct MyDriver;
+
+kernel::of_device_table!(TABLE, <MyDriver as platform::Driver>::IdInfo, [(of::DeviceId::new(c"vendor,device"), ())]);
+
+impl platform::Driver for MyDriver {
+    type IdInfo = ();
+    type Data<'bound> = kernel::io::mem::IoMem<'bound, 0x1000>;
+    const OF_ID_TABLE: Option<of::IdTable<()>> = Some(&TABLE);
+
+    fn probe<'bound>(pdev: &'bound platform::Device<Core<'_>>, _info: Option<&'bound ()>) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        let regs = pdev.io_request_by_index(0).ok_or(ENODEV)?.iomap_sized::<0x1000>()?;
+        dev_info!(pdev.as_ref(), "version {:#x}\n", (&regs).read32(0));
+        Ok(regs)
+    }
+}
+
+kernel::module_platform_driver! { type: MyDriver, name: "my_driver", authors: ["..."], description: "...", license: "GPL v2", }
+```
+
+How the platform bus works: `platform::Bus::populate(tree)` makes a device for every enabled node with a `compatible` string at the top of the device tree, in bus nodes (`simple-bus` and the like), under `/firmware` and under `/reserved-memory`, as Linux does. Each gets Linux's name (`9010000.pl031`), its register ranges from `reg` translated through the buses' `ranges`, and its interrupts from `interrupts` or `interrupts-extended`. `ThisModule::init()` (the `THIS_MODULE` that `module_platform_driver!` defines) registers a driver; the bus offers it every unbound device its table matches. A probe that fails with `EPROBE_DEFER` is tried again whenever another device gets bound. `Bus::unbind`, `Bus::unregister` and `Bus::reprobe` undo and redo bindings. The kernel's bus is `platform::BUS`; tests make their own.
+
+Where it differs from Linux, always on the side of safety, because Kestrel allows `unsafe` only in its core:
+
+- Functions that are `unsafe` in Linux are safe here (requesting an interrupt, for example); a driver drops the `unsafe` block around the call.
+- Initialisers build a value and pin it afterwards, instead of writing it into pinned memory. Kestrel's locks do not need to be pinned, so the difference shows only for types that are `!Unpin`, which cannot be boxed through these helpers.
+- A device in a narrower context contains the one in the wider context (`Device<Bound>` holds a `Device<Normal>`), so the dereference between contexts is a field borrow, not a cast.
+- A bound driver's data may borrow from its device (`Data<'bound>`). Linux keeps it in the C structure and erases the lifetime; here binding starts a future that owns the device, runs `probe`, keeps the data on its own stack while it waits to be unbound, then runs `unbind` and drops the data (`rust/kernel/src/driver.rs`). The bus polls the future once to bind and once to unbind.
+- Interrupt handlers run in a task (on an async executor, or a kernel task of their own for threaded ones), never in the core's interrupt context, and they own what they use (`'static`); a handler that needs the registers holds an `Arc` of a `Devres`. Dropping the registration stops the handler and waits for a running call.
+- A `Devres` stops giving access when its driver is unbound; the value inside is dropped with the `Devres`, not at unbinding. The core keeps every device handle sound on its own, so this is a matter of correctness, not of memory safety.
+- An access outside a register mapping panics; Linux rejects constant offsets while compiling.
+- ACPI ID tables are accepted but match nothing: Kestrel has no ACPI namespace yet.
+- The procedural macros (`rust/macros`) are written without `syn`, since Kestrel takes no outside crates; they cover the forms drivers use.
+
+Host tests of drivers: `kernel::testing::FdtBuilder` builds a device tree; `kernel::io::fake` makes a range of simulated registers (memory, or a model function that answers accesses); `kernel::irq::fake::raise(irq)` runs a handler; `kernel::print::take_log()` returns what was printed; the clock moves only when something sleeps. `samples/rust` uses all of it to run Linux's `rust_driver_platform.rs`.
+
+### samples/rust (kestrel-samples)
+
+Linux's Rust driver samples, unchanged apart from their header (and kept out of rustfmt so that they stay identical), built against `kestrel-rfl` as tests of it. `rust_driver_platform.rs` binds to a test device tree and prints exactly what it prints on Linux.
 
 ### drivers/fbcon (kestrel-fbcon)
 
@@ -985,7 +1039,7 @@ No external crates in the kernel or the loader, and no C code. `xtask` uses the 
 
 ### Translating a Linux driver
 
-Drivers from Linux are rewritten in safe Rust against `kestrel-driver`, from one pinned release, the latest stable one when it was pinned: Linux 7.3.5, which `cargo xtask linux-source` downloads (checked against kernel.org's SHA-256) and unpacks under `target/linux/`. No C enters the tree; the C file is read next to the rewrite, and differential traces under QEMU check that both drive the device the same way.
+Drivers from Linux are rewritten in safe Rust against `kestrel-rfl` (Linux's Rust driver API; PCI drivers of milestone 5.1 use `kestrel-driver`), from one pinned release, the latest stable one when it was pinned: Linux 7.3.5, which `cargo xtask linux-source` downloads (checked against kernel.org's SHA-256) and unpacks under `target/linux/`. No C enters the tree; the C file is read next to the rewrite, and differential traces under QEMU check that both drive the device the same way.
 
 A translated file is a derived work of the C it comes from. It starts with the SPDX line of that file (GPL-2.0-only, or the file's own GPL-2.0-compatible terms), then the copyright lines of the C file, then a line saying which file of Linux 7.3.5 it is translated from. The authors get an entry in `CREDITS`. It never carries only the name of whoever translated it.
 

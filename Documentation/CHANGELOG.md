@@ -96,6 +96,15 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-01: milestone 5.2, kestrel-rfl: Linux's Rust driver API
+
+- Stage 5's order changed: `kestrel-rfl` first, then the OnePlus 6 drivers needed to boot and use a shell, then the virtio drivers of the exit gate. `Documentation/driver-status.md` tracks every driver.
+- `rust/kernel` (`kestrel-rfl`, crate name `kernel`): the API of Linux 7.3.5's Rust `kernel` crate on Kestrel, in safe code. Errors, `KBox`/`KVec`, `CStr`/`CString`/`fmt!`, printing, initialisers, `Arc`/`ARef`/`Mutex`/`SpinLock`, device contexts, device tree properties, OF and ACPI tables, the platform bus with deferred probing, `Devres`, `IoMem`, interrupt handlers, delays and polling.
+- `rust/macros`: `fmt!`, `#[pin_data]`, `#[pinned_drop]` and `#[vtable]`, written without `syn`.
+- A bound driver's data lives in a future that the bus polls to bind and to unbind, which lets it borrow from the device without `unsafe` code.
+- `samples/rust`: Linux's `rust_driver_platform.rs`, unchanged, builds and runs in a host test and prints exactly what it prints on Linux.
+- In the kernel: the platform bus makes QEMU `virt`'s devices from its device tree with Linux's names, and a test driver binds the PL031, reads its identification, takes its alarm interrupt, unbinds and binds again (self-test: 111 tests on arm64).
+
 #### 2026-11-21: milestone 5.1, the driver model and what the core needed for it
 
 Added

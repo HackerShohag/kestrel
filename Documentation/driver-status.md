@@ -21,7 +21,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | Framework | What it provides | Milestone | State |
 | --- | --- | --- | --- |
 | `kestrel-driver` (`drivers/base`) | Typed registers and DMA memory, PCI matching and probe, MSI/MSI-X/INTx | 5.1 | done |
-| `kestrel-rfl` foundation (`rust/kernel`, `rust/macros`) | Errors, allocation, strings and formatting, printing, initialisers, locks, devices and properties, OF/ACPI tables, platform bus, `Devres`, `IoMem`, interrupts, delays | 5.2 | in progress |
+| `kestrel-rfl` foundation (`rust/kernel`, `rust/macros`) | Errors, allocation, strings and formatting, printing, initialisers, locks, devices and properties, OF/ACPI tables, platform bus, `Devres`, `IoMem`, interrupts, delays | 5.2 | done |
 | RTC class | `/dev/rtc`, the wall clock | 5.3 | todo |
 | Clock framework | Clock providers and consumers (parents, rates, enable counts) | 5.4 | todo |
 | Reset controllers, power domains | Resets, GDSC and RPMh power domains | 5.4, 5.5 | todo |
@@ -104,7 +104,7 @@ Every Rust driver in Linux 7.3.5 and when it can come over.
 
 | Driver | Linux source | Hardware | Useful for | Needs | State |
 | --- | --- | --- | --- | --- | --- |
-| Platform driver sample | `samples/rust/rust_driver_platform.rs` | none | proves the foundation | platform bus, properties | in progress (5.2) |
+| Platform driver sample | `samples/rust/rust_driver_platform.rs` | none | proves the foundation | platform bus, properties | done (5.2): builds unchanged, host test |
 | cpufreq-dt | `drivers/cpufreq/rcpufreq_dt.rs` | boards with OPP tables | API check (the phone uses cpufreq-hw) | cpufreq, OPP, clocks, regulators | todo (5.10) |
 | Null block | `drivers/block/rnull/` | none | block API, benchmarks | block multi-queue API, configfs | todo (5.13) |
 | ASIX AX88796B PHY, QT2025 PHY | `drivers/net/phy/ax88796b_rust.rs`, `qt2025.rs` | Ethernet PHYs | PHY API | phylib, firmware loading | todo (5.14) |
