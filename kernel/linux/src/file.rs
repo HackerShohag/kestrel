@@ -128,6 +128,11 @@ pub trait File: Send + Sync {
         false
     }
 
+    /// The real-time clock this is, if it is one (`/dev/rtcN`).
+    fn rtc(&self) -> Option<&crate::rtcdev::RtcFile> {
+        None
+    }
+
     /// The process this stands for, if it is a pidfd.
     fn pidfd(&self) -> Option<&crate::pidfd::PidFd> {
         None
@@ -534,6 +539,7 @@ pub fn open_device(rdev: (u32, u32), mode: u64) -> Result<Arc<dyn File>> {
         (5, 0) | (5, 1) | (4, _) => Arc::new(Console),
         (1, minor @ (3 | 5 | 7 | 8 | 9)) => Arc::new(MemoryDevice { minor, mode }),
         crate::loopdev::CONTROL => Arc::new(crate::loopdev::Control),
+        (crate::rtcdev::MAJOR, minor) => return crate::rtcdev::open(minor),
         _ => return Err(Errno::ENXIO),
     })
 }

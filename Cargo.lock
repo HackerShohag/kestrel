@@ -113,6 +113,7 @@ dependencies = [
  "kestrel-core",
  "kestrel-ext2",
  "kestrel-net",
+ "kestrel-rfl",
  "kestrel-sched",
  "kestrel-sync",
  "kestrel-vfs",

@@ -186,6 +186,15 @@ pub struct RtcDevice {
 
 static CLOCKS: SpinLock<Vec<KArc<RtcDevice>>> = SpinLock::new(Vec::new());
 
+/// Called after every event, for whoever waits on clocks without a waker
+/// (the Linux ABI's `poll`).
+static NOTIFY: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+/// Have `notify` called after every clock event.
+pub fn set_notify(notify: fn()) {
+    *NOTIFY.lock() = Some(notify);
+}
+
 impl RtcDevice {
     /// Its number: 0 for `rtc0`.
     pub fn index(&self) -> usize {
@@ -241,6 +250,15 @@ impl RtcDevice {
         for waker in waiters {
             waker.wake();
         }
+        let notify = *NOTIFY.lock();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    /// Whether events are waiting to be taken.
+    pub fn has_events(&self) -> bool {
+        *self.events.lock() != 0
     }
 
     /// The events reported since the last call, or 0.

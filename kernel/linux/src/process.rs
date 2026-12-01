@@ -9407,6 +9407,29 @@ impl Process {
         }
     }
 
+    /// `ioctl` on `/dev/rtcN`: the size of what is copied in or out is
+    /// in the request, as Linux encodes it.
+    fn rtc_ioctl(
+        &mut self,
+        rtc: &crate::rtcdev::RtcFile,
+        request: u32,
+        argument: u64,
+    ) -> Result<u64> {
+        let size = (request >> 16 & 0x3fff) as usize;
+        let writes_in = request >> 30 == 1;
+        let mut input = alloc::vec![0u8; if writes_in { size } else { 0 }];
+        if writes_in {
+            self.memory().read(argument, &mut input)?;
+        }
+        // Setting the clock is root's (CAP_SYS_TIME).
+        let privileged = self.shared.ids().euid == 0;
+        let output = rtc.ioctl(request, &input, privileged)?;
+        if !output.is_empty() {
+            self.memory().write(argument, &output)?;
+        }
+        Ok(0)
+    }
+
     fn ioctl(&mut self, fd: u64, request: u64, argument: u64) -> Result<u64> {
         // The request is an unsigned int; C libraries that pass an int
         // sign-extend it, and Linux ignores the upper half.
@@ -9430,6 +9453,9 @@ impl Process {
         let file = self.files().get(fd)?;
         if file.loop_device().is_some() || file.loop_control() {
             return self.loop_ioctl(&file, request, argument);
+        }
+        if let Some(rtc) = file.rtc() {
+            return self.rtc_ioctl(rtc, request as u32, argument);
         }
         if let Some(block) = file.block_device()
             && let Some(answer) = block.ioctl(request)

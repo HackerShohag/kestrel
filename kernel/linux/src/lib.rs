@@ -95,6 +95,8 @@ pub mod procfs;
 #[cfg(target_os = "none")]
 pub mod ring;
 #[cfg(target_os = "none")]
+pub mod rtcdev;
+#[cfg(target_os = "none")]
 pub mod socket;
 #[cfg(target_os = "none")]
 pub mod unix;
