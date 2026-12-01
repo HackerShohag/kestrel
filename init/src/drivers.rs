@@ -17,6 +17,15 @@ pub fn start() {
         let count = kernel::platform::BUS.populate(tree);
         kestrel_core::info!("platform: {count} devices in the device tree");
     }
+    // A PC's CMOS clock, which ACPI would name (PNP0B00); without an AML
+    // interpreter it is registered by hand, as Linux's add_rtc_cmos does:
+    // ports 0x70 and 0x71, interrupt 8.
+    #[cfg(target_arch = "x86_64")]
+    kernel::platform::BUS.add_device(
+        c"rtc_cmos",
+        alloc::vec![kernel::io::Resource::ports(0x70, 2, None)],
+        alloc::vec![kernel::irq::Source::Isa(8)],
+    );
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();
     set_wall_clock();

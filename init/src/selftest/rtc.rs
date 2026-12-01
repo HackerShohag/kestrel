@@ -11,25 +11,41 @@ use core::time::Duration;
 
 use kernel::rtc::{self, RtcWkAlrm, events, rtc_time64_to_tm, rtc_tm_to_time64};
 
+/// Whether the machine has a clock Kestrel drives: the CMOS clock of PCs,
+/// or a PL031 (QEMU `virt`). The OnePlus 6's is in its PMIC, which has no
+/// driver yet.
+fn has_clock() -> bool {
+    cfg!(target_arch = "x86_64")
+        || kestrel_core::boot::device_tree()
+            .is_some_and(|tree| tree.compatible("arm,pl031").is_some())
+}
+
 /// The built-in drivers start, and bind what the machine has.
 pub fn drivers_start() -> Result<(), String> {
     crate::drivers::start();
-    if cfg!(target_arch = "aarch64") {
-        let bound = kernel::platform::BUS
-            .devices()
-            .into_iter()
-            .any(|(name, _, driver)| {
-                name.to_str() == Ok("9010000.pl031") && driver == Some("rtc-pl031")
-            });
-        check!(bound, "the PL031 has no driver");
+    if !has_clock() {
+        return Ok(());
     }
+    let (device, driver) = if cfg!(target_arch = "aarch64") {
+        ("9010000.pl031", "rtc-pl031")
+    } else {
+        ("rtc_cmos", "rtc_cmos")
+    };
+    let bound = kernel::platform::BUS
+        .devices()
+        .into_iter()
+        .any(|(name, _, bound)| name.to_str() == Ok(device) && bound == Some(driver));
+    check!(bound, "{device} has no driver");
     Ok(())
 }
 
 /// `rtc0` holds a plausible date, and the wall clock was set from it.
 pub fn rtc0_sets_the_wall_clock() -> Result<(), String> {
     let Some(clock) = rtc::get(0) else {
-        // No clock on this machine yet (q35 until its CMOS driver).
+        if has_clock() {
+            return Err(String::from("no rtc0"));
+        }
+        kestrel_core::kprintln!("        (no real-time clock on this machine; not exercised)");
         return Ok(());
     };
     let tm = clock
