@@ -22,7 +22,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | --- | --- | --- | --- |
 | `kestrel-driver` (`drivers/base`) | Typed registers and DMA memory, PCI matching and probe, MSI/MSI-X/INTx | 5.1 | done |
 | `kestrel-rfl` foundation (`rust/kernel`, `rust/macros`) | Errors, allocation, strings and formatting, printing, initialisers, locks, devices and properties, OF/ACPI tables, platform bus, `Devres`, `IoMem`, interrupts, delays | 5.2 | done |
-| RTC class | `/dev/rtc`, the wall clock | 5.3 | todo |
+| RTC class | `kernel::rtc`, `/dev/rtcN`, the wall clock | 5.3 | done |
 | Clock framework | Clock providers and consumers (parents, rates, enable counts) | 5.4 | todo |
 | Reset controllers, power domains | Resets, GDSC and RPMh power domains | 5.4, 5.5 | todo |
 | Regulators | Regulator providers and consumers | 5.5 | todo |
@@ -90,8 +90,8 @@ All Route B from Linux 7.3.5 unless noted.
 
 | Driver | Linux source | Route | Machine | Milestone | State |
 | --- | --- | --- | --- | --- | --- |
-| PL031 RTC | `drivers/rtc/rtc-pl031.c` | B | `virt` | 5.3 | todo |
-| CMOS RTC | `drivers/rtc/rtc-cmos.c` | B | `q35` | 5.3 | todo |
+| PL031 RTC | `drivers/rtc/rtc-pl031.c` | B | `virt` | 5.3 | done (ST v2 variant left out) |
+| CMOS RTC | `drivers/rtc/rtc-cmos.c`, `rtc-mc146818-lib.c` | B | `q35` | 5.3 | done (time, alarm a day ahead; no HPET, ACPI wake-up or FADT century yet) |
 | virtio PCI transport and rings | `drivers/virtio/virtio_pci_modern*.c`, `virtio_ring.c` | B | both | 5.12 | todo |
 | virtio-blk | `drivers/block/virtio_blk.c` | B | both | 5.13 | todo |
 | virtio-net | `drivers/net/virtio_net.c` | B | both | 5.14 | todo |

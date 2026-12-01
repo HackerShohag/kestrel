@@ -96,6 +96,15 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-01: milestone 5.3, real-time clocks and a real wall clock
+
+- `kernel::rtc` in `kestrel-rfl`: a real-time clock class shaped like Linux's (`RtcOps` is `rtc_class_ops`), with time conversions and range checks.
+- `drivers/rtc`: Linux's PL031 driver (QEMU `virt`) and CMOS driver with its MC146818 library (PCs), translated onto `kestrel-rfl`, each with a host test against a simulated chip.
+- `kestrel-rfl` gained I/O ports, ISA interrupts and devices registered by name, for the PC's legacy devices.
+- The kernel starts its drivers at boot: the platform devices of the device tree, the CMOS clock on x86, then the driver modules. The wall clock is set from `rtc0`, so files and `date` show the real time on QEMU (it started at a fixed date before).
+- `/dev/rtcN` for programs: reading and setting the time and the alarm, alarm events through `read`; BusyBox's `hwclock` works.
+- Self-test: the drivers bind, `rtc0` sets the wall clock, its alarm fires, `hwclock` reads and writes it, on both architectures.
+
 #### 2026-12-01: milestone 5.2, kestrel-rfl: Linux's Rust driver API
 
 - Stage 5's order changed: `kestrel-rfl` first, then the OnePlus 6 drivers needed to boot and use a shell, then the virtio drivers of the exit gate. `Documentation/driver-status.md` tracks every driver.

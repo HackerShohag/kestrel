@@ -43,7 +43,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | --- | --- | --- |
 | 5.1 | Driver model (`kestrel-driver`): PCI matching and probe, typed registers and DMA memory, interrupts; Linux 7.3.5 as the translation reference | done |
 | 5.2 | `kestrel-rfl` foundation: devices, properties, the platform bus over the device tree, `IoMem`, interrupts, `Devres`, initialisers, locks, printing | done |
-| 5.3 | RTC class, PL031 and CMOS, a real wall clock | todo |
+| 5.3 | RTC class, PL031 and CMOS, a real wall clock | done |
 | 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | todo |
 | 5.5 | Phone: regulators, power domains, pin control and GPIO | todo |
 | 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | todo |
@@ -218,6 +218,7 @@ samples/rust/           Linux's Rust driver samples, unchanged, as tests of kest
 drivers/
   base/                 kestrel-driver: the driver model (typed registers and DMA memory, PCI drivers)
   fbcon/                kestrel-fbcon: text console on a framebuffer
+  rtc/                  kestrel-rtc: real-time clock drivers (PL031, CMOS)
 fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
   lfs/                  kestrel-lfs: Kestrel's native log-structured file system
   ext2/                 kestrel-ext2: the second extended file system, read and written
@@ -462,7 +463,13 @@ Where it differs from Linux, always on the side of safety, because Kestrel allow
 - ACPI ID tables are accepted but match nothing: Kestrel has no ACPI namespace yet.
 - The procedural macros (`rust/macros`) are written without `syn`, since Kestrel takes no outside crates; they cover the forms drivers use.
 
-Host tests of drivers: `kernel::testing::FdtBuilder` builds a device tree; `kernel::io::fake` makes a range of simulated registers (memory, or a model function that answers accesses); `kernel::irq::fake::raise(irq)` runs a handler; `kernel::print::take_log()` returns what was printed; the clock moves only when something sleeps. `samples/rust` uses all of it to run Linux's `rust_driver_platform.rs`.
+Kestrel's own additions, for what Linux's Rust crate has no API for yet: `kernel::rtc` (a real-time clock class shaped like Linux's C one: `RtcOps` is `rtc_class_ops`, `Registration` makes `rtc0`, `rtc1` and so on, `update_irq` reports alarms), `kernel::io::port` (I/O ports of PCs: `pdev.ioport_by_index(0)?`, `inb`, `outb`), ISA interrupts (`irq::Source::Isa`), and devices the device tree does not describe (`Bus::add_device`, bound to the driver of the same name).
+
+Host tests of drivers: `kernel::testing::FdtBuilder` builds a device tree; `kernel::io::fake` makes a range of simulated registers or I/O ports (memory, or a model function that answers accesses); `kernel::irq::fake::raise(irq)` runs a handler; `kernel::print::take_log()` returns what was printed; the clock moves only when something sleeps. `samples/rust` uses all of it to run Linux's `rust_driver_platform.rs`.
+
+### drivers/rtc (kestrel-rtc)
+
+Real-time clock drivers translated from Linux 7.3.5 onto `kestrel-rfl`, one module per Linux file: `rtc_pl031` (QEMU `virt`), `rtc_cmos` with `mc146818_lib` (PCs). `MODULES` lists them for the kernel to start. At boot (`init/src/drivers.rs`) the kernel makes the platform devices of its device tree, registers the CMOS clock on x86 by hand (ports 0x70 and 0x71, interrupt 8, as Linux's `add_rtc_cmos`), starts the modules, sets the wall clock from `rtc0` and makes `/dev/rtcN`. Programs reach the clocks through `/dev/rtcN` (`kestrel-linux`'s `rtcdev`: `RTC_RD_TIME`, `RTC_SET_TIME`, the alarm requests, and `read` for alarm events), so BusyBox's `hwclock` works.
 
 ### samples/rust (kestrel-samples)
 
@@ -651,7 +658,7 @@ Kestrel's own I/O interface, the spec's "kernel rings" path: a program queues op
 Indices count up and wrap at 2^32; slot `i` is `i % entries`. Operations: 0 nop, 1 read and 2 write (`len` bytes at `address`; at `offset`, or at the file position when `offset` is `u64::MAX`), 3 close, 4 timeout (completes with `-ETIME` after the `struct timespec` at `address`). Completions come in the order operations finish: a read from an empty pipe is kept and tried again, and holds up nothing else. `usr/linux-test` (`rings`) uses all of it.
 
 The kernel reads the region only through its own handles to the frames, keeps its own copies of `sq_head` and `cq_tail`, and checks `sq_tail`, `cq_head` and every submission before use, so a program that writes nonsense into its queue confuses only itself. Operations run in the calling process, inside `kq_enter`. A kernel task polling the ring (no call at all while it is busy) needs atomic access to shared frames from safe code, which the core does not offer yet; zero-copy buffers through the exchange heap come with the storage and network stacks.
-- The wall clock starts at a fixed date at boot until there is a real clock to read.
+- The wall clock is set from `rtc0` at boot (the PL031 on QEMU `virt`, the CMOS clock on PCs); a machine without a clock Kestrel drives (the OnePlus 6 until its PMIC driver) starts at a fixed date.
 - The console is a terminal: `kestrel_linux::console::start_input()` (called by `init`) feeds what is typed on the serial port through the line discipline; `/dev/console` reads lines from it and `TCGETS`/`TCSETS` change its settings. The signal characters (^C and ^\\) send their signals to the terminal's foreground group, set with `TIOCSPGRP`; ^Z is recognised, but stopping waits for job control.
 
 ### init
@@ -1140,11 +1147,11 @@ Credit goes to whoever did the work:
 What is known to be missing, and what it waits for. Each item is done when its prerequisite arrives.
 
 - Processes: in a PID namespace, orphans are not reparented to its first process, signals from inside reach that process even without a handler, and `/proc` shows the kernel's numbers; a user namespace grants no privilege (an unprivileged creator gets nothing more inside, where Linux gives it capabilities over the namespaces it owns); mounts do not propagate between mount namespaces; `pivot_root` moves only the caller to the new root; a time namespace's offsets do not apply to POSIX timers; PI futexes; `SIGTTIN`/`SIGTTOU` from the terminal; `restart_block` for interrupted sleeps.
-- Files: a real wall clock (an RTC driver; time starts at a fixed date at boot), ext4 (Stage 5; ext2 is there), inode flags other than immutable and append-only (and those on lfs), GPT and logical partitions (loop devices read MBR primaries only), `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, `io_uring` (Linux's asynchronous I/O, `io_setup` and the rest, is there).
+- Files: ext4 (Stage 5; ext2 is there), inode flags other than immutable and append-only (and those on lfs), GPT and logical partitions (loop devices read MBR primaries only), `O_DIRECT`, most of `/sys`, `renameat2`'s `RENAME_WHITEOUT` (and `RENAME_EXCHANGE` on lfs), moving an attached mount, inotify and fanotify, pseudo-terminals, `io_uring` (Linux's asynchronous I/O, `io_setup` and the rest, is there).
 - Network: network cards (Stage 5), multicast (group membership, so LTP's accept02 fails), IPv6 extension headers and control messages (`IPV6_HOPLIMIT` and the like). TCP lacks window scaling, selective acknowledgements, fast retransmit, keeping out-of-order segments and measuring the round-trip time; IP does not reassemble fragments. Socket options other than `IPV6_V6ONLY`, `IPV6_ADDRFORM`, `IP_HDRINCL` and the ICMP filters are accepted without effect.
 - Waiting: files other than pipes and Unix connections (eventfd, timers, TCP sockets, the terminal) still wake every wait that is not on keyed files.
 - LTP (93.1% of the system call tests pass on x86-64, 93.6% on AArch64): what is left is mostly what this list names, plus tests that depend on C library behaviour (musl's `sigaction` does not hand back `sa_restorer`, its `sigtimedwait` retries `EINTR`, its `clone` refuses `CLONE_THREAD`). fcntl17 fails now and then: a timing-dependent failure not yet understood. sysinfo03 fails when its batch has just booted: it sets a time namespace's boot clock 10 s back, which Kestrel refuses, as Linux does, while the machine has been up for less than 10 s. `target/ltp/<arch>/results.txt` lists each failure with its test's output.
 - Kernel: the PCID path (x86-64) is untested, since neither the development machine's CPU nor QEMU's emulation has PCIDs (ASIDs on AArch64 run under QEMU). On AArch64 the lockup detector can say which CPU is stuck but not where (no NMI).
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: segment summaries for lfs (its cleaner reads every inode to find a segment's live blocks), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
-- Hardware: an RTC, real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
+- Hardware: the OnePlus 6's real-time clock (in its PMIC, milestone 5.6), real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
