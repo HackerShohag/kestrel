@@ -55,6 +55,7 @@ pub mod platform;
 pub mod prelude;
 pub mod print;
 pub mod revocable;
+pub mod rtc;
 pub mod str;
 pub mod sync;
 #[cfg(not(target_os = "none"))]
