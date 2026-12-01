@@ -8,8 +8,8 @@
 //!
 //! The device is QEMU `virt`'s PL031 real-time clock: its identification
 //! registers are known, and its match register raises an interrupt a
-//! second after it is armed. The test uses a bus of its own, so it does
-//! not get in the way of the kernel's drivers. x86 machines have no
+//! second after it is armed. The test uses a bus of its own; the
+//! kernel's PL031 driver lets the device go for it and takes it back. x86 machines have no
 //! device tree, so there the bus stays empty.
 
 use alloc::boxed::Box;
@@ -155,10 +155,13 @@ pub fn a_driver_binds_and_unbinds() -> Result<(), String> {
     let Some(tree) = boot::device_tree() else {
         return Ok(());
     };
+    let name = c"9010000.pl031";
+    // The kernel's own driver lets the device go for the test, and gets
+    // it back at the end.
+    let had_driver = kernel::platform::BUS.unbind(name);
     let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
     bus.populate(tree);
     bus.register(&DRIVER);
-    let name = c"9010000.pl031";
     let bound = bus
         .devices()
         .into_iter()
@@ -208,5 +211,15 @@ pub fn a_driver_binds_and_unbinds() -> Result<(), String> {
         bus.devices().iter().all(|(_, _, driver)| driver.is_none()),
         "still bound after the driver went"
     );
+    if had_driver {
+        kernel::platform::BUS.reprobe();
+        check!(
+            kernel::platform::BUS
+                .devices()
+                .iter()
+                .any(|(found, _, driver)| **found == *name && driver.is_some()),
+            "the kernel's driver did not get the device back"
+        );
+    }
     Ok(())
 }

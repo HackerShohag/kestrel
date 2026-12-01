@@ -282,9 +282,9 @@ const BOOT_EPOCH: u64 = 1_794_873_600;
 /// from `BOOT_EPOCH`, in nanoseconds.
 static REALTIME_SHIFT: AtomicI64 = AtomicI64::new(0);
 
-/// The wall clock: the fixed date the kernel starts at, as far as it has
-/// been set since, plus the time since boot, until there is a real-time
-/// clock to read. File times use it too.
+/// The wall clock: the fixed date the kernel starts at, or what the
+/// real-time clock said at boot (see `set_wall_clock`), as far as it has
+/// been set since, plus the time since boot. File times use it too.
 pub fn wall_clock() -> Duration {
     realtime_base() + time::now()
 }
@@ -297,8 +297,8 @@ fn realtime_base() -> Duration {
     Duration::from_nanos(base.clamp(0, u64::MAX as i128) as u64)
 }
 
-/// Sets the wall clock to `to`.
-fn set_wall_clock(to: Duration) {
+/// Sets the wall clock to `to`, since 1970.
+pub fn set_wall_clock(to: Duration) {
     let shift = to.as_nanos() as i128
         - time::now().as_nanos() as i128
         - (BOOT_EPOCH as i128) * 1_000_000_000;

@@ -19,6 +19,7 @@
 extern crate alloc;
 
 mod board;
+mod drivers;
 mod rootfs;
 #[cfg(CONFIG_SELFTEST)]
 mod selftest;
@@ -168,6 +169,9 @@ fn run_init(path: &'static str) -> ExitCode {
     // it, nothing would ever fire a timer.
     kestrel_sched::init();
     kestrel_mem::init();
+    // Interrupt handlers of drivers run on the executors.
+    kestrel_async::init();
+    drivers::start();
     #[cfg(CONFIG_LOCKUP_DETECTOR)]
     kestrel_sched::watchdog::start(core::time::Duration::from_millis(500), 4);
     // What is typed on the serial console reaches /dev/console. Not

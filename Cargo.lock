@@ -90,6 +90,7 @@ dependencies = [
  "kestrel-linux",
  "kestrel-mem",
  "kestrel-rfl",
+ "kestrel-rtc",
  "kestrel-sched",
  "kestrel-sync",
  "kestrel-vfs",

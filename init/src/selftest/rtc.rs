@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Self-test of the drivers built into the kernel and of the real-time
+//! clock: the drivers start, `rtc0` keeps the time the machine gives,
+//! the wall clock follows it, and its alarm fires.
+
+use alloc::string::String;
+use core::time::Duration;
+
+use kernel::rtc::{self, RtcWkAlrm, events, rtc_time64_to_tm, rtc_tm_to_time64};
+
+/// The built-in drivers start, and bind what the machine has.
+pub fn drivers_start() -> Result<(), String> {
+    crate::drivers::start();
+    if cfg!(target_arch = "aarch64") {
+        let bound = kernel::platform::BUS
+            .devices()
+            .into_iter()
+            .any(|(name, _, driver)| {
+                name.to_str() == Ok("9010000.pl031") && driver == Some("rtc-pl031")
+            });
+        check!(bound, "the PL031 has no driver");
+    }
+    Ok(())
+}
+
+/// `rtc0` holds a plausible date, and the wall clock was set from it.
+pub fn rtc0_sets_the_wall_clock() -> Result<(), String> {
+    let Some(clock) = rtc::get(0) else {
+        // No clock on this machine yet (q35 until its CMOS driver).
+        return Ok(());
+    };
+    let tm = clock
+        .read_time()
+        .map_err(|error| alloc::format!("rtc0: {error:?}"))?;
+    check!(
+        tm.tm_year + 1900 >= 2025,
+        "rtc0 says the year is {}",
+        tm.tm_year + 1900
+    );
+    let rtc = rtc_tm_to_time64(&tm);
+    let wall = kestrel_linux::process::wall_clock().as_secs() as i64;
+    check!(
+        (wall - rtc).abs() <= 2,
+        "the wall clock is {wall}, rtc0 {rtc}"
+    );
+    Ok(())
+}
+
+/// An alarm a second ahead fires and is reported.
+pub fn rtc0_alarm_fires() -> Result<(), String> {
+    let Some(clock) = rtc::get(0) else {
+        return Ok(());
+    };
+    let now = clock
+        .read_time()
+        .map_err(|error| alloc::format!("{error:?}"))?;
+    let _ = clock.take_events();
+    let alarm = RtcWkAlrm {
+        enabled: true,
+        pending: false,
+        time: rtc_time64_to_tm(rtc_tm_to_time64(&now) + 1),
+    };
+    clock
+        .set_alarm(&alarm)
+        .map_err(|error| alloc::format!("setting the alarm: {error:?}"))?;
+    let mut fired = 0;
+    for _ in 0..300 {
+        fired = clock.take_events();
+        if fired != 0 {
+            break;
+        }
+        kestrel_sched::sleep(Duration::from_millis(10));
+    }
+    let _ = clock.alarm_irq_enable(false);
+    check!(
+        fired >> 8 == 1 && fired & events::RTC_AF != 0,
+        "alarm events {fired:#x}"
+    );
+    Ok(())
+}

@@ -344,6 +344,14 @@ const TESTS: &[(&str, Test)] = &[
         "devices: an interrupt wakes a future",
         device::interrupt_wakes_a_future,
     ),
+    // Last: from here on the kernel's drivers hold their devices, which
+    // the tests above claim directly.
+    ("drivers: the built-in drivers start", rtc::drivers_start),
+    (
+        "rtc: rtc0 sets the wall clock",
+        rtc::rtc0_sets_the_wall_clock,
+    ),
+    ("rtc: rtc0's alarm fires", rtc::rtc0_alarm_fires),
 ];
 
 /// Run every test and return the number of failures.
@@ -389,6 +397,7 @@ mod memory;
 mod pci;
 mod rcu;
 mod rfl;
+mod rtc;
 mod supervision;
 mod sync;
 mod tier1;
