@@ -8,10 +8,12 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod mc146818_lib;
+pub mod rtc_cmos;
 pub mod rtc_pl031;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&rtc_pl031::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] = &[&rtc_cmos::THIS_MODULE, &rtc_pl031::THIS_MODULE];
 
 #[cfg(test)]
 mod tests {
@@ -125,5 +127,105 @@ mod tests {
         assert!(clock.read_time().is_err());
         drop(clock);
         assert!(!region.is_claimed());
+    }
+
+    /// A CMOS clock as a PC has it: an index port and a data port in
+    /// front of its registers, BCD values, 24-hour mode.
+    fn cmos(at: usize) -> (Arc<fake::Region>, Arc<std::sync::Mutex<[u8; 128]>>) {
+        let ram = Arc::new(std::sync::Mutex::new([0u8; 128]));
+        // 2026-12-01 12:34:56, in BCD; register B: 24 hours, BCD.
+        {
+            let mut ram = ram.lock().unwrap();
+            ram[..10].copy_from_slice(&[0x56, 0, 0x34, 0, 0x12, 0, 3, 0x01, 0x12, 0x26]);
+            ram[11] = 0x02;
+        }
+        let ports = fake::add_ports(at, 2);
+        let index = Arc::new(AtomicU32::new(0));
+        let model_ram = ram.clone();
+        ports.set_model(Box::new(move |_, offset, _, write| {
+            match (offset, write) {
+                (0, Some(value)) => index.store(value as u32 & 0x7f, Ordering::Release),
+                (1, Some(value)) => {
+                    model_ram.lock().unwrap()[index.load(Ordering::Acquire) as usize] = value as u8
+                }
+                (1, None) => {
+                    let at = index.load(Ordering::Acquire) as usize;
+                    let mut ram = model_ram.lock().unwrap();
+                    let value = ram[at];
+                    // Reading register C clears it.
+                    if at == 12 {
+                        ram[12] = 0;
+                    }
+                    return Some(u64::from(value));
+                }
+                _ => {}
+            }
+            Some(0)
+        }));
+        (ports, ram)
+    }
+
+    #[test]
+    fn cmos_keeps_time_and_raises_alarms() {
+        let (ports, ram) = cmos(0x7770);
+        let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+        bus.add_device(
+            c"rtc_cmos",
+            vec![kernel::io::Resource::ports(0x7770, 2, None)],
+            vec![kernel::irq::Source::Isa(8)],
+        );
+        crate::rtc_cmos::THIS_MODULE.init_on(bus);
+        assert_eq!(bus.devices()[0].2, Some("rtc_cmos"));
+        assert!(ports.is_claimed());
+
+        let index = *rtc::indices().last().unwrap();
+        let clock = rtc::get(index).unwrap();
+        let tm = clock.read_time().unwrap();
+        assert_eq!(
+            (
+                tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+            ),
+            (126, 11, 1, 12, 34, 56)
+        );
+
+        // 2030-06-15 08:09:10 goes in as BCD, register B as it was.
+        let later = rtc_time64_to_tm(1_907_741_350);
+        clock.set_time(&later).unwrap();
+        assert_eq!(
+            &ram.lock().unwrap()[..10],
+            &[0x10, 0, 0x09, 0, 0x08, 0, 3, 0x15, 0x06, 0x30]
+        );
+        assert_eq!(ram.lock().unwrap()[11], 0x02);
+
+        // An alarm a minute ahead: its registers, and the interrupt enabled.
+        let alarm = RtcWkAlrm {
+            enabled: true,
+            pending: false,
+            time: rtc_time64_to_tm(1_907_741_410),
+        };
+        clock.set_alarm(&alarm).unwrap();
+        // Seconds, minutes and hours alarm registers sit after their time registers.
+        assert_eq!(ram.lock().unwrap()[1..6], [0x10, 0x09, 0x10, 0x08, 0x08]);
+        assert_eq!(ram.lock().unwrap()[11] & 0x20, 0x20);
+        let read = clock.read_alarm().unwrap();
+        assert!(read.enabled);
+        assert_eq!(rtc_tm_to_time64(&read.time), 1_907_741_410);
+        // A day and more ahead is refused.
+        let far = RtcWkAlrm {
+            time: rtc_time64_to_tm(1_907_741_350 + 90_000),
+            ..alarm
+        };
+        assert!(clock.set_alarm(&far).is_err());
+
+        // The alarm fires: the handler reports it and switches it off.
+        let _ = clock.take_events();
+        ram.lock().unwrap()[12] = 0xa0;
+        assert!(kernel::irq::fake::raise(8));
+        assert_eq!(clock.take_events(), 1 << 8 | 0xa0);
+        assert_eq!(ram.lock().unwrap()[11] & 0x20, 0);
+
+        drop(clock);
+        assert!(bus.unbind(c"rtc_cmos"));
+        assert!(!ports.is_claimed());
     }
 }

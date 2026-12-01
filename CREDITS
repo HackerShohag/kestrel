@@ -22,6 +22,13 @@ D: The API of Linux's Rust kernel crate (Linux 7.3.5, rust/kernel), whose names
 D: and signatures kestrel-rfl (rust/kernel here) implements on Kestrel, so that
 D: Linux's Rust drivers build on it. The implementation is Kestrel's own.
 
+N: Paul Gortmaker, David Brownell and the other authors of Linux's CMOS RTC drivers
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/rtc/rtc-cmos.c
+D: drivers/rtc/src/rtc_cmos.rs and mc146818_lib.rs are translated from Linux
+D: 7.3.5's drivers/rtc/rtc-cmos.c (Copyright (C) 1996 Paul Gortmaker,
+D: Copyright (C) 2006 David Brownell), drivers/rtc/rtc-mc146818-lib.c and the
+D: register definitions of include/linux/mc146818rtc.h (Torsten Duwe, 1993).
+
 N: Deepak Saxena, Mian Yousaf Kaukab and the other authors of Linux's PL031 driver
 E: dsaxena@plexity.net
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/rtc/rtc-pl031.c
