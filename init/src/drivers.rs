@@ -18,7 +18,12 @@ pub fn start() {
         kestrel_core::info!("platform: {count} devices in the device tree");
     }
     kernel::module::init(kestrel_rtc::MODULES);
+    kestrel_linux::rtcdev::init();
     set_wall_clock();
+    for index in kernel::rtc::indices() {
+        let name = alloc::format!("rtc{index}");
+        crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
+    }
 }
 
 /// The wall clock from `rtc0`, if there is one; otherwise it keeps

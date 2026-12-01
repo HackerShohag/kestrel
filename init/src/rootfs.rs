@@ -215,3 +215,21 @@ pub fn data() -> Option<&'static Lfs> {
 pub fn root() -> &'static Vfs {
     ROOT.get().expect("the root file system is mounted at boot")
 }
+
+/// Make `/dev/<name>`, character device `rdev`, readable and writable by
+/// root only, unless it is there already.
+pub fn add_device_node(name: &str, rdev: (u32, u32)) {
+    let vfs = root();
+    let top = vfs.root();
+    let path = alloc::format!("/dev/{name}");
+    if vfs.stat(&top, &path, true).is_ok() {
+        return;
+    }
+    let made = vfs
+        .make_node(&top, &path, FileType::CharDevice, 0o600, rdev)
+        .and_then(|_| vfs.stat(&top, &path, true));
+    match made {
+        Ok(node) => kestrel_linux::file::register_node(rdev, node.device, node.inode),
+        Err(error) => kestrel_core::warn!("cannot make {path}: {error:?}"),
+    }
+}

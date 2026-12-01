@@ -352,6 +352,10 @@ const TESTS: &[(&str, Test)] = &[
         rtc::rtc0_sets_the_wall_clock,
     ),
     ("rtc: rtc0's alarm fires", rtc::rtc0_alarm_fires),
+    (
+        "busybox: hwclock reads and sets rtc0",
+        busybox::hwclock_reads_and_sets_rtc0,
+    ),
 ];
 
 /// Run every test and return the number of failures.
