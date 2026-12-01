@@ -282,6 +282,14 @@ const TESTS: &[(&str, Test)] = &[
         futures::never_polled_twice_at_once,
     ),
     (
+        "kestrel-rfl: platform devices come from the device tree",
+        rfl::devices_come_from_the_tree,
+    ),
+    (
+        "kestrel-rfl: a driver maps registers, takes an interrupt, unbinds",
+        rfl::a_driver_binds_and_unbinds,
+    ),
+    (
         "user mode: syscalls, exceptions, demand mapping",
         user::syscalls_and_exceptions,
     ),
@@ -380,6 +388,7 @@ mod linux;
 mod memory;
 mod pci;
 mod rcu;
+mod rfl;
 mod supervision;
 mod sync;
 mod tier1;
