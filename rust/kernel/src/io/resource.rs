@@ -62,6 +62,16 @@ impl Resource {
         }
     }
 
+    /// A range of I/O ports.
+    pub fn ports(start: ResourceSize, size: ResourceSize, name: Option<CString>) -> Resource {
+        Resource {
+            start,
+            size,
+            name,
+            flags: Flags::IORESOURCE_IO,
+        }
+    }
+
     /// The first address.
     pub fn start(&self) -> ResourceSize {
         self.start

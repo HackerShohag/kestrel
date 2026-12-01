@@ -132,6 +132,9 @@ pub enum Source {
     /// A shared peripheral interrupt of the GIC, numbered as device trees
     /// number them (the first is 0), and whether it is level-triggered.
     Spi { number: u32, level: bool },
+    /// A legacy interrupt of a PC (ISA), routed as the firmware's tables
+    /// say.
+    Isa(u8),
     /// Something Kestrel cannot route yet, such as an interrupt of a GPIO
     /// controller.
     Unsupported,
@@ -142,6 +145,7 @@ impl Source {
     pub fn irq(self) -> u32 {
         match self {
             Source::Spi { number, .. } => number + 32,
+            Source::Isa(irq) => u32::from(irq),
             Source::Unsupported => 0,
         }
     }
@@ -362,6 +366,11 @@ mod backend {
                             _ => ENXIO,
                         })
                 }
+                #[cfg(target_arch = "x86_64")]
+                Source::Isa(irq) => IrqLine::isa(irq).map(Line).map_err(|error| match error {
+                    kestrel_core::irq::IrqError::Busy => crate::error::EBUSY,
+                    _ => ENXIO,
+                }),
                 _ => Err(ENXIO),
             }
         }

@@ -118,6 +118,24 @@ impl Device<Bound> {
         Some(IoRequest::new(self.as_ref(), resource))
     }
 
+    /// Claim I/O port range `index` (counted among the port ranges), as
+    /// Linux drivers do with `platform_get_resource(IORESOURCE_IO)` and
+    /// `request_region`.
+    pub fn ioport_by_index(&self, index: u32) -> Result<crate::io::port::PortIo<'_>> {
+        let resource = self
+            .platform()
+            .resources
+            .iter()
+            .filter(|resource| {
+                resource
+                    .flags()
+                    .contains(crate::io::resource::Flags::IORESOURCE_IO)
+            })
+            .nth(index as usize)
+            .ok_or(ENXIO)?;
+        crate::io::port::PortIo::claim(self.as_ref(), resource)
+    }
+
     /// Interrupt `index`.
     pub fn irq_by_index(&self, index: u32) -> Result<IrqRequest<'_>> {
         let source = *self.platform().irqs.get(index as usize).ok_or(ENXIO)?;
@@ -269,6 +287,12 @@ pub trait AnyDriver: Sync {
     fn name(&self) -> &'static str;
     /// Which entry of the driver's table `node` matches.
     fn match_node(&self, node: &FwNode) -> Option<usize>;
+    /// Whether it drives the device called `name` that has no node (a
+    /// device registered by name, as Linux matches them: by the driver's
+    /// name).
+    fn match_name(&self, name: &CStr) -> bool {
+        name.to_bytes() == self.name().as_bytes()
+    }
     #[doc(hidden)]
     fn bind(&self, base: PlatformBase, id: Option<usize>) -> Result<Binding>;
 }
@@ -326,12 +350,16 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
 /// One device on the bus.
 struct Entry {
     base: PlatformBase,
-    node: FwNode,
+    node: Option<FwNode>,
     /// The driver bound to it and the binding, if any.
     bound: Option<(&'static str, Binding)>,
     /// A probe is running for it.
     probing: bool,
 }
+
+/// A device as [`Bus::devices`] lists it: its name, its node if it has
+/// one, and the driver bound to it.
+pub type DeviceInfo = (CString, Option<ARef<FwNode>>, Option<&'static str>);
 
 /// A platform bus: its devices and its drivers.
 pub struct Bus {
@@ -387,7 +415,7 @@ impl Bus {
                 };
                 state.devices.push(Entry {
                     base,
-                    node,
+                    node: Some(node),
                     bound: None,
                     probing: false,
                 });
@@ -395,6 +423,31 @@ impl Bus {
         }
         self.probe_all();
         count
+    }
+
+    /// Add a device that the device tree does not describe, with its
+    /// resources and interrupts, as Linux's
+    /// `platform_device_register_simple`: drivers called `name` bind it.
+    pub fn add_device(&self, name: &CStr, resources: Vec<Resource>, irqs: Vec<Source>) {
+        {
+            let mut state = self.state.lock();
+            let name = crate::str::CStrExt::to_cstring(name).expect("names are short");
+            let base = PlatformBase {
+                dev: DeviceInner::new(name, None),
+                platform: Arc::new(PlatformInner {
+                    resources,
+                    irqs,
+                    irq_names: Vec::new(),
+                }),
+            };
+            state.devices.push(Entry {
+                base,
+                node: None,
+                bound: None,
+                probing: false,
+            });
+        }
+        self.probe_all();
     }
 
     /// Add `driver` and offer it the unbound devices.
@@ -451,7 +504,7 @@ impl Bus {
     }
 
     /// The devices: their names, nodes and the drivers bound to them.
-    pub fn devices(&self) -> Vec<(CString, ARef<FwNode>, Option<&'static str>)> {
+    pub fn devices(&self) -> Vec<DeviceInfo> {
         use crate::str::CStrExt;
         self.state
             .lock()
@@ -460,7 +513,7 @@ impl Bus {
             .filter_map(|entry| {
                 Some((
                     entry.base.dev_name().to_cstring().ok()?,
-                    ARef::from_owned(entry.node.clone()),
+                    entry.node.clone().map(ARef::from_owned),
                     entry.bound.as_ref().map(|(driver, _)| *driver),
                 ))
             })
@@ -481,7 +534,7 @@ impl Bus {
     fn probe_all(&self) {
         loop {
             let mut progress = false;
-            let candidates: Vec<(usize, PlatformBase, FwNode)> = {
+            let candidates: Vec<(usize, PlatformBase, Option<FwNode>)> = {
                 let mut state = self.state.lock();
                 state
                     .devices
@@ -498,11 +551,16 @@ impl Bus {
             for (index, base, node) in candidates {
                 let mut bound = None;
                 for driver in &drivers {
-                    let Some(id) = driver.match_node(&node) else {
-                        continue;
+                    let id = match &node {
+                        Some(node) => match driver.match_node(node) {
+                            Some(id) => Some(id),
+                            None => continue,
+                        },
+                        None if driver.match_name(base.dev_name()) => None,
+                        None => continue,
                     };
                     // The driver runs with no lock held.
-                    match driver.bind(base.clone(), Some(id)) {
+                    match driver.bind(base.clone(), id) {
                         Ok(binding) => {
                             bound = Some((driver.name(), binding));
                             break;

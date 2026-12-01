@@ -118,9 +118,10 @@ pub fn devices_come_from_the_tree() -> Result<(), String> {
     let count = bus.populate(tree);
     check!(count > 3, "only {count} devices");
     let devices = bus.devices();
-    let rtc = devices
-        .iter()
-        .find(|(_, node, _)| node.node().is_compatible("arm,pl031"));
+    let rtc = devices.iter().find(|(_, node, _)| {
+        node.as_ref()
+            .is_some_and(|node| node.node().is_compatible("arm,pl031"))
+    });
     let Some((name, _, driver)) = rtc else {
         return Err(String::from("no PL031 device"));
     };

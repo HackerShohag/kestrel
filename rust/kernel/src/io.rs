@@ -17,6 +17,7 @@ use crate::error::{EINVAL, Result};
 
 pub mod mem;
 pub mod poll;
+pub mod port;
 pub mod resource;
 
 pub use resource::Resource;
@@ -208,6 +209,25 @@ pub mod fake {
     }
 
     static REGIONS: SpinLock<Vec<Arc<Region>>> = SpinLock::new(Vec::new());
+    static PORTS: SpinLock<Vec<Arc<Region>>> = SpinLock::new(Vec::new());
+
+    /// Add `len` simulated I/O ports at `start`, as [`add`] adds memory.
+    pub fn add_ports(start: usize, len: usize) -> Arc<Region> {
+        let region = Arc::new(Region {
+            start,
+            bytes: SpinLock::new(vec![0; len]),
+            claimed: SpinLock::new(false),
+            model: SpinLock::new(None),
+        });
+        let mut ports = PORTS.lock();
+        ports.retain(|old| old.start != start);
+        ports.push(region.clone());
+        region
+    }
+
+    pub(super) fn claim_ports(start: usize, len: usize) -> Result<Claim> {
+        claim_in(&PORTS, start, len)
+    }
 
     /// Add a region of `len` zeroed bytes at `start`. A region already
     /// there at `start` is replaced.
@@ -278,7 +298,11 @@ pub mod fake {
     }
 
     pub(super) fn claim(start: usize, len: usize) -> Result<Claim> {
-        let regions = REGIONS.lock();
+        claim_in(&REGIONS, start, len)
+    }
+
+    fn claim_in(list: &SpinLock<Vec<Arc<Region>>>, start: usize, len: usize) -> Result<Claim> {
+        let regions = list.lock();
         let region = regions
             .iter()
             .find(|region| {
