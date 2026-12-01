@@ -37,6 +37,27 @@ Five stages. Each ends at an exit gate that is an automated test in QEMU.
 
 Driver translation is deliberately the last stage. Until then the kernel uses only devices that need no translated driver: the serial console, a RAM disk and loopback networking.
 
+**Stage 5 is in progress.** On 2026-12-01 its order was set to: first `kestrel-rfl` (Linux's Rust driver API on Kestrel, so that Linux's Rust drivers come over), then the OnePlus 6 drivers needed to boot and use a shell, then the virtio drivers that the exit gate needs. Which drivers exist, and for which machine, is tracked in [driver-status.md](driver-status.md).
+
+| # | Milestone | State |
+| --- | --- | --- |
+| 5.1 | Driver model (`kestrel-driver`): PCI matching and probe, typed registers and DMA memory, interrupts; Linux 7.3.5 as the translation reference | done |
+| 5.2 | `kestrel-rfl` foundation: devices, properties, the platform bus over the device tree, `IoMem`, interrupts, `Devres`, initialisers, locks, printing | in progress |
+| 5.3 | RTC class, PL031 and CMOS, a real wall clock | todo |
+| 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | todo |
+| 5.5 | Phone: regulators, power domains, pin control and GPIO | todo |
+| 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | todo |
+| 5.7 | Phone: GENI UART and I2C | todo |
+| 5.8 | Phone: SMMUv2 in the core, firmware calls | todo |
+| 5.9 | Phone: UFS storage, read-only | todo |
+| 5.10 | Phone: thermal sensors, CPU frequency | todo |
+| 5.11 | Phone gate: a shell with storage, keys, real time, thermal and frequency scaling | todo |
+| 5.12 | MSI-X, virtio PCI transport and rings | todo |
+| 5.13 | virtio-blk, BusyBox from a disk; Linux's `rnull` | todo |
+| 5.14 | virtio-net, a real network interface; Linux's Rust PHY drivers | todo |
+| 5.15 | Differential traces against Linux's C virtio drivers | todo |
+| 5.16 | Translated drivers as supervised Tier 1 domains (with 5.13 to 5.15: the exit gate) | todo |
+
 **Stages 1, 2, 3 and 4 are complete.** Stage 4's milestones put the path to the exit gate first; the gate itself (4.5, BusyBox's shell) passes on both architectures in QEMU:
 
 | # | Milestone | State |
