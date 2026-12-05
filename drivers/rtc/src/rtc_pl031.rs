@@ -10,8 +10,9 @@
 //!
 //! Differences from the C driver: Linux binds it as an AMBA device, by
 //! the peripheral ID in its registers; here it is a platform device
-//! matched by `arm,pl031`, and probe checks the peripheral ID against the
-//! same table. The second ST variant (`stv2`, with a BCD calendar in
+//! matched by `arm,pl031`, and probe does what Linux's AMBA bus does
+//! before the driver's probe: it enables the bus clock (`apb_pclk`) and
+//! checks the peripheral ID against the same table. The second ST variant (`stv2`, with a BCD calendar in
 //! hardware) is left out: no machine Kestrel runs on has it, and the ID
 //! table refuses it. Wake-up from suspend is left out with suspend.
 
@@ -202,6 +203,8 @@ impl irq::Handler for Pl031Interrupt {
 
 /// What the driver keeps while it is bound.
 struct Pl031<'bound> {
+    /// The AMBA bus clock, enabled while bound.
+    _pclk: kernel::clk::OptionalClk,
     _rtc: rtc::Registration,
     _irq: Option<irq::Registration<'bound, Pl031Interrupt>>,
 }
@@ -224,6 +227,10 @@ impl platform::Driver for Pl031Driver {
         _id_info: Option<&'bound ()>,
     ) -> impl PinInit<Pl031<'bound>, Error> + 'bound {
         let dev = adev.as_ref();
+        // The AMBA bus's part (amba_get_enable_pclk): the peripheral's bus
+        // clock, if the device tree names one.
+        let pclk = kernel::clk::OptionalClk::get(dev, Some(c"apb_pclk"))?;
+        pclk.prepare_enable()?;
         let ldata = adev
             .io_request_by_index(0)
             .ok_or(ENODEV)?
@@ -286,6 +293,7 @@ impl platform::Driver for Pl031Driver {
         };
 
         Ok(Pl031 {
+            _pclk: pclk,
             _rtc: rtc,
             _irq: irq,
         })

@@ -36,6 +36,16 @@ pub fn drivers_start() -> Result<(), String> {
         .into_iter()
         .any(|(name, _, bound)| name.to_str() == Ok(device) && bound == Some(driver));
     check!(bound, "{device} has no driver");
+    // QEMU virt's PL031 runs from the 24 MHz bus clock its driver enabled.
+    if cfg!(target_arch = "aarch64") {
+        let pclk = kernel::clk::provider::lookup("clk24mhz").ok_or("no clk24mhz")?;
+        check!(
+            pclk.get_rate() == 24_000_000,
+            "clk24mhz runs at {}",
+            pclk.get_rate()
+        );
+        check!(pclk.is_enabled(), "the PL031's bus clock is off");
+    }
     Ok(())
 }
 

@@ -14,6 +14,12 @@ use kestrel_core::boot;
 /// handlers run on the executors.
 pub fn start() {
     if let Some(tree) = boot::device_tree() {
+        // Clocks of a fixed rate first, as Linux's of_clk_init: every
+        // other clock and many devices name them.
+        if let Some(root) = kernel::device::property::FwNode::root(tree) {
+            let clocks = kernel::clk::fixed::register_all(&root);
+            kestrel_core::info!("clk: {clocks} fixed clocks");
+        }
         let count = kernel::platform::BUS.populate(tree);
         kestrel_core::info!("platform: {count} devices in the device tree");
     }
