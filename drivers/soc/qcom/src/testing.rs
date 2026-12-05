@@ -30,10 +30,28 @@ pub fn sent() -> Vec<(usize, u32, u32)> {
     SENT.lock().clone()
 }
 
+/// What a read of an address gets, where it is not 0x1234.
+static READS: SpinLock<Vec<(u32, u32)>> = kernel::sync::SpinLock::__new(Vec::new());
+
+/// Make a read of `addr` get `data`, as if the boot loader had voted it.
+pub fn set_read(addr: u32, data: u32) {
+    let mut reads = READS.lock();
+    reads.retain(|&(at, _)| at != addr);
+    reads.push((addr, data));
+}
+
+fn read_value(addr: u32) -> u32 {
+    READS
+        .lock()
+        .iter()
+        .find(|&&(at, _)| at == addr)
+        .map_or(0x1234, |&(_, data)| data)
+}
+
 /// A simulated RSC version 2.7, at [`DRV2`]: its active TCSes complete as
 /// soon as they are triggered (the commands are recorded, the TCS's
 /// status bit is set and its interrupt, SPI 5, raised), and a read gets
-/// 0x1234.
+/// 0x1234 or what [`set_read`] gave for its address.
 pub fn fake_rsc() -> Arc<fake::Region> {
     let region = fake::add(DRV2 as usize, 0x10000);
     region.set(0, 4, 0x0002_0700);
@@ -53,12 +71,14 @@ pub fn fake_rsc() -> Arc<fake::Region> {
                 if value & (1 << 24) != 0 {
                     let tcs_regs = TCS_BASE + tcs * TCS_STRIDE;
                     let enabled = region.get(tcs_regs + 0x1c, 4);
+                    let mut response = 0x1234;
                     for cmd in (0..16).filter(|cmd| enabled & (1 << cmd) != 0) {
                         let addr = region.get(tcs_regs + 0x34 + cmd * CMD_STRIDE, 4) as u32;
                         let data = region.get(tcs_regs + 0x38 + cmd * CMD_STRIDE, 4) as u32;
                         SENT.lock().push((tcs, addr, data));
+                        response = read_value(addr);
                     }
-                    region.set(tcs_regs + 0x40, 4, 0x1234);
+                    region.set(tcs_regs + 0x40, 4, u64::from(response));
                     region.set(TCS_BASE + 4, 4, region.get(TCS_BASE + 4, 4) | 1 << tcs);
                     kernel::irq::fake::raise(5 + 32);
                 }
