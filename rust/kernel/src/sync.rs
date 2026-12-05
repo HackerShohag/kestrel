@@ -323,6 +323,157 @@ macro_rules! new_spinlock {
     };
 }
 
+/// A queue of tasks waiting for a condition, which whoever changes the
+/// condition wakes. Kestrel's wait queues in the kernel; host tests spin.
+pub struct WaitQueue {
+    #[cfg(target_os = "none")]
+    queue: kestrel_sync::WaitQueue,
+}
+
+impl Default for WaitQueue {
+    fn default() -> WaitQueue {
+        WaitQueue::new()
+    }
+}
+
+impl WaitQueue {
+    /// An empty queue.
+    pub const fn new() -> WaitQueue {
+        WaitQueue {
+            #[cfg(target_os = "none")]
+            queue: kestrel_sync::WaitQueue::new(),
+        }
+    }
+
+    /// Sleep until `condition` returns something, and return it.
+    // The host's spinning loop calls the condition itself.
+    #[cfg_attr(target_os = "none", allow(unused_mut))]
+    pub fn wait_until<R>(&self, mut condition: impl FnMut() -> Option<R>) -> R {
+        #[cfg(target_os = "none")]
+        return self.queue.wait_until(condition);
+        #[cfg(not(target_os = "none"))]
+        loop {
+            if let Some(result) = condition() {
+                return result;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// [`wait_until`](WaitQueue::wait_until), giving up after `timeout`.
+    #[cfg_attr(target_os = "none", allow(unused_mut))]
+    pub fn wait_until_timeout<R>(
+        &self,
+        timeout: crate::time::Delta,
+        mut condition: impl FnMut() -> Option<R>,
+    ) -> Option<R> {
+        #[cfg(target_os = "none")]
+        return self.queue.wait_until_timeout(
+            core::time::Duration::from_nanos(timeout.as_nanos().max(0) as u64),
+            condition,
+        );
+        #[cfg(not(target_os = "none"))]
+        {
+            // The host's clock only moves when something sleeps: count
+            // tries instead, generously.
+            let _ = timeout;
+            for _ in 0..10_000_000u32 {
+                if let Some(result) = condition() {
+                    return Some(result);
+                }
+                core::hint::spin_loop();
+            }
+            None
+        }
+    }
+
+    /// Wake every waiting task, to look at its condition again.
+    pub fn wake_all(&self) {
+        #[cfg(target_os = "none")]
+        self.queue.wake_all();
+    }
+}
+
+/// Linux's `Completion`: tasks wait until somebody says that something is
+/// done.
+pub struct Completion {
+    /// How many waiters may pass; `u32::MAX` after `complete_all`.
+    done: core::sync::atomic::AtomicU32,
+    waiters: WaitQueue,
+}
+
+impl Default for Completion {
+    fn default() -> Completion {
+        Completion::new_value()
+    }
+}
+
+impl Completion {
+    /// A new completion, not done.
+    pub fn new() -> impl crate::init::PinInit<Self> {
+        crate::init::pin_init_from_fn(
+            || Ok::<_, core::convert::Infallible>(Completion::new_value()),
+        )
+    }
+
+    /// A new completion, not done, as a value.
+    pub const fn new_value() -> Completion {
+        Completion {
+            done: core::sync::atomic::AtomicU32::new(0),
+            waiters: WaitQueue::new(),
+        }
+    }
+
+    /// Let one waiter (present or future) pass.
+    pub fn complete(&self) {
+        let _ = self.done.try_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |done| Some(if done == u32::MAX { done } else { done + 1 }),
+        );
+        self.waiters.wake_all();
+    }
+
+    /// Let every waiter pass, from now on.
+    pub fn complete_all(&self) {
+        self.done
+            .store(u32::MAX, core::sync::atomic::Ordering::Release);
+        self.waiters.wake_all();
+    }
+
+    fn try_take(&self) -> Option<()> {
+        self.done
+            .try_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+                |done| match done {
+                    0 => None,
+                    u32::MAX => Some(u32::MAX),
+                    done => Some(done - 1),
+                },
+            )
+            .ok()
+            .map(|_| ())
+    }
+
+    /// Wait until it is done.
+    pub fn wait_for_completion(&self) {
+        self.waiters.wait_until(|| self.try_take())
+    }
+
+    /// Wait until it is done, for at most `timeout`. Whether it was.
+    pub fn wait_for_completion_timeout(&self, timeout: crate::time::Delta) -> bool {
+        self.waiters
+            .wait_until_timeout(timeout, || self.try_take())
+            .is_some()
+    }
+
+    /// Make it not done again.
+    pub fn reinit(&self) {
+        self.done.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +500,20 @@ mod tests {
         let other = shared.clone();
         assert!(Arc::ptr_eq(&shared, &other));
         assert_eq!(*Arc::from(shared.as_arc_borrow()).lock(), 5);
+    }
+
+    #[test]
+    fn completions_let_waiters_pass() {
+        let done = std::sync::Arc::new(Completion::new_value());
+        let other = done.clone();
+        let waiter = std::thread::spawn(move || other.wait_for_completion());
+        done.complete();
+        waiter.join().unwrap();
+        assert!(!done.wait_for_completion_timeout(crate::time::Delta::from_millis(1)));
+        done.complete_all();
+        done.wait_for_completion();
+        done.wait_for_completion();
+        done.reinit();
+        assert!(!done.wait_for_completion_timeout(crate::time::Delta::from_millis(1)));
     }
 }

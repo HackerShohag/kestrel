@@ -151,6 +151,7 @@ dependencies = [
  "kestrel-core",
  "kestrel-rfl-macros",
  "kestrel-sched",
+ "kestrel-sync",
 ]
 
 [[package]]
