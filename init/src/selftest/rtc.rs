@@ -231,7 +231,7 @@ pub fn tlmm_and_regulators_come_up() -> Result<(), String> {
         kernel::gpio::gpio_device_find_by_fwnode(&node).ok_or("the TLMM has no GPIO chip")?;
     let reserved: Vec<u32> = tlmm.cells("gpio-reserved-ranges").collect();
     let mut refused = 0;
-    for range in reserved.chunks_exact(2) {
+    for range in reserved.as_chunks::<2>().0 {
         for line in range[0]..range[0] + range[1] {
             check!(!gdev.line_is_valid(line), "reserved line {line} is valid");
             refused += 1;
