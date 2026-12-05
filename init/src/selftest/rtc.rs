@@ -107,3 +107,25 @@ pub fn rtc0_alarm_fires() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// On a Qualcomm machine, the command DB the always-on processor filled
+/// in is read and answers for the resources RPMh drivers ask about.
+pub fn cmd_db_answers() -> Result<(), String> {
+    use kestrel_qcom_soc::cmd_db;
+    let has = kestrel_core::boot::device_tree()
+        .is_some_and(|tree| tree.compatible("qcom,cmd-db").is_some());
+    if !has {
+        kestrel_core::kprintln!("        (no command DB on this machine; not exercised)");
+        return Ok(());
+    }
+    cmd_db::cmd_db_ready().map_err(|error| alloc::format!("command DB: {error:?}"))?;
+    let cx = cmd_db::cmd_db_read_addr("cx.lvl");
+    let xo = cmd_db::cmd_db_read_addr("xo.lvl");
+    kestrel_core::kprintln!("        (cx.lvl at {cx:#x}, xo.lvl at {xo:#x})");
+    check!(cx != 0 && xo != 0, "cx.lvl {cx:#x}, xo.lvl {xo:#x}");
+    check!(
+        cmd_db::cmd_db_read_slave_id("cx.lvl") == cmd_db::CmdDbHwType::Arc,
+        "cx.lvl is not an ARC resource"
+    );
+    Ok(())
+}

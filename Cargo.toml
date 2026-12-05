@@ -10,6 +10,7 @@ members = [
     "drivers/base",
     "drivers/fbcon",
     "drivers/rtc",
+    "drivers/soc/qcom",
     "fs",
     "fs/ext2",
     "fs/lfs",
@@ -56,6 +57,7 @@ kestrel-net = { path = "net" }
 kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-rtc = { path = "drivers/rtc" }
+kestrel-qcom-soc = { path = "drivers/soc/qcom" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }

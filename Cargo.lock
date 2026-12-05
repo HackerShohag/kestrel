@@ -89,6 +89,7 @@ dependencies = [
  "kestrel-lfs",
  "kestrel-linux",
  "kestrel-mem",
+ "kestrel-qcom-soc",
  "kestrel-rfl",
  "kestrel-rtc",
  "kestrel-sched",
@@ -132,6 +133,14 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-vfs",
+]
+
+[[package]]
+name = "kestrel-qcom-soc"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
 ]
 
 [[package]]
