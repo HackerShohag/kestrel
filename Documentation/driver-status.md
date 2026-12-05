@@ -24,7 +24,8 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | `kestrel-rfl` foundation (`rust/kernel`, `rust/macros`) | Errors, allocation, strings and formatting, printing, initialisers, locks, devices and properties, OF/ACPI tables, platform bus, `Devres`, `IoMem`, interrupts, delays | 5.2 | done |
 | RTC class | `kernel::rtc`, `/dev/rtcN`, the wall clock | 5.3 | done |
 | Clock framework | `kernel::clk`: consumers (Linux's Rust API) and providers (Kestrel's, shaped like Linux's `clk_ops`), fixed clocks from the device tree | 5.4 | done |
-| Reset controllers, power domains | Resets, GDSC and RPMh power domains | 5.4, 5.5 | todo |
+| Register maps | `kernel::regmap` (Kestrel's, shaped like Linux's C `regmap`): MMIO and bus backends | 5.4 | done |
+| Reset controllers, power domains | `kernel::reset` and `kernel::pm_domain` (Kestrel's, shaped like Linux's C APIs): controllers and consumers, generic power domains with subdomains and performance votes, attached by the platform bus before probe | 5.4 | done |
 | Regulators | Regulator providers and consumers | 5.5 | todo |
 | Pin control and GPIO | Pin multiplexing and configuration, GPIO lines, GPIO interrupts | 5.5 | todo |
 | SPMI bus | PMIC register access | 5.6 | todo |
@@ -49,10 +50,10 @@ All Route B from Linux 7.3.5 unless noted.
 | Command DB | `drivers/soc/qcom/cmd-db.c` | RPMh resource addresses | 5.4 | done, works on the phone |
 | RPMh (RSC) | `drivers/soc/qcom/rpmh-rsc.c`, `rpmh.c` | Votes for shared clocks, power and regulators | 5.4 | done, works on the phone (RSC v1.1, 8 TCSes); sleep/wake flush at cluster power-down left out |
 | RPMh clocks | `drivers/clk/qcom/clk-rpmh.c` | XO and other shared clocks | 5.4 | done, works on the phone (crystal vote acknowledged); SDM845 table only |
-| Global clock controller | `drivers/clk/qcom/gcc-sdm845.c` and the Qualcomm clock common code | Clocks of every peripheral | 5.4 | todo |
-| GDSC power domains | `drivers/clk/qcom/gdsc.c` | Power for UFS, USB and others | 5.4 | todo |
+| Global clock controller | `drivers/clk/qcom/gcc-sdm845.c` and the Qualcomm clock common code (`common.c`, `clk-branch.c`, `clk-rcg2.c`, `clk-alpha-pll.c`, `reset.c`) | Clocks and block resets of every peripheral | 5.4 | done, host-tested; phone run pending. SDM845 tables only, LPASS clocks left out |
+| GDSC power domains | `drivers/clk/qcom/gdsc.c` | Power for UFS, USB and others | 5.4 | done, host-tested; phone run pending. Supplies, memory retention bits and I/O clamps left out (no SDM845 GCC switch has them) |
 | RPMh regulators | `drivers/regulator/qcom-rpmh-regulator.c` | Supplies for UFS and its PHY | 5.5 | todo |
-| RPMh power domains | `drivers/pmdomain/qcom/rpmhpd.c` | CX/MX power levels | 5.5 | todo |
+| RPMh power domains | `drivers/pmdomain/qcom/rpmhpd.c` | CX/MX power levels | 5.4 | done, binds on the phone; held at the highest level (no `sync_state` yet) |
 | TLMM pin control and GPIO | `drivers/pinctrl/qcom/pinctrl-msm.c`, `pinctrl-sdm845.c` | Pins of every peripheral, GPIO interrupts | 5.5 | todo |
 | SPMI controller | `drivers/spmi/spmi-pmic-arb.c` | PMIC access | 5.6 | todo |
 | PMIC power key and volume down | `drivers/input/misc/pm8941-pwrkey.c` | Keys | 5.6 | todo |
