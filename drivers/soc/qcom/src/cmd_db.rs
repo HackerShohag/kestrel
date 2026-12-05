@@ -265,7 +265,7 @@ kernel::module_platform_driver! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A database with two resources of one slave and one of another.
@@ -297,10 +297,17 @@ mod tests {
         db
     }
 
+    /// Install the test image, once for every test of the crate: the
+    /// database is global and tests run in parallel.
+    pub(crate) fn install_test_db() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| cmd_db_install(Arc::from(image())).unwrap());
+    }
+
     #[test]
     fn resources_are_found_by_id() {
         assert!(cmd_db_install(Arc::from(vec![0u8; 64])).is_err());
-        cmd_db_install(Arc::from(image())).unwrap();
+        install_test_db();
         assert_eq!(cmd_db_ready(), Ok(()));
         assert_eq!(cmd_db_read_addr("cx.lvl"), 0x30000);
         assert_eq!(cmd_db_read_addr("mx.lvl"), 0x30010);

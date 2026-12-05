@@ -11,6 +11,13 @@
 extern crate alloc;
 
 pub mod cmd_db;
+pub mod rpmh;
+pub mod rpmh_rsc;
+#[cfg(not(target_os = "none"))]
+pub mod testing;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&cmd_db::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] = &[&cmd_db::THIS_MODULE, &rpmh_rsc::THIS_MODULE];
+
+#[cfg(test)]
+mod tests;
