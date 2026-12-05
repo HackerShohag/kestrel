@@ -146,6 +146,7 @@ fn rpmh_regulators_vote_as_linux_does() {
             constraints: driver::of_get_regulator_init_data(&vph_node, &vph_desc),
             node: Some(vph_node),
             dev_node: None,
+            ena_gpiod: None,
         },
     )
     .unwrap();

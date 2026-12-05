@@ -747,6 +747,7 @@ fn rpmh_regulator_init_vreg(
         node: Some(node.clone()),
         dev_node: Some(dev_node.clone()),
         constraints,
+        ena_gpiod: None,
     };
     let registration = driver::register(desc, vreg.clone(), config).inspect_err(|error| {
         dev_err!(

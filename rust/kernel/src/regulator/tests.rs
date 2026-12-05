@@ -155,6 +155,7 @@ fn regulators_follow_their_constraints_supplies_and_consumers() {
         constraints: of_get_regulator_init_data(&node, desc),
         node: Some(node),
         dev_node: Some(pmic.clone()),
+        ena_gpiod: None,
     };
 
     // An always-on regulator whose supply has not come: its constraints
@@ -186,6 +187,7 @@ fn regulators_follow_their_constraints_supplies_and_consumers() {
             constraints: of_get_regulator_init_data(&vph_node, &vph_desc),
             node: Some(vph_node),
             dev_node: None,
+            ena_gpiod: None,
         },
     )
     .unwrap();

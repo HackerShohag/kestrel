@@ -22,13 +22,15 @@
 //! enabled while it is; voltage requests of all consumers combined within
 //! the constraints; loads summed into an operating mode; supplies found by
 //! `<name>-supply` in the regulator's node or its device's node, waited for
-//! while they have not registered. A consumer whose device names no supply
-//! gets a dummy regulator that is always on, as in Linux with full
-//! constraints.
+//! while they have not registered; an enable GPIO the core drives in place
+//! of the driver's operations; a regulator nothing can switch always on
+//! when its supply is. A consumer whose device names no supply gets a
+//! dummy regulator that is always on, as in Linux with full constraints.
 //!
 //! Left out: coupled regulators, suspend states, protection limits and
-//! their notifications, the voltage drop to the supply, ramp delays, and
-//! turning off unused regulators late in boot (they stay as they are).
+//! their notifications, the voltage drop to the supply, ramp and off-on
+//! delays, enable GPIOs shared between regulators, and turning off unused
+//! regulators late in boot (they stay as they are).
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -200,6 +202,13 @@ pub mod driver {
     /// default), which the core takes as Linux takes a missing function
     /// pointer.
     pub trait RegulatorOps: Send + Sync + 'static {
+        /// Whether it has an [`enable`](Self::enable) operation at all.
+        /// False for a regulator nothing can switch (Linux's NULL
+        /// `ops->enable`): unless it has an enable GPIO, it is always on
+        /// when its supply is, or when it has none.
+        fn has_enable(&self) -> bool {
+            true
+        }
         /// Turn it on.
         fn enable(&self) -> Result {
             Err(ENOTSUPP)
@@ -408,6 +417,9 @@ pub mod driver {
         pub dev_node: Option<FwNode>,
         /// Its constraints (Linux's `init_data`).
         pub constraints: Constraints,
+        /// The GPIO that switches it, which the core then drives instead
+        /// of the enable and disable operations (Linux's `ena_gpiod`).
+        pub ena_gpiod: Option<crate::gpio::consumer::GpioDesc>,
     }
 
     /// A registered regulator; unregistered when dropped.
@@ -458,6 +470,11 @@ struct RdevState {
     constraints_pending: bool,
     consumers: Vec<ConsumerState>,
     registered: bool,
+    /// Whether the enable GPIO is driven active (Linux's `ena_gpio_state`).
+    ena_gpio_state: bool,
+    /// The constraints' always-on, or, for a regulator nothing can switch,
+    /// its supply's.
+    always_on: bool,
 }
 
 /// A regulator, Linux's `struct regulator_dev`.
@@ -468,6 +485,10 @@ pub(crate) struct Rdev {
     constraints: Constraints,
     node: Option<FwNode>,
     dev_node: Option<FwNode>,
+    /// Whether it is switched by a GPIO (Linux's `ena_pin`).
+    has_ena_pin: bool,
+    /// That GPIO, until the regulator is unregistered.
+    ena_pin: crate::sync::SpinLock<Option<crate::gpio::consumer::GpioDesc>>,
     state: crate::sync::SpinLock<RdevState>,
 }
 
@@ -530,6 +551,18 @@ fn missing<T>(result: &Result<T>) -> bool {
 impl Rdev {
     fn ops_valid(&self, op: u32) -> bool {
         self.constraints.valid_ops_mask & op != 0
+    }
+
+    fn always_on(&self) -> bool {
+        self.state.lock().always_on
+    }
+
+    /// `regulator_ena_gpio_ctrl`, for a pin only this regulator uses.
+    fn ena_gpio_ctrl(&self, enable: bool) -> Result {
+        match &*self.ena_pin.lock() {
+            Some(pin) => pin.set_value(enable),
+            None => Err(EINVAL),
+        }
     }
 
     fn enable_time(&self) -> u32 {
@@ -626,9 +659,12 @@ impl Rdev {
         }
     }
 
-    /// `_regulator_is_enabled`: a regulator that cannot say is taken to
-    /// be on.
+    /// `_regulator_is_enabled`: a GPIO control always takes precedence; a
+    /// regulator that cannot say is taken to be on.
     fn is_enabled(&self) -> Result<bool> {
+        if self.has_ena_pin {
+            return Ok(self.state.lock().ena_gpio_state);
+        }
         let result = self.ops.is_enabled();
         if missing(&result) {
             return Ok(true);
@@ -638,11 +674,18 @@ impl Rdev {
 
     /// `_regulator_do_enable`.
     fn do_enable(&self) -> Result {
-        let result = self.ops.enable();
-        if missing(&result) {
-            return Err(EINVAL);
+        if self.has_ena_pin {
+            if !self.state.lock().ena_gpio_state {
+                self.ena_gpio_ctrl(true)?;
+                self.state.lock().ena_gpio_state = true;
+            }
+        } else {
+            let result = self.ops.enable();
+            if missing(&result) {
+                return Err(EINVAL);
+            }
+            result?;
         }
-        result?;
         let delay = self.enable_time();
         if delay > 0 {
             crate::time::delay::fsleep(crate::time::Delta::from_micros(i64::from(delay)));
@@ -652,9 +695,16 @@ impl Rdev {
 
     /// `_regulator_do_disable`.
     fn do_disable(&self) -> Result {
+        if self.has_ena_pin {
+            if self.state.lock().ena_gpio_state {
+                self.ena_gpio_ctrl(false)?;
+                self.state.lock().ena_gpio_state = false;
+            }
+            return Ok(());
+        }
         let result = self.ops.disable();
         if missing(&result) {
-            return Err(EINVAL);
+            return Ok(());
         }
         result
     }
@@ -815,7 +865,7 @@ fn disable_locked(handle: &Handle) -> Result {
         return Err(EIO);
     }
     // We are the last user: only now turn the regulator off.
-    if use_count == 1 && !rdev.constraints.always_on {
+    if use_count == 1 && !rdev.always_on() {
         if rdev.ops_valid(REGULATOR_CHANGE_STATUS) {
             rdev.do_disable()?;
         }
@@ -891,9 +941,23 @@ fn set_voltage_locked(handle: &Handle, mut min_uv: i32, mut max_uv: i32) -> Resu
 /// `set_machine_constraints`.
 fn set_machine_constraints(rdev: &Arc<Rdev>) -> Result {
     let c = &rdev.constraints;
+    // If there is no mechanism for controlling the regulator then flag it
+    // as always_on so we don't end up duplicating checks for this so
+    // much. Note that we could control the state of a supply to control
+    // the output on a regulator that has no direct control.
+    if !rdev.has_ena_pin && !rdev.ops.has_enable() {
+        if rdev.desc.supply_name.is_some() && !rdev.state.lock().supply_resolved {
+            return Err(EPROBE_DEFER);
+        }
+        // A supply the device tree does not name is Linux's dummy
+        // regulator, which is always on.
+        let always_on = rdev.supply_rdev().is_none_or(|supply| supply.always_on());
+        rdev.state.lock().always_on = always_on;
+    }
+    let always_on = rdev.always_on();
     // If we want to enable this regulator, make sure that we know the
     // supplying regulator.
-    if (c.always_on || c.boot_on)
+    if (always_on || c.boot_on)
         && rdev.desc.supply_name.is_some()
         && !rdev.state.lock().supply_resolved
     {
@@ -953,7 +1017,7 @@ fn set_machine_constraints(rdev: &Arc<Rdev>) -> Result {
 
     // If the constraints say the regulator should be on at this point
     // and we have control then make sure it is enabled.
-    if c.always_on || c.boot_on {
+    if always_on || c.boot_on {
         // We have ensured a potential supply has been resolved above.
         let has_supply = rdev.state.lock().supply.is_some();
         if has_supply {
@@ -968,7 +1032,7 @@ fn set_machine_constraints(rdev: &Arc<Rdev>) -> Result {
                 return Err(error);
             }
         }
-        if c.always_on {
+        if always_on {
             rdev.state.lock().use_count += 1;
         }
     }
@@ -1053,6 +1117,7 @@ fn register(
         .name
         .clone()
         .unwrap_or_else(|| desc.name.clone());
+    let always_on = config.constraints.always_on;
     let rdev = Arc::new(Rdev {
         name,
         desc,
@@ -1060,6 +1125,8 @@ fn register(
         constraints: config.constraints,
         node: config.node,
         dev_node: config.dev_node,
+        has_ena_pin: config.ena_gpiod.is_some(),
+        ena_pin: crate::sync::SpinLock::__new(config.ena_gpiod),
         state: crate::sync::SpinLock::__new(RdevState {
             use_count: 0,
             supply: None,
@@ -1067,6 +1134,8 @@ fn register(
             constraints_pending: false,
             consumers: Vec::new(),
             registered: false,
+            ena_gpio_state: false,
+            always_on,
         }),
     });
     let _guard = REGULATORS.lock();
@@ -1110,6 +1179,8 @@ fn unregister(rdev: &Arc<Rdev>) {
         state.registered = false;
         state.supply.take()
     };
+    // `regulator_ena_gpio_free`: the line stays as it is.
+    drop(rdev.ena_pin.lock().take());
     if let Some(supply) = supply {
         while supply.with(|consumer| consumer.enable_count) > 0 {
             if disable_locked(&supply).is_err() {
@@ -1140,6 +1211,8 @@ fn dummy() -> Arc<Rdev> {
                 },
                 node: None,
                 dev_node: None,
+                has_ena_pin: false,
+                ena_pin: crate::sync::SpinLock::__new(None),
                 state: crate::sync::SpinLock::__new(RdevState {
                     use_count: 1,
                     supply: None,
@@ -1147,6 +1220,8 @@ fn dummy() -> Arc<Rdev> {
                     constraints_pending: false,
                     consumers: Vec::new(),
                     registered: true,
+                    ena_gpio_state: false,
+                    always_on: true,
                 }),
             })
         })
