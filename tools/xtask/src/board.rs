@@ -30,6 +30,9 @@ pub struct Board {
     /// `.dts`. A file of the same name ending in `.overlay-labels` lists
     /// the labels the boot loader's overlay refers to, if there is one.
     dts: &'static str,
+    /// A device tree source included after it, under the same directory,
+    /// when the USB debug console is built in (`CONFIG_USB_CONSOLE`).
+    usb_console_dtsi: Option<&'static str>,
     /// What the root of its device tree must be compatible with.
     compatible: &'static str,
     cpus: usize,
@@ -50,6 +53,7 @@ pub struct Board {
 pub const BOARDS: &[Board] = &[Board {
     name: "oneplus-enchilada",
     dts: "qcom/sdm845-oneplus-enchilada",
+    usb_console_dtsi: Some("qcom/sdm845-oneplus-enchilada-usbcon.dtsi"),
     compatible: "oneplus,enchilada",
     cpus: 8,
     ram_base: 0x8000_0000,
@@ -276,10 +280,17 @@ fn check_overlay_sink(blob: &[u8], labels: &[String]) -> Result<()> {
 /// Run the C preprocessor over device tree source `source`, as Linux's
 /// build does: its `#include`s of other trees and of `include/dt-bindings`
 /// headers, and the macros those headers define.
-fn preprocess(root: &Path, source: &Path) -> Result<String> {
+fn preprocess(root: &Path, source: &Path, extra: Option<&Path>) -> Result<String> {
     let directory = source
         .parent()
         .ok_or("a device tree source without a directory")?;
+    // A second source goes in through `-include`, after the first: it
+    // sees its labels and macros.
+    let mut includes = Vec::new();
+    if extra.is_some() {
+        includes.push(std::ffi::OsString::from("-include"));
+        includes.push(source.as_os_str().to_owned());
+    }
     let output = Command::new("cpp")
         .args([
             "-nostdinc",
@@ -293,7 +304,8 @@ fn preprocess(root: &Path, source: &Path) -> Result<String> {
         .arg(root.join("include"))
         .arg("-I")
         .arg(directory)
-        .arg(source)
+        .args(&includes)
+        .arg(extra.unwrap_or(source))
         .output()
         .map_err(|e| format!("running cpp (the C preprocessor, needed for device trees): {e}"))?;
     if !output.status.success() {
@@ -361,6 +373,7 @@ pub fn package(
     kernel: &Path,
     cmdline: &str,
     initramfs: &Path,
+    usb_console: bool,
 ) -> Result<PathBuf> {
     let base = root.join("arch/arm64/boot/dts").join(board.dts);
     let source = base.with_extension("dts");
@@ -369,7 +382,11 @@ pub fn package(
     let path = |name: &str| out.join(name);
 
     let labels = overlay_labels(&base.with_extension("overlay-labels"))?;
-    let mut text = preprocess(root, &source)?;
+    let extra = board
+        .usb_console_dtsi
+        .filter(|_| usb_console)
+        .map(|dtsi| root.join("arch/arm64/boot/dts").join(dtsi));
+    let mut text = preprocess(root, &source, extra.as_deref())?;
     if !labels.is_empty() {
         text.push_str(&overlay_sink(&labels));
     }

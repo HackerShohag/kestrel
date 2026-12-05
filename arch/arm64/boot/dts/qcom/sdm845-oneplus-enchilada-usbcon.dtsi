@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+ *
+ * Added to the OnePlus 6's tree by `cargo xtask bootimg` when
+ * CONFIG_USB_CONSOLE is set. The USB debug console in Kestrel's core runs
+ * the USB controller as the boot loader left it. The clock controller's
+ * driver parks the shared root clock generators at registration, as
+ * Linux's does, which would take the controller's master clock down to
+ * the crystal's 19.2 MHz under the running console. So the console's two
+ * generators are protected: the driver leaves them alone, as it does the
+ * clocks the phone's firmware owns. The first five entries are the
+ * phone's own list (sdm845-oneplus-common.dtsi), which this replaces.
+ * It goes with the console.
+ */
+
+&gcc {
+	protected-clocks = <GCC_QSPI_CORE_CLK>,
+			   <GCC_QSPI_CORE_CLK_SRC>,
+			   <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
+			   <GCC_LPASS_Q6_AXI_CLK>,
+			   <GCC_LPASS_SWAY_CLK>,
+			   <GCC_USB30_PRIM_MASTER_CLK_SRC>,
+			   <GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC>;
+};

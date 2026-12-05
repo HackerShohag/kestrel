@@ -194,12 +194,7 @@ pub fn gcc_sdm845_comes_up() -> Result<(), String> {
         Ok(Clk::from_hw(&lookup(name).ok_or_else(|| alloc::format!("no {name}"))?).rate())
     };
     let gpll0 = rate("gpll0")?;
-    let usb = rate("gcc_usb30_prim_master_clk")?;
-    kestrel_core::kprintln!(
-        "        (gpll0 {} Hz, usb30_prim_master {} Hz)",
-        gpll0.as_hz(),
-        usb.as_hz()
-    );
+    kestrel_core::kprintln!("        (gpll0 at {} Hz)", gpll0.as_hz());
     check!(
         gpll0 == Hertz::from_mhz(600),
         "gpll0 runs at {} Hz",

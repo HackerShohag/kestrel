@@ -132,6 +132,8 @@ struct Options {
     /// Where the kernel's build script reads the configuration.
     config_file: Option<PathBuf>,
     selftest: bool,
+    /// Whether the USB debug console is built in (`CONFIG_USB_CONSOLE`).
+    usb_console: bool,
     smp: u32,
     memory_mib: u32,
     kvm: bool,
@@ -272,6 +274,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
         machine: None,
         config_file: None,
         selftest: true,
+        usb_console: false,
         smp: 4,
         memory_mib: 512,
         kvm: false,
@@ -324,6 +327,7 @@ fn configure(root: &Path, options: &mut Options) -> Result<()> {
     }
     options.release = !setup.config.enabled("DEBUG_KERNEL");
     options.selftest = setup.config.enabled("SELFTEST");
+    options.usb_console = setup.config.enabled("USB_CONSOLE");
     if options.cmdline.is_none() && !setup.config.get("CMDLINE").is_empty() {
         options.cmdline = Some(setup.config.get("CMDLINE").to_string());
     }
@@ -452,7 +456,7 @@ fn build(options: &Options) -> Result<PathBuf> {
             return Ok(flat);
         };
         let cmdline = options.cmdline.as_deref().unwrap_or("");
-        let image = board::package(&root, board, &flat, cmdline, &initrd)?;
+        let image = board::package(&root, board, &flat, cmdline, &initrd, options.usb_console)?;
         println!("xtask: boot image for {}: {}", board.name, image.display());
         println!("xtask: command line: {cmdline:?}");
         println!("xtask: to try it: fastboot boot {}", image.display());
