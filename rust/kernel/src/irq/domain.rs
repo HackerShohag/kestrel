@@ -144,6 +144,8 @@ struct VirqState {
 
 /// A mapped interrupt, Linux's `struct irq_desc`.
 pub(crate) struct VirqDesc {
+    /// Its number; only the host's simulated interrupts need it.
+    #[cfg_attr(target_os = "none", allow(dead_code))]
     virq: u32,
     hwirq: u32,
     chip: Arc<dyn IrqChip>,
