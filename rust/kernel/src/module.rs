@@ -45,7 +45,7 @@ impl ThisModule {
     }
 
     /// Register the module's driver with `bus` (for tests).
-    pub fn init_on(&'static self, bus: &platform::Bus) {
+    pub fn init_on(&'static self, bus: &'static platform::Bus) {
         match self.driver {
             ModuleDriver::Platform(driver) => bus.register(driver),
         }
