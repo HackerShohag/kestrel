@@ -151,6 +151,10 @@ pub fn rpmh_votes_for_the_crystal() -> Result<(), String> {
     };
     check!(bound("rpmh"), "the RSC has no driver");
     check!(bound("clk-rpmh"), "the RPMh clocks have no driver");
+    check!(
+        bound("qcom-rpmhpd"),
+        "the RPMh power domains have no driver"
+    );
     let tcxo = kernel::clk::provider::lookup("bi_tcxo_ao").ok_or("no bi_tcxo_ao")?;
     let clk = Clk::from_hw(&tcxo);
     check!(

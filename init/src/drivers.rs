@@ -40,6 +40,7 @@ pub fn start() {
     );
     kernel::module::init(kestrel_qcom_soc::MODULES);
     kernel::module::init(kestrel_qcom_clk::MODULES);
+    kernel::module::init(kestrel_qcom_pmdomain::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();
     set_wall_clock();
