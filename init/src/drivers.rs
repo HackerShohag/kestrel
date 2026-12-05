@@ -41,12 +41,46 @@ pub fn start() {
     kernel::module::init(kestrel_qcom_soc::MODULES);
     kernel::module::init(kestrel_qcom_clk::MODULES);
     kernel::module::init(kestrel_qcom_pmdomain::MODULES);
+    #[cfg(CONFIG_USB_CONSOLE)]
+    keep_usb_console_clocks();
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();
     set_wall_clock();
     for index in kernel::rtc::indices() {
         let name = alloc::format!("rtc{index}");
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
+    }
+}
+
+/// Keep the clocks of the USB debug console (`CONFIG_USB_CONSOLE`) on.
+/// The console runs on what the boot loader set up; the GCC's driver
+/// parks its shared RCGs at registration, as Linux's does, the USB
+/// controller's among them. Taking the console's clocks restores the
+/// parked configuration and keeps them on, as Linux's USB driver would.
+/// Debugging code: it goes with the console.
+#[cfg(CONFIG_USB_CONSOLE)]
+fn keep_usb_console_clocks() {
+    use kernel::clk::Clk;
+    use kernel::clk::provider::lookup;
+
+    const CLOCKS: [&str; 4] = [
+        "gcc_cfg_noc_usb3_prim_axi_clk",
+        "gcc_aggre_usb3_prim_axi_clk",
+        "gcc_usb30_prim_master_clk",
+        "gcc_usb30_prim_mock_utmi_clk",
+    ];
+    for name in CLOCKS {
+        let Some(hw) = lookup(name) else {
+            return;
+        };
+        let clk = Clk::from_hw(&hw);
+        match clk.prepare_enable() {
+            // Kept for good.
+            Ok(()) => {
+                alloc::boxed::Box::leak(alloc::boxed::Box::new(clk));
+            }
+            Err(error) => kestrel_core::warn!("usbcon: cannot keep {name} on: {error:?}"),
+        }
     }
 }
 

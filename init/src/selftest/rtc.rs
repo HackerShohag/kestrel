@@ -168,3 +168,46 @@ pub fn rpmh_votes_for_the_crystal() -> Result<(), String> {
     alloc::boxed::Box::leak(alloc::boxed::Box::new(clk));
     Ok(())
 }
+
+/// On an SDM845, the global clock controller binds and reads the PLLs
+/// as the boot loader set them: GPLL0 at 600 MHz, its even output at
+/// half that.
+pub fn gcc_sdm845_comes_up() -> Result<(), String> {
+    use kernel::clk::provider::lookup;
+    use kernel::clk::{Clk, Hertz};
+    let Some(tree) = kestrel_core::boot::device_tree() else {
+        kestrel_core::kprintln!("        (no device tree; not exercised)");
+        return Ok(());
+    };
+    if tree.compatible("qcom,gcc-sdm845").is_none() {
+        kestrel_core::kprintln!("        (no SDM845 GCC on this machine; not exercised)");
+        return Ok(());
+    }
+    check!(
+        kernel::platform::BUS
+            .devices()
+            .iter()
+            .any(|(_, _, bound)| *bound == Some("gcc-sdm845")),
+        "the GCC has no driver"
+    );
+    let rate = |name: &str| -> Result<Hertz, String> {
+        Ok(Clk::from_hw(&lookup(name).ok_or_else(|| alloc::format!("no {name}"))?).rate())
+    };
+    let gpll0 = rate("gpll0")?;
+    let usb = rate("gcc_usb30_prim_master_clk")?;
+    kestrel_core::kprintln!(
+        "        (gpll0 {} Hz, usb30_prim_master {} Hz)",
+        gpll0.as_hz(),
+        usb.as_hz()
+    );
+    check!(
+        gpll0 == Hertz::from_mhz(600),
+        "gpll0 runs at {} Hz",
+        gpll0.as_hz()
+    );
+    check!(
+        rate("gpll0_out_even")? == Hertz::from_mhz(300),
+        "gpll0_out_even is not GPLL0 / 2"
+    );
+    Ok(())
+}
