@@ -10,6 +10,7 @@ members = [
     "drivers/base",
     "drivers/clk/qcom",
     "drivers/fbcon",
+    "drivers/pinctrl/qcom",
     "drivers/pmdomain/qcom",
     "drivers/regulator",
     "drivers/rtc",
@@ -63,6 +64,7 @@ kestrel-rtc = { path = "drivers/rtc" }
 kestrel-qcom-soc = { path = "drivers/soc/qcom" }
 kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }
+kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
 kestrel-regulator = { path = "drivers/regulator" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }

@@ -59,6 +59,7 @@ check:
 	cargo test -p kestrel-rtc
 	cargo test -p kestrel-qcom-soc
 	cargo test -p kestrel-qcom-clk
+	cargo test -p kestrel-qcom-pinctrl
 	cargo test -p kestrel-qcom-pmdomain
 	cargo test -p kestrel-regulator
 	cargo test -p xtask

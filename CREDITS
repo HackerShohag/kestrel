@@ -46,11 +46,19 @@ D: drivers/clk/qcom/src/common.rs, clk_branch.rs, clk_rcg2.rs, clk_alpha_pll.rs,
 D: gdsc.rs and reset.rs are translated from drivers/clk/qcom/common.c,
 D: clk-regmap.c, clk-branch.c, clk-rcg2.c, clk-alpha-pll.c, gdsc.c and reset.c,
 D: and drivers/clk/qcom/src/gcc_sdm845.rs from drivers/clk/qcom/gcc-sdm845.c.
+D: drivers/pinctrl/qcom/src/pinctrl_sdm845.rs is translated from
+D: drivers/pinctrl/qcom/pinctrl-sdm845.c. Copyright (c) 2016-2019, The Linux Foundation.
 D: drivers/regulator/src/qcom_rpmh_regulator.rs is translated from
 D: drivers/regulator/qcom-rpmh-regulator.c.
 D: Copyright (c) 2013-2021, The Linux Foundation; Copyright (c) 2024,
 D: Qualcomm Innovation Center, Inc.; Copyright (c) Qualcomm Technologies, Inc.
 D: and/or its subsidiaries.
+
+N: Bjorn Andersson and the other authors of Linux's Qualcomm TLMM driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/pinctrl/qcom/pinctrl-msm.c
+D: drivers/pinctrl/qcom/src/pinctrl_msm.rs is translated from Linux 7.3.5's
+D: drivers/pinctrl/qcom/pinctrl-msm.c and pinctrl-msm.h. Copyright (c) 2013,
+D: Sony Mobile Communications AB; Copyright (c) 2013, The Linux Foundation.
 
 N: The authors of the Linux device trees for the OnePlus 6 and 6T
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi

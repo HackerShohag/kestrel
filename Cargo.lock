@@ -90,6 +90,7 @@ dependencies = [
  "kestrel-linux",
  "kestrel-mem",
  "kestrel-qcom-clk",
+ "kestrel-qcom-pinctrl",
  "kestrel-qcom-pmdomain",
  "kestrel-qcom-soc",
  "kestrel-regulator",
@@ -144,6 +145,14 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-qcom-soc",
+ "kestrel-rfl",
+]
+
+[[package]]
+name = "kestrel-qcom-pinctrl"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
  "kestrel-rfl",
 ]
 

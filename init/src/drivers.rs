@@ -38,6 +38,8 @@ pub fn start() {
         alloc::vec![kernel::io::Resource::ports(0x70, 2, None)],
         alloc::vec![kernel::irq::Source::Isa(8)],
     );
+    // Pins first: most devices have a pin state to select before probe.
+    kernel::module::init(kestrel_qcom_pinctrl::MODULES);
     kernel::module::init(kestrel_qcom_soc::MODULES);
     kernel::module::init(kestrel_qcom_clk::MODULES);
     kernel::module::init(kestrel_qcom_pmdomain::MODULES);
