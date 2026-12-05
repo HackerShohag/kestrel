@@ -7,6 +7,7 @@
 //! the wall clock follows it, and its alarm fires.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use kernel::rtc::{self, RtcWkAlrm, events, rtc_time64_to_tm, rtc_tm_to_time64};
@@ -204,5 +205,79 @@ pub fn gcc_sdm845_comes_up() -> Result<(), String> {
         rate("gpll0_out_even")? == Hertz::from_mhz(300),
         "gpll0_out_even is not GPLL0 / 2"
     );
+    Ok(())
+}
+
+/// On an SDM845, the TLMM binds and refuses the lines the device tree
+/// reserves for the secure world, and every fixed and RPMh regulator
+/// registers. The reserved lines are checked in the chip's mask only:
+/// touching one would fault the bus.
+pub fn tlmm_and_regulators_come_up() -> Result<(), String> {
+    let Some(tree) = kestrel_core::boot::device_tree() else {
+        kestrel_core::kprintln!("        (no device tree; not exercised)");
+        return Ok(());
+    };
+    let Some(tlmm) = tree.compatible("qcom,sdm845-pinctrl") else {
+        kestrel_core::kprintln!("        (no SDM845 TLMM on this machine; not exercised)");
+        return Ok(());
+    };
+    let devices = kernel::platform::BUS.devices();
+    let node = devices
+        .iter()
+        .find(|(_, _, bound)| *bound == Some("sdm845-pinctrl"))
+        .and_then(|(_, node, _)| node.clone())
+        .ok_or("the TLMM has no driver")?;
+    let gdev =
+        kernel::gpio::gpio_device_find_by_fwnode(&node).ok_or("the TLMM has no GPIO chip")?;
+    let reserved: Vec<u32> = tlmm.cells("gpio-reserved-ranges").collect();
+    let mut refused = 0;
+    for range in reserved.chunks_exact(2) {
+        for line in range[0]..range[0] + range[1] {
+            check!(!gdev.line_is_valid(line), "reserved line {line} is valid");
+            refused += 1;
+        }
+    }
+    let valid = (0..gdev.chip().ngpio)
+        .filter(|&line| gdev.line_is_valid(line))
+        .count();
+    kestrel_core::kprintln!("        ({valid} GPIOs, {refused} reserved)");
+
+    // As many bound as the tree enables.
+    let wanted = |compatible: &dyn Fn(&kestrel_core::fdt::Node<'_>) -> bool| {
+        let mut count = 0;
+        tree.for_each(&mut |node| {
+            if node.is_enabled() && compatible(&node) {
+                count += 1;
+            }
+            true
+        });
+        count
+    };
+    let fixed = wanted(&|node| node.is_compatible("regulator-fixed"));
+    let pmics = wanted(&|node| {
+        [
+            "qcom,pm8998-rpmh-regulators",
+            "qcom,pmi8998-rpmh-regulators",
+            "qcom,pm8005-rpmh-regulators",
+        ]
+        .iter()
+        .any(|name| node.is_compatible(name))
+    });
+    let bound = |driver: &str| {
+        devices
+            .iter()
+            .filter(|(_, _, bound)| *bound == Some(driver))
+            .count()
+    };
+    kestrel_core::kprintln!(
+        "        ({} of {fixed} fixed regulators, {} of {pmics} RPMh PMICs)",
+        bound("reg-fixed-voltage"),
+        bound("qcom-rpmh-regulator")
+    );
+    check!(
+        bound("reg-fixed-voltage") == fixed,
+        "fixed regulators missing"
+    );
+    check!(bound("qcom-rpmh-regulator") == pmics, "RPMh PMICs missing");
     Ok(())
 }

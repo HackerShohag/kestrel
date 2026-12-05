@@ -311,6 +311,11 @@ pub fn add(chip: GpioChip, ops: Arc<dyn GpioChipOps>) -> Result<Registration> {
     Ok(Registration { gdev })
 }
 
+/// The registered chip at `node`, Linux's `gpio_device_find_by_fwnode`.
+pub fn gpio_device_find_by_fwnode(node: &FwNode) -> Option<Arc<GpioDevice>> {
+    find_chip(node)
+}
+
 fn find_chip(node: &FwNode) -> Option<Arc<GpioDevice>> {
     GPIO_DEVICES
         .lock()

@@ -362,6 +362,10 @@ const TESTS: &[(&str, Test)] = &[
         rtc::rpmh_votes_for_the_crystal,
     ),
     ("qcom: the SDM845 GCC comes up", rtc::gcc_sdm845_comes_up),
+    (
+        "qcom: the TLMM and the regulators come up",
+        rtc::tlmm_and_regulators_come_up,
+    ),
 ];
 
 /// Run every test and return the number of failures.
