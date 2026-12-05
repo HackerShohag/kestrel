@@ -891,6 +891,15 @@ fn set_voltage_locked(handle: &Handle, mut min_uv: i32, mut max_uv: i32) -> Resu
 /// `set_machine_constraints`.
 fn set_machine_constraints(rdev: &Arc<Rdev>) -> Result {
     let c = &rdev.constraints;
+    // If we want to enable this regulator, make sure that we know the
+    // supplying regulator.
+    if (c.always_on || c.boot_on)
+        && rdev.desc.supply_name.is_some()
+        && !rdev.state.lock().supply_resolved
+    {
+        return Err(EPROBE_DEFER);
+    }
+
     if c.apply_uv && c.min_uv != 0 && c.max_uv != 0 {
         let mut current = rdev.get_voltage(0);
         if current == Err(ENOTRECOVERABLE) {
@@ -945,15 +954,8 @@ fn set_machine_constraints(rdev: &Arc<Rdev>) -> Result {
     // If the constraints say the regulator should be on at this point
     // and we have control then make sure it is enabled.
     if c.always_on || c.boot_on {
-        // If we want to enable this regulator, make sure that we know the
-        // supplying regulator.
-        let (has_supply, resolved) = {
-            let state = rdev.state.lock();
-            (state.supply.is_some(), state.supply_resolved)
-        };
-        if rdev.desc.supply_name.is_some() && !resolved {
-            return Err(EPROBE_DEFER);
-        }
+        // We have ensured a potential supply has been resolved above.
+        let has_supply = rdev.state.lock().supply.is_some();
         if has_supply {
             with_supply(rdev, enable_locked)
                 .inspect_err(|_| crate::pr_err!("{}: failed to enable its supply\n", rdev.name))?;

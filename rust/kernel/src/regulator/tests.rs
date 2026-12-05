@@ -158,7 +158,7 @@ fn regulators_follow_their_constraints_supplies_and_consumers() {
     };
 
     // An always-on regulator whose supply has not come: its constraints
-    // wait, but its voltage is set (it could not be read).
+    // wait, voltage too.
     let ldo2_desc = ldo("ldo2");
     let ldo2_ops = Fake::new("ldo2", &LOG);
     let _ldo2 = driver::register(
@@ -167,10 +167,11 @@ fn regulators_follow_their_constraints_supplies_and_consumers() {
         config(child(c"ldo2"), &ldo2_desc),
     )
     .unwrap();
-    assert_eq!(take(), ["ldo2 sel 0"]);
+    assert_eq!(take(), [] as [&str; 0]);
     assert_eq!(*ldo2_ops.enabled.lock(), None);
 
-    // The supply comes: it is turned on for ldo2, then ldo2 itself.
+    // The supply comes: ldo2 gets its voltage (it could not be read), its
+    // supply is turned on for it, then ldo2 itself.
     let vph_node = (*root.get_child_by_name(c"regulator-test-vph").unwrap()).clone();
     let vph_desc = RegulatorDesc {
         n_voltages: 1,
@@ -189,7 +190,7 @@ fn regulators_follow_their_constraints_supplies_and_consumers() {
     )
     .unwrap();
     assert_eq!(vph.name().to_str(), Ok("test_vph"));
-    assert_eq!(take(), ["vph sel 0", "vph on", "ldo2 on"]);
+    assert_eq!(take(), ["vph sel 0", "ldo2 sel 0", "vph on", "ldo2 on"]);
 
     // A regulator with a range: unreadable, so it starts at its minimum,
     // in its initial mode.
