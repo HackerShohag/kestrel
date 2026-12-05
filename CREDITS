@@ -40,7 +40,8 @@ N: The Linux Foundation and Qualcomm Innovation Center, for Linux's Qualcomm SoC
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/soc/qcom
 D: drivers/soc/qcom/src/cmd_db.rs, rpmh_rsc.rs and rpmh.rs are translated from
 D: Linux 7.3.5's drivers/soc/qcom/cmd-db.c, rpmh-rsc.c and rpmh.c, and
-D: drivers/clk/qcom/src/clk_rpmh.rs from drivers/clk/qcom/clk-rpmh.c.
+D: drivers/clk/qcom/src/clk_rpmh.rs from drivers/clk/qcom/clk-rpmh.c, and
+D: drivers/pmdomain/qcom/src/rpmhpd.rs from drivers/pmdomain/qcom/rpmhpd.c.
 D: Copyright (c) 2016-2021, The Linux Foundation; Copyright (c) 2024,
 D: Qualcomm Innovation Center, Inc.
 
