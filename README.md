@@ -41,10 +41,11 @@ The tree follows the layout of the Linux source tree.
 | `kernel/core/` | `kestrel-core`, the trusted core: tasks, memory mechanism, interrupts, device handles, recovery. With `arch/<arch>/kernel/`, the only kernel code with `unsafe` |
 | `kernel/sched/`, `sync/`, `async/`, `cap/`, `domain/` | Scheduling policy, blocking primitives, the async executor, capabilities, isolation domains |
 | `mm/` | Memory policy |
-| `drivers/` | Drivers; so far the console on a framebuffer |
+| `drivers/` | Drivers: the console on a framebuffer, real-time clocks, the driver model, and the OnePlus 6's Qualcomm drivers translated from Linux (RPMh, clocks, power domains, pins and GPIOs, regulators) |
 | `init/` | The kernel image: `main` and the self-test |
 | `lib/` | Shared definitions; the loader-to-kernel protocol |
-| `usr/` | Programs that run at user privilege; so far the self-test's Tier 2 domain |
+| `rust/`, `samples/rust/` | `kestrel-rfl`, Linux's Rust driver API on Kestrel, and Linux's Rust driver samples that test it |
+| `usr/` | Programs that run at user privilege: the self-test's Tier 2 domain and a Linux test program |
 | `tools/xtask/` | Build, run, test and audit tooling (`cargo xtask ...`) |
 | `Documentation/` | The developer's guide, the changelog, and notes per machine (`arch/arm64/`) |
 | `COPYING`, `LICENSES/`, `CREDITS` | The license, its text, and who did the work |
