@@ -11,10 +11,12 @@
 
 extern crate alloc;
 
+pub mod fixed;
 pub mod qcom_rpmh_regulator;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&qcom_rpmh_regulator::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] =
+    &[&fixed::THIS_MODULE, &qcom_rpmh_regulator::THIS_MODULE];
 
 #[cfg(test)]
 mod tests;

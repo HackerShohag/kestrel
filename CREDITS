@@ -54,6 +54,13 @@ D: Copyright (c) 2013-2021, The Linux Foundation; Copyright (c) 2024,
 D: Qualcomm Innovation Center, Inc.; Copyright (c) Qualcomm Technologies, Inc.
 D: and/or its subsidiaries.
 
+N: Mark Brown, Roger Quadros and the other authors of Linux's fixed voltage regulator
+E: broonie@kernel.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/regulator/fixed.c
+D: drivers/regulator/src/fixed.rs is translated from Linux 7.3.5's
+D: drivers/regulator/fixed.c. Copyright 2008 Wolfson Microelectronics PLC;
+D: Copyright (c) 2009 Nokia Corporation.
+
 N: Bjorn Andersson and the other authors of Linux's Qualcomm TLMM driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/pinctrl/qcom/pinctrl-msm.c
 D: drivers/pinctrl/qcom/src/pinctrl_msm.rs is translated from Linux 7.3.5's
