@@ -225,6 +225,20 @@ impl Drop for QcomCc {
     }
 }
 
+/// The clocks of the controller that the node's `protected-clocks` names:
+/// clocks another processor owns, which are not registered at all, as
+/// Linux's `qcom_cc_drop_protected` drops them. On some machines touching
+/// their registers hangs the bus.
+fn qcom_cc_drop_protected(node: &FwNode) -> Vec<u32> {
+    let Ok(count) = node.property_count_elem::<u32>(c"protected-clocks") else {
+        return Vec::new();
+    };
+    node.property_read_array_vec::<u32>(c"protected-clocks", count)
+        .ok()
+        .and_then(|guard| guard.optional())
+        .map_or_else(Vec::new, |protected| protected.iter().copied().collect())
+}
+
 /// Register a controller's resets, power domains and clocks, and offer
 /// them for its node: Linux's `qcom_cc_really_probe`. `parent_domain` is
 /// the power domain the controller itself is in, which its power domains
@@ -267,9 +281,13 @@ pub fn qcom_cc_really_probe(
         pm_domain::add_provider_onecell(node, domains);
     }
 
+    let protected = qcom_cc_drop_protected(node);
     let mut by_index = Vec::new();
-    for clk in desc.clks {
-        let Some(clk) = clk else {
+    for (index, clk) in desc.clks.iter().enumerate() {
+        let Some(clk) = clk
+            .as_ref()
+            .filter(|_| !protected.contains(&(index as u32)))
+        else {
             by_index.push(None);
             continue;
         };

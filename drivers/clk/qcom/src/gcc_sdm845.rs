@@ -4189,6 +4189,12 @@ mod tests {
         region.set(0xf01c, 4, 1 << 8 | 7);
         region.set(0xf008, 4, 1 << 16);
         region.set_model(Box::new(move |region, offset, _, write| {
+            // The QSPI clocks are protected on the test's machine, as on
+            // the OnePlus 6, where touching them hangs.
+            assert!(
+                !(0x4b000..0x4c000).contains(&offset),
+                "a protected clock's register at {offset:#x} was touched"
+            );
             let value = write? as u32;
             if rcgs.contains(&offset) {
                 // CMD_UPDATE completes.
@@ -4240,6 +4246,9 @@ mod tests {
         tree.cells("reg", &[GCC as u32, 0x1f_0000]);
         tree.cells("clocks", &[1, 1, 2]);
         tree.strings("clock-names", &["bi_tcxo", "bi_tcxo_ao", "sleep_clk"]);
+        // GCC_QSPI_CORE_CLK_SRC, GCC_QSPI_CORE_CLK and
+        // GCC_QSPI_CNOC_PERIPH_AHB_CLK, as the OnePlus 6's tree has them.
+        tree.cells("protected-clocks", &[187, 188, 189]);
         tree.cells("#clock-cells", &[1]);
         tree.cells("#reset-cells", &[1]);
         tree.cells("#power-domain-cells", &[1]);
@@ -4272,6 +4281,11 @@ mod tests {
         // The MISC registers' GPLL0 inputs are off.
         assert_eq!(region.get(0x09ffc, 4) & 3, 3);
 
+        assert!(
+            lookup("gcc_qspi_core_clk").is_none(),
+            "a protected clock was registered"
+        );
+        assert!(lookup("gcc_qspi_core_clk_src").is_none());
         let rate = |name: &str| Clk::from_hw(&lookup(name).unwrap()).rate();
         assert_eq!(rate("gpll0"), Hertz::from_mhz(600));
         assert_eq!(rate("gpll0_out_even"), Hertz::from_mhz(300));
