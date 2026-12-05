@@ -123,7 +123,10 @@ pub fn devices_come_from_the_tree() -> Result<(), String> {
             .is_some_and(|node| node.node().is_compatible("arm,pl031"))
     });
     let Some((name, _, driver)) = rtc else {
-        return Err(String::from("no PL031 device"));
+        // A machine without a PL031 (the OnePlus 6): the bus made its
+        // devices; the rest needs QEMU's.
+        kestrel_core::kprintln!("        (no PL031 on this machine; {count} devices made)");
+        return Ok(());
     };
     check!(
         name.to_str() == Ok("9010000.pl031"),
@@ -156,6 +159,10 @@ pub fn a_driver_binds_and_unbinds() -> Result<(), String> {
     let Some(tree) = boot::device_tree() else {
         return Ok(());
     };
+    if tree.compatible("arm,pl031").is_none() {
+        kestrel_core::kprintln!("        (no PL031 on this machine; not exercised)");
+        return Ok(());
+    }
     let name = c"9010000.pl031";
     // The kernel's own driver lets the device go for the test, and gets
     // it back at the end.
