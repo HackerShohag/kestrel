@@ -56,6 +56,7 @@ pub mod platform;
 pub mod prelude;
 pub mod print;
 pub mod regmap;
+pub mod reset;
 pub mod revocable;
 pub mod rtc;
 pub mod str;
