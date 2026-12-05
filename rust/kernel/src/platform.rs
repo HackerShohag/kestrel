@@ -385,12 +385,22 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
         Binding::start(move |unbound, outcome| async move {
             base.dev.bind(name);
             let pdev: Device<Core<'static>> = PlatformFamily::make(base.clone());
-            // Its power domain first, as Linux's bus does: on for as long
-            // as the driver is bound; a missing provider defers the probe.
+            // Its pins first, as Linux's driver core does, then its power
+            // domain, as Linux's bus does: both for as long as the driver
+            // is bound; a missing provider defers the probe.
+            let pins = match crate::pinctrl::bind_pins(pdev.as_ref()) {
+                Ok(pins) => pins,
+                Err(error) => {
+                    report::<()>(&outcome, Err(error));
+                    base.dev.unbind();
+                    return;
+                }
+            };
             let power_domain = match crate::pm_domain::attach(pdev.as_ref()) {
                 Ok(power_domain) => power_domain,
                 Err(error) => {
                     report::<()>(&outcome, Err(error));
+                    drop(pins);
                     base.dev.unbind();
                     return;
                 }
@@ -401,9 +411,19 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
             };
             let Some(data) = data else {
                 drop(power_domain);
+                drop(pins);
                 base.dev.unbind();
                 return;
             };
+            if let Some(pins) = &pins
+                && let Err(error) = crate::pinctrl::init_done(pins)
+            {
+                crate::pr_err!(
+                    "{}: failed to select the default pin state: {:?}\n",
+                    pdev.as_ref().name(),
+                    error
+                );
+            }
             {
                 // The data lives in this block: dropped at its end, after
                 // `unbind`, before the device is marked unbound.
@@ -412,6 +432,7 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
                 T::unbind(&pdev, data.as_ref());
             }
             drop(power_domain);
+            drop(pins);
             base.dev.unbind();
         })
     }
