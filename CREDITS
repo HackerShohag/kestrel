@@ -42,7 +42,10 @@ D: drivers/soc/qcom/src/cmd_db.rs, rpmh_rsc.rs and rpmh.rs are translated from
 D: Linux 7.3.5's drivers/soc/qcom/cmd-db.c, rpmh-rsc.c and rpmh.c, and
 D: drivers/clk/qcom/src/clk_rpmh.rs from drivers/clk/qcom/clk-rpmh.c, and
 D: drivers/pmdomain/qcom/src/rpmhpd.rs from drivers/pmdomain/qcom/rpmhpd.c.
-D: Copyright (c) 2016-2021, The Linux Foundation; Copyright (c) 2024,
+D: drivers/clk/qcom/src/common.rs, clk_branch.rs, clk_rcg2.rs, clk_alpha_pll.rs,
+D: gdsc.rs and reset.rs are translated from drivers/clk/qcom/common.c,
+D: clk-regmap.c, clk-branch.c, clk-rcg2.c, clk-alpha-pll.c, gdsc.c and reset.c.
+D: Copyright (c) 2013-2021, The Linux Foundation; Copyright (c) 2024,
 D: Qualcomm Innovation Center, Inc.
 
 N: The authors of the Linux device trees for the OnePlus 6 and 6T

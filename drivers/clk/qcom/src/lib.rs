@@ -10,7 +10,13 @@
 
 extern crate alloc;
 
+pub mod clk_alpha_pll;
+pub mod clk_branch;
+pub mod clk_rcg2;
 pub mod clk_rpmh;
+pub mod common;
+pub mod gdsc;
+pub mod reset;
 
 /// The modules of this crate, for the kernel to start.
 pub static MODULES: &[&kernel::ThisModule] = &[&clk_rpmh::THIS_MODULE];
