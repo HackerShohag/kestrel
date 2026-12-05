@@ -23,7 +23,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | `kestrel-driver` (`drivers/base`) | Typed registers and DMA memory, PCI matching and probe, MSI/MSI-X/INTx | 5.1 | done |
 | `kestrel-rfl` foundation (`rust/kernel`, `rust/macros`) | Errors, allocation, strings and formatting, printing, initialisers, locks, devices and properties, OF/ACPI tables, platform bus, `Devres`, `IoMem`, interrupts, delays | 5.2 | done |
 | RTC class | `kernel::rtc`, `/dev/rtcN`, the wall clock | 5.3 | done |
-| Clock framework | Clock providers and consumers (parents, rates, enable counts) | 5.4 | todo |
+| Clock framework | `kernel::clk`: consumers (Linux's Rust API) and providers (Kestrel's, shaped like Linux's `clk_ops`), fixed clocks from the device tree | 5.4 | done |
 | Reset controllers, power domains | Resets, GDSC and RPMh power domains | 5.4, 5.5 | todo |
 | Regulators | Regulator providers and consumers | 5.5 | todo |
 | Pin control and GPIO | Pin multiplexing and configuration, GPIO lines, GPIO interrupts | 5.5 | todo |
@@ -46,9 +46,9 @@ All Route B from Linux 7.3.5 unless noted.
 
 | Driver | Linux source | Needed for | Milestone | State |
 | --- | --- | --- | --- | --- |
-| Command DB | `drivers/soc/qcom/cmd-db.c` | RPMh resource addresses | 5.4 | todo |
-| RPMh (RSC) | `drivers/soc/qcom/rpmh-rsc.c`, `rpmh.c` | Votes for shared clocks, power and regulators | 5.4 | todo |
-| RPMh clocks | `drivers/clk/qcom/clk-rpmh.c` | XO and other shared clocks | 5.4 | todo |
+| Command DB | `drivers/soc/qcom/cmd-db.c` | RPMh resource addresses | 5.4 | done, works on the phone |
+| RPMh (RSC) | `drivers/soc/qcom/rpmh-rsc.c`, `rpmh.c` | Votes for shared clocks, power and regulators | 5.4 | done, works on the phone (RSC v1.1, 8 TCSes); sleep/wake flush at cluster power-down left out |
+| RPMh clocks | `drivers/clk/qcom/clk-rpmh.c` | XO and other shared clocks | 5.4 | done, works on the phone (crystal vote acknowledged); SDM845 table only |
 | Global clock controller | `drivers/clk/qcom/gcc-sdm845.c` and the Qualcomm clock common code | Clocks of every peripheral | 5.4 | todo |
 | GDSC power domains | `drivers/clk/qcom/gdsc.c` | Power for UFS, USB and others | 5.4 | todo |
 | RPMh regulators | `drivers/regulator/qcom-rpmh-regulator.c` | Supplies for UFS and its PHY | 5.5 | todo |
