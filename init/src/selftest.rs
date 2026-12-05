@@ -357,6 +357,10 @@ const TESTS: &[(&str, Test)] = &[
         busybox::hwclock_reads_and_sets_rtc0,
     ),
     ("qcom: the command DB answers", rtc::cmd_db_answers),
+    (
+        "qcom: RPMh votes for the crystal",
+        rtc::rpmh_votes_for_the_crystal,
+    ),
 ];
 
 /// Run every test and return the number of failures.

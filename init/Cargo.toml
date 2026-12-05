@@ -29,6 +29,7 @@ kestrel-driver.workspace = true
 kernel.workspace = true
 kestrel-rtc.workspace = true
 kestrel-qcom-soc.workspace = true
+kestrel-qcom-clk.workspace = true
 kestrel-fbcon.workspace = true
 kestrel-vfs.workspace = true
 kestrel-blk.workspace = true

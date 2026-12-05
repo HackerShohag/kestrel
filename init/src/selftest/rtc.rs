@@ -129,3 +129,38 @@ pub fn cmd_db_answers() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// On a Qualcomm machine, the RSC binds and the RPMh clocks come: the
+/// crystal runs at 19.2 MHz, and a vote for it goes through RPMh and is
+/// acknowledged. The vote is only ever for on, through the always-on
+/// clock, as the boot loader left it: voting the crystal off could stop
+/// the clock the whole chip runs from.
+pub fn rpmh_votes_for_the_crystal() -> Result<(), String> {
+    use kernel::clk::{Clk, Hertz};
+    let has = kestrel_core::boot::device_tree()
+        .is_some_and(|tree| tree.compatible("qcom,sdm845-rpmh-clk").is_some());
+    if !has {
+        kestrel_core::kprintln!("        (no RPMh clocks on this machine; not exercised)");
+        return Ok(());
+    }
+    let bound = |driver: &str| {
+        kernel::platform::BUS
+            .devices()
+            .iter()
+            .any(|(_, _, bound)| *bound == Some(driver))
+    };
+    check!(bound("rpmh"), "the RSC has no driver");
+    check!(bound("clk-rpmh"), "the RPMh clocks have no driver");
+    let tcxo = kernel::clk::provider::lookup("bi_tcxo_ao").ok_or("no bi_tcxo_ao")?;
+    let clk = Clk::from_hw(&tcxo);
+    check!(
+        clk.rate() == Hertz::from_khz(19_200),
+        "bi_tcxo_ao runs at {} Hz",
+        clk.rate().as_hz()
+    );
+    clk.prepare_enable()
+        .map_err(|error| alloc::format!("voting for the crystal: {error:?}"))?;
+    // Kept for good: the vote stays on.
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(clk));
+    Ok(())
+}

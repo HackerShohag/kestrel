@@ -89,6 +89,7 @@ dependencies = [
  "kestrel-lfs",
  "kestrel-linux",
  "kestrel-mem",
+ "kestrel-qcom-clk",
  "kestrel-qcom-soc",
  "kestrel-rfl",
  "kestrel-rtc",

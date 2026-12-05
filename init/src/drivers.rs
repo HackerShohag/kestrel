@@ -33,6 +33,7 @@ pub fn start() {
         alloc::vec![kernel::irq::Source::Isa(8)],
     );
     kernel::module::init(kestrel_qcom_soc::MODULES);
+    kernel::module::init(kestrel_qcom_clk::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();
     set_wall_clock();
