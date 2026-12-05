@@ -754,7 +754,7 @@ impl Clk {
     /// Set the clock's rate, as close to `rate` as it can.
     pub fn set_rate(&self, rate: Hertz) -> Result {
         let _change = CHANGE.lock();
-        set_rate_locked(&self.core, u64::from(rate.0), 0)
+        set_rate_locked(&self.core, rate.0, 0)
     }
 
     /// The clock's name.
