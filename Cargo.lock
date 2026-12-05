@@ -92,6 +92,7 @@ dependencies = [
  "kestrel-qcom-clk",
  "kestrel-qcom-pmdomain",
  "kestrel-qcom-soc",
+ "kestrel-regulator",
  "kestrel-rfl",
  "kestrel-rtc",
  "kestrel-sched",
@@ -160,6 +161,15 @@ name = "kestrel-qcom-soc"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
+name = "kestrel-regulator"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-qcom-soc",
  "kestrel-rfl",
 ]
 
