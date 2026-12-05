@@ -116,3 +116,65 @@ fn a_driver_populates_its_children_and_they_go_with_it() {
     assert_eq!(CHILDREN_MADE.load(Ordering::Acquire), 4);
     assert_eq!(bus.devices().len(), 3);
 }
+
+struct DomainUser;
+
+crate::of_device_table!(
+    DOMAIN_TABLE,
+    (),
+    [(of::DeviceId::new(c"test,in-a-domain"), ())]
+);
+
+impl Driver for DomainUser {
+    type IdInfo = ();
+    type Data<'bound> = ();
+    const OF_ID_TABLE: Option<of::IdTable<()>> = Some(&DOMAIN_TABLE);
+
+    fn probe<'bound>(
+        _dev: &'bound Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<(), Error> + 'bound {
+        Ok(())
+    }
+}
+
+static DOMAIN_USER: Adapter<DomainUser> = Adapter::new("in-a-domain");
+
+#[test]
+fn a_device_waits_for_its_power_domain_and_keeps_it_on() {
+    use crate::pm_domain::{self, AlwaysOn, GenericPmDomain};
+
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[1]);
+    tree.begin("power-controller");
+    tree.cells("#power-domain-cells", &[1]);
+    tree.cells("phandle", &[9]);
+    tree.end();
+    tree.begin("ufs@1d84000");
+    tree.strings("compatible", &["test,in-a-domain"]);
+    tree.cells("reg", &[0x1d8_4000, 0x1000]);
+    tree.cells("power-domains", &[9, 1]);
+    tree.end();
+    tree.end();
+    let fdt = tree.finish();
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    bus.register(&DOMAIN_USER);
+    bus.populate(fdt);
+    assert_eq!(
+        bus.devices()[0].2,
+        None,
+        "the domain's provider has not come"
+    );
+
+    let root = crate::device::property::FwNode::root(fdt).unwrap();
+    let controller = (*root.get_child_by_name(c"power-controller").unwrap()).clone();
+    let domain = GenericPmDomain::new("cx", rust_alloc::sync::Arc::new(AlwaysOn), true).unwrap();
+    pm_domain::add_provider_onecell(&controller, rust_alloc::vec![None, Some(domain.clone())]);
+    bus.reprobe();
+    assert_eq!(bus.devices()[0].2, Some("in-a-domain"));
+    assert!(domain.is_on() && domain.users() == 1);
+    assert!(bus.unbind(c"1d84000.ufs"));
+    assert!(!domain.is_on());
+}

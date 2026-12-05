@@ -366,11 +366,22 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
         Binding::start(move |unbound, outcome| async move {
             base.dev.bind(name);
             let pdev: Device<Core<'static>> = PlatformFamily::make(base.clone());
+            // Its power domain first, as Linux's bus does: on for as long
+            // as the driver is bound; a missing provider defers the probe.
+            let power_domain = match crate::pm_domain::attach(pdev.as_ref()) {
+                Ok(power_domain) => power_domain,
+                Err(error) => {
+                    report::<()>(&outcome, Err(error));
+                    base.dev.unbind();
+                    return;
+                }
+            };
             let data = {
                 let info = id.and_then(|index| Some(T::OF_ID_TABLE?.ids().get(index)?.1));
                 report(&outcome, T::probe(&pdev, info).__pinned_init())
             };
             let Some(data) = data else {
+                drop(power_domain);
                 base.dev.unbind();
                 return;
             };
@@ -381,6 +392,7 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
                 unbound.await;
                 T::unbind(&pdev, data.as_ref());
             }
+            drop(power_domain);
             base.dev.unbind();
         })
     }

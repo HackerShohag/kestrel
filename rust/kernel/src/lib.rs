@@ -53,6 +53,7 @@ pub mod irq;
 pub mod module;
 pub mod of;
 pub mod platform;
+pub mod pm_domain;
 pub mod prelude;
 pub mod print;
 pub mod regmap;

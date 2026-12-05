@@ -19,6 +19,12 @@ pub fn start() {
         if let Some(root) = kernel::device::property::FwNode::root(tree) {
             let clocks = kernel::clk::fixed::register_all(&root);
             kestrel_core::info!("clk: {clocks} fixed clocks");
+            // The CPUs' and their cluster's power domains, which devices
+            // such as the RPMh controller name.
+            let domains = kernel::pm_domain::register_psci_domains(&root);
+            if domains > 0 {
+                kestrel_core::info!("pm_domain: {domains} PSCI power domains, always on");
+            }
         }
         let count = kernel::platform::BUS.populate(tree);
         kestrel_core::info!("platform: {count} devices in the device tree");
