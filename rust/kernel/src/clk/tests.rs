@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Host tests of the clock framework.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+use super::provider::{self, ClkInitData, ClkOps, ParentData, RateRequest, flags};
+use super::{Clk, Hertz, OptionalClk, fixed};
+use crate::device::property::FwNode;
+use crate::error::{EPROBE_DEFER, Result};
+use crate::str::CString;
+use crate::testing::FdtBuilder;
+
+/// A tree with a crystal, half of it, a provider node that takes both as
+/// inputs, and a consumer of the provider's clock 1.
+fn tree(prefix: &str) -> FwNode {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.begin("clocks");
+    tree.begin(&format!("{prefix}-xo"));
+    tree.strings("compatible", &["fixed-clock"]);
+    tree.cells("clock-frequency", &[38_400_000]);
+    tree.cells("#clock-cells", &[0]);
+    tree.strings("clock-output-names", &[&format!("{prefix}_xo")]);
+    tree.cells("phandle", &[1]);
+    tree.end();
+    tree.begin(&format!("{prefix}-half"));
+    tree.strings("compatible", &["fixed-factor-clock"]);
+    tree.cells("clocks", &[1]);
+    tree.cells("clock-mult", &[1]);
+    tree.cells("clock-div", &[2]);
+    tree.cells("#clock-cells", &[0]);
+    tree.strings("clock-output-names", &[&format!("{prefix}_half")]);
+    tree.cells("phandle", &[2]);
+    tree.end();
+    tree.end();
+    tree.begin("controller");
+    tree.cells("clocks", &[1, 2]);
+    tree.strings("clock-names", &["xo", "half"]);
+    tree.cells("#clock-cells", &[1]);
+    tree.cells("phandle", &[3]);
+    tree.end();
+    tree.begin("consumer");
+    tree.cells("clocks", &[3, 1, 1]);
+    tree.strings("clock-names", &["core", "xo"]);
+    tree.end();
+    tree.end();
+    FwNode::root(tree.finish()).unwrap()
+}
+
+/// A mux over two parents with a divider, like Qualcomm's RCGs: it picks
+/// the parent and divider that reach a rate exactly.
+struct Rcg {
+    parent: AtomicU8,
+    divider: AtomicU32,
+    enabled: AtomicU32,
+}
+
+impl ClkOps for Rcg {
+    fn enable(&self) -> Result {
+        self.enabled.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    fn disable(&self) {
+        self.enabled.fetch_sub(1, Ordering::AcqRel);
+    }
+    fn recalc_rate(&self, parent_rate: u64) -> u64 {
+        parent_rate / u64::from(self.divider.load(Ordering::Acquire))
+    }
+    fn determine_rate(&self, request: &mut RateRequest, _flags: u32, _current: u64) -> Result {
+        // Parent 0 is 38.4 MHz, parent 1 is 19.2 MHz.
+        for (index, parent_rate) in [(0u8, 38_400_000u64), (1, 19_200_000)] {
+            if parent_rate % request.rate == 0 && parent_rate / request.rate <= 16 {
+                request.best_parent = Some(index);
+                request.best_parent_rate = parent_rate;
+                return Ok(());
+            }
+        }
+        Err(crate::error::EINVAL)
+    }
+    fn set_rate(&self, rate: u64, parent_rate: u64) -> Result {
+        self.divider
+            .store((parent_rate / rate) as u32, Ordering::Release);
+        Ok(())
+    }
+    fn get_parent(&self) -> u8 {
+        self.parent.load(Ordering::Acquire)
+    }
+    fn set_parent(&self, index: u8) -> Result {
+        self.parent.store(index, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn consumer_device(root: &FwNode) -> crate::device::Device {
+    let node = (*root.get_child_by_name(c"consumer").unwrap()).clone();
+    crate::device::Device::from_inner(crate::device::DeviceInner::new(
+        CString::try_from_str("consumer").unwrap(),
+        Some(node),
+    ))
+}
+
+#[test]
+fn consumers_find_clocks_and_rates_follow_parents() {
+    let root = tree("a");
+    let dev = consumer_device(&root);
+    // Nothing is registered yet: the consumer must wait.
+    assert_eq!(Clk::get(&dev, Some(c"xo")).err(), Some(EPROBE_DEFER));
+
+    assert_eq!(fixed::register_all(&root), 2);
+    let xo = Clk::get(&dev, Some(c"xo")).unwrap();
+    assert_eq!(xo.rate(), Hertz::from_khz(38_400));
+    assert!(
+        OptionalClk::get(&dev, Some(c"missing"))
+            .unwrap()
+            .clk()
+            .is_none()
+    );
+
+    // The controller's clock 1: an RCG over its two inputs, by name.
+    let controller = (*root.get_child_by_name(c"controller").unwrap()).clone();
+    assert_eq!(Clk::get(&dev, Some(c"core")).err(), Some(EPROBE_DEFER));
+    let rcg = Arc::new(Rcg {
+        parent: AtomicU8::new(0),
+        divider: AtomicU32::new(1),
+        enabled: AtomicU32::new(0),
+    });
+    let init = ClkInitData {
+        name: CString::try_from_str("a_rcg").unwrap(),
+        parents: vec![
+            ParentData::fw_name("xo", "a_xo"),
+            ParentData::fw_name("half", "a_half"),
+        ],
+        flags: 0,
+    };
+    let hw = provider::register(Some(&controller), init, rcg.clone()).unwrap();
+    provider::add_hw_provider(
+        &controller,
+        Arc::new(provider::OneCell(vec![None, Some(hw.clone())])),
+    );
+    let core = Clk::get(&dev, Some(c"core")).unwrap();
+    assert_eq!(core.rate(), Hertz::from_khz(38_400));
+    assert_eq!(hw.parent_by_index(1).unwrap().get_rate(), 19_200_000);
+
+    // Enabling reaches the parent; dropping the handle undoes it.
+    core.prepare_enable().unwrap();
+    assert_eq!(rcg.enabled.load(Ordering::Acquire), 1);
+    assert!(hw.parent().unwrap().is_enabled());
+
+    // 6.4 MHz comes from the crystal, divided by 6; 9.6 MHz needs the
+    // half, which takes over the enable count.
+    core.set_rate(Hertz(6_400_000)).unwrap();
+    assert_eq!(core.rate(), Hertz(6_400_000));
+    // 9.6 MHz: the crystal divided by 4 comes first.
+    core.set_rate(Hertz(9_600_000)).unwrap();
+    assert_eq!(rcg.parent.load(Ordering::Acquire), 0);
+    // A rate neither input reaches is refused, and nothing changes.
+    assert!(core.set_rate(Hertz(7_000_000)).is_err());
+    assert_eq!(core.rate(), Hertz(9_600_000));
+    let half = provider::lookup("a_half").unwrap();
+    let crystal = provider::lookup("a_xo").unwrap();
+    assert!(crystal.is_enabled());
+    assert!(!half.is_enabled());
+    drop(core);
+    assert_eq!(rcg.enabled.load(Ordering::Acquire), 0);
+    assert!(!crystal.is_enabled() && !crystal.is_prepared());
+}
+
+/// A clock whose only parent choice for some rates is the second.
+struct Picky(AtomicU8, AtomicU32);
+
+impl ClkOps for Picky {
+    fn recalc_rate(&self, parent_rate: u64) -> u64 {
+        parent_rate
+    }
+    fn determine_rate(&self, request: &mut RateRequest, _flags: u32, _current: u64) -> Result {
+        let index = if request.rate == 19_200_000 { 1 } else { 0 };
+        request.best_parent = Some(index);
+        request.best_parent_rate = request.rate;
+        Ok(())
+    }
+    fn get_parent(&self) -> u8 {
+        self.0.load(Ordering::Acquire)
+    }
+    fn set_parent(&self, index: u8) -> Result {
+        self.0.store(index, Ordering::Release);
+        Ok(())
+    }
+    fn enable(&self) -> Result {
+        self.1.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[test]
+fn reparenting_moves_the_counts_and_critical_clocks_stay_on() {
+    let root = tree("b");
+    fixed::register_all(&root);
+    let crystal = provider::lookup("b_xo").unwrap();
+    let half = provider::lookup("b_half").unwrap();
+    let picky = Arc::new(Picky(AtomicU8::new(0), AtomicU32::new(0)));
+    let init = ClkInitData {
+        name: CString::try_from_str("b_picky").unwrap(),
+        parents: vec![ParentData::name("b_xo"), ParentData::hw(&half)],
+        flags: 0,
+    };
+    let hw = provider::register(None, init, picky.clone()).unwrap();
+    let clk = Clk::from_hw(&hw);
+    clk.prepare_enable().unwrap();
+    assert!(crystal.is_enabled() && !half.is_enabled());
+    clk.set_rate(Hertz(19_200_000)).unwrap();
+    assert_eq!(picky.0.load(Ordering::Acquire), 1);
+    assert!(half.is_enabled() && half.is_prepared());
+    // The half's own parent is the crystal, which stays on through it.
+    assert!(crystal.is_enabled());
+    assert_eq!(clk.rate(), Hertz(19_200_000));
+    drop(clk);
+    assert!(!half.is_enabled() && !crystal.is_enabled());
+
+    let critical = Arc::new(Picky(AtomicU8::new(0), AtomicU32::new(0)));
+    let init = ClkInitData {
+        name: CString::try_from_str("b_critical").unwrap(),
+        parents: vec![ParentData::name("b_xo")],
+        flags: flags::CLK_IS_CRITICAL,
+    };
+    let hw = provider::register(None, init, critical.clone()).unwrap();
+    assert_eq!(critical.1.load(Ordering::Acquire), 1);
+    assert!(hw.is_enabled() && crystal.is_enabled());
+    // Names are unique.
+    let again = ClkInitData {
+        name: CString::try_from_str("b_critical").unwrap(),
+        parents: Vec::new(),
+        flags: 0,
+    };
+    assert!(provider::register(None, again, critical).is_err());
+}
