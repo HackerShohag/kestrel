@@ -9,7 +9,7 @@
 ## What you need
 
 - A OnePlus 6 (`enchilada`) with an unlocked boot loader.
-- `fastboot` on the computer, and for building: `dtc`, `gzip` and `mkbootimg` (the one from the Android tools).
+- `fastboot` on the computer, and for building: `cpp`, `dtc`, `gzip` and `mkbootimg` (the one from the Android tools).
 
 ## Build and start
 
@@ -74,7 +74,7 @@ Once (2026-11-30) the boot loader answered `fastboot boot` with `FAILED (remote:
 
 ## No serial console
 
-The phone has a debug UART, but it is not in the device tree on purpose: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console. It scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen.
+The phone has a debug UART (GENI, `uart9` in the device tree), but Kestrel has no driver for it yet (milestone 5.7), and the core's own serial console only drives PL011s: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console. It scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen.
 
 ## Console over USB serial (temporary, in progress)
 
@@ -96,7 +96,7 @@ State: works. The phone enumerates as "Kestrel console" (`1209:0001`), and the w
 
 ## Files
 
-- `sdm845-oneplus-enchilada.dts`: the device tree. Only what the kernel uses.
+- `sdm845-oneplus-enchilada.dts` and the files it includes (`sdm845-oneplus-common.dtsi`, `sdm845.dtsi`, `sdm845-wcd9340.dtsi`, `pm8998.dtsi`, `pmi8998.dtsi`, and the headers under `include/dt-bindings/`): Linux 7.3.5's own files, unchanged (listed in `FROM-LINUX`), so that every device of the phone is described as Linux describes it. `cargo xtask bootimg` runs them through `cpp` and `dtc`, as Linux's build does, and adds the overlay sink.
 - `sdm845-oneplus-enchilada.overlay-labels`: the labels the phone's overlays refer to.
 - `arch/arm64/configs/oneplus-enchilada_defconfig`: the phone's configuration.
 - `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.

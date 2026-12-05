@@ -132,7 +132,7 @@ Stage 1 milestones:
 - `qemu-system-x86_64`, and `qemu-system-aarch64` for the AArch64 kernel.
 - OVMF firmware. Searched in the usual distribution paths (Arch: `edk2-ovmf`). Override with `KESTREL_OVMF_CODE` and `KESTREL_OVMF_VARS`.
 - Optional: access to `/dev/kvm` for `--kvm`.
-- Optional, for `cargo xtask bootimg` only: `dtc`, `gzip` and the Android `mkbootimg`.
+- Optional, for `cargo xtask bootimg` only: `cpp` (the C preprocessor, from GCC or Clang, for the `#include`s and macros of device tree sources), `dtc`, `gzip` and the Android `mkbootimg`.
 - Optional, for `cargo xtask busybox` only: `curl`, `tar`, `make`, `sha256sum`, `musl-gcc` (x86-64) and `aarch64-linux-gnu-gcc` (AArch64).
 
 No other dependency. The kernel and the loader use no external crates.

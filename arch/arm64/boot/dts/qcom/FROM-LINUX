@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+#
+# Files of this directory taken unchanged from Linux 7.3.5
+# (arch/arm64/boot/dts/qcom/), so that the phone's hardware is described
+# exactly as Linux describes it. They keep their own license lines and
+# copyright notices; their authors are credited in CREDITS. Do not edit
+# them: take a newer Linux release's files instead. `cargo xtask audit`
+# checks their license lines against the licenses GPL-2.0 code may use.
+sdm845.dtsi
+sdm845-wcd9340.dtsi
+pm8998.dtsi
+pmi8998.dtsi
+sdm845-oneplus-common.dtsi
+sdm845-oneplus-enchilada.dts

@@ -210,9 +210,12 @@ fn check(board: &Board, blob: &[u8]) -> Result<()> {
     if let Some(node) = screen {
         let number = |name: &str| node.u32(name).unwrap_or(0) as u64;
         let (width, height, stride) = (number("width"), number("height"), number("stride"));
+        // Its memory is in `reg`, or in the reserved-memory node that
+        // `memory-region` names (Linux's trees for phones do that).
         let (start, len) = node
             .reg()
             .next()
+            .or_else(|| tree.by_phandle(node.u32("memory-region")?)?.reg().next())
             .ok_or("device tree check: the framebuffer has no memory")?;
         require(
             width > 0 && height > 0 && stride >= 4 * width && stride * height <= len,
@@ -268,6 +271,39 @@ fn check_overlay_sink(blob: &[u8], labels: &[String]) -> Result<()> {
         labels.len()
     );
     Ok(())
+}
+
+/// Run the C preprocessor over device tree source `source`, as Linux's
+/// build does: its `#include`s of other trees and of `include/dt-bindings`
+/// headers, and the macros those headers define.
+fn preprocess(root: &Path, source: &Path) -> Result<String> {
+    let directory = source
+        .parent()
+        .ok_or("a device tree source without a directory")?;
+    let output = Command::new("cpp")
+        .args([
+            "-nostdinc",
+            "-undef",
+            "-D__DTS__",
+            "-x",
+            "assembler-with-cpp",
+            "-P",
+        ])
+        .arg("-I")
+        .arg(root.join("include"))
+        .arg("-I")
+        .arg(directory)
+        .arg(source)
+        .output()
+        .map_err(|e| format!("running cpp (the C preprocessor, needed for device trees): {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cpp failed on {}:\n{}",
+            source.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("cpp output: {e}"))
 }
 
 /// Name of the node that takes in what a boot loader's overlay adds.
@@ -333,7 +369,7 @@ pub fn package(
     let path = |name: &str| out.join(name);
 
     let labels = overlay_labels(&base.with_extension("overlay-labels"))?;
-    let mut text = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let mut text = preprocess(root, &source)?;
     if !labels.is_empty() {
         text.push_str(&overlay_sink(&labels));
     }

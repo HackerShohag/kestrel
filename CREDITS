@@ -38,17 +38,23 @@ D: Copyright 2010 ST-Ericsson AB.
 
 N: The authors of the Linux device trees for the OnePlus 6 and 6T
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
-D: The hardware description that arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.dts
-D: is derived from: sdm845-oneplus-common.dtsi and sdm845-oneplus-enchilada.dts,
-D: written by Caleb Connolly, with work by David Heidelberg, Konrad Dybcio,
-D: Krzysztof Kozlowski, Dmitry Baryshkov, Casey Connolly, Gergo Koteles,
-D: Dylan Van Assche, Luca Weiss, Cedric Bellegarde, Sam Day, Antonio Rische,
-D: Arnaud Ferraris and others. Copyright (c) 2020, The Linux Foundation.
+D: arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi and sdm845-oneplus-enchilada.dts,
+D: taken unchanged from Linux 7.3.5: written by Caleb Connolly, with work by
+D: David Heidelberg, Konrad Dybcio, Krzysztof Kozlowski, Dmitry Baryshkov,
+D: Casey Connolly, Gergo Koteles, Dylan Van Assche, Luca Weiss, Cedric Bellegarde,
+D: Sam Day, Antonio Rische, Arnaud Ferraris and others.
+D: Copyright (c) 2020, The Linux Foundation.
 
-N: The authors of the Linux device tree for the Qualcomm SDM845
+N: The authors of the Linux device trees for the Qualcomm SDM845 and its PMICs
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845.dtsi
-D: Memory map, reserved memory, processors, interrupt controller and timer
-D: of the SDM845, from sdm845.dtsi. Copyright (c) 2018, The Linux Foundation.
+D: arch/arm64/boot/dts/qcom/sdm845.dtsi and sdm845-wcd9340.dtsi (Copyright (c) 2018,
+D: The Linux Foundation), pm8998.dtsi (Copyright 2018 Google LLC) and pmi8998.dtsi,
+D: taken unchanged from Linux 7.3.5.
+
+N: The authors of Linux's device tree binding headers
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/include/dt-bindings
+D: include/dt-bindings/, the headers those device trees include, taken unchanged
+D: from Linux 7.3.5 with their own license lines and notices.
 
 N: OnePlus
 W: https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845

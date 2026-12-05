@@ -277,6 +277,16 @@ fn license_line(path: &Path) -> Option<String> {
 /// build output and hidden directories other than `.cargo`. Files without
 /// a header rule are left out.
 fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(tracked_or_all_files(root)?
+        .into_iter()
+        .filter(|path| license_line(path).is_some())
+        .collect())
+}
+
+/// Every hand-written file below `root`: the files git tracks, or, outside
+/// a git checkout, every file except build output and hidden directories
+/// other than `.cargo`.
+fn tracked_or_all_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     let tracked = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -290,7 +300,7 @@ fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
             .split(|&byte| byte == 0)
             .filter(|name| !name.is_empty())
             .map(|name| root.join(String::from_utf8_lossy(name).as_ref()))
-            .filter(|path| path.is_file() && license_line(path).is_some())
+            .filter(|path| path.is_file())
             .collect();
         files.sort();
         return Ok(files);
@@ -308,7 +318,7 @@ fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
                 if name != "target" && (!name.starts_with('.') || name == ".cargo") {
                     pending.push(path);
                 }
-            } else if license_line(&path).is_some() {
+            } else {
                 files.push(path);
             }
         }
@@ -317,12 +327,72 @@ fn licensed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// Files taken unchanged from Linux: those named in a `FROM-LINUX` file,
+/// relative to its directory.
+fn imported_files(root: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut imported = Vec::new();
+    for manifest in files.iter().filter(|file| file.ends_with("FROM-LINUX")) {
+        let directory = manifest.parent().unwrap_or(root);
+        for line in read(manifest)?.lines().map(str::trim) {
+            if !line.is_empty() && !line.starts_with('#') {
+                imported.push(directory.join(line));
+            }
+        }
+    }
+    Ok(imported)
+}
+
+/// The licenses a file taken from Linux may carry: those whose code may be
+/// part of a GPL-2.0 work, alone or as a choice between them.
+const COMPATIBLE_LICENSES: &[&str] = &[
+    "GPL-2.0-only",
+    "GPL-2.0",
+    "GPL-2.0-or-later",
+    "GPL-2.0+",
+    "LGPL-2.1",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+];
+
+/// Whether `line` is an SPDX license line, in any comment style, whose
+/// expression names only licenses GPL-2.0 code may use.
+fn compatible_license_line(line: &str) -> bool {
+    let Some((_, expression)) = line.split_once("SPDX-License-Identifier:") else {
+        return false;
+    };
+    let expression = expression.trim().trim_end_matches("*/").trim();
+    expression
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .filter(|word| !word.is_empty() && *word != "OR" && *word != "AND")
+        .all(|license| COMPATIBLE_LICENSES.contains(&license))
+}
+
 fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), String> {
+    let all = tracked_or_all_files(root)?;
+    let imported = imported_files(root, &all)?;
+    for file in imported.iter().filter(|file| !file.is_file()) {
+        problems.push(format!(
+            "{}: named in FROM-LINUX but missing",
+            relative(root, file)
+        ));
+    }
     for file in licensed_files(root)? {
         let Some(expected) = license_line(&file) else {
             continue;
         };
         let text = read(&file)?;
+        if imported.contains(&file) {
+            // Linux's own license line and notices, kept as they are.
+            if !text.lines().next().is_some_and(compatible_license_line) {
+                problems.push(format!(
+                    "{}: taken from Linux, but its license line names a license GPL-2.0 code cannot use",
+                    relative(root, &file)
+                ));
+            }
+            continue;
+        }
         // A script starts with the interpreter; the identifier goes on the
         // second line then, as in Linux.
         let first = text.lines().find(|line| !line.starts_with("#!"));
@@ -344,4 +414,29 @@ fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod license_tests {
+    use super::compatible_license_line;
+
+    #[test]
+    fn files_from_linux_keep_licenses_gpl_code_may_use() {
+        assert!(compatible_license_line(
+            "// SPDX-License-Identifier: GPL-2.0"
+        ));
+        assert!(compatible_license_line(
+            "// SPDX-License-Identifier: (GPL-2.0+ OR MIT)"
+        ));
+        assert!(compatible_license_line(
+            "/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */"
+        ));
+        assert!(!compatible_license_line(
+            "// SPDX-License-Identifier: Proprietary"
+        ));
+        assert!(!compatible_license_line(
+            "// SPDX-License-Identifier: (GPL-2.0 OR CDDL-1.0)"
+        ));
+        assert!(!compatible_license_line("/* no license here */"));
+    }
 }
