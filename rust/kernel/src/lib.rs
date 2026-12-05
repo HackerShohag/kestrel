@@ -57,6 +57,7 @@ pub mod pm_domain;
 pub mod prelude;
 pub mod print;
 pub mod regmap;
+pub mod regulator;
 pub mod reset;
 pub mod revocable;
 pub mod rtc;
