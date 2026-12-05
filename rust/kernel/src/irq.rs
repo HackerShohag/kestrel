@@ -27,6 +27,8 @@ use crate::error::{Error, Result};
 use crate::init::PinInit;
 use crate::str::CStr;
 
+pub mod domain;
+
 /// Flags for requesting an interrupt.
 pub mod flags {
     /// Flags, Linux's `IRQF_*`.
@@ -135,8 +137,10 @@ pub enum Source {
     /// A legacy interrupt of a PC (ISA), routed as the firmware's tables
     /// say.
     Isa(u8),
-    /// Something Kestrel cannot route yet, such as an interrupt of a GPIO
-    /// controller.
+    /// An interrupt of a controller with an interrupt [`domain`], by its
+    /// virtual number.
+    Virtual(u32),
+    /// Something Kestrel cannot route.
     Unsupported,
 }
 
@@ -146,6 +150,7 @@ impl Source {
         match self {
             Source::Spi { number, .. } => number + 32,
             Source::Isa(irq) => u32::from(irq),
+            Source::Virtual(virq) => virq,
             Source::Unsupported => 0,
         }
     }
@@ -240,11 +245,12 @@ impl<D: Dispatch> Shared<D> {
 
 fn start<D: Dispatch>(
     source: Source,
+    flags: Flags,
     name: &'static CStr,
     dispatch: D,
     threaded: bool,
 ) -> Result<Arc<Shared<D>>> {
-    let line = backend::Line::claim(source)?;
+    let line = backend::Line::claim(source, flags.as_raw() & domain::IRQ_TYPE_SENSE_MASK)?;
     let shared = Arc::new(Shared {
         dispatch,
         stop: AtomicBool::new(false),
@@ -272,11 +278,10 @@ impl<'a, T: Handler + Send + 'static> Registration<'a, T> {
         name: &'static CStr,
         handler: impl PinInit<T, Error> + 'a,
     ) -> impl PinInit<Registration<'a, T>, Error> + 'a {
-        let _ = flags;
         crate::init::pin_init_from_fn(move || {
             let handler = handler.__pinned_init()?;
             Ok(Registration {
-                shared: start(request.source, name, Hard(handler), false)?,
+                shared: start(request.source, flags, name, Hard(handler), false)?,
                 _device: PhantomData,
             })
         })
@@ -313,11 +318,10 @@ impl<'a, T: ThreadedHandler + Send + 'static> ThreadedRegistration<'a, T> {
         name: &'static CStr,
         handler: impl PinInit<T, Error> + 'a,
     ) -> impl PinInit<ThreadedRegistration<'a, T>, Error> + 'a {
-        let _ = flags;
         crate::init::pin_init_from_fn(move || {
             let handler = handler.__pinned_init()?;
             Ok(ThreadedRegistration {
-                shared: start(request.source, name, Threaded(handler), true)?,
+                shared: start(request.source, flags, name, Threaded(handler), true)?,
                 _device: PhantomData,
             })
         })
@@ -348,30 +352,52 @@ mod backend {
     use kestrel_core::irq::IrqLine;
     use rust_alloc::sync::{Arc, Weak};
 
+    use super::domain::VirqDesc;
     use super::{Dispatch, Shared, Source};
     use crate::error::{ENXIO, Result};
     use crate::str::CStr;
 
-    pub(super) struct Line(IrqLine);
+    pub(super) enum Line {
+        Core(IrqLine),
+        Virtual(Arc<VirqDesc>),
+    }
 
     impl Line {
-        pub(super) fn claim(source: Source) -> Result<Line> {
+        pub(super) fn claim(source: Source, flow_type: u32) -> Result<Line> {
             match source {
+                Source::Virtual(virq) => VirqDesc::claim(virq, flow_type).map(Line::Virtual),
                 #[cfg(target_arch = "aarch64")]
-                Source::Spi { number, level } => {
-                    IrqLine::spi(number, level)
-                        .map(Line)
+                Source::Spi { number, level } => IrqLine::spi(number, level)
+                    .map(Line::Core)
+                    .map_err(|error| match error {
+                        kestrel_core::irq::IrqError::Busy => crate::error::EBUSY,
+                        _ => ENXIO,
+                    }),
+                #[cfg(target_arch = "x86_64")]
+                Source::Isa(irq) => {
+                    IrqLine::isa(irq)
+                        .map(Line::Core)
                         .map_err(|error| match error {
                             kestrel_core::irq::IrqError::Busy => crate::error::EBUSY,
                             _ => ENXIO,
                         })
                 }
-                #[cfg(target_arch = "x86_64")]
-                Source::Isa(irq) => IrqLine::isa(irq).map(Line).map_err(|error| match error {
-                    kestrel_core::irq::IrqError::Busy => crate::error::EBUSY,
-                    _ => ENXIO,
-                }),
                 _ => Err(ENXIO),
+            }
+        }
+
+        fn poll_wait(&self, context: &mut core::task::Context<'_>) -> Poll<u64> {
+            match self {
+                Line::Core(line) => line.poll_wait(context),
+                Line::Virtual(desc) => desc.poll_wait(context),
+            }
+        }
+    }
+
+    impl Drop for Line {
+        fn drop(&mut self) {
+            if let Line::Virtual(desc) = self {
+                desc.release();
             }
         }
     }
@@ -390,7 +416,7 @@ mod backend {
             *shared.waker.lock() = Some(context.waker().clone());
             match &*shared.line.lock() {
                 None => Poll::Ready(false),
-                Some(line) => line.0.poll_wait(context).map(|_| true),
+                Some(line) => line.poll_wait(context).map(|_| true),
             }
         })
         .await
@@ -425,31 +451,47 @@ mod backend {
 mod backend {
     use rust_alloc::sync::Arc;
 
+    use super::domain::VirqDesc;
     use super::{Dispatch, Shared, Source, fake};
     use crate::error::{EBUSY, ENXIO, Result};
     use crate::str::CStr;
 
-    pub(super) struct Line(u32);
+    pub(super) struct Line(u32, Option<Arc<VirqDesc>>);
 
     impl Line {
-        pub(super) fn claim(source: Source) -> Result<Line> {
+        pub(super) fn claim(source: Source, flow_type: u32) -> Result<Line> {
             if source == Source::Unsupported {
                 return Err(ENXIO);
             }
             let irq = source.irq();
-            let mut lines = fake::LINES.lock();
-            if lines.iter().any(|(taken, _)| *taken == irq) {
-                return Err(EBUSY);
+            {
+                let mut lines = fake::LINES.lock();
+                if lines.iter().any(|(taken, _)| *taken == irq) {
+                    return Err(EBUSY);
+                }
+                // Recorded by `run` once the handler exists; reserved here.
+                lines.push((irq, rust_alloc::sync::Weak::<fake::Nothing>::new()));
             }
-            // Recorded by `run` once the handler exists; reserved here.
-            lines.push((irq, rust_alloc::sync::Weak::<fake::Nothing>::new()));
-            Ok(Line(irq))
+            let desc = match source {
+                Source::Virtual(virq) => match VirqDesc::claim(virq, flow_type) {
+                    Ok(desc) => Some(desc),
+                    Err(error) => {
+                        fake::LINES.lock().retain(|(taken, _)| *taken != irq);
+                        return Err(error);
+                    }
+                },
+                _ => None,
+            };
+            Ok(Line(irq, desc))
         }
     }
 
     impl Drop for Line {
         fn drop(&mut self) {
             fake::LINES.lock().retain(|(irq, _)| *irq != self.0);
+            if let Some(desc) = &self.1 {
+                desc.release();
+            }
         }
     }
 

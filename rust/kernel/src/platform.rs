@@ -36,10 +36,22 @@ use crate::str::{CStr, CString};
 use crate::sync::aref::{ARef, AlwaysRefCounted};
 use crate::{acpi, of};
 
+/// An interrupt of a device as the firmware gives it.
+enum IrqSpec {
+    /// Routed directly (the GIC, a PC's legacy interrupts).
+    Source(Source),
+    /// An interrupt of another controller, mapped through its interrupt
+    /// domain when the driver asks for it.
+    Of {
+        controller: FwNode,
+        specifier: Vec<u32>,
+    },
+}
+
 /// What a platform device is made of.
 struct PlatformInner {
     resources: Vec<Resource>,
-    irqs: Vec<Source>,
+    irqs: Vec<IrqSpec>,
     irq_names: Vec<CString>,
     /// The bus the device is on, for the devices it makes of its children.
     bus: &'static Bus,
@@ -175,9 +187,16 @@ impl Device<Bound> {
         crate::io::port::PortIo::claim(self.as_ref(), resource)
     }
 
-    /// Interrupt `index`.
+    /// Interrupt `index`. `EPROBE_DEFER` while its controller has no
+    /// interrupt domain.
     pub fn irq_by_index(&self, index: u32) -> Result<IrqRequest<'_>> {
-        let source = *self.platform().irqs.get(index as usize).ok_or(ENXIO)?;
+        let source = match self.platform().irqs.get(index as usize).ok_or(ENXIO)? {
+            IrqSpec::Source(source) => *source,
+            IrqSpec::Of {
+                controller,
+                specifier,
+            } => irq::domain::of_map(controller, specifier)?,
+        };
         Ok(IrqRequest::new(self.as_ref(), source))
     }
 
@@ -532,7 +551,7 @@ impl Bus {
                 dev: DeviceInner::new(name, None),
                 platform: Arc::new(PlatformInner {
                     resources,
-                    irqs,
+                    irqs: irqs.into_iter().map(IrqSpec::Source).collect(),
                     irq_names: Vec::new(),
                     bus: self,
                 }),
@@ -887,8 +906,22 @@ fn gic_source(cells: &[u32]) -> Source {
     }
 }
 
+/// One interrupt of controller `parent`.
+fn irq_spec(parent: &FwNode, specifier: &[u32]) -> IrqSpec {
+    if is_gic(&parent.node()) {
+        IrqSpec::Source(gic_source(specifier))
+    } else if parent.node().property("interrupt-controller").is_some() {
+        IrqSpec::Of {
+            controller: parent.clone(),
+            specifier: specifier.to_vec(),
+        }
+    } else {
+        IrqSpec::Source(Source::Unsupported)
+    }
+}
+
 /// A node's interrupts and their names.
-fn interrupts(node: &FwNode) -> (Vec<Source>, Vec<CString>) {
+fn interrupts(node: &FwNode) -> (Vec<IrqSpec>, Vec<CString>) {
     let mut sources = Vec::new();
     if node.node().property("interrupts-extended").is_some() {
         let cells: Vec<u32> = node.node().cells("interrupts-extended").collect();
@@ -901,11 +934,7 @@ fn interrupts(node: &FwNode) -> (Vec<Source>, Vec<CString>) {
             let Some(specifier) = cells.get(at + 1..at + 1 + count) else {
                 break;
             };
-            sources.push(if is_gic(&parent.node()) {
-                gic_source(specifier)
-            } else {
-                Source::Unsupported
-            });
+            sources.push(irq_spec(&parent, specifier));
             at += 1 + count;
         }
     } else if node.node().property("interrupts").is_some() {
@@ -914,14 +943,12 @@ fn interrupts(node: &FwNode) -> (Vec<Source>, Vec<CString>) {
             .as_ref()
             .and_then(|parent| parent.node().u32("#interrupt-cells"))
             .unwrap_or(0) as usize;
-        let gic = parent.as_ref().is_some_and(|parent| is_gic(&parent.node()));
         let cells: Vec<u32> = node.node().cells("interrupts").collect();
         if count > 0 {
             for specifier in cells.chunks_exact(count) {
-                sources.push(if gic {
-                    gic_source(specifier)
-                } else {
-                    Source::Unsupported
+                sources.push(match &parent {
+                    Some(parent) => irq_spec(parent, specifier),
+                    None => IrqSpec::Source(Source::Unsupported),
                 });
             }
         }
