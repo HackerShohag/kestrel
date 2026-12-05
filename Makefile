@@ -58,6 +58,7 @@ check:
 	cargo test -p kestrel-samples
 	cargo test -p kestrel-rtc
 	cargo test -p kestrel-qcom-soc
+	cargo test -p kestrel-qcom-clk
 	cargo test -p xtask
 
 clean:

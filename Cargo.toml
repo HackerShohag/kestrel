@@ -8,6 +8,7 @@ members = [
     "arch/x86/boot/uefi",
     "block",
     "drivers/base",
+    "drivers/clk/qcom",
     "drivers/fbcon",
     "drivers/rtc",
     "drivers/soc/qcom",
@@ -58,6 +59,7 @@ kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-rtc = { path = "drivers/rtc" }
 kestrel-qcom-soc = { path = "drivers/soc/qcom" }
+kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }

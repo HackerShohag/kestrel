@@ -136,6 +136,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-qcom-clk"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-qcom-soc",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-qcom-soc"
 version = "0.1.0"
 dependencies = [
