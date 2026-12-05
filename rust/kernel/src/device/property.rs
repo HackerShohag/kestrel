@@ -159,6 +159,12 @@ impl FwNode {
             .map(|child| ARef::from_owned(self.child(child)))
     }
 
+    /// Whether the node is usable: no `status`, or `okay`. Linux's
+    /// `fwnode_device_is_available`.
+    pub fn is_available(&self) -> bool {
+        self.node.is_enabled()
+    }
+
     /// The node's children.
     pub fn children<'a>(&'a self) -> impl Iterator<Item = ARef<FwNode>> + 'a {
         self.node
