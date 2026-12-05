@@ -96,6 +96,15 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-05: milestone 5.4, the OnePlus 6's clocks, power domains and resets
+
+- The phone's device tree is Linux 7.3.5's own, unchanged (`sdm845.dtsi` and the rest, listed in `FROM-LINUX`, with the `dt-bindings` headers); `cargo xtask bootimg` runs it through `cpp` and `dtc` as Linux's build does. The kernel makes 121 platform devices from it.
+- `kestrel-rfl` gained clock providers (`kernel::clk`, with Linux's semantics for parents, rates and prepare and enable counts), register maps (`kernel::regmap`), reset controllers (`kernel::reset`), power domains (`kernel::pm_domain`, attached by the platform bus before probe), `Completion` and `WaitQueue`.
+- Translated from Linux: the command DB, RPMh (`rpmh-rsc.c`, `rpmh.c`), the RPMh clocks, the RPMh power domains, Qualcomm's common clock code (branches, RCG2 with DFS and shared-RCG parking, Fabia PLLs, GDSCs, resets) and the SDM845's global clock controller with its 184 clocks, 26 resets and 13 power switches. Each has a host test against simulated hardware.
+- On the phone: the command DB answers, the RSC sends RPMh votes and the crystal's vote is acknowledged, the RPMh power domains and the GCC bind, and GPLL0 reads at the boot loader's 600 MHz (self-test PASS, 118 tests).
+- While the USB debug console runs, the USB controller's shared clock generators are protected from the GCC's driver, which would otherwise park them on the crystal under the console (`sdm845-oneplus-enchilada-usbcon.dtsi`).
+- `Documentation/driver-status.md` records each driver's state.
+
 #### 2026-12-01: milestone 5.3, real-time clocks and a real wall clock
 
 - `kernel::rtc` in `kestrel-rfl`: a real-time clock class shaped like Linux's (`RtcOps` is `rtc_class_ops`), with time conversions and range checks.

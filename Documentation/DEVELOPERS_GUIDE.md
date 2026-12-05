@@ -44,7 +44,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.1 | Driver model (`kestrel-driver`): PCI matching and probe, typed registers and DMA memory, interrupts; Linux 7.3.5 as the translation reference | done |
 | 5.2 | `kestrel-rfl` foundation: devices, properties, the platform bus over the device tree, `IoMem`, interrupts, `Devres`, initialisers, locks, printing | done |
 | 5.3 | RTC class, PL031 and CMOS, a real wall clock | done |
-| 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | todo |
+| 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | done |
 | 5.5 | Phone: regulators, power domains, pin control and GPIO | todo |
 | 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | todo |
 | 5.7 | Phone: GENI UART and I2C | todo |
@@ -219,6 +219,9 @@ drivers/
   base/                 kestrel-driver: the driver model (typed registers and DMA memory, PCI drivers)
   fbcon/                kestrel-fbcon: text console on a framebuffer
   rtc/                  kestrel-rtc: real-time clock drivers (PL031, CMOS)
+  soc/qcom/             kestrel-qcom-soc: Qualcomm SoC services (command DB, RPMh)
+  clk/qcom/             kestrel-qcom-clk: Qualcomm clock controllers (RPMh clocks, SDM845 GCC)
+  pmdomain/qcom/        kestrel-qcom-pmdomain: Qualcomm power domains (RPMh)
 fs/                     kestrel-vfs: the virtual file system, a RAM file system, the initramfs
   lfs/                  kestrel-lfs: Kestrel's native log-structured file system
   ext2/                 kestrel-ext2: the second extended file system, read and written
@@ -463,13 +466,23 @@ Where it differs from Linux, always on the side of safety, because Kestrel allow
 - ACPI ID tables are accepted but match nothing: Kestrel has no ACPI namespace yet.
 - The procedural macros (`rust/macros`) are written without `syn`, since Kestrel takes no outside crates; they cover the forms drivers use.
 
-Kestrel's own additions, for what Linux's Rust crate has no API for yet: `kernel::rtc` (a real-time clock class shaped like Linux's C one: `RtcOps` is `rtc_class_ops`, `Registration` makes `rtc0`, `rtc1` and so on, `update_irq` reports alarms), `kernel::io::port` (I/O ports of PCs: `pdev.ioport_by_index(0)?`, `inb`, `outb`), ISA interrupts (`irq::Source::Isa`), and devices the device tree does not describe (`Bus::add_device`, bound to the driver of the same name).
+Kestrel's own additions, for what Linux's Rust crate has no API for yet, each shaped like Linux's C API so that translated drivers keep their structure: clock providers (`kernel::clk::provider`: `ClkOps` is `clk_ops`, `register`, `add_hw_provider` with `OneCell`, fixed clocks from the device tree; Linux's Rust crate has only the consumer side, `Clk`, which is here too), `kernel::regmap` (`Regmap` over memory-mapped registers or any `RegmapBus`: `read`, `write`, `update_bits`, `read_poll_timeout`), `kernel::reset` (`ResetOps` is `reset_control_ops`; consumers get lines with `ResetControl::get`), `kernel::pm_domain` (`GenericPmDomain` with subdomains, user counts and performance votes; providers by `#power-domain-cells`; the platform bus attaches a device with a single `power-domains` entry before its probe and defers the probe while the provider is missing), `kernel::sync::{Completion, WaitQueue}`, `kernel::rtc` (a real-time clock class shaped like Linux's C one: `RtcOps` is `rtc_class_ops`, `Registration` makes `rtc0`, `rtc1` and so on, `update_irq` reports alarms), `kernel::io::port` (I/O ports of PCs: `pdev.ioport_by_index(0)?`, `inb`, `outb`), ISA interrupts (`irq::Source::Isa`), and devices the device tree does not describe (`Bus::add_device`, bound to the driver of the same name).
 
 Host tests of drivers: `kernel::testing::FdtBuilder` builds a device tree; `kernel::io::fake` makes a range of simulated registers or I/O ports (memory, or a model function that answers accesses); `kernel::irq::fake::raise(irq)` runs a handler; `kernel::print::take_log()` returns what was printed; the clock moves only when something sleeps. `samples/rust` uses all of it to run Linux's `rust_driver_platform.rs`.
 
 ### drivers/rtc (kestrel-rtc)
 
 Real-time clock drivers translated from Linux 7.3.5 onto `kestrel-rfl`, one module per Linux file: `rtc_pl031` (QEMU `virt`), `rtc_cmos` with `mc146818_lib` (PCs). `MODULES` lists them for the kernel to start. At boot (`init/src/drivers.rs`) the kernel makes the platform devices of its device tree, registers the CMOS clock on x86 by hand (ports 0x70 and 0x71, interrupt 8, as Linux's `add_rtc_cmos`), starts the modules, sets the wall clock from `rtc0` and makes `/dev/rtcN`. Programs reach the clocks through `/dev/rtcN` (`kestrel-linux`'s `rtcdev`: `RTC_RD_TIME`, `RTC_SET_TIME`, the alarm requests, and `read` for alarm events), so BusyBox's `hwclock` works.
+
+### drivers/soc/qcom, drivers/clk/qcom, drivers/pmdomain/qcom
+
+The Qualcomm drivers of the OnePlus 6, translated from Linux 7.3.5 onto `kestrel-rfl`, one module per Linux file, each crate with a `MODULES` list that `init/src/drivers.rs` starts:
+
+- `kestrel-qcom-soc`: `cmd_db` (the command DB the always-on processor keeps in reserved memory: resource names to addresses), `rpmh_rsc` and `rpmh` (requests to the resource power manager through the application processor's RSC). `testing` has a simulated RSC and command DB for host tests.
+- `kestrel-qcom-clk`: `clk_rpmh` (the crystal and other clocks RPMh controls), Qualcomm's common clock code (`common`, `clk_branch`, `clk_rcg2`, `clk_alpha_pll`, `gdsc`, `reset`) and `gcc_sdm845`, the global clock controller: clocks, power switches (GDSCs, as power domains inside CX) and block resets of nearly every peripheral. Controllers are described by static tables, as in Linux; `qcom_cc_really_probe` registers a runtime clock per entry, skipping those in the node's `protected-clocks`. The GCC's tables were converted from Linux's by a script and checked against them.
+- `kestrel-qcom-pmdomain`: `rpmhpd`, the RPMh power domains (CX, MX and the rest), held at their highest level until consumers vote (Linux lowers them at `sync_state`, which Kestrel does not have yet).
+
+On the phone the shared root clock generators of the USB controller are protected while the core's USB console runs (see [arch/arm64/oneplus-enchilada.md](arch/arm64/oneplus-enchilada.md)): the GCC's driver parks shared generators on the crystal at registration, as Linux's does, which would stop the console.
 
 ### samples/rust (kestrel-samples)
 
@@ -1154,4 +1167,5 @@ What is known to be missing, and what it waits for. Each item is done when its p
 - Kernel: the PCID path (x86-64) is untested, since neither the development machine's CPU nor QEMU's emulation has PCIDs (ASIDs on AArch64 run under QEMU). On AArch64 the lockup detector can say which CPU is stuck but not where (no NMI).
 - `kq`: a kernel task polling the ring, zero-copy buffers through the exchange heap, linked submissions, network operations, Linux's `io_uring` interface.
 - Storage: segment summaries for lfs (its cleaner reads every inode to find a segment's live blocks), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
+- Clocks and power: clocks and power domains left on by the boot loader stay on (Linux turns the unused ones off late in boot); the RPMh power domains stay at their highest level (no `sync_state`); RPMh's sleep and wake votes are not flushed (the CPUs never power down); a device with more than one power domain is not attached to them by the bus; the SDM845 GCC's LPASS clocks are left out.
 - Hardware: the OnePlus 6's real-time clock (in its PMIC, milestone 5.6), real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
