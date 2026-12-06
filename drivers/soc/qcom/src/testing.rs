@@ -166,6 +166,7 @@ pub fn rsc_tree(children: impl FnOnce(&mut FdtBuilder)) -> kestrel_core::fdt::Fd
 /// at a time: the clocks and the register ranges are global.
 pub mod qup {
     use alloc::boxed::Box;
+    use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -392,10 +393,26 @@ pub mod qup {
     /// A tree with a GIC, the clock controller and the QUP wrapper, whose
     /// engine nodes `engines` adds (see [`engine_node`]).
     pub fn tree(engines: impl FnOnce(&mut FdtBuilder)) -> kestrel_core::fdt::Fdt<'static> {
+        tree_with_aliases(&[], engines)
+    }
+
+    /// [`tree`] with `/aliases`: each a name and a node's path, such as
+    /// [`engine_path`]'s.
+    pub fn tree_with_aliases(
+        aliases: &[(&str, &str)],
+        engines: impl FnOnce(&mut FdtBuilder),
+    ) -> kestrel_core::fdt::Fdt<'static> {
         let mut tree = FdtBuilder::new();
         tree.begin("");
         tree.cells("#address-cells", &[1]);
         tree.cells("#size-cells", &[1]);
+        if !aliases.is_empty() {
+            tree.begin("aliases");
+            for (name, path) in aliases {
+                tree.strings(name, &[path]);
+            }
+            tree.end();
+        }
         tree.begin("intc");
         tree.strings("compatible", &["arm,gic-v3"]);
         tree.cells("#interrupt-cells", &[3]);
@@ -420,6 +437,18 @@ pub mod qup {
         tree.finish()
     }
 
+    /// The name of the engine's node for `compatible` (see
+    /// [`engine_node`]).
+    fn engine_name(compatible: &str) -> String {
+        let name = compatible.rsplit(',').next().unwrap_or(compatible);
+        alloc::format!("{name}@{ENGINE:x}")
+    }
+
+    /// The path of the engine's node for `compatible`.
+    pub fn engine_path(compatible: &str) -> String {
+        alloc::format!("/geniqup@{WRAPPER:x}/{}", engine_name(compatible))
+    }
+
     /// The engine's node, compatible with `compatible`, with its
     /// registers, clock and interrupt; `extra` adds properties and
     /// children before it is closed.
@@ -428,8 +457,7 @@ pub mod qup {
         compatible: &str,
         extra: impl FnOnce(&mut FdtBuilder),
     ) {
-        let name = compatible.rsplit(',').next().unwrap_or(compatible);
-        tree.begin(&alloc::format!("{name}@{ENGINE:x}"));
+        tree.begin(&engine_name(compatible));
         tree.strings("compatible", &[compatible]);
         tree.cells("reg", &[ENGINE, 0x4000]);
         tree.cells("clocks", &[GCC_PHANDLE, 2]);
