@@ -493,6 +493,22 @@ pub fn lock_order_checker() -> Result<(), String> {
     // From here on the test breaks the rules on purpose; report, do not
     // panic. Nothing else runs in between: these locks are private.
     lockdep::set_fatal(false);
+
+    // kestrel-rfl's locks wrap the core's; each must still be the class
+    // of the line that creates it, not of the wrapper. Otherwise any two
+    // of them held at once look like one class taken twice (a regulator
+    // switching its enable line did exactly that).
+    static RFL_OUTER: kernel::sync::SpinLock<()> = kernel::sync::SpinLock::__new(());
+    static RFL_INNER: kernel::sync::SpinLock<()> = kernel::sync::SpinLock::__new(());
+    static RFL_MUTEX: kernel::sync::Mutex<()> = kernel::sync::Mutex::__new(());
+    let before_rfl = lockdep::violation_count();
+    {
+        let _mutex = RFL_MUTEX.lock();
+        let _outer = RFL_OUTER.lock();
+        let _inner = RFL_INNER.lock();
+    }
+    let after_rfl = lockdep::violation_count();
+
     let before = lockdep::violation_count();
     {
         let _second = SECOND.lock();
@@ -511,6 +527,11 @@ pub fn lock_order_checker() -> Result<(), String> {
     let after_mixed = lockdep::violation_count();
     lockdep::set_fatal(true);
 
+    check!(
+        after_rfl == before_rfl,
+        "two kestrel-rfl locks from different lines gave {} reports",
+        after_rfl - before_rfl
+    );
     check!(
         after_spin == before + 1,
         "an inverted spin-lock order gave {} reports",

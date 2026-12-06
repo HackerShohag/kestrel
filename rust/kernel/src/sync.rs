@@ -223,7 +223,9 @@ pub type SpinLockGuard<'a, T> = kestrel_core::sync::SpinLockGuard<'a, T>;
 
 impl<T> SpinLock<T> {
     /// A lock around `value`. The name and class only matter to Linux's
-    /// lock checker.
+    /// lock checker; Kestrel's takes the class from the caller's location,
+    /// as Linux's `new_spinlock!` does with a key per call site.
+    #[track_caller]
     pub const fn new(
         value: T,
         _name: &'static core::ffi::CStr,
@@ -233,6 +235,7 @@ impl<T> SpinLock<T> {
     }
 
     #[doc(hidden)]
+    #[track_caller]
     pub const fn __new(value: T) -> Self {
         SpinLock(kestrel_core::sync::SpinLock::new(value))
     }
@@ -268,7 +271,8 @@ pub type MutexGuard<'a, T> = kestrel_core::sync::SpinLockGuard<'a, T>;
 
 impl<T> Mutex<T> {
     /// A lock around `value`. The name and class only matter to Linux's
-    /// lock checker.
+    /// lock checker; Kestrel's takes the class from the caller's location.
+    #[track_caller]
     pub const fn new(
         value: T,
         _name: &'static core::ffi::CStr,
@@ -278,6 +282,7 @@ impl<T> Mutex<T> {
     }
 
     #[doc(hidden)]
+    #[track_caller]
     pub const fn __new(value: T) -> Self {
         #[cfg(target_os = "none")]
         return Mutex(kestrel_core::sync::Mutex::new(value));
