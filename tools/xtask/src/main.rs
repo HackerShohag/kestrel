@@ -151,7 +151,17 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
     let root = workspace_root();
-    let result = parse_options(args).and_then(|mut options| match command.as_str() {
+    // `setconfig` (scripts/config) has options of its own, `--enable`
+    // and the rest: they are its arguments, not xtask's.
+    let options = if command == "setconfig" {
+        Ok(Options {
+            rest: args.collect(),
+            ..Options::default()
+        })
+    } else {
+        parse_options(args)
+    };
+    let result = options.and_then(|mut options| match command.as_str() {
         "build" | "run" | "test" | "crash" | "bootimg" | "busybox" | "ltp" | "ltp-build" => {
             configure(&root, &mut options)?;
             match command.as_str() {
@@ -265,24 +275,30 @@ Documentation/kbuild/kconfig.md describes all of it."
     );
 }
 
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            defconfig: None,
+            rest: Vec::new(),
+            arch: Arch::X86_64,
+            release: false,
+            machine: None,
+            config_file: None,
+            selftest: true,
+            usb_console: false,
+            smp: 4,
+            memory_mib: 512,
+            kvm: false,
+            cpu: None,
+            cmdline: None,
+            initrd: None,
+            ltp: false,
+        }
+    }
+}
+
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
-    let mut options = Options {
-        defconfig: None,
-        rest: Vec::new(),
-        arch: Arch::X86_64,
-        release: false,
-        machine: None,
-        config_file: None,
-        selftest: true,
-        usb_console: false,
-        smp: 4,
-        memory_mib: 512,
-        kvm: false,
-        cpu: None,
-        cmdline: None,
-        initrd: None,
-        ltp: false,
-    };
+    let mut options = Options::default();
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u32> {
             args.next()
