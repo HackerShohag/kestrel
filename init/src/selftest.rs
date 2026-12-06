@@ -366,6 +366,10 @@ const TESTS: &[(&str, Test)] = &[
         "qcom: the TLMM and the regulators come up",
         rtc::tlmm_and_regulators_come_up,
     ),
+    (
+        "qcom: the PMIC arbiter finds the PMICs",
+        rtc::spmi_arbiter_comes_up,
+    ),
 ];
 
 /// Run every test and return the number of failures.

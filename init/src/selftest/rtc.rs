@@ -283,3 +283,32 @@ pub fn tlmm_and_regulators_come_up() -> Result<(), String> {
     check!(bound("qcom-rpmh-regulator") == pmics, "RPMh PMICs missing");
     Ok(())
 }
+
+/// On a Qualcomm SoC, the PMIC arbiter binds and makes a device of each
+/// PMIC slave its node lists.
+pub fn spmi_arbiter_comes_up() -> Result<(), String> {
+    let Some(tree) = kestrel_core::boot::device_tree() else {
+        kestrel_core::kprintln!("        (no device tree; not exercised)");
+        return Ok(());
+    };
+    let Some(arbiter) = tree.compatible("qcom,spmi-pmic-arb") else {
+        kestrel_core::kprintln!("        (no PMIC arbiter on this machine; not exercised)");
+        return Ok(());
+    };
+    check!(
+        kernel::platform::BUS
+            .devices()
+            .iter()
+            .any(|(_, _, bound)| *bound == Some("spmi_pmic_arb")),
+        "the arbiter has no driver"
+    );
+    let slaves = arbiter
+        .children()
+        .filter(|child| child.is_enabled() && child.property("reg").is_some())
+        .count();
+    let devices = kernel::spmi::BUS.devices();
+    kestrel_core::kprintln!("        ({} of {slaves} PMIC slaves)", devices.len());
+    check!(slaves > 0, "the arbiter's node lists no PMICs");
+    check!(devices.len() == slaves, "PMIC slaves missing");
+    Ok(())
+}

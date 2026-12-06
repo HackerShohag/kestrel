@@ -62,6 +62,7 @@ check:
 	cargo test -p kestrel-qcom-pinctrl
 	cargo test -p kestrel-qcom-pmdomain
 	cargo test -p kestrel-regulator
+	cargo test -p kestrel-spmi
 	cargo test -p xtask
 
 clean:

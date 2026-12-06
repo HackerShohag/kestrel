@@ -53,6 +53,8 @@ D: drivers/regulator/qcom-rpmh-regulator.c.
 D: Copyright (c) 2013-2021, The Linux Foundation; Copyright (c) 2024,
 D: Qualcomm Innovation Center, Inc.; Copyright (c) Qualcomm Technologies, Inc.
 D: and/or its subsidiaries.
+D: drivers/spmi/src/spmi_pmic_arb.rs is translated from
+D: drivers/spmi/spmi-pmic-arb.c. Copyright (c) 2012-2015, 2017, 2021, The Linux Foundation.
 
 N: Mark Brown, Roger Quadros and the other authors of Linux's fixed voltage regulator
 E: broonie@kernel.org
