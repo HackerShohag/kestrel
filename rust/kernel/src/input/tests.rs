@@ -72,7 +72,8 @@ fn devices_report_frames_of_changes_to_their_handlers() {
     });
     dev.set_capability(EV_KEY, KEY_POWER);
     dev.set_capability(EV_SW, SW_LID);
-    dev.set_capability(EV_ABS, 0);
+    dev.set_capability(EV_ABS, ABS_SND_PROFILE);
+    dev.set_abs_params(ABS_X, 0, 100, 4, 0);
     let registration = dev.register().unwrap();
     let device = registration.device().clone();
     let index = device.index();
@@ -80,7 +81,10 @@ fn devices_report_frames_of_changes_to_their_handlers() {
     assert_eq!(device.name(), c"pwrkey");
     assert_eq!(device.id().product, 2);
     let types: Vec<u16> = device.capabilities(EV_SYN).unwrap().iter().collect();
-    assert_eq!(types, [EV_SYN, EV_KEY, EV_SW], "EV_ABS is refused");
+    assert_eq!(types, [EV_SYN, EV_KEY, EV_ABS, EV_SW]);
+    let axes: Vec<u16> = device.capabilities(EV_ABS).unwrap().iter().collect();
+    assert_eq!(axes, [ABS_X, ABS_SND_PROFILE]);
+    assert!(early.device().abs_info(ABS_X).is_none(), "no axes");
     assert_eq!(
         device.capabilities(EV_KEY).unwrap().to_bytes().len(),
         KEY_CNT / 8
@@ -110,6 +114,50 @@ fn devices_report_frames_of_changes_to_their_handlers() {
     device.report_switch(SW_LID, 1);
     device.sync();
     assert_eq!(frames(), [vec![value(EV_SW, SW_LID, 1), SYN]]);
+
+    // Axes pass changes only; with fuzz, small ones are noise and middle
+    // ones are averaged towards the old value.
+    assert_eq!(
+        device.abs_info(ABS_X),
+        Some(AbsInfo {
+            maximum: 100,
+            fuzz: 4,
+            ..AbsInfo::default()
+        })
+    );
+    device.report_abs(ABS_X, 50);
+    device.report_abs(ABS_SND_PROFILE, 2);
+    device.report_abs(ABS_SND_PROFILE, 2);
+    device.sync();
+    assert_eq!(
+        frames(),
+        [vec![
+            value(EV_ABS, ABS_X, 50),
+            value(EV_ABS, ABS_SND_PROFILE, 2),
+            SYN
+        ]]
+    );
+    device.report_abs(ABS_X, 51);
+    device.report_abs(ABS_X, 53);
+    device.sync();
+    assert_eq!(frames(), [] as [Vec<InputValue>; 0]);
+    device.report_abs(ABS_X, 57);
+    device.sync();
+    assert_eq!(frames(), [vec![value(EV_ABS, ABS_X, 53), SYN]]);
+    assert_eq!(device.abs_info(ABS_X).unwrap().value, 53);
+    // An undeclared axis is dropped; its parameters can still be set, but
+    // not the multi-touch slot's.
+    device.report_abs(ABS_Y, 1);
+    device.sync();
+    assert_eq!(frames(), [] as [Vec<InputValue>; 0]);
+    let info = AbsInfo::from_bytes(&[7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!((info.value, info.minimum, info.maximum), (7, -1, 0));
+    assert_eq!(AbsInfo::from_bytes(&info.to_bytes()), info);
+    assert_eq!(device.set_abs_info(ABS_Y, info), Ok(()));
+    assert_eq!(device.abs_info(ABS_Y), Some(info));
+    assert_eq!(device.set_abs_info(ABS_MT_SLOT, info), Err(EINVAL));
+    assert_eq!(device.set_abs_info(ABS_CNT as u16, info), Err(EINVAL));
+    assert_eq!(early.device().set_abs_info(ABS_X, info), Err(EINVAL));
 
     // A frame that grows too long is passed on with a report of its own.
     for i in 0..70 {

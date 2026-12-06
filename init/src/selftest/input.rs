@@ -4,15 +4,16 @@
 
 //! Self-test of the input core and `/dev/input/eventN`, with a device of
 //! its own: frames reach every client whole, writes inject events, a grab
-//! keeps them to one client, an overflow says so, and a client of a
-//! device that went away is told.
+//! keeps them to one client, axes are read and set, an overflow says so,
+//! and a client of a device that went away is told.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use kernel::input::{
-    BUS_HOST, EV_KEY, EV_SW, EV_SYN, InputDev, InputId, KEY_POWER, SW_LID, SYN_DROPPED, SYN_REPORT,
+    ABS_X, AbsInfo, BUS_HOST, EV_ABS, EV_KEY, EV_SW, EV_SYN, InputDev, InputId, KEY_POWER, SW_LID,
+    SYN_DROPPED, SYN_REPORT,
 };
 use kestrel_linux::evdev::{self, EVENT_SIZE, EVIOCGRAB, EVIOCGVERSION};
 use kestrel_linux::file::File;
@@ -68,6 +69,7 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
     });
     dev.set_capability(EV_KEY, KEY_POWER);
     dev.set_capability(EV_SW, SW_LID);
+    dev.set_abs_params(ABS_X, 0, 255, 0, 0);
     let registration = dev.register().map_err(|error| format!("{error:?}"))?;
     let device = registration.device().clone();
     let number = device.index();
@@ -86,7 +88,9 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
     let (name, _) = ioctl(ea, ior(0x06, 4), 0).map_err(|e| format!("{e:?}"))?;
     check!(name == b"kest", "a short buffer gets the start of the name");
     let (types, _) = ioctl(ea, ior(0x20, 8), 0).map_err(|e| format!("{e:?}"))?;
-    check!(types[0] == 0b10_0011, "types {:#x}", types[0]);
+    check!(types[0] == 0b10_1011, "types {:#x}", types[0]);
+    let (axes, _) = ioctl(ea, ior(0x20 + 3, 8), 0).map_err(|e| format!("{e:?}"))?;
+    check!(axes[0] == 1, "axes {:#x}", axes[0]);
     let (keys, len) = ioctl(ea, ior(0x20 + 1, 96), 0).map_err(|e| format!("{e:?}"))?;
     check!(len == 96 && keys[14] == 1 << 4, "KEY_POWER is bit 116");
     check!(
@@ -140,6 +144,39 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
         "the injected switch"
     );
     read_all(&*b).map_err(|e| format!("{e:?}"))?;
+
+    // An axis: its range, its value as reported, and parameters set by
+    // a program (a short struct leaves the resolution 0).
+    let (info, len) =
+        ioctl(ea, ior(0x40 + u32::from(ABS_X), 24), 0).map_err(|e| format!("{e:?}"))?;
+    check!(
+        len == 0 && AbsInfo::from_bytes(&info).maximum == 255,
+        "EVIOCGABS {info:?}"
+    );
+    device.report_abs(ABS_X, 7);
+    device.sync();
+    check!(
+        events(&read_all(&*a).map_err(|e| format!("{e:?}"))?) == [(EV_ABS, ABS_X, 7), SYN],
+        "the axis"
+    );
+    read_all(&*b).map_err(|e| format!("{e:?}"))?;
+    let set = AbsInfo {
+        value: 7,
+        maximum: 100,
+        resolution: 9,
+        ..AbsInfo::default()
+    };
+    let iow = 0x4000_0000 | 20 << 16 | u32::from(b'E') << 8 | (0xc0 + u32::from(ABS_X));
+    check!(ea.ioctl(iow, &set.to_bytes()[..20], 0).is_ok(), "EVIOCSABS");
+    check!(
+        device.abs_info(ABS_X)
+            == Some(AbsInfo {
+                resolution: 0,
+                ..set
+            }),
+        "EVIOCSABS set {:?}",
+        device.abs_info(ABS_X)
+    );
 
     // A grab keeps the events to one client.
     check!(ioctl(ea, EVIOCGRAB, 1).is_ok(), "grab");

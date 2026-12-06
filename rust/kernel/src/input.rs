@@ -14,7 +14,9 @@
 //! handlers, such as the Linux ABI's `/dev/input/eventN`
 //! (`kestrel_linux::evdev`), with the time it was made.
 //!
-//! Absolute axes, autorepeat and force feedback are not supported.
+//! Absolute axes have their parameters and values (`struct
+//! input_absinfo`) and are filtered as Linux filters them (`fuzz`);
+//! multi-touch slots, autorepeat and force feedback are not supported.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
@@ -55,6 +57,16 @@ pub const KEY_POWER: u16 = 116;
 pub const KEY_MAX: u16 = 0x2ff;
 pub const KEY_CNT: usize = KEY_MAX as usize + 1;
 
+/// Absolute axes.
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+pub const ABS_SND_PROFILE: u16 = 0x22;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_FIRST: u16 = 0x30;
+pub const ABS_MT_LAST: u16 = 0x3d;
+pub const ABS_MAX: u16 = 0x3f;
+pub const ABS_CNT: usize = ABS_MAX as usize + 1;
+
 /// Switches.
 pub const SW_LID: u16 = 0x00;
 pub const SW_MAX: u16 = 0x10;
@@ -88,6 +100,80 @@ pub struct InputValue {
     pub r#type: u16,
     pub code: u16,
     pub value: i32,
+}
+
+/// An absolute axis: its value and range, Linux's `struct
+/// input_absinfo`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AbsInfo {
+    pub value: i32,
+    pub minimum: i32,
+    pub maximum: i32,
+    /// Changes smaller than this are noise, filtered out.
+    pub fuzz: i32,
+    pub flat: i32,
+    pub resolution: i32,
+}
+
+impl AbsInfo {
+    /// Its size in the ABI.
+    pub const SIZE: usize = 24;
+
+    /// As `EVIOCGABS` gives it.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        let fields = [
+            self.value,
+            self.minimum,
+            self.maximum,
+            self.fuzz,
+            self.flat,
+            self.resolution,
+        ];
+        for (chunk, field) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+            *chunk = field.to_le_bytes();
+        }
+        bytes
+    }
+
+    /// From what `EVIOCSABS` was given: the fields `bytes` does not cover
+    /// are 0.
+    pub fn from_bytes(bytes: &[u8]) -> AbsInfo {
+        let mut fields = [0i32; 6];
+        for (field, chunk) in fields.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *field = i32::from_le_bytes(*chunk);
+        }
+        let [value, minimum, maximum, fuzz, flat, resolution] = fields;
+        AbsInfo {
+            value,
+            minimum,
+            maximum,
+            fuzz,
+            flat,
+            resolution,
+        }
+    }
+}
+
+/// `input_defuzz_abs_event`: a value close to the old one is taken as the
+/// old one, or as a mean weighted towards it.
+fn defuzz(value: i32, old: i32, fuzz: i32) -> i32 {
+    if fuzz != 0 {
+        let (value, old, fuzz) = (i64::from(value), i64::from(old), i64::from(fuzz));
+        let near = |distance: i64| value > old - distance && value < old + distance;
+        // The results lie between old and value, so they fit.
+        if near(fuzz / 2) {
+            return old as i32;
+        }
+        if near(fuzz) {
+            return ((old * 3 + value) / 4) as i32;
+        }
+        if near(fuzz * 2) {
+            return ((old + value) / 2) as i32;
+        }
+        return value as i32;
+    }
+    value
 }
 
 /// A set of event codes, as Linux's `unsigned long` bitmaps hold them.
@@ -145,6 +231,10 @@ pub struct InputDev {
     evbit: Bitmap,
     keybit: Bitmap,
     relbit: Bitmap,
+    absbit: Bitmap,
+    /// The axes' parameters, once one is declared
+    /// (`input_alloc_absinfo`).
+    absinfo: Option<Vec<AbsInfo>>,
     mscbit: Bitmap,
     ledbit: Bitmap,
     sndbit: Bitmap,
@@ -170,6 +260,8 @@ impl InputDev {
             evbit,
             keybit: Bitmap::new(KEY_CNT),
             relbit: Bitmap::new(REL_CNT),
+            absbit: Bitmap::new(ABS_CNT),
+            absinfo: None,
             mscbit: Bitmap::new(MSC_CNT),
             ledbit: Bitmap::new(LED_CNT),
             sndbit: Bitmap::new(SND_CNT),
@@ -198,6 +290,11 @@ impl InputDev {
         Some(match r#type {
             EV_KEY => &mut self.keybit,
             EV_REL => &mut self.relbit,
+            EV_ABS => {
+                self.absinfo
+                    .get_or_insert_with(|| rust_alloc::vec![AbsInfo::default(); ABS_CNT]);
+                &mut self.absbit
+            }
             EV_MSC => &mut self.mscbit,
             EV_LED => &mut self.ledbit,
             EV_SND => &mut self.sndbit,
@@ -225,6 +322,29 @@ impl InputDev {
         self.evbit.assign(r#type, true);
     }
 
+    /// Declare absolute axis `axis` with its range, noise and dead zone,
+    /// `input_set_abs_params`.
+    pub fn set_abs_params(&mut self, axis: u16, minimum: i32, maximum: i32, fuzz: i32, flat: i32) {
+        if usize::from(axis) >= ABS_CNT {
+            crate::pr_err!("input_set_abs_params: axis {} out of range\n", axis);
+            return;
+        }
+        self.set_capability(EV_ABS, axis);
+        if let Some(info) = self
+            .absinfo
+            .as_mut()
+            .and_then(|infos| infos.get_mut(usize::from(axis)))
+        {
+            *info = AbsInfo {
+                minimum,
+                maximum,
+                fuzz,
+                flat,
+                ..*info
+            };
+        }
+    }
+
     /// Register it, `input_register_device`; it is unregistered when the
     /// registration is dropped.
     pub fn register(self) -> Result<Registration> {
@@ -238,6 +358,7 @@ impl InputDev {
                 led: Bitmap::new(LED_CNT),
                 snd: Bitmap::new(SND_CNT),
                 sw: Bitmap::new(SW_CNT),
+                abs: self.absinfo.clone(),
                 vals: Vec::new(),
                 registered: true,
             }),
@@ -257,6 +378,8 @@ struct State {
     led: Bitmap,
     snd: Bitmap,
     sw: Bitmap,
+    /// The axes, with their values, if it has any.
+    abs: Option<Vec<AbsInfo>>,
     /// The events of the frame being made.
     vals: Vec<InputValue>,
     registered: bool,
@@ -301,6 +424,7 @@ impl InputDevice {
             EV_SYN => &self.dev.evbit,
             EV_KEY => &self.dev.keybit,
             EV_REL => &self.dev.relbit,
+            EV_ABS => &self.dev.absbit,
             EV_MSC => &self.dev.mscbit,
             EV_LED => &self.dev.ledbit,
             EV_SND => &self.dev.sndbit,
@@ -322,6 +446,29 @@ impl InputDevice {
         })
     }
 
+    /// Axis `axis` (`EVIOCGABS`); `None` if it has no axes at all.
+    pub fn abs_info(&self, axis: u16) -> Option<AbsInfo> {
+        let state = self.state.lock();
+        let infos = state.abs.as_ref()?;
+        Some(infos.get(usize::from(axis)).copied().unwrap_or_default())
+    }
+
+    /// Change axis `axis` (`EVIOCSABS`). A device without axes, an axis
+    /// out of range and the multi-touch slot are refused.
+    pub fn set_abs_info(&self, axis: u16, info: AbsInfo) -> Result {
+        if axis == ABS_MT_SLOT {
+            return Err(EINVAL);
+        }
+        let mut state = self.state.lock();
+        let slot = state
+            .abs
+            .as_mut()
+            .and_then(|infos| infos.get_mut(usize::from(axis)))
+            .ok_or(EINVAL)?;
+        *slot = info;
+        Ok(())
+    }
+
     /// Whether `code` of `type` is one it can send.
     fn supports(&self, r#type: u16, code: u16) -> bool {
         self.dev.evbit.test(r#type)
@@ -332,7 +479,7 @@ impl InputDevice {
 
     /// Report an event, `input_event`. Events of types or codes it did
     /// not declare are ignored, as is what changes nothing.
-    pub fn event(&self, r#type: u16, code: u16, value: i32) {
+    pub fn event(&self, r#type: u16, code: u16, mut value: i32) {
         if !self.dev.evbit.test(r#type) {
             return;
         }
@@ -365,6 +512,26 @@ impl InputDevice {
                     false,
                 ),
                 EV_REL => (self.supports(EV_REL, code) && value != 0, false),
+                // input_handle_abs_event without multi-touch slots: the
+                // slot is staged and dropped, multi-touch values bypass
+                // the filter, the others pass if they change.
+                EV_ABS if self.supports(EV_ABS, code) => match code {
+                    ABS_MT_SLOT => (false, false),
+                    ABS_MT_FIRST..=ABS_MT_LAST => (true, false),
+                    _ => match state
+                        .abs
+                        .as_mut()
+                        .and_then(|infos| infos.get_mut(usize::from(code)))
+                    {
+                        Some(info) => {
+                            value = defuzz(value, info.value, info.fuzz);
+                            let changed = info.value != value;
+                            info.value = value;
+                            (changed, false)
+                        }
+                        None => (false, false),
+                    },
+                },
                 EV_MSC => (self.supports(EV_MSC, code), false),
                 EV_LED if self.supports(EV_LED, code) => (
                     state.led.test(code) != (value != 0) && state.led.assign(code, value != 0),
@@ -419,6 +586,11 @@ impl InputDevice {
     /// Report key `code` down (`value` not 0) or up, `input_report_key`.
     pub fn report_key(&self, code: u16, value: i32) {
         self.event(EV_KEY, code, i32::from(value != 0));
+    }
+
+    /// Report axis `code` at `value`, `input_report_abs`.
+    pub fn report_abs(&self, code: u16, value: i32) {
+        self.event(EV_ABS, code, value);
     }
 
     /// Report switch `code` on or off, `input_report_switch`.

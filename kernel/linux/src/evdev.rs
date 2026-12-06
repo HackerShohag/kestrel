@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use kernel::input::{
-    self, EV_ABS, EV_FF, EV_KEY, EV_LED, EV_MAX, EV_MSC, EV_REL, EV_SND, EV_SW, EV_SYN,
+    self, AbsInfo, EV_ABS, EV_FF, EV_KEY, EV_LED, EV_MAX, EV_MSC, EV_REL, EV_SND, EV_SW, EV_SYN,
     InputDevice, InputValue, SYN_DROPPED, SYN_REPORT,
 };
 use kestrel_core::sync::SpinLock;
@@ -75,6 +75,7 @@ const NR_GSND: u32 = 0x1a;
 const NR_GSW: u32 = 0x1b;
 const NR_GBIT: u32 = 0x20;
 const NR_GABS: u32 = 0x40;
+const NR_SABS: u32 = 0xc0;
 
 /// The highest code of each type, for the size of its bitmap.
 const ABS_MAX: usize = 0x3f;
@@ -390,10 +391,33 @@ impl EvdevFile {
             }
             _ => {}
         }
-        // The requests whose size is the caller's buffer.
         let size = (request >> 16 & 0x3fff) as usize;
         let nr = request & 0xff;
-        if request >> 30 != 2 || request >> 8 & 0xff != u32::from(b'E') {
+        if request >> 8 & 0xff != u32::from(b'E') {
+            return Err(Errno::EINVAL);
+        }
+        // An axis, `EVIOCGABS(axis)` and `EVIOCSABS(axis)`: as much of
+        // `struct input_absinfo` as the caller's size covers.
+        let axis = (nr & ABS_MAX as u32) as u16;
+        match (request >> 30, nr & !(ABS_MAX as u32)) {
+            (2, NR_GABS) => {
+                let info = device.abs_info(axis).ok_or(Errno::EINVAL)?;
+                let bytes = info.to_bytes();
+                return Ok((bytes[..size.min(bytes.len())].to_vec(), 0));
+            }
+            (1, NR_SABS) => {
+                let given = input.get(..size.min(AbsInfo::SIZE)).ok_or(Errno::EFAULT)?;
+                let mut info = AbsInfo::from_bytes(given);
+                if size < AbsInfo::SIZE {
+                    info.resolution = 0;
+                }
+                device.set_abs_info(axis, info).map_err(|_| Errno::EINVAL)?;
+                return Ok((Vec::new(), 0));
+            }
+            _ => {}
+        }
+        // The requests whose size is the caller's buffer.
+        if request >> 30 != 2 {
             return Err(Errno::EINVAL);
         }
         let reply = |bytes: Vec<u8>| -> Result<(Vec<u8>, u64)> {
@@ -429,7 +453,7 @@ impl EvdevFile {
                     0 => (device.capabilities(EV_SYN), usize::from(EV_MAX)),
                     EV_KEY => (device.capabilities(EV_KEY), usize::from(input::KEY_MAX)),
                     EV_REL => (device.capabilities(EV_REL), usize::from(input::REL_MAX)),
-                    EV_ABS => (None, ABS_MAX),
+                    EV_ABS => (device.capabilities(EV_ABS), ABS_MAX),
                     EV_MSC => (device.capabilities(EV_MSC), usize::from(input::MSC_MAX)),
                     EV_LED => (device.capabilities(EV_LED), usize::from(input::LED_MAX)),
                     EV_SND => (device.capabilities(EV_SND), usize::from(input::SND_MAX)),
@@ -443,8 +467,6 @@ impl EvdevFile {
                     size,
                 ))
             }
-            // No absolute axes.
-            nr if (NR_GABS..NR_GABS + 0x40).contains(&nr) => Err(Errno::EINVAL),
             _ => Err(Errno::EINVAL),
         }
     }
