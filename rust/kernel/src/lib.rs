@@ -63,6 +63,7 @@ pub mod regulator;
 pub mod reset;
 pub mod revocable;
 pub mod rtc;
+pub mod spmi;
 pub mod str;
 pub mod sync;
 #[cfg(not(target_os = "none"))]

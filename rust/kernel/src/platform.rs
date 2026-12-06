@@ -101,6 +101,11 @@ impl<Ctx: DeviceContext> Device<Ctx> {
         &self.base().platform
     }
 
+    /// The bus the device is on.
+    pub(crate) fn bus(&self) -> &'static Bus {
+        self.platform().bus
+    }
+
     /// Register range `index`.
     pub fn resource_by_index(&self, index: u32) -> Option<&Resource> {
         self.platform().resources.get(index as usize)

@@ -6,13 +6,15 @@
 //! `module_platform_driver!` declares (`THIS_MODULE`), and the kernel
 //! starts the modules it lists at boot.
 
-use crate::platform;
+use crate::{platform, spmi};
 
 /// The driver a module registers.
 #[derive(Clone, Copy)]
 pub enum ModuleDriver {
     /// A platform driver.
     Platform(&'static dyn platform::AnyDriver<platform::Platform>),
+    /// An SPMI driver.
+    Spmi(&'static dyn crate::driver::bus::AnyDriver<spmi::Spmi>),
 }
 
 /// A module.
@@ -41,13 +43,16 @@ impl ThisModule {
     pub fn init(&'static self) {
         match self.driver {
             ModuleDriver::Platform(driver) => platform::BUS.register(driver),
+            ModuleDriver::Spmi(driver) => spmi::BUS.register(driver),
         }
     }
 
-    /// Register the module's driver with `bus` (for tests).
+    /// Register the module's driver with `bus` (for tests). SPMI drivers
+    /// go to the kernel's SPMI bus, where controllers put their devices.
     pub fn init_on(&'static self, bus: &'static platform::Bus) {
         match self.driver {
             ModuleDriver::Platform(driver) => bus.register(driver),
+            ModuleDriver::Spmi(driver) => spmi::BUS.register(driver),
         }
     }
 }

@@ -373,7 +373,7 @@ static BUSES: crate::sync::SpinLock<Vec<&'static dyn AnyBus>> =
     crate::sync::SpinLock::__new(Vec::new());
 
 /// Unbind and remove the devices `parent`'s driver made, on every bus.
-fn remove_children_everywhere(parent: &Arc<DeviceInner>) {
+pub(crate) fn remove_children_everywhere(parent: &Arc<DeviceInner>) {
     let buses = BUSES.lock().clone();
     for bus in buses {
         bus.remove_children(parent);
