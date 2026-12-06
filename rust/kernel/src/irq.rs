@@ -167,6 +167,13 @@ impl<'a> IrqRequest<'a> {
         IrqRequest { dev, source }
     }
 
+    /// A request for virtual interrupt `virq`, a number from
+    /// `gpiod_to_irq` or a domain's mapping, which Linux drivers pass to
+    /// `request_irq`. Requesting it fails if somebody holds it.
+    pub fn from_virq(dev: &'a Device<Bound>, virq: u32) -> IrqRequest<'a> {
+        IrqRequest::new(dev, Source::Virtual(virq))
+    }
+
     /// The interrupt's number.
     pub fn irq(&self) -> u32 {
         self.source.irq()

@@ -393,7 +393,7 @@ pub fn pmics_report_their_revision() -> Result<(), String> {
 
 /// On a Qualcomm SoC, the PMICs' functions that have drivers bind: the
 /// power-on peripheral, with its reboot modes, its power key, an input
-/// device, and the real-time clock.
+/// device, the real-time clock and the GPIOs.
 pub fn pmic_functions_bind() -> Result<(), String> {
     let Some(tree) = kestrel_core::boot::device_tree() else {
         kestrel_core::kprintln!("        (no device tree; not exercised)");
@@ -431,6 +431,12 @@ pub fn pmic_functions_bind() -> Result<(), String> {
         bound("rtc-pm8xxx") == clocks,
         "{} of {clocks} PMIC clocks bound",
         bound("rtc-pm8xxx")
+    );
+    let gpios = count("qcom,spmi-gpio");
+    check!(
+        bound("qcom-spmi-gpio") == gpios,
+        "{} of {gpios} PMIC GPIO blocks bound",
+        bound("qcom-spmi-gpio")
     );
     let keys = count("qcom,pm8941-pwrkey") + count("qcom,pm8941-resin");
     check!(

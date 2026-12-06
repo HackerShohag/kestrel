@@ -12,9 +12,15 @@ extern crate alloc;
 
 pub mod pinctrl_msm;
 pub mod pinctrl_sdm845;
+pub mod pinctrl_spmi_gpio;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&pinctrl_sdm845::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] = &[
+    &pinctrl_sdm845::THIS_MODULE,
+    &pinctrl_spmi_gpio::THIS_MODULE,
+];
 
+#[cfg(test)]
+mod spmi_gpio_tests;
 #[cfg(test)]
 mod tests;

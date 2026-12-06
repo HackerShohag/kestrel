@@ -184,6 +184,7 @@ name = "kestrel-qcom-pinctrl"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "kestrel-mfd",
  "kestrel-rfl",
 ]
 
