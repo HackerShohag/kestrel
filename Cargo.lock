@@ -130,6 +130,7 @@ dependencies = [
  "kestrel-rfl",
  "kestrel-rtc",
  "kestrel-sched",
+ "kestrel-serial",
  "kestrel-spmi",
  "kestrel-sync",
  "kestrel-vfs",
@@ -271,6 +272,15 @@ name = "kestrel-sched"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+]
+
+[[package]]
+name = "kestrel-serial"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-qcom-soc",
+ "kestrel-rfl",
 ]
 
 [[package]]

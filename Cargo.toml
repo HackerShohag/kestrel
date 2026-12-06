@@ -21,6 +21,7 @@ members = [
     "drivers/rtc",
     "drivers/soc/qcom",
     "drivers/spmi",
+    "drivers/tty/serial",
     "fs",
     "fs/ext2",
     "fs/lfs",
@@ -68,6 +69,7 @@ kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-rtc = { path = "drivers/rtc" }
 kestrel-i2c = { path = "drivers/i2c" }
+kestrel-serial = { path = "drivers/tty/serial" }
 kestrel-qcom-soc = { path = "drivers/soc/qcom" }
 kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }

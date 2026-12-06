@@ -221,6 +221,7 @@ drivers/
   rtc/                  kestrel-rtc: real-time clock drivers (PL031, CMOS, Qualcomm PMIC)
   gpio/                 kestrel-gpio: GPIO controllers (PL061)
   i2c/                  kestrel-i2c: I2C controllers (Qualcomm GENI)
+  tty/serial/           kestrel-serial: serial (UART) drivers (Qualcomm GENI)
   input/                kestrel-input: input drivers (gpio-keys, the Qualcomm PMIC power key)
   spmi/                 kestrel-spmi: SPMI controllers (the Qualcomm PMIC arbiter)
   mfd/                  kestrel-mfd: multi-function devices (the Qualcomm SPMI PMICs)
@@ -499,6 +500,7 @@ The Qualcomm drivers of the OnePlus 6, translated from Linux 7.3.5 onto `kestrel
 - `kestrel-power-reset`: `qcom_pon`, which writes the reason of a restart where the boot loader reads it (`bootloader` restarts into fastboot), with the reboot-mode library.
 - `kestrel-rtc` also has `rtc_pm8xxx`, the PMIC's clock, which keeps time with the phone switched off.
 - `kestrel-i2c` (`drivers/i2c`, the controllers of Linux's `drivers/i2c/busses`; the I2C core is `kernel::i2c`): `i2c_qcom_geni`, the I2C controller of a GENI serial engine, in FIFO mode. Its interrupt handler fills and drains a copy of the current message, never the caller's buffer. Each controller registers an adapter and a client per child node; the engine's clocks stay on while it is bound.
+- `kestrel-serial` (`drivers/tty/serial`, the UART drivers of Linux's `drivers/tty/serial`; the serial core is `kernel::serial`, the terminals `kestrel-linux::serialtty`): `qcom_geni_serial`, the UART of a GENI serial engine, in FIFO mode for both `qcom,geni-debug-uart` (`ttyMSM0`, which must be alias `serial0`) and `qcom,geni-uart` (`ttyHSn`, from its `serialN` alias or the first line after the highest). The engine's interrupts are masked at probe and its clocks are on only while the port is open. No kernel console or earlycon on it.
 - `kestrel-regulator` (`drivers/regulator`, not Qualcomm-specific): `fixed` (rails of one voltage, switched by a GPIO or not at all) and `qcom_rpmh_regulator` (the LDOs, SMPSes and BOB of the PM8998, PMI8998 and PM8005, voted through RPMh).
 
 On the phone the shared root clock generators of the USB controller are protected while the core's USB console runs (see [arch/arm64/oneplus-enchilada.md](arch/arm64/oneplus-enchilada.md)): the GCC's driver parks shared generators on the crystal at registration, as Linux's does, which would stop the console.
