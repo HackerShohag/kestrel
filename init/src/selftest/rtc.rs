@@ -312,3 +312,45 @@ pub fn spmi_arbiter_comes_up() -> Result<(), String> {
     check!(devices.len() == slaves, "PMIC slaves missing");
     Ok(())
 }
+
+/// On a Qualcomm SoC, every PMIC binds and its revision ID block, read
+/// over SPMI, names the chip its node says it is.
+pub fn pmics_report_their_revision() -> Result<(), String> {
+    use kestrel_mfd::qcom_spmi_pmic::{PM8005_SUBTYPE, PM8998_SUBTYPE, PMI8998_SUBTYPE, pmics};
+    let Some(tree) = kestrel_core::boot::device_tree() else {
+        kestrel_core::kprintln!("        (no device tree; not exercised)");
+        return Ok(());
+    };
+    if tree.compatible("qcom,spmi-pmic-arb").is_none() {
+        kestrel_core::kprintln!("        (no PMIC arbiter on this machine; not exercised)");
+        return Ok(());
+    }
+    let pmics = pmics();
+    let slaves = kernel::spmi::BUS.devices().len();
+    check!(
+        pmics.len() == slaves,
+        "{} of {slaves} PMIC slaves bound",
+        pmics.len()
+    );
+    for (node, pmic) in &pmics {
+        kestrel_core::kprintln!(
+            "        ({node}: type {:#x} subtype {:#x}, {} v{}.{})",
+            pmic.r#type,
+            pmic.subtype,
+            pmic.name,
+            pmic.major,
+            pmic.minor
+        );
+        check!(pmic.r#type == 0x51, "{node} is not a Qualcomm PMIC");
+        let expected = match pmic.name {
+            "qcom,pm8998" => Some(PM8998_SUBTYPE),
+            "qcom,pmi8998" => Some(PMI8998_SUBTYPE),
+            "qcom,pm8005" => Some(PM8005_SUBTYPE),
+            _ => None,
+        };
+        if let Some(subtype) = expected {
+            check!(pmic.subtype == subtype, "{node} is not a {}", pmic.name);
+        }
+    }
+    Ok(())
+}

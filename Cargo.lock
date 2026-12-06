@@ -89,6 +89,7 @@ dependencies = [
  "kestrel-lfs",
  "kestrel-linux",
  "kestrel-mem",
+ "kestrel-mfd",
  "kestrel-qcom-clk",
  "kestrel-qcom-pinctrl",
  "kestrel-qcom-pmdomain",
@@ -130,6 +131,14 @@ name = "kestrel-mem"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+]
+
+[[package]]
+name = "kestrel-mfd"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
 ]
 
 [[package]]
