@@ -22,7 +22,7 @@
 //! muxing a pin with a requested interrupt away from GPIO masks the
 //! interrupt (Linux disables it), and muxing it back unmasks it.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use kernel::device::Core;
@@ -119,11 +119,21 @@ pub struct MsmPinctrl {
     /// Lines a driver or the device tree reserves, never touched.
     valid: Vec<bool>,
     lock: SpinLock<MsmState>,
-    domain: SpinLock<Option<Arc<IrqDomain>>>,
-    gdev: SpinLock<Option<Arc<GpioDevice>>>,
+    /// The interrupt domain and the GPIO chip, which hold the controller
+    /// as their operations: weak, or neither would ever be freed.
+    domain: SpinLock<Option<Weak<IrqDomain>>>,
+    gdev: SpinLock<Option<Weak<GpioDevice>>>,
 }
 
 impl MsmPinctrl {
+    fn domain(&self) -> Option<Arc<IrqDomain>> {
+        self.domain.lock().as_ref().and_then(Weak::upgrade)
+    }
+
+    fn gdev(&self) -> Option<Arc<GpioDevice>> {
+        self.gdev.lock().as_ref().and_then(Weak::upgrade)
+    }
+
     fn group(&self, group: u32) -> &'static MsmPingroup {
         &self.soc.groups[group as usize]
     }
@@ -537,7 +547,7 @@ impl GpioChipOps for MsmPinctrl {
         if !self.line_is_valid(offset) || offset >= self.soc.ngpios {
             return Err(ENXIO);
         }
-        let domain = self.domain.lock().clone().ok_or(ENXIO)?;
+        let domain = self.domain().ok_or(ENXIO)?;
         domain.create_mapping(offset, domain::IRQ_TYPE_NONE)
     }
 }
@@ -668,7 +678,7 @@ impl IrqChip for MsmPinctrl {
         }
         self.request_gpio(hwirq)?;
         self.direction_input(hwirq)?;
-        let gdev = self.gdev.lock().clone().ok_or(ENODEV)?;
+        let gdev = self.gdev().ok_or(ENODEV)?;
         if gdev.lock_as_irq(hwirq).is_err() {
             pr_err!("msm pinctrl: unable to lock HW IRQ {} for IRQ\n", hwirq);
             return Err(EINVAL);
@@ -696,7 +706,7 @@ impl IrqChip for MsmPinctrl {
                 self.writel(intr_cfg & !bit(g.intr_wakeup_enable_bit), g.intr_cfg_reg);
             }
         }
-        if let Some(gdev) = self.gdev.lock().clone() {
+        if let Some(gdev) = self.gdev() {
             gdev.unlock_as_irq(hwirq);
         }
         let mut state = self.lock.lock();
@@ -711,7 +721,7 @@ pub struct Summary(Arc<MsmPinctrl>);
 impl irq::Handler for Summary {
     fn handle(&self) -> IrqReturn {
         let pctrl = &self.0;
-        let Some(domain) = pctrl.domain.lock().clone() else {
+        let Some(domain) = pctrl.domain() else {
             return IrqReturn::None;
         };
         // Each pin has its own status register: read only the enabled.
@@ -825,10 +835,10 @@ pub fn msm_pinctrl_probe<'bound>(
     if !node.property_present(c"gpio-ranges") {
         gpio.add_pin_range(&node, 0, 0, soc.ngpios);
     }
-    *pctrl.gdev.lock() = Some(gpio.device().clone());
+    *pctrl.gdev.lock() = Some(Arc::downgrade(gpio.device()));
 
     let domain = domain::add_linear(&node, soc.ngpios, pctrl.clone(), Xlate::TwoCell)?;
-    *pctrl.domain.lock() = Some(domain.domain().clone());
+    *pctrl.domain.lock() = Some(Arc::downgrade(domain.domain()));
 
     let irq = irq::Registration::new(
         irq_request,

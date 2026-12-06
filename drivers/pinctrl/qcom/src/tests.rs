@@ -192,4 +192,10 @@ fn the_tlmm_muxes_configures_drives_and_interrupts_but_never_touches_reserved_li
     region.set(status30, 4, 1);
     assert!(irq::fake::raise(208 + 32));
     assert_eq!(FIRED.load(Ordering::Acquire), 1);
+
+    // Unbinding the TLMM frees it and gives its registers back, once the
+    // last line taken from it is let go.
+    drop(reset);
+    assert!(bus.unbind(c"3400000.pinctrl"));
+    assert!(!region.is_claimed());
 }
