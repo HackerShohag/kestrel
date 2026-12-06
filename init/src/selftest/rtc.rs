@@ -395,7 +395,7 @@ pub fn pmics_report_their_revision() -> Result<(), String> {
 /// power-on peripheral, with its reboot modes, its power key, an input
 /// device, the real-time clock, and the GPIOs with the keys on them.
 pub fn pmic_functions_bind() -> Result<(), String> {
-    let Some(tree) = kestrel_core::boot::device_tree() else {
+    let Some(_) = kestrel_core::boot::device_tree() else {
         kestrel_core::kprintln!("        (no device tree; not exercised)");
         return Ok(());
     };
@@ -406,15 +406,17 @@ pub fn pmic_functions_bind() -> Result<(), String> {
             .filter(|(_, _, bound)| *bound == Some(driver))
             .count()
     };
+    // Devices, not nodes: the boot loader's overlay fragments, parked in
+    // `kestrel,overlay-sink`, have nodes of these kinds too (a third PMIC
+    // GPIO block) and never become devices.
     let count = |compatible: &str| {
-        let mut count = 0;
-        tree.for_each(&mut |node| {
-            if node.is_enabled() && node.is_compatible(compatible) {
-                count += 1;
-            }
-            true
-        });
-        count
+        devices
+            .iter()
+            .filter(|(_, node, _)| {
+                node.as_ref()
+                    .is_some_and(|node| node.node().is_compatible(compatible))
+            })
+            .count()
     };
     let expected = count("qcom,pm8998-pon");
     if expected == 0 {
