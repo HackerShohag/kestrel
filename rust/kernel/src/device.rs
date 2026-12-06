@@ -154,16 +154,33 @@ pub struct DeviceInner {
     binding: AtomicU64,
     /// What `devres::register` keeps until the driver is unbound.
     kept: kestrel_core::sync::SpinLock<rust_alloc::vec::Vec<rust_alloc::boxed::Box<dyn Send>>>,
+    /// The device whose driver made this one, if any (Linux's
+    /// `dev->parent`).
+    parent: Option<Arc<DeviceInner>>,
+    /// The register map the bound driver registered for the device, for
+    /// its children to find (Linux's devres-managed regmap).
+    regmap: kestrel_core::sync::SpinLock<Option<crate::regmap::Regmap>>,
 }
 
 impl DeviceInner {
     pub(crate) fn new(name: CString, fwnode: Option<FwNode>) -> Arc<DeviceInner> {
+        DeviceInner::new_child(name, fwnode, None)
+    }
+
+    /// A device made by `parent`'s driver.
+    pub(crate) fn new_child(
+        name: CString,
+        fwnode: Option<FwNode>,
+        parent: Option<Arc<DeviceInner>>,
+    ) -> Arc<DeviceInner> {
         Arc::new(DeviceInner {
             name,
             fwnode,
             driver: kestrel_core::sync::SpinLock::new(None),
             binding: AtomicU64::new(0),
             kept: kestrel_core::sync::SpinLock::new(rust_alloc::vec::Vec::new()),
+            parent,
+            regmap: kestrel_core::sync::SpinLock::new(None),
         })
     }
 
@@ -183,8 +200,21 @@ impl DeviceInner {
         *self.driver.lock() = None;
         self.binding.fetch_add(1, Ordering::AcqRel);
         let kept = core::mem::take(&mut *self.kept.lock());
+        let regmap = self.regmap.lock().take();
         // Dropped outside the lock: a value's drop may take a while.
         drop(kept);
+        drop(regmap);
+    }
+
+    /// Keep `map` as the device's register map until the driver is
+    /// unbound.
+    pub(crate) fn set_regmap(&self, map: crate::regmap::Regmap) {
+        *self.regmap.lock() = Some(map);
+    }
+
+    /// The device's register map, if its driver registered one.
+    pub(crate) fn regmap(&self) -> Option<crate::regmap::Regmap> {
+        self.regmap.lock().clone()
     }
 
     /// Keep `value` until the driver is unbound.
@@ -239,6 +269,14 @@ impl<Ctx: DeviceContext> Device<Ctx> {
     /// The device's node in the firmware's description of the machine.
     pub fn fwnode(&self) -> Option<&FwNode> {
         self.inner().fwnode.as_ref()
+    }
+
+    /// The device whose driver made this one, if any.
+    pub fn parent(&self) -> Option<ARef<Device>> {
+        self.inner()
+            .parent
+            .clone()
+            .map(|parent| ARef::from_owned(Device::from_inner(parent)))
     }
 
     /// The name of the driver bound to it, if any.

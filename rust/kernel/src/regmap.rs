@@ -10,16 +10,21 @@
 //! has no regmap yet; this one is Kestrel's, shaped like the C API that
 //! such drivers call: [`Regmap::read`], [`write`](Regmap::write),
 //! [`update_bits`](Regmap::update_bits) and the rest, on 32-bit
-//! registers. It is backed by memory-mapped registers for now; a bus
-//! backend (SPMI, I2C) implements [`RegmapBus`].
+//! registers. Memory-mapped registers are built in; SPMI's extended
+//! register space is [`crate::spmi::regmap_init_ext`], and any other bus
+//! implements [`RegmapBus`].
 //!
 //! The map is shared (`Clone`): a clock controller hands it to each of
-//! its clocks, as Linux's clocks hold a pointer to it.
+//! its clocks, as Linux's clocks hold a pointer to it. A driver may
+//! [`register`](Regmap::register) it for its device, so that the drivers
+//! of the device's children find it with [`dev_get_regmap`], as Linux's
+//! PMIC functions find their PMIC's map.
 
 use rust_alloc::sync::Arc;
 
+use crate::device::{Bound, Device, DeviceContext};
 use crate::devres::Devres;
-use crate::error::{EINVAL, ENXIO, ETIMEDOUT, Result};
+use crate::error::{EINVAL, ENOTSUPP, ENXIO, ETIMEDOUT, Result};
 use crate::io::Io;
 use crate::io::mem::IoMem;
 use crate::time::delay::{fsleep, udelay};
@@ -31,6 +36,19 @@ pub trait RegmapBus: Send + Sync + 'static {
     fn reg_read(&self, reg: u32) -> Result<u32>;
     /// Write `value` to register `reg`.
     fn reg_write(&self, reg: u32, value: u32) -> Result;
+    /// Read the registers from `reg` on into `values`, in one transfer
+    /// where the bus has one, for maps of 8-bit registers (Linux's
+    /// `regmap_bulk_read` with one byte per value).
+    fn raw_read(&self, reg: u32, values: &mut [u8]) -> Result {
+        let _ = (reg, values);
+        Err(ENOTSUPP)
+    }
+    /// Write `values` to the registers from `reg` on, as
+    /// [`raw_read`](RegmapBus::raw_read) reads them.
+    fn raw_write(&self, reg: u32, values: &[u8]) -> Result {
+        let _ = (reg, values);
+        Err(ENOTSUPP)
+    }
 }
 
 /// Memory-mapped registers, as Linux's `regmap_init_mmio` maps them: a
@@ -87,6 +105,32 @@ impl Regmap {
     /// Write `value` to register `reg`.
     pub fn write(&self, reg: u32, value: u32) -> Result {
         self.bus.reg_write(reg, value)
+    }
+
+    /// Read the 8-bit registers from `reg` on into `values`, in one
+    /// transfer where the bus can: Linux's `regmap_bulk_read`.
+    /// `ENOTSUPP` on a map of wider registers.
+    pub fn bulk_read(&self, reg: u32, values: &mut [u8]) -> Result {
+        if values.is_empty() {
+            return Err(EINVAL);
+        }
+        self.bus.raw_read(reg, values)
+    }
+
+    /// Write `values` to the 8-bit registers from `reg` on: Linux's
+    /// `regmap_bulk_write`.
+    pub fn bulk_write(&self, reg: u32, values: &[u8]) -> Result {
+        if values.is_empty() {
+            return Err(EINVAL);
+        }
+        self.bus.raw_write(reg, values)
+    }
+
+    /// Make this the register map of `dev` until its driver is unbound,
+    /// for its children's drivers to find with [`dev_get_regmap`]
+    /// (Linux's `devm_regmap_init_*` does this for every map).
+    pub fn register(&self, dev: &Device<Bound>) {
+        dev.inner_arc().set_regmap(self.clone());
     }
 
     /// Set the bits of `mask` in register `reg` to those of `value`,
@@ -150,6 +194,12 @@ impl Regmap {
             }
         }
     }
+}
+
+/// The register map `dev`'s driver registered, if any: Linux's
+/// `dev_get_regmap(dev, NULL)`.
+pub fn dev_get_regmap<Ctx: DeviceContext>(dev: &Device<Ctx>) -> Option<Regmap> {
+    dev.inner_arc().regmap()
 }
 
 #[cfg(test)]
