@@ -76,6 +76,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-input"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-mfd",
+ "kestrel-power-reset",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-kernel"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +96,7 @@ dependencies = [
  "kestrel-domain",
  "kestrel-driver",
  "kestrel-fbcon",
+ "kestrel-input",
  "kestrel-lfs",
  "kestrel-linux",
  "kestrel-mem",

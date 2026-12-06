@@ -85,6 +85,12 @@ D: drivers/power/reset/src/reboot_mode.rs is translated from Linux 7.3.5's
 D: drivers/power/reset/reboot-mode.c. Copyright (c) 2016, Fuzhou Rockchip
 D: Electronics Co., Ltd.
 
+N: The Linux Foundation, Sony Mobile Communications and the other authors of Linux's PM8941 power key driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/misc/pm8941-pwrkey.c
+D: drivers/input/src/pm8941_pwrkey.rs is translated from Linux 7.3.5's
+D: drivers/input/misc/pm8941-pwrkey.c. Copyright (c) 2010-2011, 2020-2021, The
+D: Linux Foundation; Copyright (c) 2014, Sony Mobile Communications Inc.
+
 N: The authors of the Linux device trees for the OnePlus 6 and 6T
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
 D: arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi and sdm845-oneplus-enchilada.dts,

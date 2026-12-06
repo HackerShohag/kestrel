@@ -356,7 +356,8 @@ pub fn pmics_report_their_revision() -> Result<(), String> {
 }
 
 /// On a Qualcomm SoC, the PMICs' functions that have drivers bind: the
-/// power-on peripheral, with its reboot modes.
+/// power-on peripheral, with its reboot modes, and its power key, an
+/// input device.
 pub fn pmic_functions_bind() -> Result<(), String> {
     let Some(tree) = kestrel_core::boot::device_tree() else {
         kestrel_core::kprintln!("        (no device tree; not exercised)");
@@ -369,13 +370,17 @@ pub fn pmic_functions_bind() -> Result<(), String> {
             .filter(|(_, _, bound)| *bound == Some(driver))
             .count()
     };
-    let mut expected = 0;
-    tree.for_each(&mut |node| {
-        if node.is_enabled() && node.is_compatible("qcom,pm8998-pon") {
-            expected += 1;
-        }
-        true
-    });
+    let count = |compatible: &str| {
+        let mut count = 0;
+        tree.for_each(&mut |node| {
+            if node.is_enabled() && node.is_compatible(compatible) {
+                count += 1;
+            }
+            true
+        });
+        count
+    };
+    let expected = count("qcom,pm8998-pon");
     if expected == 0 {
         kestrel_core::kprintln!("        (no PMIC power-on peripheral here; not exercised)");
         return Ok(());
@@ -384,6 +389,20 @@ pub fn pmic_functions_bind() -> Result<(), String> {
         bound("qcom-pon") == expected,
         "{} of {expected} PON peripherals bound",
         bound("qcom-pon")
+    );
+    let keys = count("qcom,pm8941-pwrkey") + count("qcom,pm8941-resin");
+    check!(
+        bound("pm8941-pwrkey") == keys,
+        "{} of {keys} PON keys bound",
+        bound("pm8941-pwrkey")
+    );
+    let inputs = kernel::input::devices()
+        .iter()
+        .filter(|device| device.name() == c"pm8941_pwrkey" || device.name() == c"pm8941_resin")
+        .count();
+    check!(
+        inputs == keys,
+        "{inputs} of {keys} PON keys are input devices"
     );
     Ok(())
 }
