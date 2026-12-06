@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod evbug;
 pub mod gpio_keys;
 pub mod pm8941_pwrkey;
 

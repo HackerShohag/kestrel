@@ -48,6 +48,9 @@ pub fn start() {
     kernel::module::init(kestrel_spmi::MODULES);
     kernel::module::init(kestrel_mfd::MODULES);
     kernel::module::init(kestrel_power_reset::MODULES);
+    // Before the input drivers, so that it reports their devices.
+    #[cfg(CONFIG_INPUT_EVBUG)]
+    kestrel_input::evbug::init();
     kernel::module::init(kestrel_input::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();

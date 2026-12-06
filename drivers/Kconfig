@@ -17,6 +17,21 @@ config FB_CONSOLE
 
 endmenu
 
+menu "Input device support"
+
+config INPUT_EVBUG
+	bool "Event debugging"
+	help
+	  Print every input event on the console, with the device it comes
+	  from: a key pressed on a phone without a shell then shows on its
+	  screen. Modelled on Linux's evbug handler, which Linux removed in
+	  6.5 (drivers/input/src/evbug.rs).
+
+	  Say N unless you are debugging an input driver: every key press
+	  and release prints a line.
+
+endmenu
+
 menu "USB support"
 
 config USB_CONSOLE

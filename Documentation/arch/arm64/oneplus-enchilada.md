@@ -29,6 +29,16 @@ fastboot boot target/boards/oneplus-enchilada/boot.img
 
 `fastboot boot` loads the image into RAM and starts it. No partition is written, and after the restart the phone boots what it booted before. To have it come back to fastboot mode instead, ready for the next image, give the restart a command: `reboot=30,bootloader` (the PMIC's power-on block keeps the reason across the restart, as with Linux's `reboot bootloader`). Read "If the boot loader refuses the image" below before the first try.
 
+## Trying the keys
+
+With `CONFIG_INPUT_EVBUG=y` (`scripts/config --enable INPUT_EVBUG`) every key press and release is printed on the screen and the USB console, after the self-test too, until the restart: power, volume up and down, the alert slider and the hall sensor (a magnet, or a flip cover):
+
+```
+[info] evbug: Event. Dev: input3 (gpio-keys), Type: 1, Code: 115 (KEY_VOLUMEUP), Value: 1
+```
+
+Value 1 is a press, 0 a release; the alert slider reports its position (`ABS_SND_PROFILE`, 0 to 2). A longer `reboot=` gives more time, and `reboot=300,bootloader` ends in fastboot mode, ready for the next image.
+
 ## What you should see
 
 White text on black, filling the screen from the top and starting again at the top when it reaches the bottom; the newest text is the block that ends above the blank line. It ends with:

@@ -134,6 +134,7 @@ Options are written with or without `CONFIG_`. Unlike Linux's script, this one c
 | `CONFIG_BOARD` | (none) | The board's name; follows from the choice |
 | `CONFIG_X86`, `CONFIG_ARM64` | (none) | The architecture; selected by the board |
 | `CONFIG_FB_CONSOLE` | Device Drivers, Graphics support | The console on a boot loader's framebuffer |
+| `CONFIG_INPUT_EVBUG` | Device Drivers, Input device support | Print every input event on the console (debugging) |
 | `CONFIG_QCOM_WDT` | Device Drivers, Watchdog Timer Support | Stop the watchdog a Qualcomm boot loader left running (arm64 only) |
 | `CONFIG_DEBUG_KERNEL` | Kernel hacking | Debug build, with assertions and the lock-order checker; off is a release build |
 | `CONFIG_SELFTEST` | Kernel hacking | Run the self-test at boot; `make test` needs it |
