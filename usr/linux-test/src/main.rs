@@ -2558,7 +2558,7 @@ fn shared_memory_process(checks: &mut Checks) {
         let stack = &raw mut STACKS[THREADS] as *mut u64;
         let top = stack.add(4096);
         top.sub(1).write(0x5eed);
-        top.sub(2).write(write_shared as usize as u64);
+        top.sub(2).write(write_shared as *const () as usize as u64);
         thread_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, top.sub(2) as u64, 0, 0, 0)
     };
     let status = if child > 0 { wait(child) } else { None };
