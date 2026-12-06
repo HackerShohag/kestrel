@@ -137,7 +137,7 @@ impl<C: ClockSource> core::ops::Sub for Instant<C> {
 }
 
 #[cfg(target_os = "none")]
-fn now() -> core::time::Duration {
+pub(crate) fn now() -> core::time::Duration {
     kestrel_core::time::now()
 }
 
@@ -145,7 +145,7 @@ fn now() -> core::time::Duration {
 static FAKE_NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[cfg(not(target_os = "none"))]
-fn now() -> core::time::Duration {
+pub(crate) fn now() -> core::time::Duration {
     core::time::Duration::from_nanos(FAKE_NOW.load(core::sync::atomic::Ordering::Acquire))
 }
 

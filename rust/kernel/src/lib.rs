@@ -49,6 +49,7 @@ pub mod error;
 pub mod fmt;
 pub mod gpio;
 pub mod init;
+pub mod input;
 pub mod io;
 pub mod irq;
 pub mod module;
