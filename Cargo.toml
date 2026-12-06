@@ -10,6 +10,7 @@ members = [
     "drivers/base",
     "drivers/clk/qcom",
     "drivers/fbcon",
+    "drivers/gpio",
     "drivers/input",
     "drivers/mfd",
     "drivers/pinctrl/qcom",
@@ -74,6 +75,7 @@ kestrel-spmi = { path = "drivers/spmi" }
 kestrel-mfd = { path = "drivers/mfd" }
 kestrel-power-reset = { path = "drivers/power/reset" }
 kestrel-input = { path = "drivers/input" }
+kestrel-gpio = { path = "drivers/gpio" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }

@@ -40,6 +40,7 @@ pub fn start() {
     );
     // Pins first: most devices have a pin state to select before probe.
     kernel::module::init(kestrel_qcom_pinctrl::MODULES);
+    kernel::module::init(kestrel_gpio::MODULES);
     kernel::module::init(kestrel_qcom_soc::MODULES);
     kernel::module::init(kestrel_qcom_clk::MODULES);
     kernel::module::init(kestrel_qcom_pmdomain::MODULES);

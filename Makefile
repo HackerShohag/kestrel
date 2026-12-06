@@ -64,6 +64,9 @@ check:
 	cargo test -p kestrel-regulator
 	cargo test -p kestrel-spmi
 	cargo test -p kestrel-mfd
+	cargo test -p kestrel-power-reset
+	cargo test -p kestrel-input
+	cargo test -p kestrel-gpio
 	cargo test -p xtask
 
 clean:
