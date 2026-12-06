@@ -26,8 +26,9 @@ use rust_alloc::vec::Vec;
 
 use crate::device::property::FwNode;
 use crate::device::{self, Bound, Core, DeviceContext, DeviceInner, Family, Normal};
+use crate::driver::bus::BusType;
 use crate::driver::{Binding, report};
-use crate::error::{ENODEV, ENXIO, EPROBE_DEFER, Error, Result};
+use crate::error::{ENODEV, ENXIO, Error, Result};
 use crate::init::PinInit;
 use crate::io::Resource;
 use crate::io::mem::IoRequest;
@@ -340,19 +341,18 @@ pub trait Driver {
 }
 
 /// A platform driver as the bus sees it.
-pub trait AnyDriver: Sync {
-    /// The driver's name.
-    fn name(&self) -> &'static str;
-    /// Which entry of the driver's table `node` matches.
-    fn match_node(&self, node: &FwNode) -> Option<usize>;
-    /// Whether it drives the device called `name` that has no node (a
-    /// device registered by name, as Linux matches them: by the driver's
-    /// name).
-    fn match_name(&self, name: &CStr) -> bool {
-        name.to_bytes() == self.name().as_bytes()
+pub use crate::driver::bus::AnyDriver;
+
+/// The platform bus type.
+#[doc(hidden)]
+pub struct Platform;
+
+impl BusType for Platform {
+    const NAME: &'static str = "platform";
+    type Base = PlatformBase;
+    fn device(base: &PlatformBase) -> &Arc<DeviceInner> {
+        &base.dev
     }
-    #[doc(hidden)]
-    fn bind(&self, base: PlatformBase, id: Option<usize>) -> Result<Binding>;
 }
 
 /// Turns a [`Driver`] into an [`AnyDriver`].
@@ -371,7 +371,7 @@ impl<T: Driver> Adapter<T> {
     }
 }
 
-impl<T: Driver + 'static> AnyDriver for Adapter<T> {
+impl<T: Driver + 'static> AnyDriver<Platform> for Adapter<T> {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -438,52 +438,17 @@ impl<T: Driver + 'static> AnyDriver for Adapter<T> {
     }
 }
 
-/// One device on the bus.
-struct Entry {
-    base: PlatformBase,
-    node: Option<FwNode>,
-    /// The device whose driver made this one of a child node, if any.
-    parent: Option<Arc<DeviceInner>>,
-    /// The driver bound to it and the binding, if any.
-    bound: Option<(&'static str, Binding)>,
-    /// A probe is running for it.
-    probing: bool,
-}
-
 /// A device as [`Bus::devices`] lists it: its name, its node if it has
 /// one, and the driver bound to it.
-pub type DeviceInfo = (CString, Option<ARef<FwNode>>, Option<&'static str>);
+pub use crate::driver::bus::DeviceInfo;
 
 /// A platform bus: its devices and its drivers.
-pub struct Bus {
-    state: crate::sync::Mutex<BusState>,
-}
-
-struct BusState {
-    devices: Vec<Entry>,
-    drivers: Vec<&'static dyn AnyDriver>,
-}
+pub type Bus = crate::driver::bus::Bus<Platform>;
 
 /// The kernel's platform bus.
 pub static BUS: Bus = Bus::new();
 
-impl Default for Bus {
-    fn default() -> Bus {
-        Bus::new()
-    }
-}
-
 impl Bus {
-    /// An empty bus.
-    pub const fn new() -> Bus {
-        Bus {
-            state: crate::sync::Mutex::__new(BusState {
-                devices: Vec::new(),
-                drivers: Vec::new(),
-            }),
-        }
-    }
-
     /// Make the devices `tree` describes and offer them to the drivers.
     /// Returns how many devices were made.
     pub fn populate(&'static self, tree: Fdt<'static>) -> usize {
@@ -503,70 +468,29 @@ impl Bus {
         found: Vec<(FwNode, Vec<Resource>)>,
         parent: Option<Arc<DeviceInner>>,
     ) {
-        let mut state = self.state.lock();
-        for (node, resources) in found {
-            let name = device_name(&node, &resources, &state.devices);
-            let (irqs, irq_names) = interrupts(&node);
-            let base = PlatformBase {
-                dev: DeviceInner::new(name, Some(node.clone())),
-                platform: Arc::new(PlatformInner {
-                    resources,
-                    irqs,
-                    irq_names,
-                    bus: self,
-                }),
-            };
-            state.devices.push(Entry {
-                base,
-                node: Some(node),
-                parent: parent.clone(),
-                bound: None,
-                probing: false,
-            });
-        }
-    }
-
-    /// Unbind and remove the devices made of `parent`'s child nodes, and
-    /// theirs, as Linux does when the driver that populated them goes.
-    fn remove_children(&'static self, parent: &Arc<DeviceInner>) {
-        loop {
-            let child = {
-                let state = self.state.lock();
-                state
-                    .devices
-                    .iter()
-                    .find(|entry| {
-                        entry
-                            .parent
-                            .as_ref()
-                            .is_some_and(|p| Arc::ptr_eq(p, parent))
-                    })
-                    .map(|entry| entry.base.dev.clone())
-            };
-            let Some(child) = child else {
-                return;
-            };
-            self.remove_children(&child);
-            let binding = {
-                let mut state = self.state.lock();
-                let index = state
-                    .devices
-                    .iter()
-                    .position(|entry| Arc::ptr_eq(&entry.base.dev, &child));
-                index.and_then(|index| state.devices.remove(index).bound)
-            };
-            if let Some((_, binding)) = binding {
-                binding.finish();
+        self.add(|adder| {
+            for (node, resources) in found {
+                let name = device_name(&node, &resources, |name| adder.taken(name));
+                let (irqs, irq_names) = interrupts(&node);
+                let base = PlatformBase {
+                    dev: DeviceInner::new(name, Some(node.clone())),
+                    platform: Arc::new(PlatformInner {
+                        resources,
+                        irqs,
+                        irq_names,
+                        bus: self,
+                    }),
+                };
+                adder.push(base, Some(node), parent.clone());
             }
-        }
+        });
     }
 
     /// Add a device that the device tree does not describe, with its
     /// resources and interrupts, as Linux's
     /// `platform_device_register_simple`: drivers called `name` bind it.
     pub fn add_device(&'static self, name: &CStr, resources: Vec<Resource>, irqs: Vec<Source>) {
-        {
-            let mut state = self.state.lock();
+        self.add(|adder| {
             let name = crate::str::CStrExt::to_cstring(name).expect("names are short");
             let base = PlatformBase {
                 dev: DeviceInner::new(name, None),
@@ -577,166 +501,15 @@ impl Bus {
                     bus: self,
                 }),
             };
-            state.devices.push(Entry {
-                base,
-                node: None,
-                parent: None,
-                bound: None,
-                probing: false,
-            });
-        }
+            adder.push(base, None, None);
+        });
         self.probe_all();
-    }
-
-    /// Add `driver` and offer it the unbound devices.
-    pub fn register(&'static self, driver: &'static dyn AnyDriver) {
-        self.state.lock().drivers.push(driver);
-        self.probe_all();
-    }
-
-    /// Unbind every device of the driver called `name` and remove it.
-    pub fn unregister(&'static self, name: &str) {
-        let bindings: Vec<(Arc<DeviceInner>, Binding)> = {
-            let mut state = self.state.lock();
-            state.drivers.retain(|driver| driver.name() != name);
-            state
-                .devices
-                .iter_mut()
-                .filter(|entry| {
-                    entry
-                        .bound
-                        .as_ref()
-                        .is_some_and(|(driver, _)| *driver == name)
-                })
-                .filter_map(|entry| Some((entry.base.dev.clone(), entry.bound.take()?.1)))
-                .collect()
-        };
-        for (dev, binding) in bindings {
-            self.remove_children(&dev);
-            binding.finish();
-        }
-    }
-
-    /// Unbind the device called `name` from its driver. False if no
-    /// driver was bound to it.
-    pub fn unbind(&'static self, name: &CStr) -> bool {
-        let binding = {
-            let mut state = self.state.lock();
-            state
-                .devices
-                .iter_mut()
-                .find(|entry| entry.base.dev_name() == name)
-                .and_then(|entry| Some((entry.base.dev.clone(), entry.bound.take()?)))
-        };
-        match binding {
-            Some((dev, (_, binding))) => {
-                // Children first: their drivers may still use the parent.
-                self.remove_children(&dev);
-                binding.finish();
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Offer the unbound devices to the drivers again.
-    pub fn reprobe(&'static self) {
-        self.probe_all();
-    }
-
-    /// The devices: their names, nodes and the drivers bound to them.
-    pub fn devices(&self) -> Vec<DeviceInfo> {
-        use crate::str::CStrExt;
-        self.state
-            .lock()
-            .devices
-            .iter()
-            .filter_map(|entry| {
-                Some((
-                    entry.base.dev_name().to_cstring().ok()?,
-                    entry.node.clone().map(ARef::from_owned),
-                    entry.bound.as_ref().map(|(driver, _)| *driver),
-                ))
-            })
-            .collect()
     }
 
     /// A device by name.
     pub fn device(&self, name: &CStr) -> Option<ARef<Device>> {
-        self.state
-            .lock()
-            .devices
-            .iter()
-            .find(|entry| entry.base.dev_name() == name)
-            .map(|entry| ARef::from_owned(PlatformFamily::make::<Normal>(entry.base.clone())))
-    }
-
-    /// Bind drivers to devices until nothing more binds.
-    fn probe_all(&'static self) {
-        loop {
-            let mut progress = false;
-            let candidates: Vec<(usize, PlatformBase, Option<FwNode>)> = {
-                let mut state = self.state.lock();
-                state
-                    .devices
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.bound.is_none() && !entry.probing)
-                    .map(|(index, entry)| {
-                        entry.probing = true;
-                        (index, entry.base.clone(), entry.node.clone())
-                    })
-                    .collect()
-            };
-            let drivers = self.state.lock().drivers.clone();
-            for (index, base, node) in candidates {
-                let mut bound = None;
-                for driver in &drivers {
-                    let id = match &node {
-                        Some(node) => match driver.match_node(node) {
-                            Some(id) => Some(id),
-                            None => continue,
-                        },
-                        None if driver.match_name(base.dev_name()) => None,
-                        None => continue,
-                    };
-                    // The driver runs with no lock held.
-                    match driver.bind(base.clone(), id) {
-                        Ok(binding) => {
-                            bound = Some((driver.name(), binding));
-                            break;
-                        }
-                        Err(error) if error == EPROBE_DEFER => break,
-                        Err(error) if error == ENODEV || error == ENXIO => {}
-                        Err(error) => {
-                            crate::pr_warn!(
-                                "{}: probe of {} failed: {:?}\n",
-                                driver.name(),
-                                base.dev_name(),
-                                error
-                            );
-                        }
-                    }
-                }
-                let mut state = self.state.lock();
-                let entry = &mut state.devices[index];
-                entry.probing = false;
-                if let Some((driver, binding)) = bound {
-                    crate::pr_info!("{}: bound to {}\n", base.dev_name(), driver);
-                    entry.bound = Some((driver, binding));
-                    progress = true;
-                }
-            }
-            if !progress {
-                return;
-            }
-        }
-    }
-}
-
-impl PlatformBase {
-    fn dev_name(&self) -> &CStr {
-        self.dev.name()
+        self.base(name)
+            .map(|base| ARef::from_owned(PlatformFamily::make::<Normal>(base)))
     }
 }
 
@@ -872,14 +645,13 @@ fn resources(node: &FwNode, outer: &[Ranges]) -> Vec<Resource> {
 /// Linux's name for a device: its first register address and its node's
 /// name (`9010000.pl031`), or the node's name; a number is added if the
 /// name is taken.
-fn device_name(node: &FwNode, resources: &[Resource], devices: &[Entry]) -> CString {
+fn device_name(node: &FwNode, resources: &[Resource], taken: impl Fn(&CStr) -> bool) -> CString {
     let short = node.node().name().split('@').next().unwrap_or("device");
     let base = match resources.first() {
         Some(resource) => CString::try_from_fmt(format_args!("{:x}.{short}", resource.start())),
         None => CString::try_from_str(short),
     }
     .unwrap_or_else(|_| CString::try_from_str("device").expect("no NUL"));
-    let taken = |name: &CString| devices.iter().any(|entry| entry.base.dev_name() == &**name);
     if !taken(&base) {
         return base;
     }

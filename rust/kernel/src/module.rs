@@ -12,7 +12,7 @@ use crate::platform;
 #[derive(Clone, Copy)]
 pub enum ModuleDriver {
     /// A platform driver.
-    Platform(&'static dyn platform::AnyDriver),
+    Platform(&'static dyn platform::AnyDriver<platform::Platform>),
 }
 
 /// A module.
