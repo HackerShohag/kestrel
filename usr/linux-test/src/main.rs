@@ -41,6 +41,7 @@ mod nr {
     pub const UNSHARE: u64 = 272;
     pub const SETNS: u64 = 308;
     pub const SETHOSTNAME: u64 = 170;
+    pub const REBOOT: u64 = 169;
     pub const FCNTL: u64 = 72;
     pub const RT_SIGTIMEDWAIT: u64 = 128;
     pub const GETCWD: u64 = 79;
@@ -179,6 +180,7 @@ mod nr {
     pub const UNSHARE: u64 = 97;
     pub const SETNS: u64 = 268;
     pub const SETHOSTNAME: u64 = 161;
+    pub const REBOOT: u64 = 142;
     pub const FCNTL: u64 = 25;
     pub const RT_SIGTIMEDWAIT: u64 = 137;
     pub const GETCWD: u64 = 17;
@@ -3684,6 +3686,35 @@ fn hostile_arguments(checks: &mut Checks) {
     );
 }
 
+/// `reboot(2)` refuses what it should, without restarting anything:
+/// wrong magic numbers, unknown commands, and callers that are not
+/// root; it takes the Ctrl-Alt-Del settings.
+fn reboot_refusals(checks: &mut Checks) {
+    const MAGIC1: u64 = 0xfee1_dead;
+    const MAGIC2: u64 = 672_274_793;
+    const RESTART: u64 = 0x0123_4567;
+    const EINVAL: i64 = -22;
+    const EPERM: i64 = -1;
+    let bad_magic = call(nr::REBOOT, 0xdead, MAGIC2, RESTART) == EINVAL
+        && call(nr::REBOOT, MAGIC1, 1, RESTART) == EINVAL;
+    let unknown = call(nr::REBOOT, MAGIC1, MAGIC2, 0x1234_5678) == EINVAL;
+    // Ctrl-Alt-Del on, then off.
+    let cad = call(nr::REBOOT, MAGIC1, MAGIC2, 0x89ab_cdef) == 0
+        && call(nr::REBOOT, MAGIC1, MAGIC2, 0) == 0;
+    let child = fork();
+    if child == 0 {
+        let dropped = call(nr::SETUID, 65534, 0, 0) == 0;
+        let refused = call(nr::REBOOT, MAGIC1, MAGIC2, RESTART) == EPERM;
+        exit(u64::from(!(dropped && refused)));
+    }
+    let unprivileged = wait(child) == Some(0);
+    checks.check(
+        "reboot",
+        bad_magic && unknown && cad && unprivileged,
+        "reboot(2) took a request it should refuse",
+    );
+}
+
 fn monotonic() -> u64 {
     let mut time = [0u64; 2];
     call(nr::CLOCK_GETTIME, 1, time.as_mut_ptr() as u64, 0);
@@ -4028,6 +4059,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     change_root(&mut checks);
     tracing(&mut checks);
     hostile_arguments(&mut checks);
+    reboot_refusals(&mut checks);
 
     #[cfg(target_arch = "x86_64")]
     {

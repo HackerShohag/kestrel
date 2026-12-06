@@ -92,6 +92,23 @@ pub fn kernel_restart(cmd: Option<&str>) -> ! {
     kestrel_core::power::reset()
 }
 
+/// Stop the machine, after telling the drivers (`kernel_halt`). Under
+/// QEMU that ends the emulator; real hardware stops running.
+#[cfg(target_os = "none")]
+pub fn kernel_halt() -> ! {
+    call_reboot_notifiers(SYS_HALT, None);
+    kestrel_core::power::exit(kestrel_core::power::ExitCode::Success)
+}
+
+/// Switch the machine off, after telling the drivers
+/// (`kernel_power_off`). The core has no way to cut the power yet, so
+/// it stops the machine as [`kernel_halt`] does; QEMU ends.
+#[cfg(target_os = "none")]
+pub fn kernel_power_off() -> ! {
+    call_reboot_notifiers(SYS_POWER_OFF, None);
+    kestrel_core::power::exit(kestrel_core::power::ExitCode::Success)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

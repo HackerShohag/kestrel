@@ -102,7 +102,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - `/dev/input/eventN` (`kestrel-linux`'s `evdev`), with Linux's event format, frames, overflow handling, grabs, clocks and ioctls, including the absolute axes'.
 - Translated from Linux: the SPMI PMIC arbiter, the Qualcomm SPMI PMICs, the PON's restart reason with the reboot-mode library, the PMIC power key and volume-down key, the PMIC RTC, the PMIC GPIOs, gpio-keys and the PL061 GPIO controller. Each has a host test against simulated hardware.
 - On QEMU `virt` the power button works end to end: `cargo xtask test` presses it through QEMU's monitor when the self-test asks, and the self-test reads the press and the release from `/dev/input/eventN`.
-- `reboot=SECONDS,COMMAND` on the kernel command line restarts with a command for the reboot notifiers, as `reboot(2)` would: on the OnePlus 6 `bootloader` is meant to restart into fastboot.
+- `reboot(2)`: root's programs restart, halt or switch off the machine (`LINUX_REBOOT_CMD_RESTART2` passes a command to the drivers; in a PID namespace of its own the request ends the namespace's first process, as in Linux), so BusyBox's `reboot -f` works. `reboot=SECONDS,COMMAND` on the kernel command line does the same after the self-test: on the OnePlus 6 `bootloader` is meant to restart into fastboot. Without a way to cut the power, switching off stops the machine as halting does.
 - On the phone (build of 2026-12-06): the arbiter (version 5) finds the four SPMI slaves and the PM8998 (v2.0) and PMI8998 (v2.1) report their revisions. The keys, the PMIC clock and the restart reason wait for the next run.
 
 Fixed

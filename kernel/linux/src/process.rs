@@ -3865,6 +3865,60 @@ impl Process {
             Call::Tee => self.tee(a[0], a[1], a[2], a[3]),
             Call::Vmsplice => self.vmsplice(a[0], a[1], a[2], a[3]),
             Call::CopyFileRange => self.copy_file_range(a),
+            Call::Reboot => {
+                const MAGIC1: u32 = 0xfee1_dead;
+                const MAGIC2: [u32; 4] = [672_274_793, 85_072_278, 369_367_448, 537_993_216];
+                const CMD_RESTART: u32 = 0x0123_4567;
+                const CMD_HALT: u32 = 0xcdef_0123;
+                const CMD_CAD_ON: u32 = 0x89ab_cdef;
+                const CMD_CAD_OFF: u32 = 0;
+                const CMD_POWER_OFF: u32 = 0x4321_fedc;
+                const CMD_RESTART2: u32 = 0xa1b2_c3d4;
+                // CAP_SYS_BOOT.
+                if self.shared.ids().euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                let (magic1, magic2, cmd) = (a[0] as u32, a[1] as u32, a[2] as u32);
+                if magic1 != MAGIC1 || !MAGIC2.contains(&magic2) {
+                    return Err(Errno::EINVAL);
+                }
+                // reboot_pid_ns: in a namespace of its own, the request
+                // ends the namespace's first process instead.
+                if self.pid_namespace().level() > 0 {
+                    let number = match cmd {
+                        CMD_RESTART | CMD_RESTART2 => signal::SIGHUP,
+                        CMD_POWER_OFF | CMD_HALT => signal::SIGINT,
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    family::kill(&self.shared, 1, number)?;
+                    return Ok(0);
+                }
+                match cmd {
+                    CMD_RESTART => kernel::reboot::kernel_restart(None),
+                    CMD_RESTART2 => {
+                        // The command, up to 255 bytes or its end.
+                        let mut command = Vec::new();
+                        let mut byte = [0u8];
+                        while command.len() < 255 {
+                            self.memory()
+                                .read(a[3] + command.len() as u64, &mut byte)
+                                .map_err(|_| Errno::EFAULT)?;
+                            if byte[0] == 0 {
+                                break;
+                            }
+                            command.push(byte[0]);
+                        }
+                        let command = String::from_utf8_lossy(&command).into_owned();
+                        kernel::reboot::kernel_restart(Some(&command))
+                    }
+                    CMD_HALT => kernel::reboot::kernel_halt(),
+                    CMD_POWER_OFF => kernel::reboot::kernel_power_off(),
+                    // Ctrl-Alt-Del is the console's business, which has
+                    // none: either setting is taken.
+                    CMD_CAD_ON | CMD_CAD_OFF => Ok(0),
+                    _ => Err(Errno::EINVAL),
+                }
+            }
             Call::Sethostname | Call::Setdomainname => {
                 const NAME_MAX: u64 = 64;
                 if self.shared.ids().euid != 0 {
