@@ -247,10 +247,18 @@ fn check_safety_comments(root: &Path, file: &Path, text: &str, problems: &mut Ve
 
 /// What every file has to say in its first lines.
 const LICENSE: &str = "SPDX-License-Identifier: GPL-2.0-only";
-const COPYRIGHT_MARK: &str = "Copyright (";
+const COPYRIGHT_MARK: &str = "Copyright ";
 /// The copyright lines must start within this many lines of the top. A
 /// file derived from somebody else's work describes that first.
 const HEADER_LINES: usize = 25;
+
+/// Whether `line` states a copyright: `Copyright (C) 2026 ...`, or the
+/// form some Linux files use, kept as they wrote it, `Copyright 2005 ...`.
+fn is_copyright_line(line: &str) -> bool {
+    line.split_once(COPYRIGHT_MARK).is_some_and(|(_, rest)| {
+        rest.starts_with('(') || rest.starts_with(|c: char| c.is_ascii_digit())
+    })
+}
 
 /// The first line a file of this kind must have: the license identifier
 /// in the comment style Linux uses for the file type
@@ -402,11 +410,7 @@ fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), 
                 relative(root, &file)
             ));
         }
-        if !text
-            .lines()
-            .take(HEADER_LINES)
-            .any(|line| line.contains(COPYRIGHT_MARK))
-        {
+        if !text.lines().take(HEADER_LINES).any(is_copyright_line) {
             problems.push(format!(
                 "{}: no copyright line near the top: name who wrote it, or whose work it is derived from",
                 relative(root, &file)
@@ -418,7 +422,18 @@ fn check_license_headers(root: &Path, problems: &mut Vec<String>) -> Result<(), 
 
 #[cfg(test)]
 mod license_tests {
-    use super::compatible_license_line;
+    use super::{compatible_license_line, is_copyright_line};
+
+    #[test]
+    fn copyright_lines_are_recognized_in_both_forms() {
+        assert!(is_copyright_line(
+            "// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>"
+        ));
+        assert!(is_copyright_line(" * Copyright (c) 2009 Nokia Corporation"));
+        assert!(is_copyright_line("// Copyright 2005 Phil Blundell"));
+        assert!(!is_copyright_line("// Copyright holders are named below."));
+        assert!(!is_copyright_line("// No copyright here"));
+    }
 
     #[test]
     fn files_from_linux_keep_licenses_gpl_code_may_use() {

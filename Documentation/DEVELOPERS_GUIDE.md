@@ -1157,7 +1157,7 @@ Credit goes to whoever did the work:
 - A file derived from somebody else's work (a device tree written from Linux's, a list taken from a vendor's sources) carries *their* copyright lines, says what it is derived from and who wrote that, and gets an entry in `CREDITS`. Do not put your own name on it in their place.
 - Generated files (`Cargo.lock`) and the license texts carry no header.
 
-`cargo xtask audit` checks every file git tracks: the first line, and a copyright line within the first 25 lines.
+`cargo xtask audit` checks every file git tracks: the first line, and a copyright line within the first 25 lines (`Copyright (C) YEAR ...`, or `Copyright YEAR ...` where the Linux file it comes from writes it that way).
 
 ## 12. Not implemented yet
 
