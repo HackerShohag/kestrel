@@ -161,6 +161,7 @@ fn consumers_get_lines_with_their_polarity_and_never_reserved_ones() {
             functions: &FUNCTIONS,
             strict: true,
             dt_map_type: MapType::ConfigsGroup,
+            custom_params: &[],
         },
         Arc::new(Pins),
     )

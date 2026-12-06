@@ -698,7 +698,7 @@ fn device_name(node: &FwNode, resources: &[Resource], taken: impl Fn(&CStr) -> b
 /// parent, followed until a node with `#interrupt-cells`. So the
 /// functions of a chip below an interrupt controller (a PMIC's power key
 /// below the SPMI arbiter) get its interrupts without naming it.
-fn interrupt_parent(node: &FwNode) -> Option<FwNode> {
+pub(crate) fn interrupt_parent(node: &FwNode) -> Option<FwNode> {
     let mut child = node.clone();
     // A tree whose `interrupt-parent` links form a cycle ends here.
     for _ in 0..64 {

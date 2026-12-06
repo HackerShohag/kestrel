@@ -133,6 +133,7 @@ impl platform::Driver for Controller {
             functions: &FUNCTIONS,
             strict: true,
             dt_map_type: MapType::ConfigsGroup,
+            custom_params: &[("vendor,strength", PIN_CONFIG_END + 1, 0)],
         };
         register(node, desc, Arc::new(Ops))
     }
@@ -190,6 +191,7 @@ fn devices_get_their_pins_before_probe_and_own_them_while_bound() {
     tree.strings("pins", &["gpio1"]);
     tree.cells("drive-strength", &[8]);
     tree.flag("bias-pull-up");
+    tree.cells("vendor,strength", &[3]);
     tree.end();
     tree.end();
     tree.begin("dev-init");
@@ -241,6 +243,8 @@ fn devices_get_their_pins_before_probe_and_own_them_while_bound() {
             // In the order of Linux's table of properties.
             format!("config gpio1 {PIN_CONFIG_BIAS_PULL_UP} 1").as_str(),
             format!("config gpio1 {PIN_CONFIG_DRIVE_STRENGTH} 8").as_str(),
+            // Then the controller's own.
+            format!("config gpio1 {} 3", PIN_CONFIG_END + 1).as_str(),
             // device-b wants the UART pins device-a holds: it does not
             // probe.
         ]

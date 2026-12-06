@@ -430,6 +430,13 @@ pub fn find_host(node: &FwNode) -> Option<Arc<IrqDomain>> {
         .cloned()
 }
 
+/// The interrupt controller `node`'s interrupts go to, Linux's
+/// `of_irq_find_parent`: its `interrupt-parent`, or else the nearest
+/// ancestor with `#interrupt-cells`.
+pub fn of_irq_find_parent(node: &FwNode) -> Option<FwNode> {
+    crate::platform::interrupt_parent(node)
+}
+
 /// Map interrupt `specifier` of controller `controller` (a device's
 /// `interrupts` entry), Linux's `irq_create_of_mapping`. `EPROBE_DEFER`
 /// while the controller has no domain.

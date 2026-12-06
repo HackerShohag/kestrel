@@ -814,6 +814,7 @@ pub fn msm_pinctrl_probe<'bound>(
             functions: soc.functions,
             strict: true,
             dt_map_type: MapType::ConfigsGroup,
+            custom_params: &[],
         },
         pctrl.clone(),
     )

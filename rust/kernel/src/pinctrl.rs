@@ -93,6 +93,9 @@ pub mod pinconf_generic {
     /// Slew rate.
     pub const PIN_CONFIG_SLEW_RATE: u32 = 28;
 
+    /// The last generic parameter; drivers number their own above it.
+    pub const PIN_CONFIG_END: u32 = 0x7f;
+
     /// `pinconf_to_config_packed`.
     pub const fn packed(param: u32, argument: u32) -> u64 {
         ((argument as u64) << 8) | (param as u64 & 0xff)
@@ -196,6 +199,9 @@ pub struct PinctrlDesc {
     pub strict: bool,
     /// How its configuration nodes are read.
     pub dt_map_type: MapType,
+    /// Its own configuration properties (name, parameter, default),
+    /// read after the generic ones: Linux's `custom_params`.
+    pub custom_params: &'static [(&'static str, u32, u32)],
 }
 
 /// What a pin controller driver does: Linux's `pinctrl_ops`,
@@ -481,10 +487,11 @@ fn string_list(node: &FwNode, name: &str) -> Option<Vec<&'static str>> {
     )
 }
 
-/// `pinconf_generic_parse_dt_config`.
-fn parse_dt_config(node: &FwNode) -> Vec<u64> {
+/// `pinconf_generic_parse_dt_config`: the generic properties, then the
+/// controller's own.
+fn parse_dt_config(node: &FwNode, custom: &[(&'static str, u32, u32)]) -> Vec<u64> {
     let mut configs = Vec::new();
-    for &(property, param, default) in pinconf_generic::DT_PARAMS {
+    for &(property, param, default) in pinconf_generic::DT_PARAMS.iter().chain(custom) {
         let Some(value) = node.node().property(property) else {
             continue;
         };
@@ -523,7 +530,7 @@ fn subnode_to_settings(
         },
     };
     let function = node.node().string("function");
-    let configs = parse_dt_config(node);
+    let configs = parse_dt_config(node, pctldev.desc.custom_params);
     for target in targets {
         if let Some(function) = function {
             // `pinmux_map_to_setting`.

@@ -60,6 +60,15 @@ pub trait GpioChipOps: Send + Sync + 'static {
     fn to_irq(&self, _offset: u32) -> Result<u32> {
         Err(ENXIO)
     }
+    /// The line and flags a specifier's arguments (after the chip's
+    /// phandle) name, Linux's `of_xlate`; by default the first is the
+    /// line and the second the flags (`of_gpio_simple_xlate`).
+    fn of_xlate(&self, args: &[u32]) -> Result<(u32, u32)> {
+        match args {
+            [offset, flags, ..] => Ok((*offset, *flags)),
+            _ => Err(EINVAL),
+        }
+    }
 }
 
 /// A GPIO chip, Linux's `struct gpio_chip` without the operations.
@@ -396,16 +405,12 @@ pub mod consumer {
                 let args = cells.get(at + 1..at + 1 + count).ok_or(EINVAL)?;
                 if entry == index {
                     let gdev = find_chip(&chip_node).ok_or(EPROBE_DEFER)?;
-                    // `of_gpio_simple_xlate`.
-                    let [offset, flags, ..] = args else {
-                        return Err(EINVAL);
-                    };
-                    if *offset >= gdev.chip.ngpio {
+                    let (offset, mut flags) = gdev.ops.of_xlate(args)?;
+                    if offset >= gdev.chip.ngpio {
                         return Err(EINVAL);
                     }
-                    let mut flags = *flags;
                     flags_quirks(node, name, &mut flags);
-                    return Ok((gdev, *offset, flags));
+                    return Ok((gdev, offset, flags));
                 }
                 entry += 1;
                 at += 1 + count;
