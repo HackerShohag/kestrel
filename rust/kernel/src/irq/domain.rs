@@ -50,6 +50,8 @@ pub const IRQ_TYPE_EDGE_BOTH: u32 = IRQ_TYPE_EDGE_RISING | IRQ_TYPE_EDGE_FALLING
 pub const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
 /// Low level.
 pub const IRQ_TYPE_LEVEL_LOW: u32 = 8;
+/// Either level.
+pub const IRQ_TYPE_LEVEL_MASK: u32 = IRQ_TYPE_LEVEL_LOW | IRQ_TYPE_LEVEL_HIGH;
 /// The trigger bits.
 pub const IRQ_TYPE_SENSE_MASK: u32 = 0xf;
 
@@ -68,7 +70,7 @@ pub enum Flow {
 impl Flow {
     /// The flow a trigger needs.
     pub fn of(flow_type: u32) -> Flow {
-        if flow_type & (IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_LEVEL_LOW) != 0 {
+        if flow_type & IRQ_TYPE_LEVEL_MASK != 0 {
             Flow::Level
         } else {
             Flow::Edge
