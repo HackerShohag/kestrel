@@ -45,7 +45,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.2 | `kestrel-rfl` foundation: devices, properties, the platform bus over the device tree, `IoMem`, interrupts, `Devres`, initialisers, locks, printing | done |
 | 5.3 | RTC class, PL031 and CMOS, a real wall clock | done |
 | 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | done |
-| 5.5 | Phone: regulators, power domains, pin control and GPIO | in progress |
+| 5.5 | Phone: regulators, power domains, pin control and GPIO | done |
 | 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | todo |
 | 5.7 | Phone: GENI UART and I2C | todo |
 | 5.8 | Phone: SMMUv2 in the core, firmware calls | todo |

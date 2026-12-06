@@ -96,6 +96,17 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-06: milestone 5.5, the OnePlus 6's regulators, pins and GPIOs
+
+- `kestrel-rfl` gained regulators (`kernel::regulator`: consumers with Linux's Rust API, providers shaped like Linux's C API, with Linux's rules for constraints, enable counts, voltages, loads, modes, supplies and enable GPIOs), interrupt domains (`kernel::irq::domain`: interrupt controllers behind the GIC with level and edge flows), pin control (`kernel::pinctrl`: pin ownership, muxes and generic configuration from the device tree, hogs, and the `init` or `default` state selected by the platform bus before probe) and GPIOs (`kernel::gpio`: chips, consumer descriptors with Linux's polarity rules, reserved lines, lines held as interrupts).
+- Translated from Linux: the RPMh regulators (PM8998, PMI8998 and PM8005), fixed regulators and the TLMM (`pinctrl-msm.c` with the SDM845's tables). The TLMM never touches the lines the device tree reserves for the secure world, not even to read them. Each has a host test against simulated hardware.
+- On the phone: the TLMM binds with 143 usable lines and 8 reserved ones; the battery rail, the always-on 1.8 V rail, and the touchscreen and panel switches register; the three PMICs' RPMh regulators register and set the voltages Linux sets (self-test PASS, 119 tests).
+
+Fixed
+
+- **Every lock of `kestrel-rfl` was one class to the lock-order checker**: its `SpinLock` and `Mutex` did not pass their caller's location to the core's constructors, so holding any two at once was reported as one lock taken twice. The first code to do so, the regulator core setting a panel switch's GPIO, made the phone panic with interrupts masked, before the USB console could send the message. Each lock now has the class of the line that creates it, as in Linux, and the lock-order self-test checks it.
+- The regulator core sets an enable GPIO under a mutex rather than a spin lock, as Linux does, since a GPIO chip may sleep.
+
 #### 2026-12-05: milestone 5.4, the OnePlus 6's clocks, power domains and resets
 
 - The phone's device tree is Linux 7.3.5's own, unchanged (`sdm845.dtsi` and the rest, listed in `FROM-LINUX`, with the `dt-bindings` headers); `cargo xtask bootimg` runs it through `cpp` and `dtc` as Linux's build does. The kernel makes 121 platform devices from it.
