@@ -160,6 +160,26 @@ fn consumers_find_clocks_and_rates_follow_parents() {
     // A rate neither input reaches is refused, and nothing changes.
     assert!(core.set_rate(Hertz(7_000_000)).is_err());
     assert_eq!(core.rate(), Hertz(9_600_000));
+    // Rounding asks without changing anything; a gate that passes rates
+    // to its parent (a branch over an RCG) rounds as the parent would.
+    struct Gate;
+    impl ClkOps for Gate {}
+    let gate = provider::register(
+        None,
+        ClkInitData {
+            name: CString::try_from_str("a_gate").unwrap(),
+            parents: vec![ParentData::hw(&hw)],
+            flags: provider::flags::CLK_SET_RATE_PARENT,
+        },
+        Arc::new(Gate),
+    )
+    .unwrap();
+    let gate = Clk::from_hw(&gate);
+    assert_eq!(gate.round_rate(Hertz(4_800_000)), Hertz(4_800_000));
+    assert_eq!(gate.round_rate(Hertz(7_000_000)), Hertz(0));
+    assert_eq!(core.round_rate(Hertz(2_400_000)), Hertz(2_400_000));
+    assert_eq!(core.rate(), Hertz(9_600_000));
+    drop(gate);
     let half = provider::lookup("a_half").unwrap();
     let crystal = provider::lookup("a_xo").unwrap();
     assert!(crystal.is_enabled());

@@ -578,6 +578,34 @@ fn disable_locked(core: &Arc<ClkCore>) {
     }
 }
 
+/// The rate `core` would get if asked for `rate`, changing nothing:
+/// Linux's `clk_core_round_rate_nolock`. A clock that passes its rate to
+/// its parent (`CLK_SET_RATE_PARENT`) gets what the parent would.
+fn round_locked(core: &Arc<ClkCore>, rate: u64, depth: u32) -> Result<u64> {
+    if depth > 64 {
+        return Err(EINVAL);
+    }
+    let parent = current_parent(core);
+    let parent_rate = parent.as_ref().map_or(0, |parent| rate_of(parent, 0));
+    let mut request = RateRequest {
+        rate,
+        min_rate: 0,
+        max_rate: u64::MAX,
+        best_parent_rate: parent_rate,
+        best_parent: None,
+    };
+    let current = core.ops.recalc_rate(parent_rate);
+    core.ops.determine_rate(&mut request, core.flags, current)?;
+    if core.flags & provider::flags::CLK_SET_RATE_PARENT != 0
+        && request.best_parent.is_none()
+        && request.rate == request.best_parent_rate
+        && let Some(parent) = &parent
+    {
+        return round_locked(parent, request.best_parent_rate, depth + 1);
+    }
+    Ok(request.rate)
+}
+
 fn set_rate_locked(core: &Arc<ClkCore>, rate: u64, depth: u32) -> Result {
     if depth > 64 {
         return Err(EINVAL);
@@ -749,6 +777,13 @@ impl Clk {
     /// The clock's rate.
     pub fn rate(&self) -> Hertz {
         Hertz(rate_of(&self.core, 0) as c_ulong)
+    }
+
+    /// The rate the clock would get if asked for `rate`, changing
+    /// nothing: `clk_round_rate`. 0 if it cannot tell.
+    pub fn round_rate(&self, rate: Hertz) -> Hertz {
+        let _change = CHANGE.lock();
+        Hertz(round_locked(&self.core, rate.0, 0).unwrap_or(0) as c_ulong)
     }
 
     /// Set the clock's rate, as close to `rate` as it can.
