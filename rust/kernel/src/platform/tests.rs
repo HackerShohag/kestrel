@@ -17,6 +17,11 @@ use crate::of;
 use crate::testing::FdtBuilder;
 
 static CHILDREN_MADE: AtomicU32 = AtomicU32::new(0);
+/// What the children found their parent's driver shares, summed.
+static CHILDREN_SHARED: AtomicU32 = AtomicU32::new(0);
+/// The parent, as a child saw it.
+static PARENT_SEEN: crate::sync::SpinLock<Option<crate::sync::aref::ARef<crate::device::Device>>> =
+    crate::sync::SpinLock::__new(None);
 static CHILDREN_DROPPED: AtomicU32 = AtomicU32::new(0);
 
 struct ParentDriver;
@@ -50,6 +55,7 @@ impl Driver for ParentDriver {
         dev: &'bound Device<Core<'_>>,
         _info: Option<&'bound ()>,
     ) -> impl PinInit<(), Error> + 'bound {
+        dev.as_ref().share(rust_alloc::sync::Arc::new(7u32));
         CHILDREN_MADE.fetch_add(dev.populate_children()? as u32, Ordering::AcqRel);
         Ok(())
     }
@@ -61,9 +67,14 @@ impl Driver for ChildDriver {
     const OF_ID_TABLE: Option<of::IdTable<()>> = Some(&CHILD_TABLE);
 
     fn probe<'bound>(
-        _dev: &'bound Device<Core<'_>>,
+        dev: &'bound Device<Core<'_>>,
         _info: Option<&'bound ()>,
     ) -> impl PinInit<ChildData, Error> + 'bound {
+        let parent = dev.as_ref().parent().ok_or(crate::error::ENODEV)?;
+        assert!(parent.shared::<u64>().is_none(), "only what was shared");
+        let shared = parent.shared::<u32>().ok_or(crate::error::ENODEV)?;
+        CHILDREN_SHARED.fetch_add(*shared, Ordering::AcqRel);
+        *PARENT_SEEN.lock() = Some(parent);
         Ok(ChildData)
     }
 }
@@ -108,8 +119,12 @@ fn a_driver_populates_its_children_and_they_go_with_it() {
             .any(|(name, _, _)| name.to_str() == Ok("clock-controller"))
     );
 
+    assert_eq!(CHILDREN_SHARED.load(Ordering::Acquire), 14);
+
     assert!(bus.unbind(c"40000.rsc"));
     assert_eq!(CHILDREN_DROPPED.load(Ordering::Acquire), 2);
+    let parent = PARENT_SEEN.lock().take().unwrap();
+    assert!(parent.shared::<u32>().is_none(), "shared only while bound");
     assert_eq!(
         bus.devices().len(),
         1,

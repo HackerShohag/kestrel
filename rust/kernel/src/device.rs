@@ -160,6 +160,9 @@ pub struct DeviceInner {
     /// The register map the bound driver registered for the device, for
     /// its children to find (Linux's devres-managed regmap).
     regmap: kestrel_core::sync::SpinLock<Option<crate::regmap::Regmap>>,
+    /// What the bound driver shares with the drivers of the devices it
+    /// made (see [`Device::share`]).
+    shared: kestrel_core::sync::SpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>,
 }
 
 impl DeviceInner {
@@ -181,6 +184,7 @@ impl DeviceInner {
             kept: kestrel_core::sync::SpinLock::new(rust_alloc::vec::Vec::new()),
             parent,
             regmap: kestrel_core::sync::SpinLock::new(None),
+            shared: kestrel_core::sync::SpinLock::new(None),
         })
     }
 
@@ -201,9 +205,11 @@ impl DeviceInner {
         self.binding.fetch_add(1, Ordering::AcqRel);
         let kept = core::mem::take(&mut *self.kept.lock());
         let regmap = self.regmap.lock().take();
+        let shared = self.shared.lock().take();
         // Dropped outside the lock: a value's drop may take a while.
         drop(kept);
         drop(regmap);
+        drop(shared);
     }
 
     /// Keep `map` as the device's register map until the driver is
@@ -279,6 +285,13 @@ impl<Ctx: DeviceContext> Device<Ctx> {
             .map(|parent| ARef::from_owned(Device::from_inner(parent)))
     }
 
+    /// What the device's bound driver shares (see [`Device::share`]), if
+    /// it shares a `T`.
+    pub fn shared<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let shared = self.inner().shared.lock().clone()?;
+        shared.downcast::<T>().ok()
+    }
+
     /// The name of the driver bound to it, if any.
     pub fn driver_name(&self) -> Option<&'static str> {
         *self.inner().driver.lock()
@@ -344,6 +357,15 @@ impl<Ctx: DeviceContext> Device<Ctx> {
 }
 
 impl Device<Bound> {
+    /// Share `data` with the drivers of the devices this device's driver
+    /// makes, until it is unbound. In Linux those drivers read their
+    /// parent's driver data (`dev_get_drvdata(dev->parent)`); here the
+    /// driver data lives with the binding, so the driver shares what its
+    /// children need, and they get it with [`Device::shared`].
+    pub fn share<T: core::any::Any + Send + Sync>(&self, data: Arc<T>) {
+        *self.inner().shared.lock() = Some(data);
+    }
+
     /// The number of the binding this reference was made under, for
     /// device resources.
     pub(crate) fn binding(&self) -> u64 {
