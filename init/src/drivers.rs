@@ -46,6 +46,7 @@ pub fn start() {
     kernel::module::init(kestrel_regulator::MODULES);
     kernel::module::init(kestrel_spmi::MODULES);
     kernel::module::init(kestrel_mfd::MODULES);
+    kernel::module::init(kestrel_power_reset::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();
     kestrel_linux::evdev::init();

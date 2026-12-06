@@ -90,6 +90,7 @@ dependencies = [
  "kestrel-linux",
  "kestrel-mem",
  "kestrel-mfd",
+ "kestrel-power-reset",
  "kestrel-qcom-clk",
  "kestrel-qcom-pinctrl",
  "kestrel-qcom-pmdomain",
@@ -147,6 +148,15 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-vfs",
+]
+
+[[package]]
+name = "kestrel-power-reset"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-mfd",
+ "kestrel-rfl",
 ]
 
 [[package]]

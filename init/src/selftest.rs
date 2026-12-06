@@ -378,6 +378,7 @@ const TESTS: &[(&str, Test)] = &[
         "qcom: the PMICs report their revision",
         rtc::pmics_report_their_revision,
     ),
+    ("qcom: the PMICs' functions bind", rtc::pmic_functions_bind),
 ];
 
 /// Run every test and return the number of failures.

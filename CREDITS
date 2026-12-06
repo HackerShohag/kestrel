@@ -73,6 +73,18 @@ D: drivers/pinctrl/qcom/src/pinctrl_msm.rs is translated from Linux 7.3.5's
 D: drivers/pinctrl/qcom/pinctrl-msm.c and pinctrl-msm.h. Copyright (c) 2013,
 D: Sony Mobile Communications AB; Copyright (c) 2013, The Linux Foundation.
 
+N: Linaro and the other authors of Linux's Qualcomm PON driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/power/reset/qcom-pon.c
+D: drivers/power/reset/src/qcom_pon.rs is translated from Linux 7.3.5's
+D: drivers/power/reset/qcom-pon.c. Copyright (c) 2017-18 Linaro Limited.
+
+N: Andy Yan and the other authors of Linux's reboot-mode library
+E: andy.yan@rock-chips.com
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/power/reset/reboot-mode.c
+D: drivers/power/reset/src/reboot_mode.rs is translated from Linux 7.3.5's
+D: drivers/power/reset/reboot-mode.c. Copyright (c) 2016, Fuzhou Rockchip
+D: Electronics Co., Ltd.
+
 N: The authors of the Linux device trees for the OnePlus 6 and 6T
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
 D: arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi and sdm845-oneplus-enchilada.dts,

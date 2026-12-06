@@ -35,6 +35,7 @@ kestrel-qcom-pmdomain.workspace = true
 kestrel-regulator.workspace = true
 kestrel-spmi.workspace = true
 kestrel-mfd.workspace = true
+kestrel-power-reset.workspace = true
 kestrel-fbcon.workspace = true
 kestrel-vfs.workspace = true
 kestrel-blk.workspace = true

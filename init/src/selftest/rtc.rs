@@ -354,3 +354,36 @@ pub fn pmics_report_their_revision() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// On a Qualcomm SoC, the PMICs' functions that have drivers bind: the
+/// power-on peripheral, with its reboot modes.
+pub fn pmic_functions_bind() -> Result<(), String> {
+    let Some(tree) = kestrel_core::boot::device_tree() else {
+        kestrel_core::kprintln!("        (no device tree; not exercised)");
+        return Ok(());
+    };
+    let devices = kernel::platform::BUS.devices();
+    let bound = |driver: &str| {
+        devices
+            .iter()
+            .filter(|(_, _, bound)| *bound == Some(driver))
+            .count()
+    };
+    let mut expected = 0;
+    tree.for_each(&mut |node| {
+        if node.is_enabled() && node.is_compatible("qcom,pm8998-pon") {
+            expected += 1;
+        }
+        true
+    });
+    if expected == 0 {
+        kestrel_core::kprintln!("        (no PMIC power-on peripheral here; not exercised)");
+        return Ok(());
+    }
+    check!(
+        bound("qcom-pon") == expected,
+        "{} of {expected} PON peripherals bound",
+        bound("qcom-pon")
+    );
+    Ok(())
+}

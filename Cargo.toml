@@ -13,6 +13,7 @@ members = [
     "drivers/mfd",
     "drivers/pinctrl/qcom",
     "drivers/pmdomain/qcom",
+    "drivers/power/reset",
     "drivers/regulator",
     "drivers/rtc",
     "drivers/soc/qcom",
@@ -70,6 +71,7 @@ kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
 kestrel-regulator = { path = "drivers/regulator" }
 kestrel-spmi = { path = "drivers/spmi" }
 kestrel-mfd = { path = "drivers/mfd" }
+kestrel-power-reset = { path = "drivers/power/reset" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }
