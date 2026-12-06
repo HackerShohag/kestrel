@@ -27,7 +27,7 @@ fastboot getvar current-slot
 fastboot boot target/boards/oneplus-enchilada/boot.img
 ```
 
-`fastboot boot` loads the image into RAM and starts it. No partition is written, and after the restart the phone boots what it booted before. Read "If the boot loader refuses the image" below before the first try.
+`fastboot boot` loads the image into RAM and starts it. No partition is written, and after the restart the phone boots what it booted before. To have it come back to fastboot mode instead, ready for the next image, give the restart a command: `reboot=30,bootloader` (the PMIC's power-on block keeps the reason across the restart, as with Linux's `reboot bootloader`). Read "If the boot loader refuses the image" below before the first try.
 
 ## What you should see
 

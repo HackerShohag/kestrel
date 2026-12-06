@@ -30,8 +30,8 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | Interrupt domains | `kernel::irq::domain`: interrupt controllers behind the GIC, virtual interrupt numbers, level and edge flows, device tree mapping | 5.5 | done, works on the phone |
 | Pin control and GPIO | `kernel::pinctrl` (pin ownership, mux and generic configuration from the device tree, states selected by the platform bus before probe, hogs) and `kernel::gpio` (chips, consumer descriptors with Linux's polarity rules, reserved lines, lines locked as interrupts) | 5.5 | done, works on the phone |
 | SPMI bus | `kernel::spmi` (Kestrel's, shaped like Linux's C API): controllers, devices by USID, register access, and a regmap over it | 5.6 | done, works on the phone |
-| Input | `kernel::input` (Kestrel's, shaped like Linux's input core): keys, switches and absolute axes with Linux's event filtering and frames; `/dev/input/eventN` with Linux's evdev ioctls | 5.6 | done, end to end on QEMU `virt` (the power button); phone run pending. Autorepeat, force feedback and multi-touch slots left out; devices registered after boot get no `/dev/input` node yet |
-| Reboot notifiers, reboot mode | `kernel::reboot` (`register_reboot_notifier`, `kernel_restart`) and the reboot-mode library (`mode-*` properties) | 5.6 | done in host tests; phone run pending. No sysfs |
+| Input | `kernel::input` (Kestrel's, shaped like Linux's input core): keys, switches and absolute axes with Linux's event filtering and frames; `/dev/input/eventN` with Linux's evdev ioctls | 5.6 | done, end to end on QEMU `virt` (the power button); binds on the phone. Autorepeat, force feedback and multi-touch slots left out; devices registered after boot get no `/dev/input` node yet |
+| Reboot notifiers, reboot mode | `kernel::reboot` (`register_reboot_notifier`, `kernel_restart`) and the reboot-mode library (`mode-*` properties) | 5.6 | done, works on the phone (`reboot=30,bootloader` restarts into fastboot). No sysfs |
 | I2C bus | I2C controllers and clients | 5.7 | todo |
 | Serial | UART drivers and the tty layer | 5.7 | todo |
 | IOMMU (SMMUv2) | DMA confinement on the phone (in the core) | 5.8 | todo |
@@ -60,10 +60,10 @@ All Route B from Linux 7.3.5 unless noted.
 | TLMM pin control and GPIO | `drivers/pinctrl/qcom/pinctrl-msm.c`, `pinctrl-sdm845.c` | Pins of every peripheral, GPIO interrupts | 5.5 | done, works on the phone. GPIO wakeup through the PDC and the PS_HOLD restart handler left out |
 | SPMI controller | `drivers/spmi/spmi-pmic-arb.c` | PMIC access | 5.6 | done, works on the phone (arbiter v5, four slaves). Versions 1 and 7+ refused |
 | PMICs | `drivers/mfd/qcom-spmi-pmic.c` | The PM8998 and PMI8998 and their functions | 5.6 | done, works on the phone (revisions read: PM8998 v2.0, PMI8998 v2.1) |
-| PMIC power key and volume down | `drivers/input/misc/pm8941-pwrkey.c` | Keys | 5.6 | done in host tests; phone run pending. No suspend or wake-up |
-| PMIC GPIO, volume up, alert slider, hall sensor | `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`, `drivers/input/keyboard/gpio_keys.c` | Keys | 5.6 | done in host tests; phone run pending. The PMIC GPIOs are not an interrupt controller for `interrupts` properties (no hierarchical domain); gpio-keys has no autorepeat or wake-up |
-| PMIC RTC | `drivers/rtc/rtc-pm8xxx.c` | Wall clock | 5.6 | done in host tests; phone run pending. No offset from nvmem or UEFI, so the clock reads the PMIC counter as is and setting it is refused on the phone, as in Linux without `allow-set-time` |
-| PMIC restart reason | `drivers/power/reset/qcom-pon.c`, `reboot-mode.c` | Restart into fastboot | 5.6 | done in host tests; phone run pending |
+| PMIC power key | `drivers/input/misc/pm8941-pwrkey.c` | Keys | 5.6 | done, binds on the phone (power key; the RESIN input is disabled in the phone's device tree). No suspend or wake-up |
+| PMIC GPIO, volume keys, alert slider, hall sensor | `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`, `drivers/input/keyboard/gpio_keys.c` | Keys | 5.6 | done, binds on the phone (both PMIC GPIO blocks, three gpio-keys devices). The PMIC GPIOs are not an interrupt controller for `interrupts` properties (no hierarchical domain); gpio-keys has no autorepeat or wake-up |
+| PMIC RTC | `drivers/rtc/rtc-pm8xxx.c` | Wall clock | 5.6 | done, works on the phone (reads, alarm fires). No offset from nvmem or UEFI, so the clock reads the PMIC counter as is and setting it is refused on the phone, as in Linux without `allow-set-time` |
+| PMIC restart reason | `drivers/power/reset/qcom-pon.c`, `reboot-mode.c` | Restart into fastboot | 5.6 | done, works on the phone |
 | GENI serial engine | `drivers/soc/qcom/qcom-geni-se.c` | UART and I2C | 5.7 | todo |
 | GENI UART | `drivers/tty/serial/qcom_geni_serial.c` | Serial console on the debug pins | 5.7 | todo |
 | GENI I2C | `drivers/i2c/busses/i2c-qcom-geni.c` | Touch and charger (next tier) | 5.7 | todo |

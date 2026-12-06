@@ -46,7 +46,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.3 | RTC class, PL031 and CMOS, a real wall clock | done |
 | 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | done |
 | 5.5 | Phone: regulators, power domains, pin control and GPIO | done |
-| 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | in progress |
+| 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | done |
 | 5.7 | Phone: GENI UART and I2C | todo |
 | 5.8 | Phone: SMMUv2 in the core, firmware calls | todo |
 | 5.9 | Phone: UFS storage, read-only | todo |
@@ -483,7 +483,7 @@ Real-time clock drivers translated from Linux 7.3.5 onto `kestrel-rfl`, one modu
 
 ### drivers/gpio (kestrel-gpio) and drivers/input (kestrel-input)
 
-`kestrel-gpio` has `gpio_pl061`, QEMU `virt`'s GPIO controller, whose lines' interrupts are a domain of its own. `kestrel-input` has `gpio_keys` (buttons, switches and axes on GPIO lines: `virt`'s power button on the PL061, the phone's volume keys on PMIC GPIOs, and its alert slider and hall sensor on TLMM lines) and `pm8941_pwrkey` (the phone's power key and volume down, in the PMIC's power-on block). Each input device gets `/dev/input/eventN` (`kestrel-linux`'s `evdev`) if it is there when the drivers have started. The self-test has `cargo xtask test` press `virt`'s power button and reads the press from the device's evdev client.
+`kestrel-gpio` has `gpio_pl061`, QEMU `virt`'s GPIO controller, whose lines' interrupts are a domain of its own. `kestrel-input` has `gpio_keys` (buttons, switches and axes on GPIO lines: `virt`'s power button on the PL061, the phone's volume keys on PMIC GPIOs, and its alert slider and hall sensor on TLMM lines) and `pm8941_pwrkey` (the phone's power key, in the PMIC's power-on block; the same driver handles the RESIN input, which the OnePlus 6 leaves unused). Each input device gets `/dev/input/eventN` (`kestrel-linux`'s `evdev`) if it is there when the drivers have started. The self-test has `cargo xtask test` press `virt`'s power button and reads the press from the device's evdev client.
 
 ### drivers/soc/qcom, drivers/clk/qcom, drivers/pmdomain/qcom, drivers/pinctrl/qcom, drivers/regulator, drivers/spmi, drivers/mfd, drivers/power/reset
 
@@ -492,7 +492,7 @@ The Qualcomm drivers of the OnePlus 6, translated from Linux 7.3.5 onto `kestrel
 - `kestrel-qcom-soc`: `cmd_db` (the command DB the always-on processor keeps in reserved memory: resource names to addresses), `rpmh_rsc` and `rpmh` (requests to the resource power manager through the application processor's RSC). `testing` has a simulated RSC and command DB for host tests.
 - `kestrel-qcom-clk`: `clk_rpmh` (the crystal and other clocks RPMh controls), Qualcomm's common clock code (`common`, `clk_branch`, `clk_rcg2`, `clk_alpha_pll`, `gdsc`, `reset`) and `gcc_sdm845`, the global clock controller: clocks, power switches (GDSCs, as power domains inside CX) and block resets of nearly every peripheral. Controllers are described by static tables, as in Linux; `qcom_cc_really_probe` registers a runtime clock per entry, skipping those in the node's `protected-clocks`. The GCC's tables were converted from Linux's by a script and checked against them.
 - `kestrel-qcom-pmdomain`: `rpmhpd`, the RPMh power domains (CX, MX and the rest), held at their highest level until consumers vote (Linux lowers them at `sync_state`, which Kestrel does not have yet).
-- `kestrel-qcom-pinctrl`: `pinctrl_spmi_gpio` (the PMICs' GPIOs: the volume-up key's line) and `pinctrl_msm`, the Qualcomm TLMM (mux, bias, drive strength, GPIO lines and their interrupts through one summary interrupt), and `pinctrl_sdm845`, the SDM845's tables, generated from Linux's file. Lines the device tree reserves for the secure world (`gpio-reserved-ranges`) are refused as pins, GPIOs and interrupts, since touching them faults the bus. Started first, as most devices have a pin state to select before their probe.
+- `kestrel-qcom-pinctrl`: `pinctrl_spmi_gpio` (the PMICs' GPIOs: the volume keys' lines) and `pinctrl_msm`, the Qualcomm TLMM (mux, bias, drive strength, GPIO lines and their interrupts through one summary interrupt), and `pinctrl_sdm845`, the SDM845's tables, generated from Linux's file. Lines the device tree reserves for the secure world (`gpio-reserved-ranges`) are refused as pins, GPIOs and interrupts, since touching them faults the bus. Started first, as most devices have a pin state to select before their probe.
 - `kestrel-spmi`: `spmi_pmic_arb`, the PMIC arbiter (versions 2, 3 and 5): SPMI register access and the PMICs' interrupts, as an interrupt domain.
 - `kestrel-mfd`: `qcom_spmi_pmic`, which reads each PMIC's revision and makes devices of its functions.
 - `kestrel-power-reset`: `qcom_pon`, which writes the reason of a restart where the boot loader reads it (`bootloader` restarts into fastboot), with the reboot-mode library.
