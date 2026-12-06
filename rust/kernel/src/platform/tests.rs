@@ -6,8 +6,11 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use rust_alloc::string::String;
+
 use super::{Adapter, Bus, Device, Driver};
 use crate::device::Core;
+use crate::device::property::FwNode;
 use crate::error::Error;
 use crate::init::PinInit;
 use crate::of;
@@ -177,4 +180,48 @@ fn a_device_waits_for_its_power_domain_and_keeps_it_on() {
     assert!(domain.is_on() && domain.users() == 1);
     assert!(bus.unbind(c"1d84000.ufs"));
     assert!(!domain.is_on());
+}
+
+#[test]
+fn interrupts_go_to_the_nearest_controller_above() {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.cells("interrupt-parent", &[1]);
+    tree.begin("intc");
+    tree.flag("interrupt-controller");
+    tree.cells("#interrupt-cells", &[3]);
+    tree.cells("phandle", &[1]);
+    tree.end();
+    tree.begin("arbiter");
+    tree.flag("interrupt-controller");
+    tree.cells("#interrupt-cells", &[4]);
+    tree.cells("interrupts", &[0, 481, 4]);
+    tree.begin("pmic");
+    tree.begin("pon");
+    tree.cells("interrupts", &[0, 8, 0, 3]);
+    tree.end();
+    tree.end();
+    tree.end();
+    tree.begin("loop");
+    tree.cells("interrupt-parent", &[2]);
+    tree.cells("phandle", &[2]);
+    tree.end();
+    tree.end();
+    let root = FwNode::root(tree.finish()).unwrap();
+    let path = |node: Option<&FwNode>| node.map(|node| String::from(node.path()));
+    let arbiter = root.get_child_by_name(c"arbiter").unwrap();
+    let pon = arbiter
+        .get_child_by_name(c"pmic")
+        .and_then(|pmic| pmic.get_child_by_name(c"pon"))
+        .unwrap();
+    assert_eq!(
+        path(super::interrupt_parent(&pon).as_ref()),
+        path(Some(&arbiter))
+    );
+    // The controller's own interrupts go to the root's interrupt parent.
+    assert_eq!(
+        path(super::interrupt_parent(&arbiter).as_ref()),
+        path(root.get_child_by_name(c"intc").as_deref())
+    );
+    assert!(super::interrupt_parent(&root.get_child_by_name(c"loop").unwrap()).is_none());
 }

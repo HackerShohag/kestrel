@@ -693,14 +693,23 @@ fn device_name(node: &FwNode, resources: &[Resource], taken: impl Fn(&CStr) -> b
         .expect("some number is free")
 }
 
-/// The interrupt controller `node`'s interrupts go to.
+/// The interrupt controller `node`'s interrupts go to, Linux's
+/// `of_irq_find_parent`: the node's `interrupt-parent`, or else its
+/// parent, followed until a node with `#interrupt-cells`. So the
+/// functions of a chip below an interrupt controller (a PMIC's power key
+/// below the SPMI arbiter) get its interrupts without naming it.
 fn interrupt_parent(node: &FwNode) -> Option<FwNode> {
-    let mut current = Some(node.clone());
-    while let Some(at) = current {
-        if let Some(phandle) = at.node().u32("interrupt-parent") {
-            return device::property::find_phandle(node.tree(), phandle);
+    let mut child = node.clone();
+    // A tree whose `interrupt-parent` links form a cycle ends here.
+    for _ in 0..64 {
+        let parent = match child.node().u32("interrupt-parent") {
+            Some(phandle) => device::property::find_phandle(node.tree(), phandle)?,
+            None => child.parent()?,
+        };
+        if parent.node().property("#interrupt-cells").is_some() {
+            return Some(parent);
         }
-        current = at.parent();
+        child = parent;
     }
     None
 }
