@@ -91,6 +91,12 @@ D: drivers/input/src/pm8941_pwrkey.rs is translated from Linux 7.3.5's
 D: drivers/input/misc/pm8941-pwrkey.c. Copyright (c) 2010-2011, 2020-2021, The
 D: Linux Foundation; Copyright (c) 2014, Sony Mobile Communications Inc.
 
+N: Phil Blundell, David Jander and the other authors of Linux's gpio-keys driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/keyboard/gpio_keys.c
+D: drivers/input/src/gpio_keys.rs is translated from Linux 7.3.5's
+D: drivers/input/keyboard/gpio_keys.c. Copyright 2005 Phil Blundell; Copyright
+D: 2010, 2011 David Jander.
+
 N: Anirudh Ghayal, Johan Hovold and the other authors of Linux's PMIC8xxx RTC driver
 E: johan@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/rtc/rtc-pm8xxx.c

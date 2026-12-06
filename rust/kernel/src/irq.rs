@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kestrel_core::sync::SpinLock;
 use rust_alloc::sync::Arc;
 
+use crate::device::property::FwNode;
 use crate::device::{Bound, Device};
 use crate::error::{Error, Result};
 use crate::init::PinInit;
@@ -172,6 +173,24 @@ impl<'a> IrqRequest<'a> {
     /// `request_irq`. Requesting it fails if somebody holds it.
     pub fn from_virq(dev: &'a Device<Bound>, virq: u32) -> IrqRequest<'a> {
         IrqRequest::new(dev, Source::Virtual(virq))
+    }
+
+    /// Interrupt `index` of `node`, a node of the device's own or below
+    /// it (a button of `gpio-keys`), Linux's `of_irq_get`. `ENXIO` if it
+    /// has none, `EPROBE_DEFER` while its controller has no domain.
+    pub fn of_irq_get(dev: &'a Device<Bound>, node: &FwNode, index: u32) -> Result<IrqRequest<'a>> {
+        crate::platform::node_irq(node, Some(index), None)
+            .map(|source| IrqRequest::new(dev, source))
+    }
+
+    /// The interrupt of `node` called `name`, Linux's
+    /// `of_irq_get_byname`.
+    pub fn of_irq_get_byname(
+        dev: &'a Device<Bound>,
+        node: &FwNode,
+        name: &CStr,
+    ) -> Result<IrqRequest<'a>> {
+        crate::platform::node_irq(node, None, Some(name)).map(|source| IrqRequest::new(dev, source))
     }
 
     /// The interrupt's number.

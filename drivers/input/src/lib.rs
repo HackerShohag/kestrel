@@ -11,10 +11,18 @@
 
 extern crate alloc;
 
+pub mod gpio_keys;
 pub mod pm8941_pwrkey;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&pm8941_pwrkey::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] =
+    &[&gpio_keys::THIS_MODULE, &pm8941_pwrkey::THIS_MODULE];
 
+/// Held by each test: the simulated clock and interrupts are global.
+#[cfg(test)]
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod gpio_keys_tests;
 #[cfg(test)]
 mod tests;

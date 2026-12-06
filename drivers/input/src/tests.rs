@@ -149,6 +149,9 @@ fn key(value: i32) -> Vec<InputValue> {
 
 #[test]
 fn pwrkey_reports_the_key_and_sets_ps_hold() {
+    let _serial = crate::SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let memory = Arc::new(Memory(Mutex::new(BTreeMap::from([
         // PON revision 1, a second-generation primary PON.
         ((0, 0x801), 1),

@@ -751,6 +751,28 @@ fn irq_spec(parent: &FwNode, specifier: &[u32]) -> IrqSpec {
     }
 }
 
+/// Interrupt `index` of `node`, or the one called `name` in its
+/// `interrupt-names`: `ENXIO` if it has none, `EPROBE_DEFER` while its
+/// controller has no interrupt domain.
+pub(crate) fn node_irq(node: &FwNode, index: Option<u32>, name: Option<&CStr>) -> Result<Source> {
+    let (irqs, names) = interrupts(node);
+    let index = match name {
+        Some(name) => names
+            .iter()
+            .position(|entry| **entry == *name)
+            .ok_or(ENXIO)?,
+        None => index.unwrap_or(0) as usize,
+    };
+    match irqs.get(index).ok_or(ENXIO)? {
+        IrqSpec::Source(Source::Unsupported) => Err(ENXIO),
+        IrqSpec::Source(source) => Ok(*source),
+        IrqSpec::Of {
+            controller,
+            specifier,
+        } => irq::domain::of_map(controller, specifier),
+    }
+}
+
 /// A node's interrupts and their names.
 fn interrupts(node: &FwNode) -> (Vec<IrqSpec>, Vec<CString>) {
     let mut sources = Vec::new();
