@@ -487,8 +487,10 @@ pub(crate) struct Rdev {
     dev_node: Option<FwNode>,
     /// Whether it is switched by a GPIO (Linux's `ena_pin`).
     has_ena_pin: bool,
-    /// That GPIO, until the regulator is unregistered.
-    ena_pin: crate::sync::SpinLock<Option<crate::gpio::consumer::GpioDesc>>,
+    /// That GPIO, until the regulator is unregistered. A mutex, not a spin
+    /// lock: the line is set with it held, and a GPIO chip may sleep (one
+    /// behind I2C does), as Linux's `gpiod_set_value_cansleep` allows.
+    ena_pin: crate::sync::Mutex<Option<crate::gpio::consumer::GpioDesc>>,
     state: crate::sync::SpinLock<RdevState>,
 }
 
@@ -1126,7 +1128,7 @@ fn register(
         node: config.node,
         dev_node: config.dev_node,
         has_ena_pin: config.ena_gpiod.is_some(),
-        ena_pin: crate::sync::SpinLock::__new(config.ena_gpiod),
+        ena_pin: crate::sync::Mutex::__new(config.ena_gpiod),
         state: crate::sync::SpinLock::__new(RdevState {
             use_count: 0,
             supply: None,
@@ -1212,7 +1214,7 @@ fn dummy() -> Arc<Rdev> {
                 node: None,
                 dev_node: None,
                 has_ena_pin: false,
-                ena_pin: crate::sync::SpinLock::__new(None),
+                ena_pin: crate::sync::Mutex::__new(None),
                 state: crate::sync::SpinLock::__new(RdevState {
                     use_count: 1,
                     supply: None,
