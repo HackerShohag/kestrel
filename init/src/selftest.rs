@@ -387,6 +387,16 @@ const TESTS: &[(&str, Test)] = &[
         rtc::pmics_report_their_revision,
     ),
     ("qcom: the PMICs' functions bind", rtc::pmic_functions_bind),
+    ("qcom: the QUP serial engines bind", qup::engines_bind),
+    ("i2c: the fuel gauge answers", qup::fuel_gauge_answers),
+    (
+        "i2c: the touchscreen answers, or is off",
+        qup::touchscreen_answers_or_is_off,
+    ),
+    (
+        "tty: the debug UART receives what it sends in loopback",
+        qup::debug_uart_loops_back,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -431,6 +441,7 @@ mod keys;
 mod linux;
 mod memory;
 mod pci;
+mod qup;
 mod rcu;
 mod rfl;
 mod rtc;
