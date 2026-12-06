@@ -11,6 +11,7 @@ members = [
     "drivers/clk/qcom",
     "drivers/fbcon",
     "drivers/gpio",
+    "drivers/i2c",
     "drivers/input",
     "drivers/mfd",
     "drivers/pinctrl/qcom",
@@ -66,6 +67,7 @@ kestrel-net = { path = "net" }
 kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-rtc = { path = "drivers/rtc" }
+kestrel-i2c = { path = "drivers/i2c" }
 kestrel-qcom-soc = { path = "drivers/soc/qcom" }
 kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }

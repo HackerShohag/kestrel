@@ -67,6 +67,7 @@ check:
 	cargo test -p kestrel-power-reset
 	cargo test -p kestrel-input
 	cargo test -p kestrel-gpio
+	cargo test -p kestrel-i2c
 	cargo test -p xtask
 
 clean:

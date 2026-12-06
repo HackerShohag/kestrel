@@ -220,6 +220,7 @@ drivers/
   fbcon/                kestrel-fbcon: text console on a framebuffer
   rtc/                  kestrel-rtc: real-time clock drivers (PL031, CMOS, Qualcomm PMIC)
   gpio/                 kestrel-gpio: GPIO controllers (PL061)
+  i2c/                  kestrel-i2c: I2C controllers (Qualcomm GENI)
   input/                kestrel-input: input drivers (gpio-keys, the Qualcomm PMIC power key)
   spmi/                 kestrel-spmi: SPMI controllers (the Qualcomm PMIC arbiter)
   mfd/                  kestrel-mfd: multi-function devices (the Qualcomm SPMI PMICs)
@@ -485,7 +486,7 @@ Real-time clock drivers translated from Linux 7.3.5 onto `kestrel-rfl`, one modu
 
 `kestrel-gpio` has `gpio_pl061`, QEMU `virt`'s GPIO controller, whose lines' interrupts are a domain of its own. `kestrel-input` has `gpio_keys` (buttons, switches and axes on GPIO lines: `virt`'s power button on the PL061, the phone's volume keys on PMIC GPIOs, and its alert slider and hall sensor on TLMM lines) and `pm8941_pwrkey` (the phone's power key, in the PMIC's power-on block; the same driver handles the RESIN input, which the OnePlus 6 leaves unused). Each input device gets `/dev/input/eventN` (`kestrel-linux`'s `evdev`) if it is there when the drivers have started. With `CONFIG_INPUT_EVBUG` the kernel prints every event on the console (`evbug`, after the handler Linux had until 6.5), which is how keys are checked on a phone with no shell. The self-test has `cargo xtask test` press `virt`'s power button and reads the press from the device's evdev client.
 
-### drivers/soc/qcom, drivers/clk/qcom, drivers/pmdomain/qcom, drivers/pinctrl/qcom, drivers/regulator, drivers/spmi, drivers/mfd, drivers/power/reset
+### drivers/soc/qcom, drivers/clk/qcom, drivers/pmdomain/qcom, drivers/pinctrl/qcom, drivers/regulator, drivers/spmi, drivers/mfd, drivers/power/reset, drivers/i2c
 
 The Qualcomm drivers of the OnePlus 6, translated from Linux 7.3.5 onto `kestrel-rfl`, one module per Linux file, each crate with a `MODULES` list that `init/src/drivers.rs` starts:
 
@@ -497,6 +498,7 @@ The Qualcomm drivers of the OnePlus 6, translated from Linux 7.3.5 onto `kestrel
 - `kestrel-mfd`: `qcom_spmi_pmic`, which reads each PMIC's revision and makes devices of its functions.
 - `kestrel-power-reset`: `qcom_pon`, which writes the reason of a restart where the boot loader reads it (`bootloader` restarts into fastboot), with the reboot-mode library.
 - `kestrel-rtc` also has `rtc_pm8xxx`, the PMIC's clock, which keeps time with the phone switched off.
+- `kestrel-i2c` (`drivers/i2c`, the controllers of Linux's `drivers/i2c/busses`; the I2C core is `kernel::i2c`): `i2c_qcom_geni`, the I2C controller of a GENI serial engine, in FIFO mode. Its interrupt handler fills and drains a copy of the current message, never the caller's buffer. Each controller registers an adapter and a client per child node; the engine's clocks stay on while it is bound.
 - `kestrel-regulator` (`drivers/regulator`, not Qualcomm-specific): `fixed` (rails of one voltage, switched by a GPIO or not at all) and `qcom_rpmh_regulator` (the LDOs, SMPSes and BOB of the PM8998, PMI8998 and PM8005, voted through RPMh).
 
 On the phone the shared root clock generators of the USB controller are protected while the core's USB console runs (see [arch/arm64/oneplus-enchilada.md](arch/arm64/oneplus-enchilada.md)): the GCC's driver parks shared generators on the crystal at registration, as Linux's does, which would stop the console.

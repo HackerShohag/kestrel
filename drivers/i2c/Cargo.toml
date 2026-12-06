@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-i2c"
+description = "I2C bus drivers, translated from Linux onto kestrel-rfl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+kernel.workspace = true
+kestrel-core.workspace = true
+kestrel-qcom-soc.workspace = true

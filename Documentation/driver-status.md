@@ -64,9 +64,9 @@ All Route B from Linux 7.3.5 unless noted.
 | PMIC GPIO, volume keys, alert slider, hall sensor | `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`, `drivers/input/keyboard/gpio_keys.c` | Keys | 5.6 | done, binds on the phone (both PMIC GPIO blocks, three gpio-keys devices). The PMIC GPIOs are not an interrupt controller for `interrupts` properties (no hierarchical domain); gpio-keys has no autorepeat or wake-up |
 | PMIC RTC | `drivers/rtc/rtc-pm8xxx.c` | Wall clock | 5.6 | done, works on the phone (reads, alarm fires). No offset from nvmem or UEFI, so the clock reads the PMIC counter as is and setting it is refused on the phone, as in Linux without `allow-set-time` |
 | PMIC restart reason | `drivers/power/reset/qcom-pon.c`, `reboot-mode.c` | Restart into fastboot | 5.6 | done, works on the phone |
-| GENI serial engine | `drivers/soc/qcom/qcom-geni-se.c` | UART and I2C | 5.7 | todo |
+| GENI serial engine | `drivers/soc/qcom/qcom-geni-se.c` | UART and I2C | 5.7 | done in host tests (simulated QUP); not yet run on the phone. FIFO mode only (DMA waits for the SMMU); no interconnect or OPP votes, no runtime PM; register access refused while the clocks are off |
 | GENI UART | `drivers/tty/serial/qcom_geni_serial.c` | Serial console on the debug pins | 5.7 | todo |
-| GENI I2C | `drivers/i2c/busses/i2c-qcom-geni.c` | Touch and charger (next tier) | 5.7 | todo |
+| GENI I2C | `drivers/i2c/busses/i2c-qcom-geni.c` | Touch and charger (next tier) | 5.7 | done in host tests (simulated engine with chips: FIFO watermarks, NACK, cancel); not yet run on the phone. FIFO mode only (GPI DMA refused), no runtime PM, no `shutdown` |
 | SMMUv2 (MMU-500) | `drivers/iommu/arm/arm-smmu/arm-smmu.c`, `arm-smmu-qcom.c` | Safe DMA (in the core) | 5.8 | todo |
 | SCM firmware calls | `drivers/firmware/qcom/qcom_scm.c` | Firmware services, where a driver needs them (in the core) | 5.8 | todo |
 | UFS host controller | `drivers/ufs/core/ufshcd.c`, `drivers/ufs/host/ufs-qcom.c` | Storage | 5.9 | todo |

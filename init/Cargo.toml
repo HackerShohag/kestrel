@@ -29,6 +29,7 @@ kestrel-driver.workspace = true
 kernel.workspace = true
 kestrel-rtc.workspace = true
 kestrel-qcom-soc.workspace = true
+kestrel-i2c.workspace = true
 kestrel-qcom-clk.workspace = true
 kestrel-qcom-pinctrl.workspace = true
 kestrel-qcom-pmdomain.workspace = true

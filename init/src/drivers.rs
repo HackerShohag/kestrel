@@ -45,6 +45,8 @@ pub fn start() {
     kernel::module::init(kestrel_qcom_clk::MODULES);
     kernel::module::init(kestrel_qcom_pmdomain::MODULES);
     kernel::module::init(kestrel_regulator::MODULES);
+    // Controllers before the drivers of the chips on their buses.
+    kernel::module::init(kestrel_i2c::MODULES);
     kernel::module::init(kestrel_spmi::MODULES);
     kernel::module::init(kestrel_mfd::MODULES);
     kernel::module::init(kestrel_power_reset::MODULES);
