@@ -38,6 +38,12 @@ pub trait BusType: 'static {
     type Base: Clone + Send + Sync + 'static;
     /// The device below `base`.
     fn device(base: &Self::Base) -> &Arc<DeviceInner>;
+    /// The name a device without a node is matched to drivers by: its
+    /// own name on most buses; an I2C client's type, as Linux matches
+    /// them.
+    fn match_name(base: &Self::Base) -> &CStr {
+        Self::device(base).name()
+    }
 }
 
 /// A driver as its bus sees it.
@@ -229,6 +235,23 @@ impl<B: BusType> Bus<B> {
             .map(|entry| entry.base.clone())
     }
 
+    /// Unbind and remove `dev` (and the devices its driver made, on
+    /// every bus), as Linux's `device_unregister`.
+    pub(crate) fn remove(&'static self, dev: &Arc<DeviceInner>) {
+        remove_children_everywhere(dev);
+        let binding = {
+            let mut state = self.state.lock();
+            let index = state
+                .devices
+                .iter()
+                .position(|entry| Arc::ptr_eq(B::device(&entry.base), dev));
+            index.and_then(|index| state.devices.remove(index).bound)
+        };
+        if let Some((_, binding)) = binding {
+            binding.finish();
+        }
+    }
+
     /// Unbind and remove the devices on this bus made by `parent`'s
     /// driver, and theirs on every bus.
     fn remove_children(&'static self, parent: &Arc<DeviceInner>) {
@@ -249,18 +272,7 @@ impl<B: BusType> Bus<B> {
             let Some(child) = child else {
                 return;
             };
-            remove_children_everywhere(&child);
-            let binding = {
-                let mut state = self.state.lock();
-                let index = state
-                    .devices
-                    .iter()
-                    .position(|entry| Arc::ptr_eq(B::device(&entry.base), &child));
-                index.and_then(|index| state.devices.remove(index).bound)
-            };
-            if let Some((_, binding)) = binding {
-                binding.finish();
-            }
+            self.remove(&child);
         }
     }
 
@@ -284,6 +296,7 @@ impl<B: BusType> Bus<B> {
             let drivers = self.state.lock().drivers.clone();
             for (index, base, node) in candidates {
                 let name = B::device(&base).name();
+                let match_name = B::match_name(&base);
                 let mut bound = None;
                 for driver in &drivers {
                     let id = match &node {
@@ -291,7 +304,7 @@ impl<B: BusType> Bus<B> {
                             Some(id) => Some(id),
                             None => continue,
                         },
-                        None if driver.match_name(name) => None,
+                        None if driver.match_name(match_name) => None,
                         None => continue,
                     };
                     // The driver runs with no lock held.

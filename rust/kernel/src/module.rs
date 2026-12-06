@@ -6,7 +6,7 @@
 //! `module_platform_driver!` declares (`THIS_MODULE`), and the kernel
 //! starts the modules it lists at boot.
 
-use crate::{platform, spmi};
+use crate::{i2c, platform, spmi};
 
 /// The driver a module registers.
 #[derive(Clone, Copy)]
@@ -15,6 +15,8 @@ pub enum ModuleDriver {
     Platform(&'static dyn platform::AnyDriver<platform::Platform>),
     /// An SPMI driver.
     Spmi(&'static dyn crate::driver::bus::AnyDriver<spmi::Spmi>),
+    /// An I2C driver.
+    I2c(&'static dyn crate::driver::bus::AnyDriver<i2c::I2c>),
 }
 
 /// A module.
@@ -44,15 +46,18 @@ impl ThisModule {
         match self.driver {
             ModuleDriver::Platform(driver) => platform::BUS.register(driver),
             ModuleDriver::Spmi(driver) => spmi::BUS.register(driver),
+            ModuleDriver::I2c(driver) => i2c::BUS.register(driver),
         }
     }
 
-    /// Register the module's driver with `bus` (for tests). SPMI drivers
-    /// go to the kernel's SPMI bus, where controllers put their devices.
+    /// Register the module's driver with `bus` (for tests). SPMI and I2C
+    /// drivers go to the kernel's SPMI and I2C buses, where controllers
+    /// put their devices.
     pub fn init_on(&'static self, bus: &'static platform::Bus) {
         match self.driver {
             ModuleDriver::Platform(driver) => bus.register(driver),
             ModuleDriver::Spmi(driver) => spmi::BUS.register(driver),
+            ModuleDriver::I2c(driver) => i2c::BUS.register(driver),
         }
     }
 }

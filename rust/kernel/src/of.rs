@@ -50,3 +50,41 @@ macro_rules! of_device_table {
         $crate::module_device_table!("of", $crate::of::DeviceId, $($tokens)*);
     };
 }
+
+/// The aliases of the device tree: the properties of `/aliases`, each a
+/// name such as `i2c10` and a node's path.
+fn aliases(node: &FwNode) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    node.tree()
+        .find("/aliases")
+        .into_iter()
+        .flat_map(|aliases| aliases.properties())
+}
+
+/// The number `N` of an alias `<stem>N`, if `name` is one.
+fn alias_id(name: &str, stem: &str) -> Option<u32> {
+    let digits = name.strip_prefix(stem)?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The number of the alias `<stem>N` that names `node`, as Linux's
+/// `of_alias_get_id`: `i2c10 = "/soc@0/geniqup@ac0000/i2c@a88000"`
+/// gives that node the number 10 among the `i2c` aliases.
+pub fn alias_get_id(node: &FwNode, stem: &str) -> Option<u32> {
+    aliases(node).find_map(|(name, path)| {
+        let path = path.strip_suffix(&[0]).unwrap_or(path);
+        (path == node.path().as_bytes())
+            .then(|| alias_id(name, stem))
+            .flatten()
+    })
+}
+
+/// The highest `N` among the aliases `<stem>N` in the tree `node` is in,
+/// as Linux's `of_alias_get_highest_id`.
+pub fn alias_get_highest_id(node: &FwNode, stem: &str) -> Option<u32> {
+    aliases(node)
+        .filter_map(|(name, _)| alias_id(name, stem))
+        .max()
+}

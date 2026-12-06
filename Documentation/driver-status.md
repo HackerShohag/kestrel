@@ -111,6 +111,7 @@ Every Rust driver in Linux 7.3.5 and when it can come over.
 | Driver | Linux source | Hardware | Useful for | Needs | State |
 | --- | --- | --- | --- | --- | --- |
 | Platform driver sample | `samples/rust/rust_driver_platform.rs` | none | proves the foundation | platform bus, properties | done (5.2): builds unchanged, host test |
+| I2C driver and client registration samples | `samples/rust/rust_driver_i2c.rs`, `rust_i2c_client.rs` | none | proves the I2C API | I2C core | done (5.7): build unchanged, host test |
 | cpufreq-dt | `drivers/cpufreq/rcpufreq_dt.rs` | boards with OPP tables | API check (the phone uses cpufreq-hw) | cpufreq, OPP, clocks, regulators | todo (5.10) |
 | Null block | `drivers/block/rnull/` | none | block API, benchmarks | block multi-queue API, configfs | todo (5.13) |
 | ASIX AX88796B PHY, QT2025 PHY | `drivers/net/phy/ax88796b_rust.rs`, `qt2025.rs` | Ethernet PHYs | PHY API | phylib, firmware loading | todo (5.14) |

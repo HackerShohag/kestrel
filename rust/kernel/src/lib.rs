@@ -48,6 +48,7 @@ pub mod driver;
 pub mod error;
 pub mod fmt;
 pub mod gpio;
+pub mod i2c;
 pub mod init;
 pub mod input;
 pub mod io;

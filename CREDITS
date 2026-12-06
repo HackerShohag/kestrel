@@ -15,6 +15,14 @@ E: dakr@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/samples/rust
 D: samples/rust/src/rust_driver_platform.rs: Linux 7.3.5's
 D: samples/rust/rust_driver_platform.rs, unchanged, built as a test of kestrel-rfl.
+D: samples/rust/src/rust_i2c_client.rs: Linux 7.3.5's
+D: samples/rust/rust_i2c_client.rs (with Igor Korotin), unchanged, likewise.
+
+N: Igor Korotin
+E: igor.korotin@linux.dev
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/samples/rust
+D: samples/rust/src/rust_driver_i2c.rs: Linux 7.3.5's samples/rust/rust_driver_i2c.rs,
+D: unchanged, built as a test of kestrel-rfl; co-author of rust_i2c_client.rs.
 
 N: The Rust for Linux project
 W: https://rust-for-linux.com
