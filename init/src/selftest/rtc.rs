@@ -242,27 +242,28 @@ pub fn tlmm_and_regulators_come_up() -> Result<(), String> {
         .count();
     kestrel_core::kprintln!("        ({valid} GPIOs, {refused} reserved)");
 
-    // As many bound as the tree enables.
-    let wanted = |compatible: &dyn Fn(&kestrel_core::fdt::Node<'_>) -> bool| {
-        let mut count = 0;
-        tree.for_each(&mut |node| {
-            if node.is_enabled() && compatible(&node) {
-                count += 1;
-            }
-            true
-        });
-        count
+    // Every device the bus made for these nodes is bound. Counted over
+    // the bus's devices, not the tree: the phone's boot loader merges
+    // its own overlay, whose fragments `xtask bootimg` parks in a node
+    // nothing populates, and those hold more fixed regulators.
+    let made = |compatibles: &[&str]| {
+        devices
+            .iter()
+            .filter(|(_, node, _)| {
+                node.as_ref().is_some_and(|node| {
+                    compatibles
+                        .iter()
+                        .any(|compatible| node.node().is_compatible(compatible))
+                })
+            })
+            .count()
     };
-    let fixed = wanted(&|node| node.is_compatible("regulator-fixed"));
-    let pmics = wanted(&|node| {
-        [
-            "qcom,pm8998-rpmh-regulators",
-            "qcom,pmi8998-rpmh-regulators",
-            "qcom,pm8005-rpmh-regulators",
-        ]
-        .iter()
-        .any(|name| node.is_compatible(name))
-    });
+    let fixed = made(&["regulator-fixed"]);
+    let pmics = made(&[
+        "qcom,pm8998-rpmh-regulators",
+        "qcom,pmi8998-rpmh-regulators",
+        "qcom,pm8005-rpmh-regulators",
+    ]);
     let bound = |driver: &str| {
         devices
             .iter()
@@ -274,6 +275,7 @@ pub fn tlmm_and_regulators_come_up() -> Result<(), String> {
         bound("reg-fixed-voltage"),
         bound("qcom-rpmh-regulator")
     );
+    check!(fixed > 0 && pmics > 0, "the bus made no regulator devices");
     check!(
         bound("reg-fixed-voltage") == fixed,
         "fixed regulators missing"
