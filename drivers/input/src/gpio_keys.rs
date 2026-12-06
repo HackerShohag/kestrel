@@ -21,9 +21,8 @@
 //! during it press the button again afterwards, where Linux would extend
 //! the press). The input core has no `open` callback, so the buttons'
 //! state is reported once at probe, as Linux reports it when the device
-//! is first opened. Autorepeat (`autorepeat`) and `EV_ABS` buttons are not
-//! supported by the input core: the first is ignored, the second
-//! refused. There is no sysfs (`disabled_keys`) and no suspend
+//! is first opened. Autorepeat (`autorepeat`) is not supported by the
+//! input core and is ignored. There is no sysfs (`disabled_keys`) and no suspend
 //! (`wakeup-source`, wake-up interrupts).
 
 use alloc::sync::Arc;
@@ -47,6 +46,8 @@ struct GpioKeysButton {
     code: u32,
     desc: Option<CString>,
     r#type: u32,
+    /// What an `EV_ABS` button reports while it is active.
+    value: i32,
     can_disable: bool,
     debounce_interval: u32,
     /// Its own interrupt, if its node names one.
@@ -60,6 +61,7 @@ enum Button {
         gpiod: GpioDesc,
         r#type: u16,
         code: u16,
+        value: i32,
         software_debounce: u32,
     },
     /// An interrupt that presses the button, released after
@@ -84,12 +86,20 @@ impl ButtonIrq {
             gpiod,
             r#type,
             code,
+            value,
             ..
         } = &self.button
         else {
             return;
         };
         match gpiod.get_value() {
+            // An axis button reports its value while active and nothing
+            // when inactive: of a slider's positions, one is active.
+            Ok(state) if *r#type == EV_ABS => {
+                if state {
+                    self.input.event(EV_ABS, *code, *value);
+                }
+            }
             Ok(state) => self.input.event(*r#type, *code, i32::from(state)),
             Err(error) => pr_err!("failed to get gpio state: {:?}\n", error),
         }
@@ -180,6 +190,7 @@ fn get_devtree_pdata(
             r#type: child
                 .property_read::<u32>(c"linux,input-type")
                 .or(u32::from(EV_KEY)),
+            value: child.property_read::<u32>(c"linux,input-value").or(0) as i32,
             can_disable: child.property_read_bool(c"linux,can-disable"),
             debounce_interval: child.property_read::<u32>(c"debounce-interval").or(5),
             irq,
@@ -262,6 +273,7 @@ fn setup_key<'bound>(
                     gpiod,
                     r#type: button.r#type as u16,
                     code,
+                    value: button.value,
                     software_debounce,
                 },
                 request,
@@ -317,10 +329,6 @@ fn gpio_keys_probe<'bound>(pdev: &'bound platform::Device<Core<'_>>) -> Result<G
 
     let mut setups = Vec::new();
     for (idx, button) in buttons.iter().enumerate() {
-        if button.r#type == u32::from(EV_ABS) {
-            dev_err!(dev, "EV_ABS buttons are not supported\n");
-            return Err(EINVAL);
-        }
         if button.r#type > u32::from(input::EV_MAX) {
             return Err(EINVAL);
         }

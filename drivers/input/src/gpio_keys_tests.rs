@@ -15,8 +15,8 @@ use core::time::Duration;
 use kernel::device::Core;
 use kernel::gpio::{self, Direction, GpioChip, GpioChipOps};
 use kernel::input::{
-    self, EV_KEY, EV_SYN, InputDevice, InputValue, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP,
-    SYN_REPORT,
+    self, ABS_SND_PROFILE, EV_ABS, EV_KEY, EV_SW, EV_SYN, InputDevice, InputValue, KEY_POWER,
+    KEY_VOLUMEDOWN, KEY_VOLUMEUP, SW_LID, SYN_REPORT,
 };
 use kernel::irq::domain::{self, IRQ_TYPE_NONE, IrqChip, IrqDomain, Xlate};
 use kernel::of;
@@ -142,13 +142,36 @@ fn tree() -> kestrel_core::fdt::Fdt<'static> {
     tree.strings("status", &["disabled"]);
     tree.end();
     tree.end();
+    // The OnePlus 6's alert slider: one of three lines is active, and
+    // says where the slider is; with a lid switch, as its hall sensor.
+    tree.begin("alert-slider");
+    tree.strings("compatible", &["gpio-keys"]);
+    tree.strings("label", &["Alert slider"]);
+    for (name, line, position) in [("top", 0, 0), ("middle", 1, 1), ("bottom", 2, 2)] {
+        tree.begin(name);
+        tree.cells("linux,input-type", &[u32::from(EV_ABS)]);
+        tree.cells("linux,code", &[u32::from(ABS_SND_PROFILE)]);
+        tree.cells("linux,input-value", &[position]);
+        tree.cells("gpios", &[1, line, 1]);
+        tree.flag("linux,can-disable");
+        tree.end();
+    }
+    tree.begin("lid");
+    tree.cells("linux,input-type", &[u32::from(EV_SW)]);
+    tree.cells("linux,code", &[u32::from(SW_LID)]);
+    tree.cells("gpios", &[1, 3, 1]);
+    tree.end();
+    tree.end();
     tree.end();
     tree.finish()
 }
 
 /// A handler that records the frames of the devices called
-/// `Volume keys`.
-struct Recorder(SpinLock<Vec<Vec<InputValue>>>);
+/// `Volume keys`, and of the alert slider.
+struct Recorder(
+    SpinLock<Vec<Vec<InputValue>>>,
+    SpinLock<Vec<Vec<InputValue>>>,
+);
 
 impl input::Handler for Recorder {
     fn connect(&self, _device: &Arc<InputDevice>) {}
@@ -156,16 +179,23 @@ impl input::Handler for Recorder {
     fn events(&self, device: &InputDevice, frame: &[InputValue], _time: Duration) {
         if device.name() == c"Volume keys" {
             self.0.lock().push(frame.to_vec());
+        } else if device.name() == c"Alert slider" {
+            self.1.lock().push(frame.to_vec());
         }
     }
 }
 
-static RECORDER: Recorder = Recorder(SpinLock::__new(Vec::new()));
+static RECORDER: Recorder = Recorder(SpinLock::__new(Vec::new()), SpinLock::__new(Vec::new()));
 
 fn key(code: u16, value: i32) -> Vec<InputValue> {
+    one(EV_KEY, code, value)
+}
+
+/// A frame of one event.
+fn one(r#type: u16, code: u16, value: i32) -> Vec<InputValue> {
     alloc::vec![
         InputValue {
-            r#type: EV_KEY,
+            r#type,
             code,
             value,
         },
@@ -182,9 +212,10 @@ fn gpio_keys_report_lines_and_interrupts() {
     let _serial = crate::SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Active low: volume down is held at boot, volume up is not.
+    // Active low: volume down is held at boot, volume up is not; the
+    // slider is in the middle and the lid open.
     let lines = Arc::new(Lines {
-        levels: Mutex::new([true, true, true, true, true, false, true, true]),
+        levels: Mutex::new([true, false, true, true, true, false, true, true]),
         domain: Mutex::new(None),
     });
     *LINES.lock().unwrap() = Some(lines.clone());
@@ -236,6 +267,22 @@ fn gpio_keys_report_lines_and_interrupts() {
     assert!(before.elapsed().as_millis() >= 10);
     let power: Vec<Vec<InputValue>> = RECORDER.0.lock().drain(..).collect();
     assert_eq!(power, [key(KEY_POWER, 1), key(KEY_POWER, 0)]);
+
+    // The slider: the position it starts in, then where it moves to; the
+    // line it leaves reports nothing.
+    let slider = || core::mem::take(&mut *RECORDER.1.lock());
+    let profile = |value| one(EV_ABS, ABS_SND_PROFILE, value);
+    assert_eq!(slider(), [profile(1)]);
+    lines.levels.lock().unwrap()[1] = true;
+    assert!(domain.handle(1));
+    assert_eq!(slider(), [] as [Vec<InputValue>; 0]);
+    lines.levels.lock().unwrap()[2] = false;
+    assert!(domain.handle(2));
+    assert_eq!(slider(), [profile(2)]);
+    lines.levels.lock().unwrap()[3] = false;
+    assert!(domain.handle(3));
+    assert_eq!(slider(), [one(EV_SW, SW_LID, 1)]);
+    assert!(bus.unbind(c"alert-slider"));
 
     // Unbound, the held key is released and the interrupts are free.
     assert!(bus.unbind(c"gpio-keys"));
