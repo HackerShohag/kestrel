@@ -93,3 +93,117 @@ pub fn a_program_reads_the_terminal() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// A serial port wired back to itself whenever its loopback line is set.
+struct LoopbackUart {
+    loopback: core::sync::atomic::AtomicBool,
+    log: kestrel_core::sync::SpinLock<alloc::vec::Vec<String>>,
+}
+
+impl kernel::serial::UartOps for LoopbackUart {
+    fn tx_empty(&self, _port: &kernel::serial::UartPort) -> bool {
+        true
+    }
+    fn set_mctrl(&self, _port: &kernel::serial::UartPort, mctrl: u32) {
+        self.loopback.store(
+            mctrl & kernel::serial::TIOCM_LOOP != 0,
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+    fn get_mctrl(&self, _port: &kernel::serial::UartPort) -> u32 {
+        kernel::serial::TIOCM_CTS
+    }
+    fn start_tx(&self, port: &kernel::serial::UartPort) {
+        let mut word = [0u8; 4];
+        loop {
+            let count = port.fifo_out(&mut word);
+            if count == 0 {
+                break;
+            }
+            if self.loopback.load(core::sync::atomic::Ordering::Acquire) {
+                port.push_rx(&word[..count]);
+            }
+        }
+        port.write_wakeup();
+    }
+    fn stop_tx(&self, _port: &kernel::serial::UartPort) {}
+    fn stop_rx(&self, _port: &kernel::serial::UartPort) {}
+    fn startup(&self, _port: &kernel::serial::UartPort) -> kernel::error::Result {
+        self.log.lock().push(String::from("startup"));
+        Ok(())
+    }
+    fn shutdown(&self, _port: &kernel::serial::UartPort) {
+        self.log.lock().push(String::from("shutdown"));
+    }
+    fn set_termios(
+        &self,
+        _port: &kernel::serial::UartPort,
+        termios: &mut kernel::serial::Ktermios,
+    ) {
+        let baud = kernel::serial::uart_get_baud_rate(termios, 300, 4_000_000);
+        self.log.lock().push(alloc::format!("baud {baud}"));
+    }
+}
+
+static SELFTEST_UART: kernel::serial::UartDriver = kernel::serial::UartDriver {
+    driver_name: "selftest_uart",
+    dev_name: "ttyKST",
+    nr: 1,
+};
+
+/// A serial port's terminal: bytes written go out of the port, come back
+/// in through the loopback, and are read through the line discipline;
+/// new settings reach the driver.
+pub fn serial_port_terminal() -> Result<(), String> {
+    use kestrel_linux::tty::{ECHO, ICANON, OPOST};
+    let ops = Arc::new(LoopbackUart {
+        loopback: core::sync::atomic::AtomicBool::new(false),
+        log: kestrel_core::sync::SpinLock::new(alloc::vec::Vec::new()),
+    });
+    let registration = kernel::serial::add_one_port(&SELFTEST_UART, 0, ops.clone())
+        .map_err(|error| alloc::format!("add_one_port: {error:?}"))?;
+    let port = registration.port().clone();
+    let file = kestrel_linux::serialtty::open(port.minor())
+        .map_err(|error| alloc::format!("open: {error:?}"))?;
+    let terminal = file.terminal().ok_or("not a terminal")?;
+    // Raw: a looped port with echo on would echo forever.
+    let mut termios = terminal.termios();
+    termios.local &= !(ECHO | ICANON);
+    termios.output &= !OPOST;
+    // 115200 baud (B115200 is 0o010002).
+    termios.control = (termios.control & !0o010017) | 0o010002;
+    terminal.set_termios(termios);
+    port.tiocmset(kernel::serial::TIOCM_LOOP, 0)
+        .map_err(|error| alloc::format!("tiocmset: {error:?}"))?;
+    let written = file
+        .write(b"ping\n")
+        .map_err(|error| alloc::format!("write: {error:?}"))?;
+    if written != 5 {
+        return Err(alloc::format!("wrote {written} bytes"));
+    }
+    let mut back = [0u8; 16];
+    let mut got = 0;
+    while got < 5 {
+        got += terminal
+            .read_timeout(&mut back[got..], Duration::from_secs(2))
+            .ok_or_else(|| alloc::format!("only {got} bytes came back"))?;
+    }
+    if &back[..got] != b"ping\n" {
+        return Err(alloc::format!("read back {:?}", &back[..got]));
+    }
+    let log = ops.log.lock().clone();
+    if log.first().map(String::as_str) != Some("startup")
+        || !log.iter().any(|line| line == "baud 115200")
+    {
+        return Err(alloc::format!("the driver saw {log:?}"));
+    }
+    drop(file);
+    if ops.log.lock().last().map(String::as_str) != Some("shutdown") {
+        return Err(String::from("closing did not shut the port down"));
+    }
+    drop(registration);
+    if kestrel_linux::serialtty::open(port.minor()).is_ok() {
+        return Err(String::from("a removed port opened"));
+    }
+    Ok(())
+}

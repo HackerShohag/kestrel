@@ -551,6 +551,7 @@ pub fn open_device(rdev: (u32, u32), mode: u64) -> Result<Arc<dyn File>> {
         crate::loopdev::CONTROL => Arc::new(crate::loopdev::Control),
         (crate::rtcdev::MAJOR, minor) => return crate::rtcdev::open(minor),
         (crate::i2cdev::I2C_MAJOR, minor) => return crate::i2cdev::open(minor),
+        (crate::serialtty::TTY_MAJOR, minor) => return crate::serialtty::open(minor),
         (crate::evdev::INPUT_MAJOR, minor)
             if (crate::evdev::EVDEV_MINOR_BASE
                 ..crate::evdev::EVDEV_MINOR_BASE + crate::evdev::EVDEV_MINORS)

@@ -647,6 +647,7 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 | `console` | The console's terminal: fed from the serial console's input (`kestrel_core::console::input`), read by `/dev/console` |
 | `evdev` | `/dev/input/eventN`: a queue of `struct input_event` per open file, whole frames per read, `SYN_DROPPED` on overflow, writes that inject events, and Linux's ioctls (`EVIOCGBIT`, `EVIOCGKEY`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCSCLOCKID`, ...) |
 | `rtcdev` | `/dev/rtcN`: the real-time clocks' ioctls and alarm events |
+| `serialtty` | The serial ports of `kernel::serial` as terminals (`/dev/ttyMSM0` and the like, major 253, the minor is the port's number): through the console's line discipline, which now takes a `TerminalDevice` for its echo and settings; received bytes reach it from a task of the terminal's own; `ONLCR` on output; the first open starts the port and the last close shuts it down. Nodes are made at boot for the ports there are then |
 | `i2cdev` | `/dev/i2c-N` (major 89, minor = adapter number), for `i2c-tools`: an address per open file (`I2C_SLAVE`, `EBUSY` where a driver is bound, `I2C_SLAVE_FORCE`), `I2C_TENBIT`, `I2C_PEC`, `I2C_FUNCS`, `I2C_RDWR`, `I2C_SMBUS`, `read` and `write`, with Linux's limits; the rules are host-tested against a simulated bus, the file is machine only. Nodes are made at boot for the adapters there are then |
 
 ```rust

@@ -67,6 +67,12 @@ pub fn start() {
         );
     }
     set_wall_clock();
+    for port in kernel::serial::ports() {
+        crate::rootfs::add_device_node(
+            &port.name(),
+            (kestrel_linux::serialtty::TTY_MAJOR, port.minor()),
+        );
+    }
     for index in kernel::i2c::I2cAdapter::indices() {
         crate::rootfs::add_device_node(
             &alloc::format!("i2c-{index}"),

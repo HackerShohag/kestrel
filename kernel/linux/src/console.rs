@@ -19,12 +19,23 @@ use kestrel_vfs::{Errno, Result};
 use crate::family;
 use crate::tty::{LineDiscipline, Termios};
 
+/// The device behind a terminal other than the console: where its echo
+/// goes, and what is told of new settings.
+pub trait TerminalDevice: Send + Sync {
+    /// Echo `bytes`; it must not wait.
+    fn echo(&self, bytes: &[u8]);
+    /// The settings changed.
+    fn set_termios(&self, termios: &Termios);
+}
+
 /// A terminal: its line discipline and the readers waiting for input.
 pub struct Terminal {
     discipline: SpinLock<LineDiscipline>,
     readable: WaitQueue,
     /// The foreground process group: where typed signals go. 0 is none.
     foreground: AtomicU32,
+    /// `None` for the console, which echoes to the kernel's console.
+    device: Option<alloc::sync::Arc<dyn TerminalDevice>>,
 }
 
 static CONSOLE: Once<Terminal> = Once::new();
@@ -35,6 +46,7 @@ pub fn console() -> &'static Terminal {
         discipline: SpinLock::new(LineDiscipline::default()),
         readable: WaitQueue::new(),
         foreground: AtomicU32::new(0),
+        device: None,
     })
 }
 
@@ -59,6 +71,18 @@ pub fn start_input() -> bool {
 }
 
 impl Terminal {
+    /// A terminal on `device`, with settings `termios`.
+    pub fn new(device: alloc::sync::Arc<dyn TerminalDevice>, termios: Termios) -> Terminal {
+        let mut discipline = LineDiscipline::default();
+        discipline.set(termios);
+        Terminal {
+            discipline: SpinLock::new(discipline),
+            readable: WaitQueue::new(),
+            foreground: AtomicU32::new(0),
+            device: Some(device),
+        }
+    }
+
     /// Bytes typed on the terminal: through the line discipline, echoed,
     /// and readers woken.
     pub fn type_bytes(&self, bytes: &[u8]) {
@@ -73,7 +97,10 @@ impl Terminal {
             }
         }
         if !echo.is_empty() {
-            kestrel_core::kprint!("{}", String::from_utf8_lossy(&echo));
+            match &self.device {
+                Some(device) => device.echo(&echo),
+                None => kestrel_core::kprint!("{}", String::from_utf8_lossy(&echo)),
+            }
         }
         self.readable.wake_all();
         crate::poll::notify();
@@ -129,6 +156,9 @@ impl Terminal {
 
     pub fn set_termios(&self, termios: Termios) {
         self.discipline.lock().set(termios);
+        if let Some(device) = &self.device {
+            device.set_termios(&termios);
+        }
         self.readable.wake_all();
         crate::poll::notify();
     }

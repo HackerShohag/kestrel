@@ -23,8 +23,8 @@
 //! - `tty`: the line discipline and terminal settings; `console`: the
 //!   console as a terminal (machine only).
 //! - `i2cdev`: `/dev/i2c-N` (its rules on the host, its file machine
-//!   only); `rtcdev` and `evdev`: `/dev/rtcN` and `/dev/input/eventN`
-//!   (machine only).
+//!   only); `rtcdev`, `evdev` and `serialtty`: `/dev/rtcN`,
+//!   `/dev/input/eventN` and the serial ports' terminals (machine only).
 //!
 //! All of it is safe code. The formats are tested on the host; the rest by
 //! the boot self-test, with programs in the initramfs.
@@ -102,6 +102,8 @@ pub mod procfs;
 pub mod ring;
 #[cfg(target_os = "none")]
 pub mod rtcdev;
+#[cfg(target_os = "none")]
+pub mod serialtty;
 #[cfg(target_os = "none")]
 pub mod socket;
 #[cfg(target_os = "none")]
