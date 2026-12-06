@@ -96,10 +96,18 @@ fn main() {
 
     // On a machine with nobody to report an exit status to, restarting
     // after a known delay is a sign of life that needs no console at all.
-    if let Some(seconds) = option("reboot=").and_then(|text| text.parse::<u64>().ok()) {
-        kprintln!("restarting in {} s", seconds);
-        kestrel_sched::sleep(Duration::from_secs(seconds));
-        power::reset()
+    // `reboot=SECONDS,COMMAND` passes the command on as `reboot(2)` would
+    // (`bootloader` takes a phone back to fastboot).
+    if let Some(text) = option("reboot=") {
+        let (seconds, command) = match text.split_once(',') {
+            Some((seconds, command)) => (seconds, Some(command)),
+            None => (text, None),
+        };
+        if let Ok(seconds) = seconds.parse::<u64>() {
+            kprintln!("restarting in {} s", seconds);
+            kestrel_sched::sleep(Duration::from_secs(seconds));
+            kernel::reboot::kernel_restart(command)
+        }
     }
     power::exit(code)
 }

@@ -161,7 +161,7 @@ Options for the targets that build, as `XTASKFLAGS="..."` with `make` or directl
 
 `run`, `test` and `crash` need a board QEMU emulates. For a real machine `make` produces its boot image.
 
-The kernel understands these command-line options: `crash=panic` or `crash=stack-overflow` brings it down on purpose (that is what `make crash` uses), `reboot=SECONDS` makes it restart the machine that long after the self-test instead of stopping, and `rdinit=PATH` runs that program from the initramfs on the console instead of the self-test, as Linux's `rdinit=` does for a kernel booted from an initramfs. `init=` is ignored, as Linux ignores it with an initramfs; boot loaders add it for their own system (the OnePlus 6's adds `init=/init`).
+The kernel understands these command-line options: `crash=panic` or `crash=stack-overflow` brings it down on purpose (that is what `make crash` uses), `reboot=SECONDS` makes it restart the machine that long after the self-test instead of stopping (`reboot=SECONDS,COMMAND` passes a command to the drivers' reboot notifiers as `reboot(2)` would: on the OnePlus 6 `bootloader` restarts into fastboot), and `rdinit=PATH` runs that program from the initramfs on the console instead of the self-test, as Linux's `rdinit=` does for a kernel booted from an initramfs. `init=` is ignored, as Linux ignores it with an initramfs; boot loaders add it for their own system (the OnePlus 6's adds `init=/init`).
 
 A shell, BusyBox's `ash`, unmodified and static:
 
