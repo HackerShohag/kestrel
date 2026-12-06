@@ -139,35 +139,8 @@ impl Device<Bound> {
     /// driver is unbound. Returns how many were made.
     pub fn populate_children(&self) -> Result<usize> {
         let node = self.as_ref().fwnode().ok_or(ENODEV)?.clone();
-        let mut outer = Vec::new();
-        let mut ancestors = Vec::new();
-        let mut at = node.parent();
-        while let Some(ancestor) = at {
-            at = ancestor.parent();
-            ancestors.push(ancestor);
-        }
-        // The ranges of the buses above, outermost first, then the node's.
-        for ancestor in ancestors.iter().rev().skip(1) {
-            match ranges(&ancestor.node()) {
-                Some(ranges) => outer.push(ranges),
-                None => break,
-            }
-        }
-        if let Some(ranges) = ranges(&node.node()) {
-            outer.push(ranges);
-        }
-        let mut found = Vec::new();
-        for child in node.children() {
-            if child.node().property("compatible").is_some() && child.node().is_enabled() {
-                let resources = resources(&child, &outer);
-                found.push(((*child).clone(), resources));
-            }
-        }
-        let count = found.len();
         let bus = self.platform().bus;
-        bus.add_found(found, Some(self.base().dev.clone()));
-        bus.probe_all();
-        Ok(count)
+        Ok(populate_children_of(bus, &self.base().dev, &node))
     }
 
     /// Claim I/O port range `index` (counted among the port ranges), as
@@ -473,7 +446,7 @@ impl Bus {
                 let name = device_name(&node, &resources, |name| adder.taken(name));
                 let (irqs, irq_names) = interrupts(&node);
                 let base = PlatformBase {
-                    dev: DeviceInner::new(name, Some(node.clone())),
+                    dev: DeviceInner::new_child(name, Some(node.clone()), parent.clone()),
                     platform: Arc::new(PlatformInner {
                         resources,
                         irqs,
@@ -511,6 +484,57 @@ impl Bus {
         self.base(name)
             .map(|base| ARef::from_owned(PlatformFamily::make::<Normal>(base)))
     }
+}
+
+/// Make platform devices of `node`'s children that have a `compatible`
+/// string, made by `parent`'s driver, and offer them to the drivers:
+/// Linux's `of_platform_populate` for one node, used by every bus whose
+/// devices have platform devices below them. Returns how many were made.
+pub(crate) fn populate_children_of(
+    bus: &'static Bus,
+    parent: &Arc<DeviceInner>,
+    node: &FwNode,
+) -> usize {
+    // The ranges of the buses above, outermost first, then the node's.
+    // A level without `ranges` cannot be translated through (Linux's
+    // `of_translate_address` fails): the children get no register
+    // ranges then, as a PMIC's functions do.
+    let mut outer = Vec::new();
+    let mut ancestors = Vec::new();
+    let mut at = node.parent();
+    while let Some(ancestor) = at {
+        at = ancestor.parent();
+        ancestors.push(ancestor);
+    }
+    let mut translatable = true;
+    for ancestor in ancestors.iter().rev().skip(1) {
+        match ranges(&ancestor.node()) {
+            Some(ranges) => outer.push(ranges),
+            None => {
+                translatable = false;
+                break;
+            }
+        }
+    }
+    match ranges(&node.node()) {
+        Some(ranges) if translatable => outer.push(ranges),
+        _ => translatable = false,
+    }
+    let mut found = Vec::new();
+    for child in node.children() {
+        if child.node().property("compatible").is_some() && child.node().is_enabled() {
+            let resources = if translatable {
+                resources(&child, &outer)
+            } else {
+                Vec::new()
+            };
+            found.push(((*child).clone(), resources));
+        }
+    }
+    let count = found.len();
+    bus.add_found(found, Some(parent.clone()));
+    bus.probe_all();
+    count
 }
 
 /// How addresses of a bus's children become addresses of its parent:
