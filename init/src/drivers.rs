@@ -48,6 +48,16 @@ pub fn start() {
     kernel::module::init(kestrel_mfd::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
     kestrel_linux::rtcdev::init();
+    kestrel_linux::evdev::init();
+    for number in kestrel_linux::evdev::devices() {
+        crate::rootfs::add_device_node(
+            &alloc::format!("input/event{number}"),
+            (
+                kestrel_linux::evdev::INPUT_MAJOR,
+                kestrel_linux::evdev::EVDEV_MINOR_BASE + number,
+            ),
+        );
+    }
     set_wall_clock();
     for index in kernel::rtc::indices() {
         let name = alloc::format!("rtc{index}");

@@ -291,7 +291,7 @@ pub fn wall_clock() -> Duration {
 
 /// What the wall clock read at boot: `CLOCK_REALTIME` minus
 /// `CLOCK_MONOTONIC`.
-fn realtime_base() -> Duration {
+pub(crate) fn realtime_base() -> Duration {
     let base =
         (BOOT_EPOCH as i128) * 1_000_000_000 + REALTIME_SHIFT.load(Ordering::Relaxed) as i128;
     Duration::from_nanos(base.clamp(0, u64::MAX as i128) as u64)
@@ -9430,6 +9430,30 @@ impl Process {
         Ok(0)
     }
 
+    /// `ioctl` on `/dev/input/eventN`: a request that writes passes a
+    /// pointer to its value, except `EVIOCGRAB` and `EVIOCREVOKE`, which
+    /// take the value itself; a request that reads names the size of the
+    /// caller's buffer, and returns how much it filled.
+    fn evdev_ioctl(
+        &mut self,
+        evdev: &crate::evdev::EvdevFile,
+        request: u32,
+        argument: u64,
+    ) -> Result<u64> {
+        use crate::evdev::{EVIOCGRAB, EVIOCREVOKE};
+        let size = (request >> 16 & 0x3fff) as usize;
+        let writes_in = request >> 30 == 1 && request != EVIOCGRAB && request != EVIOCREVOKE;
+        let mut input = alloc::vec![0u8; if writes_in { size } else { 0 }];
+        if writes_in {
+            self.memory().read(argument, &mut input)?;
+        }
+        let (output, result) = evdev.ioctl(request, &input, argument)?;
+        if !output.is_empty() {
+            self.memory().write(argument, &output)?;
+        }
+        Ok(result)
+    }
+
     fn ioctl(&mut self, fd: u64, request: u64, argument: u64) -> Result<u64> {
         // The request is an unsigned int; C libraries that pass an int
         // sign-extend it, and Linux ignores the upper half.
@@ -9456,6 +9480,9 @@ impl Process {
         }
         if let Some(rtc) = file.rtc() {
             return self.rtc_ioctl(rtc, request as u32, argument);
+        }
+        if let Some(evdev) = file.evdev() {
+            return self.evdev_ioctl(evdev, request as u32, argument);
         }
         if let Some(block) = file.block_device()
             && let Some(answer) = block.ioctl(request)

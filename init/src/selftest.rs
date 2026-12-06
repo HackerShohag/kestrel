@@ -371,6 +371,10 @@ const TESTS: &[(&str, Test)] = &[
         rtc::spmi_arbiter_comes_up,
     ),
     (
+        "input: frames reach /dev/input/eventN",
+        input::evdev_delivers_frames,
+    ),
+    (
         "qcom: the PMICs report their revision",
         rtc::pmics_report_their_revision,
     ),
@@ -412,6 +416,7 @@ mod driver;
 mod exchange;
 mod fs;
 mod futures;
+mod input;
 mod interfaces;
 mod keys;
 mod linux;

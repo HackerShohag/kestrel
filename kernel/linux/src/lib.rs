@@ -53,6 +53,8 @@ pub mod console;
 #[cfg(target_os = "none")]
 pub mod cpuwatch;
 #[cfg(target_os = "none")]
+pub mod evdev;
+#[cfg(target_os = "none")]
 pub mod events;
 #[cfg(target_os = "none")]
 pub mod family;

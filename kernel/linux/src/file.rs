@@ -133,6 +133,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The input device this is, if it is one (`/dev/input/eventN`).
+    fn evdev(&self) -> Option<&crate::evdev::EvdevFile> {
+        None
+    }
+
     /// The process this stands for, if it is a pidfd.
     fn pidfd(&self) -> Option<&crate::pidfd::PidFd> {
         None
@@ -540,6 +545,13 @@ pub fn open_device(rdev: (u32, u32), mode: u64) -> Result<Arc<dyn File>> {
         (1, minor @ (3 | 5 | 7 | 8 | 9)) => Arc::new(MemoryDevice { minor, mode }),
         crate::loopdev::CONTROL => Arc::new(crate::loopdev::Control),
         (crate::rtcdev::MAJOR, minor) => return crate::rtcdev::open(minor),
+        (crate::evdev::INPUT_MAJOR, minor)
+            if (crate::evdev::EVDEV_MINOR_BASE
+                ..crate::evdev::EVDEV_MINOR_BASE + crate::evdev::EVDEV_MINORS)
+                .contains(&minor) =>
+        {
+            return crate::evdev::open(minor - crate::evdev::EVDEV_MINOR_BASE);
+        }
         _ => return Err(Errno::ENXIO),
     })
 }

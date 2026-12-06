@@ -225,6 +225,15 @@ pub fn add_device_node(name: &str, rdev: (u32, u32)) {
     if vfs.stat(&top, &path, true).is_ok() {
         return;
     }
+    // A node in a directory of its own (`input/event0`) gets it first.
+    if let Some((directory, _)) = name.rsplit_once('/') {
+        let directory = alloc::format!("/dev/{directory}");
+        if vfs.stat(&top, &directory, true).is_err()
+            && let Err(error) = vfs.make_node(&top, &directory, FileType::Directory, 0o755, (0, 0))
+        {
+            kestrel_core::warn!("cannot make {directory}: {error:?}");
+        }
+    }
     let made = vfs
         .make_node(&top, &path, FileType::CharDevice, 0o600, rdev)
         .and_then(|_| vfs.stat(&top, &path, true));
