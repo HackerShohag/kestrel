@@ -9538,6 +9538,11 @@ impl Process {
         if let Some(evdev) = file.evdev() {
             return self.evdev_ioctl(evdev, request as u32, argument);
         }
+        if let Some(i2c) = file.i2c_dev() {
+            // Each copy takes the memory lock alone: the transfer sleeps.
+            let mut user = LockedMemory(&self.memory);
+            return i2c.ioctl(request as u32, argument, &mut user);
+        }
         if let Some(block) = file.block_device()
             && let Some(answer) = block.ioctl(request)
         {
@@ -9878,4 +9883,18 @@ fn signal_for(reason: ReturnReason) -> u8 {
         };
     }
     SIGSEGV
+}
+
+/// A program's memory, locked for each copy alone, for requests that
+/// sleep between copies (`/dev/i2c-N`'s transfers).
+struct LockedMemory<'a>(&'a SpinLock<Memory>);
+
+impl crate::i2cdev::UserMemory for LockedMemory<'_> {
+    fn read(&mut self, address: u64, buffer: &mut [u8]) -> Result<()> {
+        self.0.lock().read(address, buffer)
+    }
+
+    fn write(&mut self, address: u64, data: &[u8]) -> Result<()> {
+        self.0.lock().write(address, data)
+    }
 }

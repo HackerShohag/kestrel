@@ -22,6 +22,9 @@
 //! - `socket`: sockets of `kestrel-net` as files (machine only).
 //! - `tty`: the line discipline and terminal settings; `console`: the
 //!   console as a terminal (machine only).
+//! - `i2cdev`: `/dev/i2c-N` (its rules on the host, its file machine
+//!   only); `rtcdev` and `evdev`: `/dev/rtcN` and `/dev/input/eventN`
+//!   (machine only).
 //!
 //! All of it is safe code. The formats are tested on the host; the rest by
 //! the boot self-test, with programs in the initramfs.
@@ -36,6 +39,7 @@ pub mod abi;
 pub mod aio;
 pub mod credentials;
 pub mod elf;
+pub mod i2cdev;
 pub mod kconfig;
 pub mod kq;
 pub mod limits;

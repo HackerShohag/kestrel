@@ -67,6 +67,12 @@ pub fn start() {
         );
     }
     set_wall_clock();
+    for index in kernel::i2c::I2cAdapter::indices() {
+        crate::rootfs::add_device_node(
+            &alloc::format!("i2c-{index}"),
+            (kestrel_linux::i2cdev::I2C_MAJOR, index as u32),
+        );
+    }
     for index in kernel::rtc::indices() {
         let name = alloc::format!("rtc{index}");
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
