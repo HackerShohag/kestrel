@@ -47,7 +47,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | done |
 | 5.5 | Phone: regulators, power domains, pin control and GPIO | done |
 | 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | done |
-| 5.7 | Phone: GENI UART and I2C | todo |
+| 5.7 | Phone: GENI UART and I2C | in progress (done in QEMU and host tests; phone run pending) |
 | 5.8 | Phone: SMMUv2 in the core, firmware calls | todo |
 | 5.9 | Phone: UFS storage, read-only | todo |
 | 5.10 | Phone: thermal sensors, CPU frequency | todo |
@@ -1194,4 +1194,5 @@ What is known to be missing, and what it waits for. Each item is done when its p
 - Storage: segment summaries for lfs (its cleaner reads every inode to find a segment's live blocks), sleeping locks around device I/O (the RAM disk never makes a request wait; a real disk will), block device files, ext4.
 - Clocks and power: clocks and power domains left on by the boot loader stay on (Linux turns the unused ones off late in boot); the RPMh power domains stay at their highest level (no `sync_state`); RPMh's sleep and wake votes are not flushed (the CPUs never power down); a device with more than one power domain is not attached to them by the bus; the SDM845 GCC's LPASS clocks are left out.
 - Input and the PMICs: `/dev/input` nodes for input devices registered after boot (they need a device file system or hot-plug events), autorepeat, force feedback and multi-touch slots, gpio-keys' wake-up and timers (debouncing sleeps in the handler's task); the PMIC GPIOs as an interrupt controller for `interrupts` properties (a hierarchical domain under the arbiter's); the PMIC clock's offset from nvmem or UEFI (without it the clock cannot be set, as in Linux); the reboot mode in sysfs.
+- I2C and serial ports: the QUP engines run in FIFO mode only (their DMA and GPI DMA wait for the SMMU), keep an I2C engine's clocks on while it is bound (no runtime PM), and vote for no interconnect bandwidth or performance level (no interconnect framework or OPP); I2C clients get no interrupts yet; there is no kernel console on a UART, no device shutdown hooks, and no `TIOCMGET`/`TIOCMSET` for programs on serial terminals; a Bluetooth chip on a UART (`serdev`) is not probed; `/dev/i2c-N` is tested on the host only, since QEMU's machines have no I2C controller Kestrel drives.
 - Hardware: real disks and network cards (Stage 5), the OnePlus 6's SMMU and USB in safe drivers, which will replace the USB serial console in the core.
