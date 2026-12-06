@@ -109,6 +109,7 @@ declare_errors! {
     EREMOTEIO = 121, "Remote I/O error.";
     ENOMEDIUM = 123, "No medium found.";
     ECANCELED = 125, "Operation Canceled.";
+    ENOKEY = 126, "Required key not available.";
     ENOTRECOVERABLE = 131, "State not recoverable.";
     ERESTARTSYS = 512, "Restart the system call.";
     ERESTARTNOINTR = 513, "System call was interrupted by a signal and will be restarted.";

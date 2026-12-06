@@ -61,6 +61,9 @@ D: drivers/regulator/qcom-rpmh-regulator.c.
 D: Copyright (c) 2013-2021, The Linux Foundation; Copyright (c) 2024,
 D: Qualcomm Innovation Center, Inc.; Copyright (c) Qualcomm Technologies, Inc.
 D: and/or its subsidiaries.
+D: drivers/soc/qcom/src/qcom_geni_se.rs is translated from drivers/soc/qcom/qcom-geni-se.c
+D: and include/linux/soc/qcom/geni-se.h. Copyright (c) 2017-2018, The Linux
+D: Foundation; Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 D: drivers/spmi/src/spmi_pmic_arb.rs is translated from
 D: drivers/spmi/spmi-pmic-arb.c. Copyright (c) 2012-2015, 2017, 2021, The Linux Foundation.
 D: drivers/mfd/src/qcom_spmi_pmic.rs is translated from drivers/mfd/qcom-spmi-pmic.c

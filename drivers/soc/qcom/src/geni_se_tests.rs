@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Host tests of the GENI wrapper and its serial engine helpers against a
+//! simulated QUP.
+
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+
+use kernel::device::Core;
+use kernel::platform::{self, Adapter, Bus};
+use kernel::prelude::*;
+
+use crate::qcom_geni_se::*;
+use crate::testing::qup::{self, FakeQup, SE_RATES};
+
+/// The fake QUP is global: one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// What the protocol driver saw while probing, checked by the test.
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn seen(line: String) {
+    SEEN.lock().unwrap().push(line);
+}
+
+/// A protocol driver of the kind `i2c-qcom-geni` is, using the helpers as
+/// it would.
+struct Proto;
+
+kernel::of_device_table!(
+    PROTO_TABLE,
+    (),
+    [(kernel::of::DeviceId::new(c"test,geni-proto"), ())]
+);
+
+impl platform::Driver for Proto {
+    type IdInfo = ();
+    type Data<'bound> = GeniSe;
+    const OF_ID_TABLE: Option<kernel::of::IdTable<()>> = Some(&PROTO_TABLE);
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<GeniSe, Error> + 'bound {
+        let se = GeniSe::new(pdev)?;
+        seen(format!("before: {:?}", se.readl(GENI_FW_REVISION_RO).err()));
+        se.resources_on()?;
+        seen(format!("proto: {}", se.read_proto()?));
+        seen(format!("version: {:#x}", se.get_qup_hw_version()?));
+        seen(format!(
+            "fifo: {} {} {}",
+            se.get_tx_fifo_depth()?,
+            se.get_tx_fifo_width()?,
+            se.get_rx_fifo_depth()?
+        ));
+        se.init(15, 14)?;
+        se.select_mode(XferMode::Fifo)?;
+        seen(format!("dma: {:?}", se.select_mode(XferMode::Dma).err()));
+        se.config_packing(8, 4, true, true, true)?;
+        seen(format!("table: {:?}", se.clk_tbl_get()));
+        seen(format!("match: {:?}", se.clk_freq_match(19_200_000, true)));
+        let (_, rate) = se.clk_freq_match(3_500_000, false)?;
+        se.set_rate(rate)?;
+        se.setup_m_cmd(2, 0x1234)?;
+        // Off again: access is refused, and on hardware would have hung.
+        se.resources_off();
+        seen(format!("after: {:?}", se.readl(SE_GENI_M_CMD0).err()));
+        se.resources_on()?;
+        Ok(se)
+    }
+}
+
+static PROTO: Adapter<Proto> = Adapter::new("geni-proto");
+
+fn tree() -> kestrel_core::fdt::Fdt<'static> {
+    qup::tree(|tree| qup::engine_node(tree, "test,geni-proto", |_| {}))
+}
+
+fn reg(qup: &FakeQup, offset: usize) -> u32 {
+    qup.engine.get(offset, 4) as u32
+}
+
+#[test]
+fn engines_are_set_up_and_never_touched_unclocked() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    SEEN.lock().unwrap().clear();
+    let qup = qup::fake_qup(GENI_SE_I2C, None);
+
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    bus.register(&PROTO);
+    bus.populate(tree());
+    crate::qcom_geni_se::THIS_MODULE.init_on(bus);
+    let devices = bus.devices();
+    let bound = |name: &str| {
+        devices
+            .iter()
+            .find(|(dev, _, _)| dev.to_str() == Ok(name))
+            .and_then(|(_, _, driver)| *driver)
+    };
+    assert_eq!(bound("ac0000.geniqup"), Some("geni_se_qup"));
+    assert_eq!(bound("a80000.geni-proto"), Some("geni-proto"));
+
+    let fifo_mode =
+        M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN | M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN;
+    let table: Vec<u64> = SE_RATES.to_vec();
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        [
+            "before: Some(EIO)".to_string(),
+            format!("proto: {GENI_SE_I2C}"),
+            format!("version: {:#x}", qup::HW_VERSION),
+            "fifo: 16 32 16".to_string(),
+            "dma: Some(EOPNOTSUPP)".to_string(),
+            format!("table: {table:?}"),
+            "match: Ok((2, 19200000))".to_string(),
+            "after: Some(EIO)".to_string(),
+        ]
+    );
+    assert_eq!(qup.unclocked.load(Ordering::Acquire), 0);
+    assert!(qup.clocks_on());
+    // 3.5 MHz: 80 MHz divided by 23 comes closest from below.
+    assert_eq!(qup.se_rate(), 80_000_000);
+
+    // geni_se_init and the FIFO mode.
+    assert_eq!(reg(&qup, SE_GENI_RX_WATERMARK_REG), 15);
+    assert_eq!(reg(&qup, SE_GENI_RX_RFR_WATERMARK_REG), 14);
+    assert_eq!(reg(&qup, SE_GENI_CGC_CTRL), 0x7f);
+    assert_eq!(reg(&qup, GENI_OUTPUT_CTRL), 0x7f);
+    assert_eq!(reg(&qup, GENI_FORCE_DEFAULT_REG), FORCE_DEFAULT);
+    assert_eq!(reg(&qup, SE_GENI_DMA_MODE_EN), 0);
+    assert_eq!(reg(&qup, SE_IRQ_EN), 0xffff_ffff);
+    assert_eq!(
+        reg(&qup, SE_GENI_M_IRQ_EN),
+        M_COMMON_GENI_M_IRQ_EN | fifo_mode
+    );
+    assert_eq!(reg(&qup, SE_GENI_S_IRQ_EN), S_COMMON_GENI_S_IRQ_EN);
+    let (cfg0, cfg1) = packing_cfg(8, 4, true).unwrap();
+    assert_eq!(reg(&qup, SE_GENI_TX_PACKING_CFG0), cfg0);
+    assert_eq!(reg(&qup, SE_GENI_RX_PACKING_CFG1), cfg1);
+    assert_eq!(reg(&qup, SE_GENI_BYTE_GRAN), 0);
+    assert_eq!(reg(&qup, SE_GENI_M_CMD0), (2 << M_OPCODE_SHFT) | 0x1234);
+
+    // Unbinding the wrapper takes its engines with it, and their clocks
+    // go off.
+    assert!(bus.unbind(c"ac0000.geniqup"));
+    assert!(!qup.any_clock_on());
+    assert!(
+        !bus.devices()
+            .iter()
+            .any(|(dev, _, _)| dev.to_str() == Ok("a80000.geni-proto"))
+    );
+    assert_eq!(qup.unclocked.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn an_engine_without_its_wrapper_is_refused() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    SEEN.lock().unwrap().clear();
+    let qup = qup::fake_qup(GENI_SE_UART, None);
+    // The wrapper's driver is not loaded: the engine finds nothing shared.
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    bus.register(&PROTO);
+    bus.populate(qup::tree(|tree| {
+        tree.begin("engine@a80000");
+        tree.strings("compatible", &["test,geni-proto"]);
+        tree.cells("reg", &[qup::ENGINE, 0x4000]);
+        tree.end();
+    }));
+    assert!(SEEN.lock().unwrap().is_empty());
+    assert!(!qup.any_clock_on());
+}
+
+/// One packing vector as Linux's comment in `geni-se.c` writes it: the
+/// start bit, the direction (1: MSB first), the length less one, and
+/// whether it is the last.
+fn vector(start: u32, msb: bool, len: u32, stop: bool) -> u32 {
+    start << 5 | u32::from(msb) << 4 | len << 1 | u32::from(stop)
+}
+
+fn cfg(vectors: [u32; 4]) -> (u32, u32) {
+    (vectors[0] | vectors[1] << 10, vectors[2] | vectors[3] << 10)
+}
+
+#[test]
+fn packing_follows_linuxs_examples() {
+    // Example 1: 7-bit words, four to an entry, MSB first.
+    assert_eq!(
+        packing_cfg(7, 4, true),
+        Some(cfg([
+            vector(6, true, 6, false),
+            vector(14, true, 6, false),
+            vector(22, true, 6, false),
+            vector(30, true, 6, true),
+        ]))
+    );
+    // Example 2: 15-bit words, two to an entry, LSB first.
+    assert_eq!(
+        packing_cfg(15, 2, false),
+        Some(cfg([
+            vector(0, false, 7, false),
+            vector(8, false, 6, false),
+            vector(16, false, 7, false),
+            vector(24, false, 6, true),
+        ]))
+    );
+    // Example 3: 23-bit words, one to an entry, MSB first.
+    assert_eq!(
+        packing_cfg(23, 1, true),
+        Some(cfg([
+            vector(22, true, 7, false),
+            vector(14, true, 7, false),
+            vector(6, true, 6, true),
+            0,
+        ]))
+    );
+    // More than four vectors, or no bits, change nothing.
+    assert_eq!(packing_cfg(8, 5, true), None);
+    assert_eq!(packing_cfg(0, 4, true), None);
+    assert_eq!(packing_cfg(u32::MAX, 4, true), None);
+}
+
+#[test]
+fn clock_levels_match_as_linuxs_do() {
+    // 115200 baud with 16 samples a bit: 7.3728 MHz divided by 4.
+    assert_eq!(
+        clk_freq_match(&SE_RATES, 1_843_200, true),
+        Ok((0, 7_372_800))
+    );
+    assert_eq!(
+        clk_freq_match(&SE_RATES, 19_200_000, true),
+        Ok((2, 19_200_000))
+    );
+    // No level divides down to 3.5 MHz: the closest below, or ENOKEY.
+    assert_eq!(
+        clk_freq_match(&SE_RATES, 3_500_000, false),
+        Ok((7, 80_000_000))
+    );
+    assert_eq!(clk_freq_match(&SE_RATES, 3_500_000, true), Err(ENOKEY));
+    // Above every level: the highest, undivided.
+    assert_eq!(
+        clk_freq_match(&SE_RATES, 200_000_000, false),
+        Ok((9, 100_000_000))
+    );
+    assert_eq!(clk_freq_match(&[], 1, false), Err(EINVAL));
+    assert_eq!(clk_freq_match(&SE_RATES, 0, false), Err(EINVAL));
+}
