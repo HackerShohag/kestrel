@@ -29,8 +29,9 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | Regulators | `kernel::regulator`: consumers (Linux's Rust API) and providers (Kestrel's, shaped like Linux's C API) with Linux's rules for machine constraints, enable counts, voltage requests, loads and modes, supplies, enable GPIOs | 5.5 | done, works on the phone. Coupled regulators, suspend states, protection limits and late cleanup of unused regulators left out |
 | Interrupt domains | `kernel::irq::domain`: interrupt controllers behind the GIC, virtual interrupt numbers, level and edge flows, device tree mapping | 5.5 | done, works on the phone |
 | Pin control and GPIO | `kernel::pinctrl` (pin ownership, mux and generic configuration from the device tree, states selected by the platform bus before probe, hogs) and `kernel::gpio` (chips, consumer descriptors with Linux's polarity rules, reserved lines, lines locked as interrupts) | 5.5 | done, works on the phone |
-| SPMI bus | PMIC register access | 5.6 | todo |
-| Input | Key events, `/dev/input/event*` | 5.6 | todo |
+| SPMI bus | `kernel::spmi` (Kestrel's, shaped like Linux's C API): controllers, devices by USID, register access, and a regmap over it | 5.6 | done, works on the phone |
+| Input | `kernel::input` (Kestrel's, shaped like Linux's input core): keys, switches and absolute axes with Linux's event filtering and frames; `/dev/input/eventN` with Linux's evdev ioctls | 5.6 | done, end to end on QEMU `virt` (the power button); phone run pending. Autorepeat, force feedback and multi-touch slots left out; devices registered after boot get no `/dev/input` node yet |
+| Reboot notifiers, reboot mode | `kernel::reboot` (`register_reboot_notifier`, `kernel_restart`) and the reboot-mode library (`mode-*` properties) | 5.6 | done in host tests; phone run pending. No sysfs |
 | I2C bus | I2C controllers and clients | 5.7 | todo |
 | Serial | UART drivers and the tty layer | 5.7 | todo |
 | IOMMU (SMMUv2) | DMA confinement on the phone (in the core) | 5.8 | todo |
@@ -57,11 +58,12 @@ All Route B from Linux 7.3.5 unless noted.
 | Fixed regulators | `drivers/regulator/fixed.c` | The battery rail, the always-on 1.8 V rail, the panel and touchscreen load switches | 5.5 | done, works on the phone. `regulator-fixed` only (not the clock or power domain variants); no under-voltage interrupt, no shared enable GPIOs |
 | RPMh power domains | `drivers/pmdomain/qcom/rpmhpd.c` | CX/MX power levels | 5.4 | done, binds on the phone; held at the highest level (no `sync_state` yet) |
 | TLMM pin control and GPIO | `drivers/pinctrl/qcom/pinctrl-msm.c`, `pinctrl-sdm845.c` | Pins of every peripheral, GPIO interrupts | 5.5 | done, works on the phone. GPIO wakeup through the PDC and the PS_HOLD restart handler left out |
-| SPMI controller | `drivers/spmi/spmi-pmic-arb.c` | PMIC access | 5.6 | todo |
-| PMIC power key and volume down | `drivers/input/misc/pm8941-pwrkey.c` | Keys | 5.6 | todo |
-| PMIC GPIO and volume up | `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`, `drivers/input/keyboard/gpio_keys.c` | Keys | 5.6 | todo |
-| PMIC RTC | `drivers/rtc/rtc-pm8xxx.c` | Wall clock | 5.6 | todo |
-| PMIC restart reason | `drivers/power/reset/qcom-pon.c` | Restart into fastboot | 5.6 | todo |
+| SPMI controller | `drivers/spmi/spmi-pmic-arb.c` | PMIC access | 5.6 | done, works on the phone (arbiter v5, four slaves). Versions 1 and 7+ refused |
+| PMICs | `drivers/mfd/qcom-spmi-pmic.c` | The PM8998 and PMI8998 and their functions | 5.6 | done, works on the phone (revisions read: PM8998 v2.0, PMI8998 v2.1) |
+| PMIC power key and volume down | `drivers/input/misc/pm8941-pwrkey.c` | Keys | 5.6 | done in host tests; phone run pending. No suspend or wake-up |
+| PMIC GPIO, volume up, alert slider, hall sensor | `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`, `drivers/input/keyboard/gpio_keys.c` | Keys | 5.6 | done in host tests; phone run pending. The PMIC GPIOs are not an interrupt controller for `interrupts` properties (no hierarchical domain); gpio-keys has no autorepeat or wake-up |
+| PMIC RTC | `drivers/rtc/rtc-pm8xxx.c` | Wall clock | 5.6 | done in host tests; phone run pending. No offset from nvmem or UEFI, so the clock reads the PMIC counter as is and setting it is refused on the phone, as in Linux without `allow-set-time` |
+| PMIC restart reason | `drivers/power/reset/qcom-pon.c`, `reboot-mode.c` | Restart into fastboot | 5.6 | done in host tests; phone run pending |
 | GENI serial engine | `drivers/soc/qcom/qcom-geni-se.c` | UART and I2C | 5.7 | todo |
 | GENI UART | `drivers/tty/serial/qcom_geni_serial.c` | Serial console on the debug pins | 5.7 | todo |
 | GENI I2C | `drivers/i2c/busses/i2c-qcom-geni.c` | Touch and charger (next tier) | 5.7 | todo |
@@ -94,6 +96,7 @@ All Route B from Linux 7.3.5 unless noted.
 | Driver | Linux source | Route | Machine | Milestone | State |
 | --- | --- | --- | --- | --- | --- |
 | PL031 RTC | `drivers/rtc/rtc-pl031.c` | B | `virt` | 5.3 | done (ST v2 variant left out) |
+| PL061 GPIO, power button | `drivers/gpio/gpio-pl061.c`, `drivers/input/keyboard/gpio_keys.c` | B | `virt` | 5.6 | done: `system_powerdown` reaches `/dev/input/eventN` in the self-test (no suspend or wake-up) |
 | CMOS RTC | `drivers/rtc/rtc-cmos.c`, `rtc-mc146818-lib.c` | B | `q35` | 5.3 | done (time, alarm a day ahead; no HPET, ACPI wake-up or FADT century yet) |
 | virtio PCI transport and rings | `drivers/virtio/virtio_pci_modern*.c`, `virtio_ring.c` | B | both | 5.12 | todo |
 | virtio-blk | `drivers/block/virtio_blk.c` | B | both | 5.13 | todo |

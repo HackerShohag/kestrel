@@ -96,6 +96,20 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-07: milestone 5.6 (in progress), SPMI, the PMICs and input
+
+- `kestrel-rfl` gained the SPMI bus (`kernel::spmi`), input devices (`kernel::input`: keys, switches and absolute axes, with Linux's event filtering and frames), reboot notifiers (`kernel::reboot`), devices with parents and a regmap per device, interrupt domains that translate their own specifiers, and requests of interrupts by node or by the number a GPIO gives.
+- `/dev/input/eventN` (`kestrel-linux`'s `evdev`), with Linux's event format, frames, overflow handling, grabs, clocks and ioctls, including the absolute axes'.
+- Translated from Linux: the SPMI PMIC arbiter, the Qualcomm SPMI PMICs, the PON's restart reason with the reboot-mode library, the PMIC power key and volume-down key, the PMIC RTC, the PMIC GPIOs, gpio-keys and the PL061 GPIO controller. Each has a host test against simulated hardware.
+- On QEMU `virt` the power button works end to end: `cargo xtask test` presses it through QEMU's monitor when the self-test asks, and the self-test reads the press and the release from `/dev/input/eventN`.
+- `reboot=SECONDS,COMMAND` on the kernel command line restarts with a command for the reboot notifiers, as `reboot(2)` would: on the OnePlus 6 `bootloader` is meant to restart into fastboot.
+- On the phone (build of 2026-12-06): the arbiter (version 5) finds the four SPMI slaves and the PM8998 (v2.0) and PMI8998 (v2.1) report their revisions. The keys, the PMIC clock and the restart reason wait for the next run.
+
+Fixed
+
+- `cargo xtask audit` rejected copyright lines that Linux writes without "(C)" (`Copyright 2005 Phil Blundell`), which a translation keeps as they are.
+- `make check` did not run the tests of `kestrel-power-reset` and `kestrel-input`.
+
 #### 2026-12-06: milestone 5.5, the OnePlus 6's regulators, pins and GPIOs
 
 - `kestrel-rfl` gained regulators (`kernel::regulator`: consumers with Linux's Rust API, providers shaped like Linux's C API, with Linux's rules for constraints, enable counts, voltages, loads, modes, supplies and enable GPIOs), interrupt domains (`kernel::irq::domain`: interrupt controllers behind the GIC with level and edge flows), pin control (`kernel::pinctrl`: pin ownership, muxes and generic configuration from the device tree, hogs, and the `init` or `default` state selected by the platform bus before probe) and GPIOs (`kernel::gpio`: chips, consumer descriptors with Linux's polarity rules, reserved lines, lines held as interrupts).
