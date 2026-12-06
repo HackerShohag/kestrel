@@ -130,18 +130,158 @@ fn captured_names(literal: &str) -> BTreeSet<String> {
 /// the marked fields structurally pinned. `kestrel-rfl` builds values
 /// first and pins them afterwards (see `kernel::init`), which needs no
 /// help from the structure, so the markers only have to go.
+///
+/// Linux's macro also gives the structure a pin projection, which reads
+/// every field. A field that a driver only keeps alive (a parent device
+/// reference, say) is then not reported as never read; a hidden method
+/// that borrows every field does the same here.
 #[proc_macro_attribute]
 pub fn pin_data(_arguments: TokenStream, item: TokenStream) -> TokenStream {
-    item.into_iter()
+    let tokens: Vec<TokenTree> = item.into_iter().collect();
+    let mut fields = Vec::new();
+    let mut out: TokenStream = tokens
+        .iter()
+        .cloned()
         .map(|token| match token {
             TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                fields = field_names(group.stream());
                 let mut inner = Group::new(Delimiter::Brace, without_pin(group.stream()));
                 inner.set_span(group.span());
                 TokenTree::Group(inner)
             }
             other => other,
         })
-        .collect()
+        .collect();
+    if let Some(reader) = field_reader(&tokens, &fields) {
+        out.extend(reader);
+    }
+    out
+}
+
+/// The names of a brace structure's fields: the identifier before each
+/// top-level `:` that starts a field.
+fn field_names(fields: TokenStream) -> Vec<String> {
+    let tokens: Vec<TokenTree> = fields.into_iter().collect();
+    let mut names = Vec::new();
+    let mut at_start = true;
+    let mut depth = 0i32;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '<' => depth += 1,
+            TokenTree::Punct(p) if p.as_char() == '>' && depth > 0 && !is_arrow(&tokens, index) => {
+                depth -= 1
+            }
+            TokenTree::Punct(p) if p.as_char() == ',' && depth == 0 => at_start = true,
+            TokenTree::Punct(p)
+                if p.as_char() == ':'
+                    && depth == 0
+                    && at_start
+                    && p.spacing() == Spacing::Alone =>
+            {
+                if let Some(TokenTree::Ident(name)) = index.checked_sub(1).map(|i| &tokens[i]) {
+                    names.push(name.to_string());
+                }
+                at_start = false;
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// `impl<params> Name<args> where ... { fn ..(&self) { let _ = (&self.a, ...); } }`
+/// for a structure with named fields; `None` for anything else.
+fn field_reader(tokens: &[TokenTree], fields: &[String]) -> Option<TokenStream> {
+    if fields.is_empty() {
+        return None;
+    }
+    let struct_at = tokens
+        .iter()
+        .position(|token| matches!(token, TokenTree::Ident(i) if i.to_string() == "struct"))?;
+    let TokenTree::Ident(name) = tokens.get(struct_at + 1)? else {
+        return None;
+    };
+    let body_at = tokens.iter().position(
+        |token| matches!(token, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace),
+    )?;
+    // The generics: from a `<` right after the name to its matching `>`.
+    let mut params = Vec::new();
+    let mut after = struct_at + 2;
+    if tokens.get(after).is_some_and(|token| is_punct(token, '<')) {
+        let mut depth = 0;
+        for (index, token) in tokens.iter().enumerate().skip(after) {
+            if is_punct(token, '<') {
+                depth += 1;
+            } else if is_punct(token, '>') && !is_arrow(tokens, index) {
+                depth -= 1;
+                if depth == 0 {
+                    params = tokens[after + 1..index].to_vec();
+                    after = index + 1;
+                    break;
+                }
+            }
+        }
+    }
+    let where_clause: TokenStream = tokens[after..body_at].iter().cloned().collect();
+    // The arguments: each parameter without its bounds or default, and
+    // without `const`.
+    let mut arguments = Vec::new();
+    for param in split_top_level(&params) {
+        let mut param = param.as_slice();
+        if matches!(param.first(), Some(TokenTree::Ident(i)) if i.to_string() == "const") {
+            param = &param[1..];
+        }
+        let end = param
+            .iter()
+            .position(|token| is_punct(token, ':') || is_punct(token, '='))
+            .unwrap_or(param.len());
+        arguments.push(
+            param[..end]
+                .iter()
+                .cloned()
+                .collect::<TokenStream>()
+                .to_string(),
+        );
+    }
+    let params: TokenStream = params.into_iter().collect();
+    let reads: Vec<String> = fields
+        .iter()
+        .map(|field| format!("&self.{field}"))
+        .collect();
+    let source = format!(
+        "impl<{params}> {name}<{}> {where_clause} {{ \
+            #[doc(hidden)] #[allow(dead_code)] \
+            fn __pin_data_read_fields(&self) {{ let _ = ({},); }} \
+        }}",
+        arguments.join(", "),
+        reads.join(", "),
+    );
+    source.parse().ok()
+}
+
+/// Whether the `>` at `index` ends a `->`.
+fn is_arrow(tokens: &[TokenTree], index: usize) -> bool {
+    matches!(index.checked_sub(1).map(|i| &tokens[i]),
+        Some(TokenTree::Punct(p)) if p.as_char() == '-' && p.spacing() == Spacing::Joint)
+}
+
+/// `tokens` split at its top-level commas (not inside `<...>`).
+fn split_top_level(tokens: &[TokenTree]) -> Vec<Vec<TokenTree>> {
+    let mut parts = vec![Vec::new()];
+    let mut depth = 0i32;
+    for (index, token) in tokens.iter().enumerate() {
+        if is_punct(token, '<') {
+            depth += 1;
+        } else if is_punct(token, '>') && !is_arrow(tokens, index) {
+            depth -= 1;
+        } else if is_punct(token, ',') && depth == 0 {
+            parts.push(Vec::new());
+            continue;
+        }
+        parts.last_mut().expect("never empty").push(token.clone());
+    }
+    parts.retain(|part| !part.is_empty());
+    parts
 }
 
 fn without_pin(fields: TokenStream) -> TokenStream {

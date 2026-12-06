@@ -371,4 +371,42 @@ mod tests {
         let boxed = <KBox<Pair> as InPlaceInit<Pair>>::pin_init(infallible, GFP_KERNEL);
         assert_eq!(boxed.map(|pair| pair.first).ok(), Some(5));
     }
+
+    /// Fields that are only written, as Linux's samples keep a parent
+    /// device alive: `#[pin_data]` reads them, as Linux's projection does,
+    /// so this module compiles with `dead_code` denied.
+    #[deny(dead_code)]
+    mod kept_alive {
+        use core::marker::PhantomData;
+
+        #[crate::prelude::pin_data]
+        pub(super) struct Kept<'a, T: Copy, const N: usize>
+        where
+            T: Default,
+        {
+            held: [T; N],
+            #[pin]
+            borrowed: PhantomData<fn(&'a ()) -> &'a ()>,
+        }
+
+        #[crate::prelude::pin_data]
+        pub(super) struct Plain {
+            held: u32,
+        }
+
+        pub(super) fn make() -> (Kept<'static, u8, 2>, Plain) {
+            (
+                Kept {
+                    held: [1, 2],
+                    borrowed: PhantomData,
+                },
+                Plain { held: 3 },
+            )
+        }
+    }
+
+    #[test]
+    fn pin_data_reads_its_fields() {
+        let _ = kept_alive::make();
+    }
 }
