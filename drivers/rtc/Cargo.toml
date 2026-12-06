@@ -17,3 +17,6 @@ doctest = false
 [dependencies]
 kernel.workspace = true
 kestrel-core.workspace = true
+
+[dev-dependencies]
+kestrel-mfd.workspace = true

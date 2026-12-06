@@ -11,9 +11,21 @@
 pub mod mc146818_lib;
 pub mod rtc_cmos;
 pub mod rtc_pl031;
+pub mod rtc_pm8xxx;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&rtc_cmos::THIS_MODULE, &rtc_pl031::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] = &[
+    &rtc_cmos::THIS_MODULE,
+    &rtc_pl031::THIS_MODULE,
+    &rtc_pm8xxx::THIS_MODULE,
+];
+
+/// Held by each test: the clocks and the simulated interrupts are global.
+#[cfg(test)]
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod pm8xxx_tests;
 
 #[cfg(test)]
 mod tests {
@@ -78,6 +90,9 @@ mod tests {
 
     #[test]
     fn pl031_keeps_time_and_raises_alarms() {
+        let _serial = crate::SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Arc::new(AtomicU32::new(1_796_128_496));
         let region = pl031(0x7710_0000, now.clone());
         let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
@@ -167,6 +182,9 @@ mod tests {
 
     #[test]
     fn cmos_keeps_time_and_raises_alarms() {
+        let _serial = crate::SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (ports, ram) = cmos(0x7770);
         let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
         bus.add_device(

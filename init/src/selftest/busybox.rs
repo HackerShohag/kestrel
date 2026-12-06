@@ -154,13 +154,18 @@ pub fn ping_over_loopback() -> Result<(), String> {
 }
 
 /// BusyBox's `hwclock` reads and sets `rtc0` through `/dev/rtc0`
-/// (`RTC_RD_TIME`, `RTC_SET_TIME`).
+/// (`RTC_RD_TIME`, `RTC_SET_TIME`). A clock that may not be set is only
+/// read.
 pub fn hwclock_reads_and_sets_rtc0() -> Result<(), String> {
     if !present() || kernel::rtc::get(0).is_none() {
         return Ok(());
     }
-    const SCRIPT: &str = "hwclock -u -r >/dev/null && hwclock -u -w && echo set";
-    let arguments: [&[u8]; 3] = [b"sh", b"-c", SCRIPT.as_bytes()];
+    let script = if super::rtc::rtc0_is_fixed() {
+        "hwclock -u -r >/dev/null && echo set"
+    } else {
+        "hwclock -u -r >/dev/null && hwclock -u -w && echo set"
+    };
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", script.as_bytes()];
     let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
     if exit != Exit::Code(0) || text != "set\n" {
         for line in text.lines() {

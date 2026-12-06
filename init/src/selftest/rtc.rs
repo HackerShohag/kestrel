@@ -21,6 +21,33 @@ fn has_clock() -> bool {
             .is_some_and(|tree| tree.compatible("arm,pl031").is_some())
 }
 
+/// Whether `rtc0` is a Qualcomm PMIC's clock that may not be set: its
+/// counter runs from whenever the PMIC last lost power, and the time of
+/// day is an offset Kestrel has nowhere to keep.
+pub fn rtc0_is_fixed() -> bool {
+    let Some(tree) = kestrel_core::boot::device_tree() else {
+        return false;
+    };
+    let mut fixed = false;
+    tree.for_each(&mut |node| {
+        if node.is_enabled()
+            && [
+                "qcom,pm8941-rtc",
+                "qcom,pmk8350-rtc",
+                "qcom,pm8921-rtc",
+                "qcom,pm8058-rtc",
+            ]
+            .iter()
+            .any(|compatible| node.is_compatible(compatible))
+            && node.property("allow-set-time").is_none()
+        {
+            fixed = true;
+        }
+        !fixed
+    });
+    fixed
+}
+
 /// The built-in drivers start, and bind what the machine has.
 pub fn drivers_start() -> Result<(), String> {
     crate::drivers::start();
@@ -62,11 +89,20 @@ pub fn rtc0_sets_the_wall_clock() -> Result<(), String> {
     let tm = clock
         .read_time()
         .map_err(|error| alloc::format!("rtc0: {error:?}"))?;
-    check!(
-        tm.tm_year + 1900 >= 2025,
-        "rtc0 says the year is {}",
-        tm.tm_year + 1900
-    );
+    if rtc0_is_fixed() {
+        kestrel_core::kprintln!(
+            "        (a PMIC clock without its offset: {:04}-{:02}-{:02})",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        );
+    } else {
+        check!(
+            tm.tm_year + 1900 >= 2025,
+            "rtc0 says the year is {}",
+            tm.tm_year + 1900
+        );
+    }
     let rtc = rtc_tm_to_time64(&tm);
     let wall = kestrel_linux::process::wall_clock().as_secs() as i64;
     check!(
@@ -356,8 +392,8 @@ pub fn pmics_report_their_revision() -> Result<(), String> {
 }
 
 /// On a Qualcomm SoC, the PMICs' functions that have drivers bind: the
-/// power-on peripheral, with its reboot modes, and its power key, an
-/// input device.
+/// power-on peripheral, with its reboot modes, its power key, an input
+/// device, and the real-time clock.
 pub fn pmic_functions_bind() -> Result<(), String> {
     let Some(tree) = kestrel_core::boot::device_tree() else {
         kestrel_core::kprintln!("        (no device tree; not exercised)");
@@ -389,6 +425,12 @@ pub fn pmic_functions_bind() -> Result<(), String> {
         bound("qcom-pon") == expected,
         "{} of {expected} PON peripherals bound",
         bound("qcom-pon")
+    );
+    let clocks = count("qcom,pm8941-rtc");
+    check!(
+        bound("rtc-pm8xxx") == clocks,
+        "{} of {clocks} PMIC clocks bound",
+        bound("rtc-pm8xxx")
     );
     let keys = count("qcom,pm8941-pwrkey") + count("qcom,pm8941-resin");
     check!(

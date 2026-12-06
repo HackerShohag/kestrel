@@ -233,6 +233,7 @@ name = "kestrel-rtc"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "kestrel-mfd",
  "kestrel-rfl",
 ]
 
