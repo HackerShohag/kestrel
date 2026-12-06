@@ -375,6 +375,10 @@ const TESTS: &[(&str, Test)] = &[
         input::evdev_delivers_frames,
     ),
     (
+        "input: the power button reaches /dev/input/eventN",
+        input::power_button_reaches_evdev,
+    ),
+    (
         "qcom: the PMICs report their revision",
         rtc::pmics_report_their_revision,
     ),

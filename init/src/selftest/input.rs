@@ -225,3 +225,57 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// QEMU `virt`'s power button: a `gpio-keys` button on line 3 of the
+/// PL061. `cargo xtask test` presses it (`system_powerdown`) when asked
+/// with `KESTREL-POWERDOWN`; QEMU raises the line and drops it 100 ms
+/// later, and a client of its `/dev/input/eventN` reads the press and the
+/// release.
+pub fn power_button_reaches_evdev() -> Result<(), String> {
+    let pl061 = kernel::platform::BUS
+        .devices()
+        .into_iter()
+        .find(|(_, node, _)| {
+            node.as_ref()
+                .is_some_and(|node| node.node().is_compatible("arm,pl061"))
+        });
+    let Some((name, _, driver)) = pl061 else {
+        kestrel_core::kprintln!("        (no PL061 on this machine; not exercised)");
+        return Ok(());
+    };
+    check!(driver == Some("pl061_gpio"), "{name:?} has no driver");
+    let device = kernel::input::devices()
+        .into_iter()
+        .find(|device| device.name() == c"gpio-keys")
+        .ok_or("no gpio-keys input device")?;
+    check!(
+        device
+            .capabilities(EV_KEY)
+            .is_some_and(|keys| keys.test(KEY_POWER)),
+        "the power button sends no KEY_POWER"
+    );
+    if !super::tty::typist() {
+        kestrel_core::kprintln!("        (nobody presses the power button; not exercised)");
+        return Ok(());
+    }
+    let file = evdev::open(device.index()).map_err(|error| format!("open: {error:?}"))?;
+    kestrel_core::kprintln!("KESTREL-POWERDOWN");
+    let mut seen = Vec::new();
+    let start = kestrel_core::time::now();
+    while seen.len() < 4 {
+        match read_all(&*file) {
+            Ok(frame) => seen.extend(events(&frame)),
+            Err(Errno::EAGAIN) => {}
+            Err(error) => return Err(format!("read: {error:?}")),
+        }
+        if kestrel_core::time::now() - start > core::time::Duration::from_secs(20) {
+            return Err(format!("no press and release within 20 s: {seen:?}"));
+        }
+        kestrel_sched::sleep(core::time::Duration::from_millis(10));
+    }
+    check!(
+        seen == [(EV_KEY, KEY_POWER, 1), SYN, (EV_KEY, KEY_POWER, 0), SYN],
+        "read {seen:?}"
+    );
+    Ok(())
+}

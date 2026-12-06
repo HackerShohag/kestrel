@@ -811,17 +811,26 @@ const TYPED: &[&[u8]] = &[
 ];
 /// The line that asks for them.
 const TYPE_MARKER: &str = "KESTREL-TYPE\n";
+/// The line that asks for the machine's power button to be pressed:
+/// answered with `system_powerdown` on QEMU's monitor.
+const POWERDOWN_MARKER: &str = "KESTREL-POWERDOWN\n";
 
 /// Boot the image once and echo its console, typing on it what the
 /// self-test asks for.
 fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
+    // A monitor of this run's own, for the power button.
+    let monitor = workspace_root().join(format!("target/qemu-monitor-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&monitor);
     let mut child = qemu(options, image)?
+        .arg("-monitor")
+        .arg(format!("unix:{},server=on,wait=off", monitor.display()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", options.arch.qemu()))?;
     let mut keyboard = child.stdin.take().expect("stdin is piped");
     let mut typed = 0;
+    let mut pressed = 0;
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -856,6 +865,12 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
             let _ = keyboard.flush();
             typed += 1;
         }
+        if console.replace('\r', "").matches(POWERDOWN_MARKER).count() > pressed {
+            pressed += 1;
+            if let Err(error) = press_power_button(&monitor) {
+                println!("\nxtask: cannot press the power button: {error}");
+            }
+        }
         if !loader_seen && started.elapsed() > FIRMWARE_TIMEOUT {
             break Err(Boot::FirmwareStalled);
         }
@@ -869,10 +884,29 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         let _ = child.wait();
     }
     let _ = reader.join();
+    let _ = fs::remove_file(&monitor);
     Ok(match ended {
         Ok(status) => Boot::Exited(status, text(&output)),
         Err(outcome) => outcome,
     })
+}
+
+/// Press the machine's power button through QEMU's monitor at `socket`.
+fn press_power_button(socket: &Path) -> std::io::Result<()> {
+    let mut monitor = std::os::unix::net::UnixStream::connect(socket)?;
+    monitor.write_all(b"system_powerdown\n")?;
+    // Wait for the monitor to take the command: it answers with a prompt.
+    monitor.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut answer = Vec::new();
+    let mut buffer = [0u8; 256];
+    while !String::from_utf8_lossy(&answer).contains("system_powerdown") {
+        let read = monitor.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        answer.extend_from_slice(&buffer[..read]);
+    }
+    Ok(())
 }
 
 /// Boot the kernel and require both the pass marker and the success exit
