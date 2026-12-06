@@ -176,3 +176,57 @@ fn a_controller_behind_another_hands_out_its_interrupts() {
     assert_eq!(take(), ["mask 5", "ack 5"]);
     assert_eq!(FIRED.load(Ordering::Acquire), 2);
 }
+
+/// A controller whose interrupt numbers encode where they come from, as
+/// Qualcomm's PMIC arbiter's do: `<slave peripheral irq type>`.
+struct Encoded;
+
+impl IrqChip for Encoded {
+    fn irq_mask(&self, _hwirq: u32) {}
+    fn irq_unmask(&self, _hwirq: u32) {}
+    fn irq_set_type(&self, _hwirq: u32, _flow_type: u32) -> Result {
+        Ok(())
+    }
+    fn irq_domain_translate(&self, specifier: &[u32]) -> Result<(u32, u32)> {
+        match specifier {
+            [sid, per, irq, flow_type] if *sid < 16 && *per < 256 && *irq < 8 => {
+                Ok((sid << 24 | per << 16 | irq << 13, *flow_type))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+#[test]
+fn a_tree_domain_takes_sparse_numbers_its_chip_translates() {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.begin("tree-intc");
+    tree.flag("interrupt-controller");
+    tree.cells("#interrupt-cells", &[4]);
+    tree.end();
+    tree.end();
+    let root = FwNode::root(tree.finish()).unwrap();
+    let node = root.get_child_by_name(c"tree-intc").unwrap();
+
+    let registration = add_tree(&node, Arc::new(Encoded), Xlate::Chip).unwrap();
+    let domain = registration.domain().clone();
+    let Ok(Source::Virtual(virq)) = of_map(&node, &[2, 0x08, 0, 0x13]) else {
+        panic!("not mapped");
+    };
+    let hwirq = 2 << 24 | 0x08 << 16;
+    assert_eq!(domain.find_mapping(hwirq), Some(virq));
+    // The trigger keeps only its sense bits; the same interrupt maps to
+    // the same number.
+    assert_eq!(desc(virq).unwrap().flow_type.load(Ordering::Relaxed), 3);
+    assert!(matches!(of_map(&node, &[2, 0x08, 0, 3]), Ok(Source::Virtual(v)) if v == virq));
+    // The chip refuses what it cannot encode.
+    assert!(of_map(&node, &[2, 0x08, 8, 3]).is_err());
+    assert!(of_map(&node, &[2, 0x08, 0]).is_err());
+
+    // Dropping the registration removes the domain and its mappings.
+    drop(registration);
+    assert!(find_host(&node).is_none());
+    assert!(desc(virq).is_none());
+    assert_eq!(domain.find_mapping(hwirq), None);
+}

@@ -19,11 +19,18 @@
 //! (`handle_level_irq`); an edge-triggered one is only acknowledged
 //! (`handle_edge_irq`). Hierarchical domains (a wakeup parent such as
 //! Qualcomm's PDC) are not supported.
+//!
+//! A linear domain ([`add_linear`]) numbers its interrupts from 0; a tree
+//! domain ([`add_tree`]) takes any number, for controllers whose
+//! interrupt numbers encode where the interrupt comes from (Qualcomm's
+//! PMIC arbiter puts the slave, peripheral and channel in them). Both
+//! keep their mappings in a sorted map, as Linux's tree domains do.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Waker;
 
 use kestrel_core::sync::SpinLock;
+use rust_alloc::collections::BTreeMap;
 use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
 
@@ -96,21 +103,33 @@ pub trait IrqChip: Send + Sync + 'static {
     }
     /// Give back what [`irq_request_resources`](IrqChip::irq_request_resources) took.
     fn irq_release_resources(&self, _hwirq: u32) {}
+    /// Read an interrupt specifier into the interrupt number and its
+    /// trigger, for a domain registered with [`Xlate::Chip`]: Linux's
+    /// `irq_domain_ops.translate`.
+    fn irq_domain_translate(&self, _specifier: &[u32]) -> Result<(u32, u32)> {
+        Err(EINVAL)
+    }
 }
 
 /// How a domain reads an interrupt specifier, Linux's
-/// `irq_domain_xlate_onecell` and `irq_domain_xlate_twocell`.
+/// `irq_domain_xlate_onecell` and `irq_domain_xlate_twocell`, or the
+/// controller's own `translate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Xlate {
     /// `<hwirq>`.
     OneCell,
     /// `<hwirq type>`.
     TwoCell,
+    /// [`IrqChip::irq_domain_translate`].
+    Chip,
 }
 
 impl Xlate {
-    fn translate(self, specifier: &[u32]) -> Result<(u32, u32)> {
+    fn translate(self, chip: &dyn IrqChip, specifier: &[u32]) -> Result<(u32, u32)> {
         match (self, specifier) {
+            (Xlate::Chip, _) => chip
+                .irq_domain_translate(specifier)
+                .map(|(hwirq, flow_type)| (hwirq, flow_type & IRQ_TYPE_SENSE_MASK)),
             (Xlate::OneCell, [hwirq, ..]) => Ok((*hwirq, IRQ_TYPE_NONE)),
             (Xlate::TwoCell, [hwirq, flow_type, ..]) => {
                 Ok((*hwirq, flow_type & IRQ_TYPE_SENSE_MASK))
@@ -123,11 +142,12 @@ impl Xlate {
 /// An interrupt controller's interrupts, Linux's `struct irq_domain`.
 pub struct IrqDomain {
     node: FwNode,
+    /// The interrupt numbers are below this.
     size: u32,
     chip: Arc<dyn IrqChip>,
     xlate: Xlate,
     /// The virtual number of each mapped interrupt.
-    map: SpinLock<Vec<Option<u32>>>,
+    map: SpinLock<BTreeMap<u32, u32>>,
 }
 
 /// What the virtual interrupt's flow and its handler's task share.
@@ -176,7 +196,7 @@ impl IrqDomain {
     /// The virtual number of `hwirq`, if it is mapped
     /// (`irq_find_mapping`).
     pub fn find_mapping(&self, hwirq: u32) -> Option<u32> {
-        self.map.lock().get(hwirq as usize).copied().flatten()
+        self.map.lock().get(&hwirq).copied()
     }
 
     /// Map `hwirq` to a virtual number, or give the one it has, Linux's
@@ -187,7 +207,7 @@ impl IrqDomain {
             return Err(EINVAL);
         }
         let mut map = self.map.lock();
-        if let Some(virq) = map[hwirq as usize] {
+        if let Some(&virq) = map.get(&hwirq) {
             if flow_type != IRQ_TYPE_NONE
                 && let Some(desc) = desc(virq)
             {
@@ -210,7 +230,7 @@ impl IrqDomain {
                 waker: None,
             }),
         })));
-        map[hwirq as usize] = Some(virq);
+        map.insert(hwirq, virq);
         Ok(virq)
     }
 
@@ -356,7 +376,9 @@ impl Drop for Registration {
         DOMAINS
             .lock()
             .retain(|domain| !Arc::ptr_eq(domain, &self.domain));
-        let virqs: Vec<u32> = self.domain.map.lock().drain(..).flatten().collect();
+        let virqs: Vec<u32> = core::mem::take(&mut *self.domain.map.lock())
+            .into_values()
+            .collect();
         let mut descs = DESCS.lock();
         for virq in virqs {
             if let Some(slot) = descs.get_mut((virq - VIRQ_BASE) as usize) {
@@ -374,14 +396,22 @@ pub fn add_linear(
     chip: Arc<dyn IrqChip>,
     xlate: Xlate,
 ) -> Result<Registration> {
-    let mut map = Vec::new();
-    map.resize(size as usize, None);
+    add(node, size, chip, xlate)
+}
+
+/// Register a domain for controller `node` whose interrupts may have any
+/// number, Linux's `irq_domain_create_tree`.
+pub fn add_tree(node: &FwNode, chip: Arc<dyn IrqChip>, xlate: Xlate) -> Result<Registration> {
+    add(node, u32::MAX, chip, xlate)
+}
+
+fn add(node: &FwNode, size: u32, chip: Arc<dyn IrqChip>, xlate: Xlate) -> Result<Registration> {
     let domain = Arc::new(IrqDomain {
         node: node.clone(),
         size,
         chip,
         xlate,
-        map: SpinLock::new(map),
+        map: SpinLock::new(BTreeMap::new()),
     });
     let mut domains = DOMAINS.lock();
     if domains.iter().any(|other| other.node.path() == node.path()) {
@@ -405,7 +435,7 @@ pub fn find_host(node: &FwNode) -> Option<Arc<IrqDomain>> {
 /// while the controller has no domain.
 pub fn of_map(controller: &FwNode, specifier: &[u32]) -> Result<Source> {
     let domain = find_host(controller).ok_or(EPROBE_DEFER)?;
-    let (hwirq, flow_type) = domain.xlate.translate(specifier)?;
+    let (hwirq, flow_type) = domain.xlate.translate(&*domain.chip, specifier)?;
     domain.create_mapping(hwirq, flow_type).map(Source::Virtual)
 }
 
