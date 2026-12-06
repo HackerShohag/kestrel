@@ -254,6 +254,11 @@ fn chips_become_clients_and_talk_through_the_adapter() {
     );
     assert_eq!(EEPROM_ID.load(Ordering::Acquire), 0x5a + 1);
     assert_eq!(TOUCH_INFO.load(Ordering::Acquire), 42);
+    // What /dev/i2c-N leaves alone: chips with a driver bound, not those
+    // without one or with none there.
+    assert!(first.client_busy(0x50) && first.client_busy(0x20));
+    assert!(!first.client_busy(0x123) && !first.client_busy(0x51));
+    assert!(!I2cAdapter::get(8).unwrap().client_busy(0x50));
     let log = crate::print::take_log();
     assert!(
         log.iter()

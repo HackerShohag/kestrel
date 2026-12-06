@@ -274,6 +274,22 @@ impl I2cAdapter {
         self.0.algo.functionality()
     }
 
+    /// Whether a client at `addr` has a driver bound: an address
+    /// `/dev/i2c-N` leaves alone unless forced (Linux's
+    /// `i2cdev_check_addr`, without multiplexers). A client without a
+    /// driver does not count.
+    pub fn client_busy(&self, addr: u16) -> bool {
+        let names: Vec<CString> = [addr, addr | 0xa000, addr | 0x1000]
+            .iter()
+            .filter_map(|&name_addr| {
+                CString::try_from_fmt(format_args!("{}-{:04x}", self.0.nr, name_addr)).ok()
+            })
+            .collect();
+        BUS.devices()
+            .iter()
+            .any(|(name, _, driver)| driver.is_some() && names.iter().any(|busy| **busy == **name))
+    }
+
     /// Run `msgs` as one transaction: `i2c_transfer`. Returns how many
     /// messages went through.
     pub fn transfer(&self, msgs: &mut [I2cMsg<'_>]) -> Result<usize> {
