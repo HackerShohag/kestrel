@@ -96,12 +96,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
-#### 2026-12-07: milestone 5.7 (before its phone run), the QUP serial engines: I2C and UART
+#### 2026-12-07: milestone 5.7, the QUP serial engines: I2C and UART
 
 - `kestrel-rfl` gained the I2C core (`kernel::i2c`: adapters numbered from their `i2cN` aliases, clients from the device tree, `i2c_transfer`, SMBus emulated over messages, Linux's Rust I2C client API with its two samples unchanged) and a serial core shaped like Linux's (`kernel::serial`: UART drivers and ports, a transmit buffer, received bytes handed on without calling back into the driver, settings and modem lines).
 - `/dev/i2c-N` (`kestrel-linux`'s `i2cdev`), with Linux's rules for `I2C_SLAVE`, `I2C_RDWR`, `I2C_SMBUS` and `I2C_FUNCS`, so that programs such as BusyBox's `i2cget` can reach a bus; and serial ports as terminals (`/dev/ttyMSM0`, `/dev/ttyHSn`), through the console's line discipline.
 - Translated from Linux: the QUP wrapper and the serial-engine library (`qcom-geni-se`), the GENI I2C controller and the GENI UART, in FIFO mode. A register access with the engine's clocks off hangs the SDM845, so every access is refused unless they are on, and the host tests check that none happens. Each has a host test against a simulated engine: chips on an I2C bus, and a UART in internal loopback.
-- The phone's self-test grows four read-only tests: the QUP engines bind, the fuel gauge reports the battery's voltage and charge, the touchscreen controller lists its functions (or, unpowered, does not answer), and the debug UART receives what it sends in loopback. They have not run on the phone yet.
+- The phone's self-test grows four read-only tests: the QUP engines bind, the fuel gauge reports the battery's voltage and charge, the touchscreen controller lists its functions (or, unpowered, does not answer), and the debug UART receives what it sends in loopback.
+- On the phone (self-test PASS, 129 tests): both QUP wrappers, the four I2C controllers and the two UARTs bind; the fuel gauge reads 4.31 V and 100%; UART 9 gets back what it sends. The touchscreen does not answer yet: its 1.8 V supply, switched by a GPIO that nothing turns on, also feeds the bus's pull-ups, so the lines stay low and the read times out (as in Linux) before an address goes out. The test reads the line levels to tell that apart from a stuck controller.
+- `kernel::gpio`: a chip's line levels can be read without requesting the lines (`GpioDevice::get_raw_value`), so pins muxed to another block stay with it.
 
 #### 2026-12-07: milestone 5.6, SPMI, the PMICs and input
 

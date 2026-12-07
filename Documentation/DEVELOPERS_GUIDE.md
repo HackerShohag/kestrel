@@ -47,7 +47,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.4 | Phone: full SDM845 device tree, clock framework, cmd-db, RPMh, GCC, GDSC, resets | done |
 | 5.5 | Phone: regulators, power domains, pin control and GPIO | done |
 | 5.6 | Phone: SPMI and the PMICs: keys, input events, RTC, restart reason | done |
-| 5.7 | Phone: GENI UART and I2C | in progress (done in QEMU and host tests; phone run pending) |
+| 5.7 | Phone: GENI UART and I2C | done |
 | 5.8 | Phone: SMMUv2 in the core, firmware calls | todo |
 | 5.9 | Phone: UFS storage, read-only | todo |
 | 5.10 | Phone: thermal sensors, CPU frequency | todo |
