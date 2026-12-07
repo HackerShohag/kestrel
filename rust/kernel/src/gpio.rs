@@ -148,6 +148,17 @@ impl GpioDevice {
         self.valid.get(offset as usize).copied().unwrap_or(false)
     }
 
+    /// Line `offset`'s level, read without requesting the line, so that
+    /// its pin keeps whatever function it is muxed to: Linux's
+    /// `gpiod_get_raw_value` on `gpio_device_get_desc`, as its debugfs
+    /// does to show the lines nobody holds.
+    pub fn get_raw_value(&self, offset: u32) -> Result<bool> {
+        if !self.line_is_valid(offset) {
+            return Err(EINVAL);
+        }
+        self.ops.get(offset)
+    }
+
     /// The pin of line `offset`, if it is tied to one.
     fn pin_of(&self, offset: u32) -> Option<(FwNode, u32)> {
         self.ranges.lock().iter().find_map(|range| {

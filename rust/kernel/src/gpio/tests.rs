@@ -184,6 +184,13 @@ fn consumers_get_lines_with_their_polarity_and_never_reserved_ones() {
     let valid: Vec<bool> = (0..8).map(|line| gdev.line_is_valid(line)).collect();
     assert_eq!(valid, [true, true, false, false, true, true, true, false]);
 
+    // Levels can be read without requesting a line (its pin is not made
+    // a GPIO), but never those of reserved lines.
+    assert_eq!(gdev.get_raw_value(6), Ok(false));
+    assert_eq!(gdev.get_raw_value(2), Err(EINVAL));
+    assert_eq!(gdev.get_raw_value(8), Err(EINVAL));
+    assert_eq!(take(), [] as [&str; 0]);
+
     // An active-low line: logical high is a low level.
     let reset =
         GpioDesc::fwnode_get_index(&consumer, Some(c"reset"), 0, GpiodFlags::OutHigh, c"reset")
@@ -192,6 +199,7 @@ fn consumers_get_lines_with_their_polarity_and_never_reserved_ones() {
     reset.set_value(false).unwrap();
     assert_eq!(take(), ["set 1 1"]);
     assert_eq!(reset.get_value(), Ok(false));
+    assert_eq!(gdev.get_raw_value(1), Ok(true));
     // A line is requested once.
     assert_eq!(
         GpioDesc::fwnode_get_index(&consumer, Some(c"reset"), 0, GpiodFlags::Asis, c"again").err(),
