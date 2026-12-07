@@ -117,9 +117,12 @@ pub fn fuel_gauge_answers() -> Result<(), String> {
 /// The touchscreen controller (Synaptics RMI4) lists its functions in
 /// its page description table, from 0xe9 down, six bytes an entry with
 /// the function's number last. Nobody has switched its supplies on yet
-/// (there is no touchscreen driver), so it may not answer: the bus must
-/// then say so (the address is not acknowledged) rather than hang or
-/// fail otherwise.
+/// (there is no touchscreen driver), so it may not answer. Its 1.8 V
+/// supply, switched by GPIO 88, also feeds the bus's pull-ups: with it
+/// off, the lines stay low, the controller cannot even send the address
+/// and the transfer times out (as in Linux). So a timeout passes only if
+/// the supply is off and a bus line is low; the bus otherwise has to say
+/// that the address is not acknowledged.
 pub fn touchscreen_answers_or_is_off() -> Result<(), String> {
     if !have_qup() {
         return Ok(());
@@ -134,6 +137,9 @@ pub fn touchscreen_answers_or_is_off() -> Result<(), String> {
             Err(error) if error == ENXIO && functions.is_empty() => {
                 kestrel_core::kprintln!("        touchscreen: no answer (its supplies are off)");
                 return Ok(());
+            }
+            Err(error) if error == ETIMEDOUT && functions.is_empty() => {
+                return touch_bus_unpowered();
             }
             Err(error) => return Err(format!("reading the PDT at {address:#x}: {error:?}")),
         }
@@ -151,6 +157,43 @@ pub fn touchscreen_answers_or_is_off() -> Result<(), String> {
         "no F01 among the functions {:02x?}",
         functions
     );
+    Ok(())
+}
+
+/// The TLMM lines of the touchscreen's bus and supply.
+const TOUCH_SDA: u32 = 49;
+const TOUCH_SCL: u32 = 50;
+const TOUCH_1P8_ENABLE: u32 = 88;
+
+/// After a timeout on the touchscreen's bus: its levels, read without
+/// taking the pins from the I2C engine, show the supply off and a line
+/// held low.
+fn touch_bus_unpowered() -> Result<(), String> {
+    let tlmm = BUS
+        .devices()
+        .into_iter()
+        .find(|(_, _, bound)| *bound == Some("sdm845-pinctrl"))
+        .and_then(|(_, node, _)| node)
+        .and_then(|node| kernel::gpio::gpio_device_find_by_fwnode(&node))
+        .ok_or("timed out, and the TLMM has no GPIO chip to say why")?;
+    let level = |line| {
+        tlmm.get_raw_value(line)
+            .map_err(|error| format!("reading GPIO {line}: {error:?}"))
+    };
+    let (supply, sda, scl) = (
+        level(TOUCH_1P8_ENABLE)?,
+        level(TOUCH_SDA)?,
+        level(TOUCH_SCL)?,
+    );
+    kestrel_core::kprintln!(
+        "        touchscreen: timed out; 1.8 V enable {}, SDA {}, SCL {}",
+        supply as u8,
+        sda as u8,
+        scl as u8
+    );
+    check!(!supply, "timed out with the touchscreen's supply on");
+    check!(!sda || !scl, "timed out with both bus lines high");
+    kestrel_core::kprintln!("        touchscreen: its supply is off and holds the bus low");
     Ok(())
 }
 
