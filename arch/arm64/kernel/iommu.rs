@@ -450,3 +450,23 @@ pub(crate) fn take_faults(out: &mut Vec<DmaFault>) {
     let index = smmu.event_index | (producer & 1 << 31);
     smmu.write32(EVENTQ_CONS, index);
 }
+
+/// The device tree phandle of the IOMMU whose streams the core drives, if
+/// it drives one that devices name in `iommus`.
+pub(crate) fn phandle() -> Option<u32> {
+    None
+}
+
+/// Translate `streams` through `space`. False if this IOMMU has no
+/// streams.
+pub(crate) fn attach_streams(_space: Space, _streams: &[crate::dma::Stream]) -> bool {
+    false
+}
+
+/// Block `streams` again.
+pub(crate) fn detach_streams(_streams: &[crate::dma::Stream]) {}
+
+/// Whether the core keeps `stream` for a device of its own.
+pub(crate) fn reserved(_stream: crate::dma::Stream) -> bool {
+    false
+}

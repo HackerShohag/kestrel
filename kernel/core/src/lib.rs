@@ -27,6 +27,7 @@ pub mod acpi;
 pub mod fdt;
 pub mod mm;
 pub mod pci;
+pub mod streams;
 pub mod sync;
 
 #[cfg(target_os = "none")]

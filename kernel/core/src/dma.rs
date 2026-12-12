@@ -19,14 +19,25 @@
 //! stops every function attached to it from mastering the bus and detaches
 //! it, then unmaps and frees everything. That is what makes a space safe to
 //! keep in a domain whose heap is thrown away without destructors.
+//!
+//! Devices that are not PCI functions (a phone's controllers) reach the
+//! IOMMU through *streams*: the device tree's `iommus` names them. Such a
+//! device has no bus-master bit to hold back; instead the IOMMU blocks its
+//! streams until they are attached to a space. Its driver claims it as a
+//! [`DmaMaster`], once, and only if its streams match no other claimed
+//! master's or the core's own.
 
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::iommu;
-use crate::io::IoError;
+use crate::io::{Claim, IoError};
 use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, phys_to_virt};
 use crate::pci::PciFunction;
+pub use crate::streams::Stream;
+use crate::streams::streams_of;
 use crate::sync::SpinLock;
 
 /// The first IO address handed out. Low, because simple devices drive
@@ -40,7 +51,8 @@ const IO_LIMIT: u64 = 1 << 30;
 /// A request the IOMMU blocked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DmaFault {
-    /// The requester identifier of the function (bus, device, function).
+    /// The requester identifier of the function (bus, device, function),
+    /// or the stream identifier of a [`DmaMaster`].
     pub requester: u16,
     /// The IO address it asked for, to the page.
     pub address: u64,
@@ -157,6 +169,16 @@ struct Space {
 }
 
 static SPACES: SpinLock<Vec<Option<Space>>> = SpinLock::new(Vec::new());
+
+/// A claimed master: its streams and the space they are attached to.
+struct Master {
+    claim: Arc<Claim>,
+    path: String,
+    streams: Vec<Stream>,
+    space: Option<(usize, u64)>,
+}
+
+static MASTERS: SpinLock<Vec<Option<Master>>> = SpinLock::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static FAULTS: SpinLock<Vec<DmaFault>> = SpinLock::new(Vec::new());
 
@@ -339,6 +361,25 @@ impl DmaSpace {
             iommu::attach(hardware, segment, requester)
         })
     }
+
+    /// Translate `master`'s streams through this space from now on. A
+    /// master is in one space at a time: attaching it elsewhere moves it.
+    pub fn attach_master(&self, master: &DmaMaster) -> Result<(), IoError> {
+        let spaces = SPACES.lock();
+        let hardware = spaces
+            .get(self.slot)
+            .and_then(Option::as_ref)
+            .filter(|space| space.generation == self.generation)
+            .expect("this DMA space was destroyed")
+            .hardware;
+        let mut masters = MASTERS.lock();
+        let record = master.record(&mut masters);
+        if !iommu::attach_streams(hardware, &record.streams) {
+            return Err(IoError::NoIommu);
+        }
+        record.space = Some((self.slot, self.generation));
+        Ok(())
+    }
 }
 
 impl Drop for DmaSpace {
@@ -369,6 +410,12 @@ fn destroy(slot: usize, generation: u64) {
     // No function translates through the space any more; after the flush
     // nothing cached does either.
     crate::pci::detach_space((slot, generation));
+    for master in MASTERS.lock().iter_mut().flatten() {
+        if master.space == Some((slot, generation)) {
+            iommu::detach_streams(&master.streams);
+            master.space = None;
+        }
+    }
     iommu::flush(space.hardware);
     iommu::destroy(space.hardware);
     for buffer in space.buffers.iter().flatten() {
@@ -388,9 +435,21 @@ fn release(buffer: &Buffer) {
     }
 }
 
-/// Destroy the spaces domain heap `owner` made. Called when the heap is
-/// destroyed.
+/// Destroy the spaces domain heap `owner` made, and let go of the masters
+/// it claimed. Called when the heap is destroyed.
 pub(crate) fn revoke(owner: u64) {
+    for entry in MASTERS.lock().iter_mut() {
+        if entry
+            .as_ref()
+            .is_some_and(|master| master.claim.owner() == owner)
+        {
+            let master = entry.take().expect("checked above");
+            master.claim.revoke();
+            if master.space.is_some() {
+                iommu::detach_streams(&master.streams);
+            }
+        }
+    }
     let doomed: Vec<(usize, u64)> = in_kernel_heap(|| {
         SPACES
             .lock()
@@ -497,5 +556,100 @@ impl Drop for DmaBuffer {
         // Once the flush is done no device reaches the frames.
         iommu::flush(space.hardware);
         release(&buffer);
+    }
+}
+
+/// A device that reaches memory through streams of the IOMMU: a device
+/// tree node with `iommus`. Dropping the handle blocks its streams again
+/// and lets go of it.
+pub struct DmaMaster {
+    slot: usize,
+    claim: Arc<Claim>,
+}
+
+impl DmaMaster {
+    /// Claim the device at device tree path `path`. `NoIommu` if it has no
+    /// stream on the IOMMU the core drives, `Busy` if one of its streams is
+    /// another claimed master's or the core's own, `BadRange` if there is
+    /// no such node or its `iommus` is malformed.
+    pub fn claim(path: &str) -> Result<DmaMaster, IoError> {
+        let tree = crate::boot::device_tree().ok_or(IoError::NoIommu)?;
+        let iommu = iommu::phandle().ok_or(IoError::NoIommu)?;
+        let node = tree.find(path).ok_or(IoError::BadRange)?;
+        let streams = streams_of(&tree, &node, iommu).ok_or(IoError::BadRange)?;
+        if streams.is_empty() {
+            return Err(IoError::NoIommu);
+        }
+        if streams.iter().any(|&stream| iommu::reserved(stream)) {
+            return Err(IoError::Busy);
+        }
+        let claim = Claim::new();
+        in_kernel_heap(|| {
+            let mut masters = MASTERS.lock();
+            let taken = masters.iter().flatten().any(|master| {
+                master
+                    .streams
+                    .iter()
+                    .any(|&held| streams.iter().any(|&stream| stream.overlaps(held)))
+            });
+            if taken {
+                return Err(IoError::Busy);
+            }
+            let master = Master {
+                claim: claim.clone(),
+                path: String::from(path),
+                streams,
+                space: None,
+            };
+            let slot = match masters.iter().position(Option::is_none) {
+                Some(slot) => {
+                    masters[slot] = Some(master);
+                    slot
+                }
+                None => {
+                    masters.push(Some(master));
+                    masters.len() - 1
+                }
+            };
+            Ok(DmaMaster { slot, claim })
+        })
+    }
+
+    /// The master's record, which this handle's claim still holds.
+    fn record<'a>(&self, masters: &'a mut [Option<Master>]) -> &'a mut Master {
+        self.claim.check();
+        masters[self.slot]
+            .as_mut()
+            .filter(|master| Arc::ptr_eq(&master.claim, &self.claim))
+            .expect("a DMA master's record outlives its claim")
+    }
+
+    /// Its device tree path.
+    pub fn path(&self) -> String {
+        self.record(&mut MASTERS.lock()).path.clone()
+    }
+
+    /// Its streams.
+    pub fn streams(&self) -> Vec<Stream> {
+        self.record(&mut MASTERS.lock()).streams.clone()
+    }
+}
+
+impl Drop for DmaMaster {
+    fn drop(&mut self) {
+        let mut masters = MASTERS.lock();
+        let Some(entry) = masters.get_mut(self.slot) else {
+            return;
+        };
+        if entry
+            .as_ref()
+            .is_none_or(|master| !Arc::ptr_eq(&master.claim, &self.claim))
+        {
+            return;
+        }
+        let master = entry.take().expect("checked above");
+        if master.space.is_some() {
+            iommu::detach_streams(&master.streams);
+        }
     }
 }
