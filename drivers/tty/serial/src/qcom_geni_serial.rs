@@ -16,16 +16,20 @@
 //! interrupt asks for more, and the receive FIFO's watermark and "last"
 //! (stale) interrupts say bytes arrived.
 //!
-//! Unlike Linux, both kinds of port run in FIFO mode: Linux moves a
-//! `qcom,geni-uart` port's bytes by the engine's DMA, which waits for the
-//! SMMU (milestone 5.8). The engine's clocks are on while the port is
+//! As in Linux, a `qcom,geni-uart` port moves its bytes by the engine's
+//! DMA instead, when an IOMMU confines the QUP wrapper (otherwise it runs
+//! in FIFO mode too): a receive buffer kept for the port is re-armed after
+//! each burst, and what is waiting to be sent goes out one DMA transfer at
+//! a time. Unlike Linux, a transfer takes its bytes out of the transmit
+//! buffer when it starts, not when it is done (Kestrel's terminals have
+//! no `flush_buffer` that would need them back). The engine's clocks are on while the port is
 //! open (Linux's runtime PM does the same through `startup` and
 //! `shutdown`), and the engine's interrupts are masked at probe, which
 //! stands in for Linux's `IRQ_NOAUTOEN`.
 //!
 //! Left out, with what they wait for: the kernel console, earlycon,
 //! polling and SysRq (the phone's console is the USB serial one; the debug
-//! port has no connector); DMA mode (the SMMU); RS-485; the interconnect
+//! port has no connector); RS-485; the interconnect
 //! votes and OPP's CX vote; the wake-up interrupt and system sleep; the
 //! panic notifier and `shutdown` (no device shutdown hooks yet); loading
 //! the engine's firmware (an engine without it is refused); a Bluetooth
@@ -133,10 +137,22 @@ pub static QCOM_GENI_UART_DRIVER: UartDriver = UartDriver {
 /// qcom_geni_device_data`).
 pub struct DeviceData {
     console: bool,
+    mode: XferMode,
 }
 
-static CONSOLE_DATA: DeviceData = DeviceData { console: true };
-static UART_DATA: DeviceData = DeviceData { console: false };
+static CONSOLE_DATA: DeviceData = DeviceData {
+    console: true,
+    mode: XferMode::Fifo,
+};
+static UART_DATA: DeviceData = DeviceData {
+    console: false,
+    mode: XferMode::Dma,
+};
+
+/// The receive DMA buffer's size.
+pub const DMA_RX_BUF_SIZE: usize = 2048;
+/// `UART_START_READ`'s parameter: ready for receive from the start.
+const UART_PARAM_RFR_OPEN: u32 = 1 << 7;
 
 /// What changes while the port runs, under one lock with the interrupt
 /// handler (Linux's port lock).
@@ -155,11 +171,18 @@ struct PortState {
     tx_remaining: u32,
     /// Whether RFR is the driver's to set (no `CRTSCTS`).
     manual_flow: bool,
+    /// The transmit DMA transfer under way (Linux's `tx_dma_addr`).
+    tx_dma: Option<GeniDma>,
 }
 
 /// A port: the engine and its state (`struct qcom_geni_serial_port`).
 pub struct GeniSerialPort {
     se: GeniSe,
+    /// FIFO, or DMA for a `qcom,geni-uart` port behind an IOMMU.
+    mode: XferMode,
+    /// The receive buffer, in DMA mode (Linux's `rx_buf` and
+    /// `rx_dma_addr`).
+    rx_dma: Option<GeniDma>,
     rx_tx_swap: bool,
     cts_rts_swap: bool,
     state: SpinLock<PortState>,
@@ -400,7 +423,107 @@ impl GeniSerialPort {
         }
     }
 
-    /// `qcom_geni_serial_isr` in FIFO mode.
+    /// `qcom_geni_serial_stop_tx_dma`.
+    fn stop_tx_dma(&self, state: &mut PortState) {
+        if self.main_active() {
+            self.cancel_tx_cmd(state);
+        }
+        if let Some(dma) = state.tx_dma.take() {
+            self.writel(1, SE_DMA_TX_FSM_RST);
+            if !self.poll_bit(state, SE_DMA_TX_IRQ_STAT, TX_RESET_DONE, true) {
+                dev_err!(self.se.dev(), "TX DMA reset failed");
+            }
+            self.writel(TX_RESET_DONE | TX_DMA_DONE, SE_DMA_TX_IRQ_CLR);
+            self.se.tx_dma_unprep(dma);
+        }
+    }
+
+    /// `qcom_geni_serial_start_tx_dma`: what is waiting goes out in one
+    /// transfer, unless one is under way.
+    fn start_tx_dma(&self, state: &mut PortState, port: &UartPort) {
+        if state.tx_dma.is_some() || port.fifo_len() == 0 {
+            return;
+        }
+        let mut bytes = alloc::vec![0u8; port.fifo_len().min(serial::UART_XMIT_SIZE)];
+        let xmit_size = port.fifo_out(&mut bytes);
+        bytes.truncate(xmit_size);
+        self.setup_tx(xmit_size as u32);
+        match self.se.tx_dma_prep(&bytes) {
+            Ok(dma) => {
+                state.tx_dma = Some(dma);
+                state.tx_remaining = xmit_size as u32;
+            }
+            Err(error) => {
+                dev_err!(self.se.dev(), "unable to start TX SE DMA: {:?}\n", error);
+                self.stop_tx_dma(state);
+            }
+        }
+    }
+
+    /// `qcom_geni_serial_handle_tx_dma`: the transfer is done; the next.
+    fn handle_tx_dma(&self, state: &mut PortState, port: &UartPort) {
+        if let Some(dma) = state.tx_dma.take() {
+            self.se.tx_dma_unprep(dma);
+        }
+        state.tx_remaining = 0;
+        if port.fifo_len() != 0 {
+            self.start_tx_dma(state, port);
+        }
+    }
+
+    /// `qcom_geni_serial_stop_rx_dma`.
+    fn stop_rx_dma(&self, state: &PortState) {
+        if !self.secondary_active() {
+            return;
+        }
+        let _ = self.se.cancel_s_cmd();
+        if self.poll_bit(state, SE_DMA_RX_IRQ_STAT, RX_EOT, true) {
+            self.writel(RX_EOT | RX_DMA_DONE, SE_DMA_RX_IRQ_CLR);
+        } else {
+            self.abort_rx(state);
+            self.writel(1, SE_DMA_RX_FSM_RST);
+            self.poll_bit(state, SE_DMA_RX_IRQ_STAT, RX_RESET_DONE, true);
+            self.writel(RX_RESET_DONE | RX_DMA_DONE, SE_DMA_RX_IRQ_CLR);
+        }
+    }
+
+    /// `qcom_geni_serial_start_rx_dma`.
+    fn start_rx_dma(&self, state: &PortState) {
+        if self.secondary_active() {
+            self.stop_rx_dma(state);
+        }
+        let _ = self.se.setup_s_cmd(UART_START_READ, UART_PARAM_RFR_OPEN);
+        let Some(dma) = &self.rx_dma else {
+            dev_err!(self.se.dev(), "RX DMA buffer not mapped\n");
+            return;
+        };
+        let _ = self.se.rx_init_dma(dma.iova(), DMA_RX_BUF_SIZE);
+    }
+
+    /// `qcom_geni_serial_handle_rx_dma`: what arrived, nothing if `drop`;
+    /// the buffer is armed again.
+    fn handle_rx_dma(&self, drop: bool) -> Vec<u8> {
+        let Some(dma) = &self.rx_dma else {
+            return Vec::new();
+        };
+        if !self.secondary_active() {
+            return Vec::new();
+        }
+        let rx_in = (self.readl(SE_DMA_RX_LEN_IN) as usize).min(DMA_RX_BUF_SIZE);
+        let mut bytes = Vec::new();
+        if rx_in == 0 {
+            dev_warn!(self.se.dev(), "serial engine reports 0 RX bytes in!\n");
+        } else if !drop {
+            bytes.resize(rx_in, 0);
+            if dma.copy_to(&mut bytes).is_err() {
+                bytes.clear();
+            }
+        }
+        let _ = self.se.rx_init_dma(dma.iova(), DMA_RX_BUF_SIZE);
+        bytes
+    }
+
+    /// `qcom_geni_serial_isr`.
     fn isr(&self) -> IrqReturn {
         let Some(port) = self.uport.lock().clone() else {
             return IrqReturn::None;
@@ -412,19 +535,28 @@ impl GeniSerialPort {
         let Ok(s_irq_status) = self.se.readl(SE_GENI_S_IRQ_STATUS) else {
             return IrqReturn::None;
         };
+        let dma_rx_status = self.readl(SE_DMA_RX_IRQ_STAT);
         self.writel(s_irq_status, SE_GENI_S_IRQ_CLEAR);
-        // A parity or framing error spoils what is in the FIFO. Overruns
+        self.writel(dma_rx_status, SE_DMA_RX_IRQ_CLR);
+        // A parity or framing error spoils what was received. Overruns
         // and breaks are only counted by Linux (and break ends SysRq's
         // wait), which Kestrel's terminals have no use for.
-        let drop_rx = s_irq_status & (S_GP_IRQ_0_EN | S_GP_IRQ_1_EN) != 0;
+        let mut drop_rx = s_irq_status & (S_GP_IRQ_0_EN | S_GP_IRQ_1_EN) != 0;
 
         let m_irq_status = self.readl(SE_GENI_M_IRQ_STATUS);
+        let dma_tx_status = self.readl(SE_DMA_TX_IRQ_STAT);
         let geni_status = self.readl(SE_GENI_STATUS);
+        let dma = self.readl(SE_GENI_DMA_MODE_EN) != 0;
         let m_irq_en = self.readl(SE_GENI_M_IRQ_EN);
         self.writel(m_irq_status, SE_GENI_M_IRQ_CLEAR);
+        self.writel(dma_tx_status, SE_DMA_TX_IRQ_CLR);
 
         if m_irq_status & M_ILLEGAL_CMD_EN != 0 {
             dev_warn!(self.se.dev(), "illegal command\n");
+        } else if dma {
+            if dma_tx_status & TX_DMA_DONE != 0 {
+                self.handle_tx_dma(&mut state, &port);
+            }
         } else if m_irq_status & m_irq_en & (M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN) != 0 {
             self.handle_tx_fifo(
                 &mut state,
@@ -433,7 +565,16 @@ impl GeniSerialPort {
                 geni_status & M_GENI_CMD_ACTIVE != 0,
             );
         }
-        let received = if s_irq_status & (S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN) != 0 {
+        let received = if dma {
+            if dma_rx_status & RX_DMA_PARITY_ERR != 0 {
+                drop_rx = true;
+            }
+            if dma_rx_status & RX_RESET_DONE == 0 && dma_rx_status & (RX_DMA_DONE | RX_EOT) != 0 {
+                self.handle_rx_dma(drop_rx)
+            } else {
+                Vec::new()
+            }
+        } else if s_irq_status & (S_RX_FIFO_WATERMARK_EN | S_RX_FIFO_LAST_EN) != 0 {
             self.handle_rx_fifo(drop_rx)
         } else {
             Vec::new()
@@ -450,8 +591,16 @@ impl GeniSerialPort {
         IrqReturn::Handled
     }
 
+    /// Stop receiving, in the port's mode (`qcom_geni_serial_stop_rx`).
+    fn stop_rx_any(&self, state: &PortState) {
+        match self.mode {
+            XferMode::Dma => self.stop_rx_dma(state),
+            _ => self.stop_rx_fifo(state),
+        }
+    }
+
     /// `qcom_geni_serial_port_setup`: check the firmware and set the
-    /// engine up for FIFO mode.
+    /// engine up for the port's mode.
     fn port_setup(&self, state: &mut PortState) -> Result {
         let dev = self.se.dev();
         let proto = self.se.read_proto()?;
@@ -462,7 +611,7 @@ impl GeniSerialPort {
             dev_err!(dev, "Invalid FW loaded, proto: {}\n", proto);
             return Err(ENXIO);
         }
-        self.stop_rx_fifo(state);
+        self.stop_rx_any(state);
 
         // setup_fifos.
         state.tx_fifo_depth = self.se.get_tx_fifo_depth()?;
@@ -489,7 +638,7 @@ impl GeniSerialPort {
         self.se
             .config_packing(8, BYTES_PER_FIFO_WORD, false, true, true)?;
         self.se.init(UART_RX_WM, state.rx_fifo_depth - 2)?;
-        self.se.select_mode(XferMode::Fifo)?;
+        self.se.select_mode(self.mode)?;
         state.setup = true;
         Ok(())
     }
@@ -558,20 +707,26 @@ impl UartOps for GeniSerialPort {
     }
 
     fn start_tx(&self, port: &UartPort) {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         if state.started {
-            self.start_tx_fifo(port);
+            match self.mode {
+                XferMode::Dma => self.start_tx_dma(&mut state, port),
+                _ => self.start_tx_fifo(port),
+            }
         }
     }
 
     fn stop_tx(&self, _port: &UartPort) {
-        let _state = self.state.lock();
-        self.stop_tx_fifo();
+        let mut state = self.state.lock();
+        match self.mode {
+            XferMode::Dma => self.stop_tx_dma(&mut state),
+            _ => self.stop_tx_fifo(),
+        }
     }
 
     fn stop_rx(&self, _port: &UartPort) {
         let state = self.state.lock();
-        self.stop_rx_fifo(&state);
+        self.stop_rx_any(&state);
     }
 
     /// `qcom_geni_serial_startup`: the clocks on, the engine set up the
@@ -589,7 +744,10 @@ impl UartOps for GeniSerialPort {
             self.se.resources_off();
             return Err(error);
         }
-        self.start_rx_fifo(&state);
+        match self.mode {
+            XferMode::Dma => self.start_rx_dma(&state),
+            _ => self.start_rx_fifo(&state),
+        }
         state.started = true;
         Ok(())
     }
@@ -599,8 +757,16 @@ impl UartOps for GeniSerialPort {
     fn shutdown(&self, _port: &UartPort) {
         let mut state = self.state.lock();
         state.started = false;
-        self.stop_tx_fifo();
-        self.stop_rx_fifo(&state);
+        match self.mode {
+            XferMode::Dma => {
+                self.stop_tx_dma(&mut state);
+                self.stop_rx_dma(&state);
+            }
+            _ => {
+                self.stop_tx_fifo();
+                self.stop_rx_fifo(&state);
+            }
+        }
         self.cancel_tx_cmd(&mut state);
         drop(state);
         self.se.resources_off();
@@ -774,8 +940,19 @@ impl platform::Driver for GeniSerialDriver {
         se.resources_off();
         masked?;
 
+        // A DMA port's receive buffer, mapped on the wrapper; without an
+        // IOMMU the port runs in FIFO mode.
+        let (mode, rx_dma) = match data.mode {
+            XferMode::Dma => match se.alloc_dma(DMA_RX_BUF_SIZE) {
+                Ok(buffer) => (XferMode::Dma, Some(buffer)),
+                Err(_) => (XferMode::Fifo, None),
+            },
+            mode => (mode, None),
+        };
         let gport = Arc::new(GeniSerialPort {
             se,
+            mode,
+            rx_dma,
             rx_tx_swap: node.property_read_bool(c"rx-tx-swap"),
             cts_rts_swap: node.property_read_bool(c"cts-rts-swap"),
             state: SpinLock::__new(PortState {
@@ -788,6 +965,7 @@ impl platform::Driver for GeniSerialDriver {
                 loopback: 0,
                 tx_remaining: 0,
                 manual_flow: false,
+                tx_dma: None,
             }),
             uport: SpinLock::__new(None),
         });

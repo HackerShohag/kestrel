@@ -714,6 +714,15 @@ impl GeniSe {
         Ok(GeniDma { buffer })
     }
 
+    /// `len` zeroed bytes where the engine's DMA reaches them, for a
+    /// buffer kept and reused (Linux's `dma_map_single` of a buffer on
+    /// `wrapper->dev`); touches no register. `EINVAL` without DMA.
+    pub fn alloc_dma(&self, len: usize) -> Result<GeniDma> {
+        let dma = self.wrapper.dma.as_ref().ok_or(EINVAL)?;
+        let buffer = dma.zeroed_slice::<u8>(len).map_err(|_| EIO)?;
+        Ok(GeniDma { buffer })
+    }
+
     /// Let go of a transmit buffer (`geni_se_tx_dma_unprep`). The engine
     /// must be done with it; if it is not, its requests fault.
     pub fn tx_dma_unprep(&self, dma: GeniDma) {

@@ -41,9 +41,44 @@ struct Engine {
     rx_fifo: VecDeque<(u32, u32)>,
     /// Commands run: transmit commands with their length.
     tx_commands: Vec<u32>,
+    /// The DMA status registers.
+    dm_tx: u32,
+    dm_rx: u32,
+    /// Whether the receive DMA has a buffer to fill.
+    rx_armed: bool,
+    /// What the last receive DMA burst wrote (`SE_DMA_RX_LEN_IN`).
+    rx_len_in: u32,
+    /// Bytes received while the receive DMA had no buffer.
+    rx_waiting: Vec<u8>,
+    /// Transmit DMA transfers.
+    tx_dma: u32,
+}
+
+fn dma_mode(region: &kernel::io::fake::Region) -> bool {
+    region.get(SE_GENI_DMA_MODE_EN, 4) as u32 & GENI_DMA_MODE_EN != 0
+}
+
+fn pointer(region: &kernel::io::fake::Region, low: usize) -> u64 {
+    region.get(low, 4) | region.get(low + 4, 4) << 32
 }
 
 impl Engine {
+    /// Hand what waits to the receive DMA, if it has a buffer: one burst.
+    fn deliver(&mut self, region: &kernel::io::fake::Region) {
+        if !self.rx_armed || self.rx_waiting.is_empty() {
+            return;
+        }
+        let len = (region.get(SE_DMA_RX_LEN, 4) as usize).min(self.rx_waiting.len());
+        let burst: Vec<u8> = self.rx_waiting.drain(..len).collect();
+        assert!(
+            kernel::dma::fake::device_write(pointer(region, SE_DMA_RX_PTR_L), &burst),
+            "the IOMMU let the engine write"
+        );
+        self.rx_len_in = len as u32;
+        self.rx_armed = false;
+        self.dm_rx |= RX_DMA_DONE;
+    }
+
     /// The words the driver may read now: up to the first partial one.
     fn rx_group(&self) -> (u32, u32) {
         let mut count = 0;
@@ -81,6 +116,9 @@ fn uart_qup(engine: Arc<Mutex<Engine>>) -> FakeQup {
                     return Some(u64::from(status));
                 }
                 (SE_GENI_M_IRQ_STATUS, None) => return Some(u64::from(engine.m_status)),
+                (SE_DMA_TX_IRQ_STAT, None) => return Some(u64::from(engine.dm_tx)),
+                (SE_DMA_RX_IRQ_STAT, None) => return Some(u64::from(engine.dm_rx)),
+                (SE_DMA_RX_LEN_IN, None) => return Some(u64::from(engine.rx_len_in)),
                 (SE_GENI_S_IRQ_STATUS, None) => return Some(u64::from(engine.s_status)),
                 // Sent as soon as it is written.
                 (SE_GENI_TX_FIFO_STATUS, None) => return Some(0),
@@ -117,7 +155,34 @@ fn uart_qup(engine: Arc<Mutex<Engine>>) -> FakeQup {
                     assert_eq!(value >> S_OPCODE_SHFT, UART_START_READ);
                     engine.s_active = true;
                 }
+                SE_DMA_TX_LEN => {
+                    assert!(engine.m_active, "transmit DMA without a command");
+                    let bytes = kernel::dma::fake::device_read(
+                        pointer(region, SE_DMA_TX_PTR_L),
+                        value as usize,
+                    )
+                    .expect("the IOMMU let the engine read");
+                    engine.wire.extend_from_slice(&bytes);
+                    engine.tx_dma += 1;
+                    let loopback = region.get(SE_UART_LOOPBACK_CFG, 4) as u32 & 1 != 0;
+                    if loopback && engine.s_active {
+                        engine.rx_waiting.extend_from_slice(&bytes);
+                        engine.deliver(region);
+                    }
+                    engine.m_active = false;
+                    engine.dm_tx |= TX_DMA_DONE;
+                }
+                SE_DMA_RX_LEN => {
+                    region.set(offset, 4, u64::from(value));
+                    engine.rx_armed = true;
+                    engine.deliver(region);
+                }
+                SE_DMA_TX_IRQ_CLR => engine.dm_tx &= !value,
+                SE_DMA_RX_IRQ_CLR => engine.dm_rx &= !value,
+                SE_DMA_TX_FSM_RST => engine.dm_tx |= TX_RESET_DONE,
+                SE_DMA_RX_FSM_RST => engine.dm_rx |= RX_RESET_DONE,
                 SE_GENI_TX_FIFON => {
+                    assert!(!dma_mode(region), "the FIFO written in DMA mode");
                     assert!(engine.m_active, "transmit FIFO written without a command");
                     let count = engine.tx_len.min(4);
                     let bytes = &value.to_le_bytes()[..count as usize];
@@ -143,6 +208,11 @@ fn uart_qup(engine: Arc<Mutex<Engine>>) -> FakeQup {
                 SE_GENI_S_CMD_CTRL_REG if value & S_GENI_CMD_CANCEL != 0 => {
                     engine.s_active = false;
                     engine.s_status |= S_CMD_CANCEL_EN;
+                    if dma_mode(region) {
+                        // The receive DMA ends its transfer.
+                        engine.rx_armed = false;
+                        engine.dm_rx |= RX_EOT;
+                    }
                     if !engine.rx_fifo.is_empty() {
                         engine.s_status |= S_RX_FIFO_LAST_EN;
                     }
@@ -162,7 +232,11 @@ fn uart_qup(engine: Arc<Mutex<Engine>>) -> FakeQup {
             }
             let m_en = region.get(SE_GENI_M_IRQ_EN, 4) as u32;
             let s_en = region.get(SE_GENI_S_IRQ_EN, 4) as u32;
-            if engine.m_status & m_en != 0 || engine.s_status & s_en != 0 {
+            if engine.m_status & m_en != 0
+                || engine.s_status & s_en != 0
+                || engine.dm_tx != 0
+                || engine.dm_rx != 0
+            {
                 raise();
             }
             Some(0)
@@ -336,6 +410,67 @@ fn the_debug_port_sends_and_receives_through_loopback() {
     assert!(!qup.any_clock_on());
     assert!(bus.unbind(c"a80000.geni-debug-uart"));
     assert!(port_named("ttyMSM0").is_none());
+    assert!(bus.unbind(c"ac0000.geniqup"));
+    assert_eq!(
+        qup.unclocked.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "a register was touched with its clocks off"
+    );
+}
+
+#[test]
+fn a_uart_behind_an_iommu_moves_its_bytes_by_dma() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let engine = Arc::new(Mutex::new(Engine::default()));
+    let qup = uart_qup(engine.clone());
+    let bus = bind(qup::tree_with_dma(|tree| {
+        qup::engine_node(tree, "qcom,geni-uart", |_| {});
+    }));
+    let port = port_named("ttyHS0").expect("the port is ttyHS0");
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    port.open(Arc::new(move |bytes: &[u8]| {
+        sink.lock().unwrap().extend_from_slice(bytes)
+    }))
+    .unwrap();
+    let reg = |offset| qup.engine.get(offset, 4) as u32;
+    assert_eq!(reg(SE_GENI_DMA_MODE_EN) & GENI_DMA_MODE_EN, 1);
+    assert!(engine.lock().unwrap().s_active);
+    assert!(
+        engine.lock().unwrap().rx_armed,
+        "the receive buffer is armed"
+    );
+    assert_eq!(reg(SE_DMA_RX_LEN) as usize, DMA_RX_BUF_SIZE);
+
+    port.tiocmset(TIOCM_LOOP, 0).unwrap();
+    port.set_termios(at(115_200, CS8)).unwrap();
+    // More than a receive buffer holds, at once and then in pieces.
+    let data: Vec<u8> = (0..3000u32).map(|i| (i * 13 + 5) as u8).collect();
+    assert_eq!(port.write(&data), Ok(data.len()));
+    for piece in data.chunks(301) {
+        let mut left = piece;
+        while !left.is_empty() {
+            let sent = port.write(left).unwrap();
+            left = &left[sent..];
+        }
+    }
+    assert!(
+        wait_for(|| received.lock().unwrap().len() >= 2 * data.len()),
+        "received {} of {} bytes",
+        received.lock().unwrap().len(),
+        2 * data.len()
+    );
+    assert_eq!(*received.lock().unwrap(), [&data[..], &data[..]].concat());
+    assert!(wait_for(|| port.tx_empty()));
+    let state = engine.lock().unwrap();
+    assert_eq!(state.wire, [&data[..], &data[..]].concat());
+    assert!(state.tx_dma >= 2, "{} transmit DMA transfers", state.tx_dma);
+    drop(state);
+
+    port.close();
+    assert!(!engine.lock().unwrap().s_active);
+    assert!(!qup.any_clock_on());
+    assert!(bus.unbind(c"a80000.geni-uart"));
     assert!(bus.unbind(c"ac0000.geniqup"));
     assert_eq!(
         qup.unclocked.load(std::sync::atomic::Ordering::Acquire),
