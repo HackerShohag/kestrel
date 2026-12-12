@@ -96,6 +96,16 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-13: milestone 5.8, the phone's SMMU and firmware calls
+
+- The core drives the OnePlus 6's IOMMU, Arm's MMU-500 (an SMMUv2), with Qualcomm's quirks: each DMA space gets a context bank of its own, every stream the device tree lists is blocked from boot until its device is attached, and the stream groups the boot loader left are replaced: the display and the USB console, which the boot loader started, keep identity-mapped spaces of only their own memory, and the rest are blocked. Faults are read from the context banks and reported by `dma::faults()`. Booting with `nosmmu` keeps the boot loader's setup, with no DMA for drivers.
+- Qualcomm's firmware calls (SCM) through the core: the calling convention is probed (the phone's firmware answers ARM64), "interrupted" calls are resumed, and only named calls with checked arguments exist, so far the SMMU's wait-safe toggle that Linux makes at the same point.
+- Devices that are not PCI functions are DMA masters by their device tree node (`DmaMaster`), and the phone's SMMU and devices do not snoop the caches, so DMA buffers there are pages the core maps write-combining, zeroed when they are reused.
+- `kestrel-rfl` gained Linux's Rust DMA API (`kernel::dma`: `Coherent` allocations, DMA masks, attributes) and `kernel::transmute`, with copies in place of references into memory a device may change; Linux's `driver_override` (`Bus::set_driver_override`); and `dma::DmaDevice`, through which a QUP wrapper shares its DMA context with its serial engines.
+- The QUP serial engines move data with their own DMA, as in Linux: I2C messages of 32 bytes or more, and every transfer of a `qcom,geni-uart` port. The host tests simulate the engines' DMA.
+- The phone's self-test grows five tests: the core's devices reach their memory and nothing faults; DMA buffers read back and come back zeroed; a 32-byte read from the fuel gauge by DMA agrees with the same registers read through the FIFO; the Bluetooth UART arms its receive DMA (nothing is sent: the Bluetooth chip is off); and an engine pointed at a buffer its driver already let go of is stopped by the SMMU, and the fault is reported.
+- On the phone (self-test PASS, 134 tests): MMU-500 r2p4 with 76 stream groups and 45 context banks; 41 device tree streams blocked until attached; no fault from the display or the USB console; the lost buffer's read (stream 0x6c3) is blocked with a bus error for the engine, and the phone carries on.
+
 #### 2026-12-07: milestone 5.7, the QUP serial engines: I2C and UART
 
 - `kestrel-rfl` gained the I2C core (`kernel::i2c`: adapters numbered from their `i2cN` aliases, clients from the device tree, `i2c_transfer`, SMBus emulated over messages, Linux's Rust I2C client API with its two samples unchanged) and a serial core shaped like Linux's (`kernel::serial`: UART drivers and ports, a transmit buffer, received bytes handed on without calling back into the driver, settings and modem lines).
