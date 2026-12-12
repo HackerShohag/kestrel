@@ -489,6 +489,16 @@ pub(crate) fn init() {
         "SMMUv2: {} device tree streams blocked until attached",
         blocked
     );
+    // The SDM845's firmware slows non-real-time clients (USB, UFS) with
+    // the wait-for-safe logic unless asked not to, as Linux does
+    // (`qcom_sdm845_smmu500_reset`); without the call they only run slower.
+    if tree
+        .compatible("qcom,sdm845-smmu-500")
+        .is_some_and(|node| node.is_enabled())
+        && !super::scm::smmu_wait_safe(false)
+    {
+        crate::warn!("SMMUv2: the firmware did not turn the wait-for-safe logic off");
+    }
     COHERENT.call_once(|| coherent);
     SMMU.call_once(|| SpinLock::new(smmu));
 }

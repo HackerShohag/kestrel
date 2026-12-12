@@ -20,6 +20,7 @@ pub(crate) mod fpu;
 pub(crate) mod intc;
 pub(crate) mod iommu;
 pub(crate) mod regs;
+pub(crate) mod scm;
 pub(crate) mod serial;
 pub(crate) mod smmuv2;
 pub(crate) mod smmuv3;
