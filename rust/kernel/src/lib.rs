@@ -73,6 +73,7 @@ pub mod sync;
 #[cfg(not(target_os = "none"))]
 pub mod testing;
 pub mod time;
+pub mod transmute;
 pub mod types;
 
 pub use module::ThisModule;
