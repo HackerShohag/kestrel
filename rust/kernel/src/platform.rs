@@ -263,6 +263,8 @@ impl Device<Bound> {
     }
 }
 
+impl<'a> crate::dma::Device<'a> for Device<Core<'a>> {}
+
 impl<Ctx: DeviceContext> AsRef<device::Device<Ctx>> for Device<Ctx> {
     fn as_ref(&self) -> &device::Device<Ctx> {
         &self.dev

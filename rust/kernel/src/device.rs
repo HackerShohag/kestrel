@@ -163,6 +163,12 @@ pub struct DeviceInner {
     /// What the bound driver shares with the drivers of the devices it
     /// made (see [`Device::share`]).
     shared: kestrel_core::sync::SpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>,
+    /// What the device addresses in streaming mappings and in coherent
+    /// allocations; 32 bits until its driver says otherwise, as in Linux.
+    dma_masks: (AtomicU64, AtomicU64),
+    /// The streams and IO address space that the device's DMA
+    /// allocations share, while there is one.
+    dma: kestrel_core::sync::SpinLock<rust_alloc::sync::Weak<crate::dma::Context>>,
 }
 
 impl DeviceInner {
@@ -185,6 +191,11 @@ impl DeviceInner {
             parent,
             regmap: kestrel_core::sync::SpinLock::new(None),
             shared: kestrel_core::sync::SpinLock::new(None),
+            dma_masks: (
+                AtomicU64::new(u32::MAX as u64),
+                AtomicU64::new(u32::MAX as u64),
+            ),
+            dma: kestrel_core::sync::SpinLock::new(rust_alloc::sync::Weak::new()),
         })
     }
 
@@ -364,6 +375,18 @@ impl Device<Bound> {
     /// children need, and they get it with [`Device::shared`].
     pub fn share<T: core::any::Any + Send + Sync>(&self, data: Arc<T>) {
         *self.inner().shared.lock() = Some(data);
+    }
+
+    /// The streaming and coherent DMA masks.
+    pub(crate) fn dma_masks(&self) -> &(AtomicU64, AtomicU64) {
+        &self.inner().dma_masks
+    }
+
+    /// The device's DMA context, while there is one.
+    pub(crate) fn dma_context(
+        &self,
+    ) -> &kestrel_core::sync::SpinLock<rust_alloc::sync::Weak<crate::dma::Context>> {
+        &self.inner().dma
     }
 
     /// The number of the binding this reference was made under, for
