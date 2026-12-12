@@ -669,7 +669,12 @@ pub(crate) fn attach_streams(_space: Space, _streams: &[crate::dma::Stream]) -> 
 /// Block `streams` again.
 pub(crate) fn detach_streams(_streams: &[crate::dma::Stream]) {}
 
-/// Whether the core keeps `stream` for a device of its own.
-pub(crate) fn reserved(_stream: crate::dma::Stream) -> bool {
-    false
+/// Devices the boot loader left reaching memory that must keep doing so:
+/// none that the IOMMU sees by streams.
+pub(crate) fn boot_masters() -> alloc::vec::Vec<crate::dma::BootMaster> {
+    alloc::vec::Vec::new()
 }
+
+/// Nothing the boot loader left needs blocking: PCI enumeration stopped
+/// every function from mastering the bus.
+pub(crate) fn seal() {}

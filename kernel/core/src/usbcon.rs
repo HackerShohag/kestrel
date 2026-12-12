@@ -25,6 +25,7 @@
 //! controller's events and sends what the ring holds once a host has
 //! configured the device. On the host it is `/dev/ttyACM0`.
 
+use crate::dma::IdentitySpace;
 use crate::mm::{PAGE_SIZE, frame, kspace, phys_to_virt};
 use crate::sync::SpinLock;
 
@@ -117,7 +118,8 @@ pub struct StreamSetup {
 /// the stream, set to bypass; where the hypervisor turns a written bypass
 /// into fault, a context bank with translation off instead. The boot
 /// loader leaves unmatched streams faulting, and such a fault takes the
-/// phone down.
+/// phone down. Only for when the core does not drive the SMMU (`nosmmu`):
+/// otherwise [`init`] puts the controller in a space of its own.
 pub fn open_stream() -> Result<StreamSetup, &'static str> {
     let (base, len) = device_tree_reg("arm,mmu-500").ok_or("no SMMU in the device tree")?;
     let smmu = map(base, len).ok_or("no address space")?;
@@ -255,11 +257,18 @@ struct Dma {
 
 impl Dma {
     /// Allocate `pages` zeroed pages, write the zeros out of the caches,
-    /// and map them uncached. The frames are never freed.
-    fn new(pages: usize) -> Option<Dma> {
+    /// and map them uncached, for the controller too if an IOMMU sees it
+    /// (`space`, where its addresses are physical ones). The frames are
+    /// never freed.
+    fn new(pages: usize, space: Option<&IdentitySpace>) -> Option<Dma> {
         let order = pages.next_power_of_two().trailing_zeros() as usize;
         let paddr = frame::alloc_zeroed(order)?;
         crate::arch::clean_invalidate_data_cache(phys_to_virt(paddr), PAGE_SIZE << order);
+        if let Some(space) = space
+            && !space.map(paddr, pages * PAGE_SIZE, true)
+        {
+            return None;
+        }
         let vaddr = kspace::map_device(paddr, pages * PAGE_SIZE)?;
         Some(Dma { vaddr, paddr })
     }
@@ -408,9 +417,20 @@ pub fn init() -> Result<(), &'static str> {
     if core.read(GSNPSID) >> 16 != 0x5533 {
         return Err("not a DWC3 core");
     }
-    let page = Dma::new(1).ok_or("no memory")?;
-    let events = Dma::new(1).ok_or("no memory")?;
-    let out = Dma::new(OUT_PAGES).ok_or("no memory")?;
+    // Behind the SMMU the controller reaches its buffers, and nothing
+    // else, at their physical addresses. The space stays for good.
+    let tree = crate::boot::device_tree().ok_or("no device tree")?;
+    let node = tree.compatible("snps,dwc3").ok_or("no DWC3 controller")?;
+    let space = IdentitySpace::for_node(&node).map_err(|_| "no DMA space for the controller")?;
+    let page = Dma::new(1, space.as_ref()).ok_or("no memory")?;
+    let events = Dma::new(1, space.as_ref()).ok_or("no memory")?;
+    let out = Dma::new(OUT_PAGES, space.as_ref()).ok_or("no memory")?;
+    if let Some(space) = space {
+        if !space.attach() {
+            return Err("the SMMU does not take the controller's streams");
+        }
+        core::mem::forget(space);
+    }
 
     // The host's power is there, whatever the PHY reports.
     glue.write(

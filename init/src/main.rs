@@ -122,7 +122,14 @@ fn start_usb_console() {
     if option("usbcon").is_none() {
         return;
     }
-    if let Err(why) = usbcon::open_stream().and_then(|_| usbcon::init()) {
+    // Behind an SMMU the core drives, the controller gets a space of its
+    // own (`usbcon::init`); otherwise it is let through untranslated.
+    let opened = if kestrel_core::dma::available() {
+        Ok(())
+    } else {
+        usbcon::open_stream().map(drop)
+    };
+    if let Err(why) = opened.and_then(|()| usbcon::init()) {
         kestrel_core::warn!("no console over USB serial: {why}");
         return;
     }

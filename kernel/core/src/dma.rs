@@ -182,11 +182,36 @@ static MASTERS: SpinLock<Vec<Option<Master>>> = SpinLock::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static FAULTS: SpinLock<Vec<DmaFault>> = SpinLock::new(Vec::new());
 
+/// A device the boot loader left reaching memory: its streams and the
+/// physical ranges it reads.
+pub(crate) type BootMaster = (Vec<Stream>, Vec<(usize, usize)>);
+
+/// Streams the core keeps for devices of its own ([`IdentitySpace`]).
+static CORE_STREAMS: SpinLock<Vec<Stream>> = SpinLock::new(Vec::new());
+
 /// Find the IOMMU and switch translation on with nothing mapped. Runs once
 /// on the boot CPU, after PCI enumeration stopped every function from
-/// mastering the bus.
+/// mastering the bus. Devices the boot loader left reading memory that
+/// must go on doing so (a display scanning out the framebuffer) keep
+/// reaching what they read, and nothing else; every other device the boot
+/// loader left reaching memory is blocked.
 pub(crate) fn init() {
     iommu::init();
+    for (streams, ranges) in iommu::boot_masters() {
+        let Some(space) = IdentitySpace::new(streams) else {
+            crate::warn!("DMA: no space for a device the boot loader left running");
+            continue;
+        };
+        let mapped = ranges
+            .iter()
+            .all(|&(paddr, len)| space.map(paddr, len, false));
+        if !mapped || !space.attach() {
+            crate::warn!("DMA: cannot keep a device the boot loader left running");
+        }
+        // The boot loader's device runs on; its space stays.
+        core::mem::forget(space);
+    }
+    iommu::seal();
 }
 
 /// Order the calling CPU's writes to DMA memory before its later ones as
@@ -239,6 +264,41 @@ fn space(spaces: &mut [Option<Space>], slot: usize, generation: u64) -> Option<&
         .filter(|space| space.generation == generation)
 }
 
+/// A new space that maps nothing, made by domain heap `owner` (0: the
+/// kernel).
+fn new_space(owner: u64) -> Result<(usize, u64), IoError> {
+    in_kernel_heap(|| {
+        let mut spaces = SPACES.lock();
+        let slot = spaces
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(spaces.len());
+        if slot >= iommu::max_spaces() {
+            return Err(IoError::OutOfMemory);
+        }
+        let table = IoTable::new().ok_or(IoError::OutOfMemory)?;
+        let Some(hardware) = iommu::create(slot as u16 + 1, table.root) else {
+            table.free();
+            return Err(IoError::OutOfMemory);
+        };
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let space = Space {
+            generation,
+            owner,
+            hardware,
+            table,
+            next: IO_BASE,
+            buffers: Vec::new(),
+        };
+        if slot == spaces.len() {
+            spaces.push(Some(space));
+        } else {
+            spaces[slot] = Some(space);
+        }
+        Ok((slot, generation))
+    })
+}
+
 impl DmaSpace {
     /// A new space that maps nothing.
     pub fn new() -> Result<DmaSpace, IoError> {
@@ -247,36 +307,7 @@ impl DmaSpace {
         }
         // Who is asking, before the switch to the kernel heap.
         let owner = crate::mm::domain_heap::current_owner();
-        in_kernel_heap(|| {
-            let mut spaces = SPACES.lock();
-            let slot = spaces
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or(spaces.len());
-            if slot >= iommu::max_spaces() {
-                return Err(IoError::OutOfMemory);
-            }
-            let table = IoTable::new().ok_or(IoError::OutOfMemory)?;
-            let Some(hardware) = iommu::create(slot as u16 + 1, table.root) else {
-                table.free();
-                return Err(IoError::OutOfMemory);
-            };
-            let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
-            let space = Space {
-                generation,
-                owner,
-                hardware,
-                table,
-                next: IO_BASE,
-                buffers: Vec::new(),
-            };
-            if slot == spaces.len() {
-                spaces.push(Some(space));
-            } else {
-                spaces[slot] = Some(space);
-            }
-            Ok(DmaSpace { slot, generation })
-        })
+        new_space(owner).map(|(slot, generation)| DmaSpace { slot, generation })
     }
 
     /// Allocate `len` bytes of zeroed memory, mapped for the space's
@@ -559,6 +590,96 @@ impl Drop for DmaBuffer {
     }
 }
 
+/// A space of the core's own whose IO addresses are physical addresses,
+/// for devices whose addresses were chosen without the IOMMU: the core's
+/// USB console, which hands its controller the frames it allocated, and a
+/// display the boot loader left scanning out of the framebuffer. It maps
+/// only what the core maps in it, and its streams are the core's: no
+/// [`DmaMaster`] can claim them. Dropping it blocks them and destroys the
+/// space.
+pub(crate) struct IdentitySpace {
+    slot: usize,
+    generation: u64,
+    streams: Vec<Stream>,
+}
+
+impl IdentitySpace {
+    /// A space for `streams`, which nothing has claimed. They are not
+    /// translated through it until [`attach`](IdentitySpace::attach).
+    pub(crate) fn new(streams: Vec<Stream>) -> Option<IdentitySpace> {
+        if !available() || streams.is_empty() {
+            return None;
+        }
+        let claimed = MASTERS.lock().iter().flatten().any(|master| {
+            master
+                .streams
+                .iter()
+                .any(|&held| streams.iter().any(|&stream| stream.overlaps(held)))
+        });
+        if claimed {
+            return None;
+        }
+        let (slot, generation) = new_space(0).ok()?;
+        in_kernel_heap(|| CORE_STREAMS.lock().extend_from_slice(&streams));
+        Some(IdentitySpace {
+            slot,
+            generation,
+            streams,
+        })
+    }
+
+    /// The space for the streams of device tree node `node` on the IOMMU
+    /// the core drives: `Ok(None)` if the IOMMU does not see the device (its
+    /// requests need no mapping), `Err` if they would but there is no
+    /// space for them. For the USB console, which only AArch64 has.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn for_node(node: &crate::fdt::Node) -> Result<Option<IdentitySpace>, IoError> {
+        let (Some(iommu), Some(tree)) = (iommu::phandle(), crate::boot::device_tree()) else {
+            return Ok(None);
+        };
+        let streams = streams_of(&tree, node, iommu).ok_or(IoError::BadRange)?;
+        if streams.is_empty() {
+            return Ok(None);
+        }
+        IdentitySpace::new(streams)
+            .map(Some)
+            .ok_or(IoError::OutOfMemory)
+    }
+
+    /// Let the streams reach the `len` bytes at physical address `paddr`
+    /// (page aligned) at the same IO address. False if there is no memory
+    /// for the tables.
+    pub(crate) fn map(&self, paddr: usize, len: usize, writable: bool) -> bool {
+        let mut spaces = SPACES.lock();
+        let space = space(&mut spaces, self.slot, self.generation).expect("identity spaces stay");
+        let mapped = in_kernel_heap(|| {
+            (0..len.div_ceil(PAGE_SIZE)).all(|page| {
+                let at = paddr + page * PAGE_SIZE;
+                space.table.map(at as u64, at, writable).is_some()
+            })
+        });
+        iommu::flush(space.hardware);
+        mapped
+    }
+
+    /// Translate the streams through the space from now on.
+    pub(crate) fn attach(&self) -> bool {
+        let mut spaces = SPACES.lock();
+        let space = space(&mut spaces, self.slot, self.generation).expect("identity spaces stay");
+        iommu::attach_streams(space.hardware, &self.streams)
+    }
+}
+
+impl Drop for IdentitySpace {
+    fn drop(&mut self) {
+        iommu::detach_streams(&self.streams);
+        destroy(self.slot, self.generation);
+        CORE_STREAMS
+            .lock()
+            .retain(|held| !self.streams.contains(held));
+    }
+}
+
 /// A device that reaches memory through streams of the IOMMU: a device
 /// tree node with `iommus`. Dropping the handle blocks its streams again
 /// and lets go of it.
@@ -580,9 +701,14 @@ impl DmaMaster {
         if streams.is_empty() {
             return Err(IoError::NoIommu);
         }
-        if streams.iter().any(|&stream| iommu::reserved(stream)) {
+        let core = CORE_STREAMS.lock();
+        if streams
+            .iter()
+            .any(|&stream| core.iter().any(|&held| held.overlaps(stream)))
+        {
             return Err(IoError::Busy);
         }
+        drop(core);
         let claim = Claim::new();
         in_kernel_heap(|| {
             let mut masters = MASTERS.lock();

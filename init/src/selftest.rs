@@ -397,6 +397,10 @@ const TESTS: &[(&str, Test)] = &[
         "tty: the debug UART receives what it sends in loopback",
         qup::debug_uart_loops_back,
     ),
+    (
+        "dma: the core's devices reach their memory through the SMMU",
+        smmu::core_devices_do_not_fault,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -445,6 +449,7 @@ mod qup;
 mod rcu;
 mod rfl;
 mod rtc;
+mod smmu;
 mod supervision;
 mod sync;
 mod tier1;

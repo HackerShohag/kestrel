@@ -22,6 +22,7 @@ pub(crate) mod iommu;
 pub(crate) mod regs;
 pub(crate) mod serial;
 pub(crate) mod smmuv2;
+pub(crate) mod smmuv3;
 pub(crate) mod smp;
 pub(crate) mod timer;
 pub mod trap;
