@@ -18,9 +18,13 @@
 //! the message is done (the handler runs in a task of its own and cannot
 //! borrow from the transfer).
 //!
-//! Left out, with what they wait for: the engine's DMA and the GPI DMA
-//! mode (the SMMU, milestone 5.8; an engine whose FIFO interface is
-//! disabled, which only GPI can drive, is refused); runtime PM (the
+//! Messages of 32 bytes or more go through the engine's own DMA, as in
+//! Linux, when an IOMMU confines the QUP wrapper; the rest, and all of
+//! them without an IOMMU, through the FIFOs.
+//!
+//! Left out, with what they wait for: the GPI DMA mode (a GPI DMA
+//! driver; an engine whose FIFO interface is disabled, which only GPI can
+//! drive, is refused); runtime PM (the
 //! engine's clocks stay on while it is bound) and system sleep; the
 //! interconnect votes; `shutdown` (no device shutdown hooks yet); the
 //! I2C master hub and SA8255P variants; ACPI.
@@ -92,7 +96,16 @@ impl ErrCode {
     }
 }
 
+/// The DMA engine's errors that end a message:
+/// `(BIT(ADDR_NACK) | BIT(BUS_PROTO) | BIT(ARB_LOST)) << 5`.
+const DM_I2C_CB_ERR: u32 = ((1 << 1) | (1 << 4) | (1 << 5)) << 5;
+/// Messages shorter than this go through the FIFOs
+/// (`i2c_get_dma_safe_msg_buf(msg, 32)`).
+const DMA_THRESHOLD: usize = 32;
+
 const XFER_TIMEOUT: Delta = Delta::from_secs(1);
+/// Linux waits `HZ` jiffies for a DMA state machine reset.
+const RST_TIMEOUT: Delta = Delta::from_secs(1);
 const ABORT_TIMEOUT: Delta = Delta::from_secs(1);
 /// Linux waits `msecs_to_jiffies(HZ)`: HZ milliseconds, 250 at arm64's
 /// usual HZ.
@@ -179,10 +192,14 @@ pub struct GeniI2cDev {
     clk_freq_out: u32,
     clk_fld: &'static GeniI2cClkFld,
     clk_idx: u32,
+    /// No DMA: no IOMMU confines the wrapper.
+    no_dma: bool,
     lock: SpinLock<XferState>,
     done: Completion,
     abort_done: Completion,
     cancel_done: Completion,
+    tx_reset_done: Completion,
+    rx_reset_done: Completion,
 }
 
 impl GeniI2cDev {
@@ -298,22 +315,98 @@ impl GeniI2cDev {
         }
     }
 
-    /// `geni_i2c_rx_one_msg` in FIFO mode.
-    fn rx_one_msg(&self, len: u32, m_param: u32) -> Result {
-        self.se.select_mode(XferMode::Fifo)?;
-        self.se.writel(len, SE_I2C_RX_TRANS_LEN)?;
-        self.se.setup_m_cmd(I2C_READ, m_param)?;
-        self.wait_one_msg()
+    /// `geni_i2c_rx_fsm_rst`.
+    fn rx_fsm_rst(&self) {
+        self.rx_reset_done.reinit();
+        let _ = self.se.writel(1, SE_DMA_RX_FSM_RST);
+        if !self.rx_reset_done.wait_for_completion_timeout(RST_TIMEOUT) {
+            dev_err!(self.se.dev(), "Timeout resetting RX_FSM\n");
+        }
     }
 
-    /// `geni_i2c_tx_one_msg` in FIFO mode.
-    fn tx_one_msg(&self, len: u32, m_param: u32) -> Result {
-        self.se.select_mode(XferMode::Fifo)?;
-        self.se.writel(len, SE_I2C_TX_TRANS_LEN)?;
+    /// `geni_i2c_tx_fsm_rst`.
+    fn tx_fsm_rst(&self) {
+        self.tx_reset_done.reinit();
+        let _ = self.se.writel(1, SE_DMA_TX_FSM_RST);
+        if !self.tx_reset_done.wait_for_completion_timeout(RST_TIMEOUT) {
+            dev_err!(self.se.dev(), "Timeout resetting TX_FSM\n");
+        }
+    }
+
+    /// Whether a message of `len` bytes goes through DMA.
+    fn use_dma(&self, len: usize) -> bool {
+        !self.no_dma && len >= DMA_THRESHOLD
+    }
+
+    /// `geni_i2c_rx_one_msg`, with `geni_i2c_rx_msg_cleanup`. Returns what
+    /// the DMA read, if the message went through DMA; otherwise the
+    /// interrupt handler filled the current message's copy.
+    fn rx_one_msg(&self, len: usize, m_param: u32) -> Result<Option<Vec<u8>>> {
+        let dma = self.use_dma(len);
+        self.se
+            .select_mode(if dma { XferMode::Dma } else { XferMode::Fifo })?;
+        self.se
+            .writel(u32::try_from(len).map_err(|_| EINVAL)?, SE_I2C_RX_TRANS_LEN)?;
+        self.se.setup_m_cmd(I2C_READ, m_param)?;
+        let buffer = if dma {
+            match self.se.rx_dma_prep(len) {
+                Ok(buffer) => Some(buffer),
+                Err(_) => {
+                    self.se.select_mode(XferMode::Fifo)?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let result = self.wait_one_msg();
+        let Some(buffer) = buffer else {
+            return result.map(|()| None);
+        };
+        if result.is_err_and(|err| err != ENXIO) {
+            self.rx_fsm_rst();
+        }
+        let mut data = vec![0; len];
+        if result.is_ok() {
+            buffer.copy_to(&mut data)?;
+        }
+        self.se.rx_dma_unprep(buffer);
+        result.map(|()| Some(data))
+    }
+
+    /// `geni_i2c_tx_one_msg`, with `geni_i2c_tx_msg_cleanup`.
+    fn tx_one_msg(&self, data: &[u8], m_param: u32) -> Result {
+        let dma = self.use_dma(data.len());
+        self.se
+            .select_mode(if dma { XferMode::Dma } else { XferMode::Fifo })?;
+        self.se.writel(
+            u32::try_from(data.len()).map_err(|_| EINVAL)?,
+            SE_I2C_TX_TRANS_LEN,
+        )?;
         self.se.setup_m_cmd(I2C_WRITE, m_param)?;
-        // The transmit watermark interrupt asks for the bytes.
-        self.se.writel(1, SE_GENI_TX_WATERMARK_REG)?;
-        self.wait_one_msg()
+        let buffer = if dma {
+            match self.se.tx_dma_prep(data) {
+                Ok(buffer) => Some(buffer),
+                Err(_) => {
+                    self.se.select_mode(XferMode::Fifo)?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if buffer.is_none() {
+            // The transmit watermark interrupt asks for the bytes.
+            self.se.writel(1, SE_GENI_TX_WATERMARK_REG)?;
+        }
+        let result = self.wait_one_msg();
+        if let Some(buffer) = buffer {
+            if result.is_err_and(|err| err != ENXIO) {
+                self.tx_fsm_rst();
+            }
+            self.se.tx_dma_unprep(buffer);
+        }
+        result
     }
 
     /// `geni_i2c_fifo_xfer`: the messages one by one, each but the last
@@ -341,16 +434,22 @@ impl GeniI2cDev {
             }
             self.done.reinit();
             let result = if read {
-                self.rx_one_msg(len as u32, m_param)
+                self.rx_one_msg(len, m_param)
             } else {
-                self.tx_one_msg(len as u32, m_param)
+                self.tx_one_msg(msg.data(), m_param).map(|()| None)
             };
             let cur = self.lock.lock().cur.take();
-            result?;
+            let dma_read = result?;
             if read {
-                // A cancelled message took its copy with it, and failed.
-                let cur = cur.ok_or(ETIMEDOUT)?;
-                msg.data_mut().copy_from_slice(&cur.buf);
+                match dma_read {
+                    Some(data) => msg.data_mut().copy_from_slice(&data),
+                    None => {
+                        // A cancelled message took its copy with it, and
+                        // failed.
+                        let cur = cur.ok_or(ETIMEDOUT)?;
+                        msg.data_mut().copy_from_slice(&cur.buf);
+                    }
+                }
             }
         }
         Ok(num)
@@ -383,7 +482,7 @@ impl irq::Handler for GeniI2cIrq {
 }
 
 impl GeniI2cDev {
-    /// `geni_i2c_irq` in FIFO mode.
+    /// `geni_i2c_irq`.
     fn irq(&self) -> IrqReturn {
         let mut state = self.lock.lock();
         let Ok(m_stat) = self.se.readl(SE_GENI_M_IRQ_STATUS) else {
@@ -391,8 +490,14 @@ impl GeniI2cDev {
             return IrqReturn::None;
         };
         let rx_st = self.se.readl(SE_GENI_RX_FIFO_STATUS).unwrap_or(0);
+        let dm_tx_st = self.se.readl(SE_DMA_TX_IRQ_STAT).unwrap_or(0);
+        let dm_rx_st = self.se.readl(SE_DMA_RX_IRQ_STAT).unwrap_or(0);
+        let dma = self.se.readl(SE_GENI_DMA_MODE_EN).unwrap_or(0) != 0;
 
-        if state.cur.is_none() || m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) != 0 {
+        if state.cur.is_none()
+            || m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) != 0
+            || dm_rx_st & DM_I2C_CB_ERR != 0
+        {
             if m_stat & M_GP_IRQ_1_EN != 0 {
                 self.check_addr_data_nack(&mut state);
             }
@@ -415,7 +520,16 @@ impl GeniI2cDev {
                 self.err(&mut state, ErrCode::GpIrq0);
             }
             // Disable the TX watermark interrupt to stop TX.
-            let _ = self.se.writel(0, SE_GENI_TX_WATERMARK_REG);
+            if !dma {
+                let _ = self.se.writel(0, SE_GENI_TX_WATERMARK_REG);
+            }
+        } else if dma {
+            dev_dbg!(
+                self.se.dev(),
+                "i2c dma tx:{:#x}, dma rx:{:#x}\n",
+                dm_tx_st,
+                dm_rx_st
+            );
         } else if let Some(cur) = state.cur.as_mut() {
             if cur.flags & I2C_M_RD != 0
                 && m_stat & (M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN) != 0
@@ -460,8 +574,15 @@ impl GeniI2cDev {
         if m_stat != 0 {
             let _ = self.se.writel(m_stat, SE_GENI_M_IRQ_CLEAR);
         }
+        if dma && dm_tx_st != 0 {
+            let _ = self.se.writel(dm_tx_st, SE_DMA_TX_IRQ_CLR);
+        }
+        if dma && dm_rx_st != 0 {
+            let _ = self.se.writel(dm_rx_st, SE_DMA_RX_IRQ_CLR);
+        }
         // An error without the done bit is handled through the timeout.
-        if m_stat & M_CMD_DONE_EN != 0 {
+        if m_stat & M_CMD_DONE_EN != 0 || dm_tx_st & TX_DMA_DONE != 0 || dm_rx_st & RX_DMA_DONE != 0
+        {
             self.done.complete();
         }
         if m_stat & M_CMD_CANCEL_EN != 0 {
@@ -469,6 +590,12 @@ impl GeniI2cDev {
         }
         if m_stat & M_CMD_ABORT_EN != 0 {
             self.abort_done.complete();
+        }
+        if dm_tx_st & TX_RESET_DONE != 0 {
+            self.tx_reset_done.complete();
+        }
+        if dm_rx_st & RX_RESET_DONE != 0 {
+            self.rx_reset_done.complete();
         }
         IrqReturn::Handled
     }
@@ -586,8 +713,10 @@ impl platform::Driver for GeniI2cDriver {
         let (clk_idx, clk_fld) = clk_map_idx(&se, clk_freq_out)?;
         // On from here to unbind: no runtime PM.
         let tx_wm = geni_i2c_init(&se)?;
+        let no_dma = !se.dma_available();
         let gi2c = Arc::new(GeniI2cDev {
             se,
+            no_dma,
             tx_wm,
             clk_freq_out,
             clk_fld,
@@ -599,6 +728,8 @@ impl platform::Driver for GeniI2cDriver {
             done: Completion::new_value(),
             abort_done: Completion::new_value(),
             cancel_done: Completion::new_value(),
+            tx_reset_done: Completion::new_value(),
+            rx_reset_done: Completion::new_value(),
         });
         let irq = pdev
             .request_irq_by_index(

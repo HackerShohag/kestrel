@@ -59,6 +59,13 @@ struct Engine {
     gp_length: u32,
     log: Vec<Command>,
     cancels: u32,
+    /// The DMA status registers.
+    dm_tx: u32,
+    dm_rx: u32,
+    /// Messages that went through DMA.
+    dma_commands: u32,
+    /// DMA state machine resets.
+    fsm_resets: u32,
 }
 
 impl Engine {
@@ -85,7 +92,61 @@ impl Engine {
         }
     }
 
+    /// A write's bytes reached the chip.
+    fn finish_tx(&mut self, addr: u16, bytes: Vec<u8>, stretch: bool) {
+        let chip = self.chips.get_mut(&addr).unwrap();
+        if let Some((&pointer, data)) = bytes.split_first() {
+            chip.pointer = pointer;
+            for &value in data {
+                chip.regs[usize::from(chip.pointer)] = value;
+                chip.pointer = chip.pointer.wrapping_add(1);
+            }
+        }
+        self.log.push(Command {
+            addr,
+            read: false,
+            bytes,
+            stretch,
+        });
+    }
+
+    /// The DMA address the driver programmed at `low` (and `low + 4`).
+    fn pointer(region: &kernel::io::fake::Region, low: usize) -> u64 {
+        region.get(low, 4) | region.get(low + 4, 4) << 32
+    }
+
+    /// The driver started the receive DMA: the read's bytes go to memory.
+    fn rx_dma(&mut self, region: &kernel::io::fake::Region) -> bool {
+        let Some(command) = self.rx.take() else {
+            return false;
+        };
+        let address = Engine::pointer(region, SE_DMA_RX_PTR_L);
+        assert!(
+            kernel::dma::fake::device_write(address, &command.bytes),
+            "the IOMMU let the engine write"
+        );
+        self.rx_pending.clear();
+        self.log.push(command);
+        self.dma_commands += 1;
+        self.dm_rx |= RX_DMA_DONE;
+        true
+    }
+
+    /// The driver started the transmit DMA: the engine reads the bytes.
+    fn tx_dma(&mut self, region: &kernel::io::fake::Region) -> bool {
+        let Some((addr, len, _, stretch)) = self.tx.take() else {
+            return false;
+        };
+        let address = Engine::pointer(region, SE_DMA_TX_PTR_L);
+        let bytes = kernel::dma::fake::device_read(address, len).expect("the IOMMU let it read");
+        self.finish_tx(addr, bytes, stretch);
+        self.dma_commands += 1;
+        self.dm_tx |= TX_DMA_DONE;
+        true
+    }
+
     fn start(&mut self, region: &kernel::io::fake::Region, cmd: u32) -> bool {
+        let dma = region.get(SE_GENI_DMA_MODE_EN, 4) as u32 & GENI_DMA_MODE_EN != 0;
         let opcode = cmd >> M_OPCODE_SHFT;
         let params = cmd & M_PARAMS_MSK;
         let addr = ((params >> 9) & 0x7f) as u16;
@@ -116,6 +177,10 @@ impl Engine {
                     bytes,
                     stretch,
                 });
+                if dma {
+                    // The bytes wait for the receive DMA.
+                    return false;
+                }
                 self.fill_rx();
                 true
             }
@@ -144,20 +209,7 @@ impl Engine {
         }
         let (addr, bytes, stretch) = (*addr, core::mem::take(bytes), *stretch);
         self.tx = None;
-        let chip = self.chips.get_mut(&addr).unwrap();
-        if let Some((&pointer, data)) = bytes.split_first() {
-            chip.pointer = pointer;
-            for &value in data {
-                chip.regs[usize::from(chip.pointer)] = value;
-                chip.pointer = chip.pointer.wrapping_add(1);
-            }
-        }
-        self.log.push(Command {
-            addr,
-            read: false,
-            bytes,
-            stretch,
-        });
+        self.finish_tx(addr, bytes, stretch);
         self.status &= !M_TX_FIFO_WATERMARK_EN;
         self.status |= M_CMD_DONE_EN;
         true
@@ -197,6 +249,34 @@ fn i2c_qup(engine: Arc<Mutex<Engine>>) -> FakeQup {
                     }
                 }
                 (SE_GENI_TX_FIFON, Some(word)) => engine.push_tx(word as u32),
+                (SE_DMA_TX_IRQ_STAT, None) => return Some(u64::from(engine.dm_tx)),
+                (SE_DMA_RX_IRQ_STAT, None) => return Some(u64::from(engine.dm_rx)),
+                (SE_DMA_TX_IRQ_CLR, Some(bits)) => {
+                    engine.dm_tx &= !(bits as u32);
+                    false
+                }
+                (SE_DMA_RX_IRQ_CLR, Some(bits)) => {
+                    engine.dm_rx &= !(bits as u32);
+                    false
+                }
+                (SE_DMA_TX_LEN, Some(len)) => {
+                    region.set(offset, 4, len);
+                    engine.tx_dma(region)
+                }
+                (SE_DMA_RX_LEN, Some(len)) => {
+                    region.set(offset, 4, len);
+                    engine.rx_dma(region)
+                }
+                (SE_DMA_TX_FSM_RST, Some(_)) => {
+                    engine.fsm_resets += 1;
+                    engine.dm_tx |= TX_RESET_DONE;
+                    true
+                }
+                (SE_DMA_RX_FSM_RST, Some(_)) => {
+                    engine.fsm_resets += 1;
+                    engine.dm_rx |= RX_RESET_DONE;
+                    true
+                }
                 (SE_GENI_M_IRQ_CLEAR, Some(bits)) => {
                     engine.status &= !(bits as u32);
                     // The FIFOs ask again while there is more to move.
@@ -254,6 +334,15 @@ fn tree(frequency: Option<u32>) -> kestrel_core::fdt::Fdt<'static> {
             tree.strings("compatible", &["test,eeprom"]);
             tree.cells("reg", &[0x50]);
             tree.end();
+        })
+    })
+}
+
+/// [`tree`] at 400 kHz with the wrapper behind an IOMMU.
+fn dma_tree() -> kestrel_core::fdt::Fdt<'static> {
+    qup::tree_with_dma(|tree| {
+        qup::engine_node(tree, "qcom,geni-i2c", |tree| {
+            tree.cells("clock-frequency", &[400_000]);
         })
     })
 }
@@ -374,6 +463,43 @@ fn transfers_reach_the_chips_through_the_fifos() {
     assert!(bus.unbind(c"ac0000.geniqup"));
     assert!(!qup.any_clock_on());
     assert_eq!(qup.unclocked.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn long_messages_go_through_dma_behind_an_iommu() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let engine = engine_with_chips();
+    let qup = i2c_qup(engine.clone());
+    let bus = bind(dma_tree());
+    let adapter = geni_adapter();
+
+    // 40 bytes out and 33 back: both long enough for DMA.
+    let mut long = [0u8; 40];
+    long[0] = 0x40;
+    for (i, byte) in long.iter_mut().enumerate().skip(1) {
+        *byte = 0x80 | i as u8;
+    }
+    assert_eq!(adapter.master_send(0x50, 0, &long), Ok(40));
+    let mut pointer = [0x40];
+    let mut back = [0u8; 33];
+    let mut msgs = [
+        I2cMsg::write(0x50, 0, &mut pointer),
+        I2cMsg::read(0x50, I2C_M_RD, &mut back),
+    ];
+    assert_eq!(adapter.transfer(&mut msgs), Ok(2));
+    assert_eq!(back[..], long[1..34]);
+    // The pointer write is short: it went through the FIFO.
+    assert_eq!(engine.lock().unwrap().dma_commands, 2);
+
+    // A stuck chip: the DMA command is cancelled and its state machine
+    // reset.
+    assert_eq!(adapter.master_recv(0x52, 0, &mut [0u8; 40]), Err(ETIMEDOUT));
+    let state = engine.lock().unwrap();
+    assert_eq!((state.cancels, state.fsm_resets), (1, 1));
+    drop(state);
+    assert_eq!(qup.unclocked.load(Ordering::Acquire), 0);
+    assert!(bus.unbind(c"a80000.geni-i2c"));
+    assert!(bus.unbind(c"ac0000.geniqup"));
 }
 
 #[test]
