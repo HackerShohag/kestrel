@@ -56,8 +56,23 @@ impl platform::Driver for Proto {
             se.get_rx_fifo_depth()?
         ));
         se.init(15, 14)?;
+        se.select_mode(XferMode::Dma)?;
+        seen(format!(
+            "dma mode: {}",
+            se.readl(SE_GENI_DMA_MODE_EN)? & GENI_DMA_MODE_EN
+        ));
+        seen(format!("gpi: {:?}", se.select_mode(XferMode::GpiDma).err()));
+        // The simulated wrapper has no `iommus`: no DMA.
+        seen(format!(
+            "dma: {} {:?}",
+            se.dma_available(),
+            se.tx_dma_prep(&[1]).err()
+        ));
         se.select_mode(XferMode::Fifo)?;
-        seen(format!("dma: {:?}", se.select_mode(XferMode::Dma).err()));
+        seen(format!(
+            "fifo mode: {}",
+            se.readl(SE_GENI_DMA_MODE_EN)? & GENI_DMA_MODE_EN
+        ));
         se.config_packing(8, 4, true, true, true)?;
         seen(format!("table: {:?}", se.clk_tbl_get()));
         seen(format!("match: {:?}", se.clk_freq_match(19_200_000, true)));
@@ -112,7 +127,10 @@ fn engines_are_set_up_and_never_touched_unclocked() {
             format!("proto: {GENI_SE_I2C}"),
             format!("version: {:#x}", qup::HW_VERSION),
             "fifo: 16 32 16".to_string(),
-            "dma: Some(EOPNOTSUPP)".to_string(),
+            "dma mode: 1".to_string(),
+            "gpi: Some(EOPNOTSUPP)".to_string(),
+            "dma: false Some(EINVAL)".to_string(),
+            "fifo mode: 0".to_string(),
             format!("table: {table:?}"),
             "match: Ok((2, 19200000))".to_string(),
             "after: Some(EIO)".to_string(),
@@ -245,4 +263,97 @@ fn clock_levels_match_as_linuxs_do() {
     );
     assert_eq!(clk_freq_match(&[], 1, false), Err(EINVAL));
     assert_eq!(clk_freq_match(&SE_RATES, 0, false), Err(EINVAL));
+}
+
+/// A protocol driver that moves data with the engine's DMA.
+struct DmaProto;
+
+kernel::of_device_table!(
+    DMA_PROTO_TABLE,
+    (),
+    [(kernel::of::DeviceId::new(c"test,geni-dma"), ())]
+);
+
+impl platform::Driver for DmaProto {
+    type IdInfo = ();
+    type Data<'bound> = GeniSe;
+    const OF_ID_TABLE: Option<kernel::of::IdTable<()>> = Some(&DMA_PROTO_TABLE);
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<GeniSe, Error> + 'bound {
+        let se = GeniSe::new(pdev)?;
+        se.resources_on()?;
+        se.init(15, 14)?;
+        se.select_mode(XferMode::Dma)?;
+        seen(format!("dma: {}", se.dma_available()));
+        let tx = se.tx_dma_prep(b"hello")?;
+        let iova =
+            u64::from(se.readl(SE_DMA_TX_PTR_L)?) | u64::from(se.readl(SE_DMA_TX_PTR_H)?) << 32;
+        seen(format!(
+            "tx: {} {} {} {:?}",
+            iova == tx.iova(),
+            se.readl(SE_DMA_TX_LEN)?,
+            se.readl(SE_DMA_TX_ATTR)?,
+            kernel::dma::fake::device_read(tx.iova(), 5)
+        ));
+        let rx = se.rx_dma_prep(4)?;
+        let iova =
+            u64::from(se.readl(SE_DMA_RX_PTR_L)?) | u64::from(se.readl(SE_DMA_RX_PTR_H)?) << 32;
+        // The engine receives three bytes.
+        assert!(kernel::dma::fake::device_write(rx.iova(), &[7, 8, 9]));
+        let mut out = [0u8; 4];
+        rx.copy_to(&mut out)?;
+        seen(format!(
+            "rx: {} {} {:?}",
+            iova == rx.iova(),
+            se.readl(SE_DMA_RX_LEN)?,
+            out
+        ));
+        let gone = tx.iova();
+        se.tx_dma_unprep(tx);
+        se.rx_dma_unprep(rx);
+        seen(format!(
+            "after: {:?}",
+            kernel::dma::fake::device_read(gone, 1)
+        ));
+        Ok(se)
+    }
+}
+
+static DMA_PROTO: Adapter<DmaProto> = Adapter::new("geni-dma");
+
+#[test]
+fn engines_behind_an_iommu_do_dma_through_the_wrapper() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    SEEN.lock().unwrap().clear();
+    let qup = qup::fake_qup(GENI_SE_I2C, None);
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    bus.register(&DMA_PROTO);
+    bus.populate(qup::tree_with_dma(|tree| {
+        qup::engine_node(tree, "test,geni-dma", |_| {})
+    }));
+    crate::qcom_geni_se::THIS_MODULE.init_on(bus);
+    assert!(
+        bus.devices()
+            .iter()
+            .any(|(_, _, driver)| *driver == Some("geni-dma")),
+        "the driver bound"
+    );
+    assert_eq!(
+        *SEEN.lock().unwrap(),
+        [
+            "dma: true".to_string(),
+            "tx: true 5 1 Some([104, 101, 108, 108, 111])".to_string(),
+            "rx: true 4 [7, 8, 9, 0]".to_string(),
+            "after: None".to_string(),
+        ]
+    );
+    assert_eq!(reg(&qup, SE_GENI_DMA_MODE_EN) & GENI_DMA_MODE_EN, 1);
+    assert_eq!(qup.unclocked.load(Ordering::Acquire), 0);
+    // The clocks are shared with the other tests: leave them off.
+    assert!(bus.unbind(c"a80000.geni-dma"));
+    assert!(bus.unbind(c"ac0000.geniqup"));
+    assert!(!qup.any_clock_on());
 }

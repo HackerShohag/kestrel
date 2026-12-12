@@ -23,9 +23,17 @@
 //! [`GeniSe::resources_off`] has not run since, and an access never
 //! overlaps turning the clocks off.
 //!
-//! Left out, with what they wait for: the DMA modes (`GENI_SE_DMA`, the
-//! engine's own DMA, and `GENI_GPI_DMA`), which need the SMMU (milestone
-//! 5.8) and are refused; interconnect votes (`geni_icc_*`: no
+//! The engine's own DMA (`GENI_SE_DMA`) reaches memory through the
+//! wrapper's device, which has the `iommus`: the wrapper's driver keeps
+//! its [`DmaDevice`] for the engines, and the `*_dma_prep` helpers copy
+//! through a buffer allocated there (Linux maps the caller's buffer with
+//! `dma_map_single` on `wrapper->dev`). Without an IOMMU that confines
+//! the wrapper there is no DMA, and the helpers say `EINVAL`, as Linux's
+//! do without a wrapper.
+//!
+//! Left out, with what they wait for: the GPI DMA mode (`GENI_GPI_DMA`),
+//! which needs a driver for the GPI DMA engine, and is refused;
+//! interconnect votes (`geni_icc_*`: no
 //! interconnect framework yet, so the boot loader's votes stay, as in
 //! Linux built without `CONFIG_INTERCONNECT`); OPP performance votes
 //! (`dev_pm_opp_set_rate`: [`GeniSe::set_rate`] sets the clock alone;
@@ -41,6 +49,7 @@ use alloc::vec::Vec;
 
 use kernel::clk::{Clk, Hertz, OptionalClk};
 use kernel::device::{Core, Device};
+use kernel::dma::{Coherent, DmaAddress, DmaDevice};
 use kernel::io::Io;
 use kernel::io::mem::DevresIoMem;
 use kernel::prelude::*;
@@ -123,11 +132,23 @@ pub const SE_GENI_RX_RFR_WATERMARK_REG: usize = 0x814;
 pub const SE_GENI_IOS: usize = 0x908;
 pub const SE_GENI_M_GP_LENGTH: usize = 0x910;
 pub const SE_GENI_S_GP_LENGTH: usize = 0x914;
+pub const SE_DMA_TX_PTR_L: usize = 0xc30;
+pub const SE_DMA_TX_PTR_H: usize = 0xc34;
+pub const SE_DMA_TX_ATTR: usize = 0xc38;
+pub const SE_DMA_TX_LEN: usize = 0xc3c;
 pub const SE_DMA_TX_IRQ_STAT: usize = 0xc40;
 pub const SE_DMA_TX_IRQ_CLR: usize = 0xc44;
+pub const SE_DMA_TX_IRQ_EN_SET: usize = 0xc4c;
+pub const SE_DMA_TX_LEN_IN: usize = 0xc54;
 pub const SE_DMA_TX_FSM_RST: usize = 0xc58;
+pub const SE_DMA_RX_PTR_L: usize = 0xd30;
+pub const SE_DMA_RX_PTR_H: usize = 0xd34;
+pub const SE_DMA_RX_ATTR: usize = 0xd38;
+pub const SE_DMA_RX_LEN: usize = 0xd3c;
 pub const SE_DMA_RX_IRQ_STAT: usize = 0xd40;
 pub const SE_DMA_RX_IRQ_CLR: usize = 0xd44;
+pub const SE_DMA_RX_IRQ_EN_SET: usize = 0xd4c;
+pub const SE_DMA_RX_LEN_IN: usize = 0xd54;
 pub const SE_DMA_RX_FSM_RST: usize = 0xd58;
 pub const SE_GSI_EVENT_EN: usize = 0xe18;
 pub const SE_IRQ_EN: usize = 0xe1c;
@@ -247,10 +268,23 @@ pub const IO2_DATA_IN: u32 = 1 << 1;
 pub const RX_DATA_IN: u32 = 1 << 0;
 // SE_DMA_TX_IRQ_STAT fields.
 pub const TX_DMA_DONE: u32 = 1 << 0;
+pub const TX_EOT: u32 = 1 << 1;
+pub const TX_SBE: u32 = 1 << 2;
 pub const TX_RESET_DONE: u32 = 1 << 3;
 // SE_DMA_RX_IRQ_STAT fields.
 pub const RX_DMA_DONE: u32 = 1 << 0;
+pub const RX_EOT: u32 = 1 << 1;
+pub const RX_SBE: u32 = 1 << 2;
 pub const RX_RESET_DONE: u32 = 1 << 3;
+pub const RX_FLUSH_DONE: u32 = 1 << 4;
+pub const RX_DMA_PARITY_ERR: u32 = 1 << 5;
+pub const RX_DMA_BREAK: u32 = 3 << 7;
+// SE_DMA_TX_IRQ_EN_SET / SE_DMA_RX_IRQ_EN_SET fields.
+const GENI_SE_DMA_DONE_EN: u32 = 1 << 0;
+const GENI_SE_DMA_EOT_EN: u32 = 1 << 1;
+const GENI_SE_DMA_AHB_ERR_EN: u32 = 1 << 2;
+// SE_DMA_TX_ATTR fields.
+const GENI_SE_DMA_EOT_BUF: u32 = 1 << 0;
 // SE_IRQ_EN fields.
 const DMA_RX_IRQ_EN: u32 = 1 << 0;
 const DMA_TX_IRQ_EN: u32 = 1 << 1;
@@ -288,6 +322,9 @@ pub struct GeniWrapper {
     base: DevresIoMem<WRAPPER_SIZE>,
     /// `m-ahb` and `s-ahb`, which every engine's register access needs.
     clks: Vec<Clk>,
+    /// Where the engines' DMA buffers are allocated, if an IOMMU confines
+    /// the wrapper.
+    dma: Option<DmaDevice>,
 }
 
 impl GeniWrapper {
@@ -307,6 +344,35 @@ impl GeniWrapper {
         for clk in self.clks.iter().rev() {
             clk.disable_unprepare();
         }
+    }
+}
+
+/// A buffer the engine's DMA reads or writes: what Linux keeps as the
+/// `dma_addr_t` of a `dma_map_single`.
+pub struct GeniDma {
+    buffer: Coherent<[u8]>,
+}
+
+impl GeniDma {
+    /// Where the engine reaches it.
+    pub fn iova(&self) -> DmaAddress {
+        self.buffer.dma_address()
+    }
+
+    /// Its length in bytes.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Whether it is empty (it never is).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Copy what the engine received into `out`, up to `out.len()` bytes.
+    pub fn copy_to(&self, out: &mut [u8]) -> Result {
+        let len = out.len().min(self.buffer.len());
+        self.buffer.read_slice(0, &mut out[..len])
     }
 }
 
@@ -564,14 +630,99 @@ impl GeniSe {
         Ok(())
     }
 
-    /// Select how the engine moves data (`geni_se_select_mode`). Only
-    /// FIFO mode for now: the DMA modes give the engine memory access,
-    /// which waits for the SMMU (`EOPNOTSUPP`).
+    /// `geni_se_select_dma_mode`.
+    fn select_dma_mode(&self) -> Result {
+        let proto = self.read_proto()?;
+        self.irq_clear()?;
+        if proto != GENI_SE_UART {
+            let (old, new) = self.modify(
+                SE_GENI_M_IRQ_EN,
+                M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN | M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN,
+                0,
+            )?;
+            if new != old {
+                self.writel(new, SE_GENI_M_IRQ_EN)?;
+            }
+        }
+        let (old, new) = self.modify(SE_GENI_DMA_MODE_EN, 0, GENI_DMA_MODE_EN)?;
+        if new != old {
+            self.writel(new, SE_GENI_DMA_MODE_EN)?;
+        }
+        Ok(())
+    }
+
+    /// Select how the engine moves data (`geni_se_select_mode`). The GPI
+    /// DMA mode needs a GPI DMA driver, which there is not yet
+    /// (`EOPNOTSUPP`).
     pub fn select_mode(&self, mode: XferMode) -> Result {
         match mode {
             XferMode::Fifo => self.select_fifo_mode(),
-            XferMode::Dma | XferMode::GpiDma => Err(EOPNOTSUPP),
+            XferMode::Dma => self.select_dma_mode(),
+            XferMode::GpiDma => Err(EOPNOTSUPP),
         }
+    }
+
+    /// Whether the engine can do DMA: an IOMMU confines its wrapper.
+    pub fn dma_available(&self) -> bool {
+        self.wrapper.dma.is_some()
+    }
+
+    /// Point the engine's transmit DMA at `len` bytes at `iova` and start
+    /// it (`geni_se_tx_init_dma`).
+    pub fn tx_init_dma(&self, iova: DmaAddress, len: usize) -> Result {
+        self.writel(
+            GENI_SE_DMA_DONE_EN | GENI_SE_DMA_EOT_EN | GENI_SE_DMA_AHB_ERR_EN,
+            SE_DMA_TX_IRQ_EN_SET,
+        )?;
+        self.writel(iova as u32, SE_DMA_TX_PTR_L)?;
+        self.writel((iova >> 32) as u32, SE_DMA_TX_PTR_H)?;
+        self.writel(GENI_SE_DMA_EOT_BUF, SE_DMA_TX_ATTR)?;
+        self.writel(u32::try_from(len).map_err(|_| EINVAL)?, SE_DMA_TX_LEN)
+    }
+
+    /// Copy `buf` where the engine reaches it and start sending it
+    /// (`geni_se_tx_dma_prep`). `EINVAL` without DMA.
+    pub fn tx_dma_prep(&self, buf: &[u8]) -> Result<GeniDma> {
+        let dma = self.wrapper.dma.as_ref().ok_or(EINVAL)?;
+        let buffer = dma.zeroed_slice::<u8>(buf.len()).map_err(|_| EIO)?;
+        buffer.write_slice(0, buf)?;
+        self.tx_init_dma(buffer.dma_address(), buf.len())?;
+        Ok(GeniDma { buffer })
+    }
+
+    /// Point the engine's receive DMA at `len` bytes at `iova` and start
+    /// it (`geni_se_rx_init_dma`).
+    pub fn rx_init_dma(&self, iova: DmaAddress, len: usize) -> Result {
+        self.writel(
+            GENI_SE_DMA_DONE_EN | GENI_SE_DMA_EOT_EN | GENI_SE_DMA_AHB_ERR_EN,
+            SE_DMA_RX_IRQ_EN_SET,
+        )?;
+        self.writel(iova as u32, SE_DMA_RX_PTR_L)?;
+        self.writel((iova >> 32) as u32, SE_DMA_RX_PTR_H)?;
+        // Receive has no end-of-transfer buffer type.
+        self.writel(0, SE_DMA_RX_ATTR)?;
+        self.writel(u32::try_from(len).map_err(|_| EINVAL)?, SE_DMA_RX_LEN)
+    }
+
+    /// Give the engine `len` bytes to receive into and start it
+    /// (`geni_se_rx_dma_prep`); [`GeniDma::copy_to`] reads them once the
+    /// transfer is over. `EINVAL` without DMA.
+    pub fn rx_dma_prep(&self, len: usize) -> Result<GeniDma> {
+        let dma = self.wrapper.dma.as_ref().ok_or(EINVAL)?;
+        let buffer = dma.zeroed_slice::<u8>(len).map_err(|_| EIO)?;
+        self.rx_init_dma(buffer.dma_address(), len)?;
+        Ok(GeniDma { buffer })
+    }
+
+    /// Let go of a transmit buffer (`geni_se_tx_dma_unprep`). The engine
+    /// must be done with it; if it is not, its requests fault.
+    pub fn tx_dma_unprep(&self, dma: GeniDma) {
+        drop(dma);
+    }
+
+    /// Let go of a receive buffer (`geni_se_rx_dma_unprep`), as above.
+    pub fn rx_dma_unprep(&self, dma: GeniDma) {
+        drop(dma);
     }
 
     /// Configure how words are packed into FIFO entries
@@ -792,7 +943,9 @@ impl platform::Driver for GeniSeQup {
                 }
             })?);
         }
-        let wrapper = Arc::new(GeniWrapper { base, clks });
+        // Linux sets no mask: the default 32 bits.
+        let dma = kernel::dma::DmaDevice::new(dev).ok();
+        let wrapper = Arc::new(GeniWrapper { base, clks, dma });
         dev.share(wrapper.clone());
         pdev.populate_children()?;
         Ok(wrapper)

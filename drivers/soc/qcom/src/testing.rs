@@ -187,6 +187,9 @@ pub mod qup {
     /// The simulated clock controller's phandle; its clocks 0 and 1 are
     /// the wrapper's AHB clocks and clock 2 is the engine's.
     pub const GCC_PHANDLE: u32 = 2;
+    /// The phandle of the IOMMU the DMA tree's wrapper is behind (no node:
+    /// the simulated IOMMU looks at `iommus` alone).
+    pub const SMMU_PHANDLE: u32 = 3;
     /// Where the wrapper's registers are, as on SDM845's QUP 1.
     pub const WRAPPER: u32 = 0x00ac_0000;
     /// Where the engine's registers are, as SDM845's QUP 1 SE 0.
@@ -402,6 +405,20 @@ pub mod qup {
         aliases: &[(&str, &str)],
         engines: impl FnOnce(&mut FdtBuilder),
     ) -> kestrel_core::fdt::Fdt<'static> {
+        build(aliases, false, engines)
+    }
+
+    /// [`tree`] with the wrapper behind an IOMMU (`iommus`), so that its
+    /// engines can do DMA.
+    pub fn tree_with_dma(engines: impl FnOnce(&mut FdtBuilder)) -> kestrel_core::fdt::Fdt<'static> {
+        build(&[], true, engines)
+    }
+
+    fn build(
+        aliases: &[(&str, &str)],
+        dma: bool,
+        engines: impl FnOnce(&mut FdtBuilder),
+    ) -> kestrel_core::fdt::Fdt<'static> {
         let mut tree = FdtBuilder::new();
         tree.begin("");
         tree.cells("#address-cells", &[1]);
@@ -428,6 +445,9 @@ pub mod qup {
         tree.cells("reg", &[WRAPPER, 0x6000]);
         tree.cells("clocks", &[GCC_PHANDLE, 0, GCC_PHANDLE, 1]);
         tree.strings("clock-names", &["m-ahb", "s-ahb"]);
+        if dma {
+            tree.cells("iommus", &[SMMU_PHANDLE, 0x3, 0x0]);
+        }
         tree.cells("#address-cells", &[1]);
         tree.cells("#size-cells", &[1]);
         tree.flag("ranges");
