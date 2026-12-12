@@ -401,6 +401,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: the core's devices reach their memory through the SMMU",
         smmu::core_devices_do_not_fault,
     ),
+    (
+        "dma: buffers read back, and come back zeroed",
+        smmu::buffers_read_back_and_come_back_zeroed,
+    ),
 ];
 
 /// Run every test and return the number of failures.

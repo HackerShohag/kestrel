@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::iommu;
 use crate::io::{Claim, IoError};
-use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, phys_to_virt};
+use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, kspace, phys_to_virt};
 use crate::pci::PciFunction;
 pub use crate::streams::Stream;
 use crate::streams::streams_of;
@@ -154,7 +154,54 @@ impl IoTable {
 struct Buffer {
     generation: u64,
     address: u64,
-    frames: Vec<usize>,
+    pages: Vec<Page>,
+}
+
+/// A frame of a buffer, and where the CPU reaches it.
+#[derive(Clone, Copy)]
+struct Page {
+    paddr: usize,
+    vaddr: usize,
+}
+
+/// Pages mapped uncached for devices that do not snoop the caches, ready
+/// for reuse. The CPU reaches such a page only through that mapping, so
+/// that what it writes reaches memory and what it reads comes from there.
+/// (The direct map's cacheable alias stays; the CPU may load lines through
+/// it speculatively, but they are clean, and nothing reads them.) The pool
+/// never shrinks: the kernel virtual area is not reused, and keeping the
+/// mapping is what lets a page be reused at all.
+static UNCACHED: SpinLock<Vec<Page>> = SpinLock::new(Vec::new());
+
+/// A zeroed page for a buffer, from the frame pool or, if the IOMMU's
+/// devices do not snoop the caches, from [`UNCACHED`]. Call it in the
+/// kernel heap.
+fn alloc_page() -> Option<Page> {
+    if iommu::coherent() {
+        let paddr = frame::alloc_zeroed(0)?;
+        return Some(Page {
+            paddr,
+            vaddr: phys_to_virt(paddr),
+        });
+    }
+    if let Some(page) = UNCACHED.lock().pop() {
+        // SAFETY: the page is mapped at `vaddr` and belongs to no buffer
+        // and no device: it went back to the pool after its space stopped
+        // reaching it.
+        unsafe { core::ptr::write_bytes(page.vaddr as *mut u8, 0, PAGE_SIZE) };
+        return Some(page);
+    }
+    let paddr = frame::alloc_zeroed(0)?;
+    // The zeros are in the cache; put them in memory, where the device and
+    // the uncached mapping look, and drop the lines.
+    iommu::sync(phys_to_virt(paddr), PAGE_SIZE);
+    let Some(vaddr) = kspace::map_write_combining(paddr, PAGE_SIZE) else {
+        // SAFETY: the frame was just allocated and nothing maps it: a single
+        // page's mapping fails before its entry is written.
+        unsafe { frame::free(paddr, 0) };
+        return None;
+    };
+    Some(Page { paddr, vaddr })
 }
 
 struct Space {
@@ -231,6 +278,13 @@ pub fn read_barrier() {
 /// Whether the machine has an IOMMU the core drives.
 pub fn available() -> bool {
     iommu::levels() > 0
+}
+
+/// Whether the IOMMU's devices snoop the CPU caches. If they do not, the
+/// CPU reaches [`DmaBuffer`]s uncached, so either side sees what the other
+/// wrote as soon as it is written.
+pub fn coherent() -> bool {
+    iommu::coherent()
 }
 
 /// The requests the IOMMU blocked since the last call, oldest first.
@@ -329,24 +383,23 @@ impl DmaSpace {
                 return Err(IoError::OutOfMemory);
             }
             let address = space.next;
-            let mut frames = Vec::with_capacity(pages);
+            let mut taken = Vec::with_capacity(pages);
             for page in 0..pages {
-                let mapped = frame::alloc_zeroed(0).and_then(|paddr| {
-                    frames.push(paddr);
-                    iommu::sync(phys_to_virt(paddr), PAGE_SIZE);
+                let mapped = alloc_page().and_then(|got| {
+                    taken.push(got);
                     space
                         .table
-                        .map(address + (page * PAGE_SIZE) as u64, paddr, writable)
+                        .map(address + (page * PAGE_SIZE) as u64, got.paddr, writable)
                 });
                 if mapped.is_none() {
-                    for page in 0..frames.len() {
+                    for page in 0..taken.len() {
                         space.table.unmap(address + (page * PAGE_SIZE) as u64);
                     }
                     iommu::flush(space.hardware);
                     release(&Buffer {
                         generation: 0,
                         address,
-                        frames,
+                        pages: taken,
                     });
                     return Err(IoError::OutOfMemory);
                 }
@@ -356,7 +409,7 @@ impl DmaSpace {
             let buffer = Buffer {
                 generation,
                 address,
-                frames,
+                pages: taken,
             };
             let slot = match space.buffers.iter().position(Option::is_none) {
                 Some(slot) => {
@@ -455,14 +508,18 @@ fn destroy(slot: usize, generation: u64) {
     space.table.free();
 }
 
-/// Free a buffer's frames. No device may reach them any more: the space is
-/// detached from every function and flushed, or the pages were unmapped and
-/// the space flushed.
+/// Free a buffer's frames, or put its uncached pages back in the pool. No
+/// device may reach them any more: the space is detached from every
+/// function and flushed, or the pages were unmapped and the space flushed.
 fn release(buffer: &Buffer) {
-    for &paddr in &buffer.frames {
-        // SAFETY: the frame belongs to the buffer alone, and by the
-        // caller's contract no device reaches it.
-        unsafe { frame::free(paddr, 0) };
+    for &page in &buffer.pages {
+        if page.vaddr == phys_to_virt(page.paddr) {
+            // SAFETY: the frame belongs to the buffer alone, and by the
+            // caller's contract no device reaches it.
+            unsafe { frame::free(page.paddr, 0) };
+        } else {
+            in_kernel_heap(|| UNCACHED.lock().push(page));
+        }
     }
 }
 
@@ -532,11 +589,7 @@ impl DmaBuffer {
             let at = offset + done;
             let within = at % PAGE_SIZE;
             let chunk = (PAGE_SIZE - within).min(len - done);
-            each(
-                phys_to_virt(buffer.frames[at / PAGE_SIZE]) + within,
-                done,
-                chunk,
-            );
+            each(buffer.pages[at / PAGE_SIZE].vaddr + within, done, chunk);
             done += chunk;
         }
     }
@@ -579,7 +632,7 @@ impl Drop for DmaBuffer {
             return;
         }
         let buffer = entry.take().expect("checked above");
-        for page in 0..buffer.frames.len() {
+        for page in 0..buffer.pages.len() {
             space
                 .table
                 .unmap(buffer.address + (page * PAGE_SIZE) as u64);

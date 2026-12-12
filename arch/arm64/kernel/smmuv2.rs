@@ -536,10 +536,15 @@ pub(crate) fn leaf_entry(paddr: usize, writable: bool) -> u64 {
     paddr as u64 | 0b11 | attributes | access | 1 << 10 | 1 << 11 | 1 << 53 | 1 << 54
 }
 
-/// Make page-table writes at `vaddr` visible to an SMMU that does not
-/// snoop the caches.
+/// Whether the SMMU and its devices snoop the caches (`dma-coherent`).
+pub(crate) fn coherent() -> bool {
+    COHERENT.get().copied().unwrap_or(true)
+}
+
+/// Make CPU writes at `vaddr` visible to an SMMU, and devices, that do
+/// not snoop the caches: clean them to memory and drop the lines.
 pub(crate) fn sync(vaddr: usize, len: usize) {
-    if !COHERENT.get().copied().unwrap_or(true) {
+    if !coherent() {
         super::clean_invalidate_data_cache(vaddr, len);
     }
 }

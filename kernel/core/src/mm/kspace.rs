@@ -293,8 +293,9 @@ impl Drop for KStack {
     }
 }
 
-/// Map `len` bytes of memory at `paddr` write-combining: for a framebuffer
-/// in RAM. Like [`map_device`] otherwise.
+/// Map `len` bytes of memory at `paddr` write-combining (normal memory,
+/// uncached): for a framebuffer in RAM, and for memory shared with devices
+/// that do not snoop the caches. Like [`map_device`] otherwise.
 pub(crate) fn map_write_combining(paddr: usize, len: usize) -> Option<usize> {
     let flags = PteFlags::WRITABLE
         .union(PteFlags::GLOBAL)

@@ -57,7 +57,14 @@ pub(crate) fn max_spaces() -> usize {
     }
 }
 
-/// Make page-table writes at `vaddr` visible to the IOMMU.
+/// Whether the IOMMU's devices snoop the CPU caches. If not, the memory
+/// they share with the CPU has to be reached through an uncached mapping.
+pub(crate) fn coherent() -> bool {
+    !smmuv2::active() || smmuv2::coherent()
+}
+
+/// Make CPU writes at `vaddr` (page tables, zeroed buffers) visible to the
+/// IOMMU and its devices.
 pub(crate) fn sync(vaddr: usize, len: usize) {
     if smmuv2::active() {
         smmuv2::sync(vaddr, len);

@@ -462,6 +462,11 @@ pub(crate) fn max_spaces() -> usize {
     IOMMU.get().map_or(0, |iommu| iommu.max_spaces)
 }
 
+/// Whether devices snoop the CPU caches: on x86 they always do.
+pub(crate) fn coherent() -> bool {
+    true
+}
+
 /// Make page-table writes to `len` bytes at `vaddr` visible to the units.
 pub(crate) fn sync(vaddr: usize, len: usize) {
     if IOMMU.get().is_some_and(|iommu| !iommu.coherent) {
