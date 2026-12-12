@@ -266,6 +266,18 @@ pub struct Device<Ctx: DeviceContext = Normal>(Ctx::Repr<DeviceFamily>);
 crate::__impl_context_deref!(Device, 0);
 
 impl<Ctx: DeviceContext> Device<Ctx> {
+    /// The streaming and coherent DMA masks.
+    pub(crate) fn dma_masks(&self) -> &(AtomicU64, AtomicU64) {
+        &self.inner().dma_masks
+    }
+
+    /// The device's DMA context, while there is one.
+    pub(crate) fn dma_context(
+        &self,
+    ) -> &kestrel_core::sync::SpinLock<rust_alloc::sync::Weak<crate::dma::Context>> {
+        &self.inner().dma
+    }
+
     pub(crate) fn from_inner(inner: Arc<DeviceInner>) -> Device<Ctx> {
         DeviceFamily::make::<Ctx>(inner)
     }
@@ -375,18 +387,6 @@ impl Device<Bound> {
     /// children need, and they get it with [`Device::shared`].
     pub fn share<T: core::any::Any + Send + Sync>(&self, data: Arc<T>) {
         *self.inner().shared.lock() = Some(data);
-    }
-
-    /// The streaming and coherent DMA masks.
-    pub(crate) fn dma_masks(&self) -> &(AtomicU64, AtomicU64) {
-        &self.inner().dma_masks
-    }
-
-    /// The device's DMA context, while there is one.
-    pub(crate) fn dma_context(
-        &self,
-    ) -> &kestrel_core::sync::SpinLock<rust_alloc::sync::Weak<crate::dma::Context>> {
-        &self.inner().dma
     }
 
     /// The number of the binding this reference was made under, for

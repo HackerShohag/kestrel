@@ -23,6 +23,8 @@
 //!   Linux has `as_ref`/`as_mut` (unsafe) and the `io_project!` family
 //!   there. A device may write while the CPU reads, so a reference would
 //!   not be sound; a copy is.
+//! - [`DmaDevice`] keeps a device's DMA for allocations made later and
+//!   by other drivers, where Linux's C drivers pass a `struct device *`.
 //! - `CoherentBox`, `Coherent::init` and scatter-gather tables are not
 //!   here yet.
 //!
@@ -231,12 +233,21 @@ impl<T: ?Sized> Coherent<T> {
 
 impl<T: AsBytes + FromBytes> Coherent<T> {
     fn alloc(dev: &device::Device<Bound>, len: usize) -> Result<backend::Buffer> {
+        Self::alloc_in(context(dev)?, dev, len)
+    }
+
+    /// `len` `T`s in `context`, the DMA context of `dev`.
+    fn alloc_in<C: device::DeviceContext>(
+        context: Arc<Context>,
+        dev: &device::Device<C>,
+        len: usize,
+    ) -> Result<backend::Buffer> {
         let size = core::mem::size_of::<T>().checked_mul(len).ok_or(ENOMEM)?;
         if size == 0 {
             return Err(EINVAL);
         }
         let mask = dev.dma_masks().1.load(Ordering::Acquire);
-        let buffer = backend::Buffer::new(dev, size)?;
+        let buffer = backend::Buffer::new(context, size)?;
         if buffer.address() > mask || size as u64 - 1 > mask - buffer.address() {
             return Err(ENOMEM);
         }
@@ -433,6 +444,41 @@ impl CoherentHandle {
     }
 }
 
+/// A device's DMA, kept for allocations made later, and by the drivers
+/// of other devices: a Kestrel addition. Linux's C drivers pass a
+/// `struct device *` around for this (a Qualcomm serial engine maps its
+/// buffers on its wrapper's device, which has the `iommus`); a
+/// `DmaDevice` is made from the bound device and shared instead. It holds
+/// the device's streams and IO address space while it lives.
+pub struct DmaDevice {
+    dev: crate::sync::aref::ARef<device::Device>,
+    context: Arc<Context>,
+}
+
+impl DmaDevice {
+    /// The DMA of `dev`; `ENODEV` if no IOMMU confines it.
+    pub fn new(dev: &device::Device<Bound>) -> Result<DmaDevice> {
+        Ok(DmaDevice {
+            dev: dev.into(),
+            context: context(dev)?,
+        })
+    }
+
+    /// The device.
+    pub fn dev(&self) -> &device::Device {
+        &self.dev
+    }
+
+    /// `len` zeroed `T`s for the device, as [`Coherent::zeroed_slice`].
+    pub fn zeroed_slice<T: AsBytes + FromBytes>(&self, len: usize) -> Result<Coherent<[T]>> {
+        Ok(Coherent {
+            buffer: Coherent::<T>::alloc_in(self.context.clone(), &self.dev, len)?,
+            len,
+            _type: PhantomData,
+        })
+    }
+}
+
 /// What a device's allocations share: its streams, claimed from the core,
 /// and the IO address space they are attached to. The device keeps a
 /// weak reference, so the claim lasts while an allocation does.
@@ -491,8 +537,7 @@ mod backend {
     }
 
     impl Buffer {
-        pub(super) fn new(dev: &device::Device<Bound>, size: usize) -> Result<Buffer> {
-            let context = super::context(dev)?;
+        pub(super) fn new(context: Arc<Context>, size: usize) -> Result<Buffer> {
             let buffer = context
                 .space
                 .allocate(size, true)
@@ -551,8 +596,7 @@ mod backend {
     }
 
     impl Buffer {
-        pub(super) fn new(dev: &device::Device<Bound>, size: usize) -> Result<Buffer> {
-            let context = super::context(dev)?;
+        pub(super) fn new(context: Arc<Context>, size: usize) -> Result<Buffer> {
             let memory = fake::add(vec![0; size]);
             Ok(Buffer {
                 memory,

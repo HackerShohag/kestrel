@@ -4,7 +4,7 @@
 
 //! Host tests of `kernel::dma`, on the simulated IOMMU.
 
-use super::{Coherent, CoherentHandle, DmaMask, fake, set_mask};
+use super::{Coherent, CoherentHandle, DmaDevice, DmaMask, fake, set_mask};
 use crate::alloc::flags::GFP_KERNEL;
 use crate::device::property::FwNode;
 use crate::device::{Bound, Core, Device, DeviceInner};
@@ -107,4 +107,18 @@ fn allocations_stay_inside_the_mask_and_are_not_empty() {
     );
     set_mask(core, DmaMask::new::<64>(), true).unwrap();
     assert!(Coherent::<u32>::zeroed(&dev, GFP_KERNEL).is_ok());
+}
+
+#[test]
+fn a_kept_device_allocates_later_in_the_same_space() {
+    let dev = device("dma");
+    let kept = DmaDevice::new(&dev).unwrap();
+    let first = Coherent::<u8>::zeroed_slice(&dev, 16, GFP_KERNEL).unwrap();
+    let later = kept.zeroed_slice::<u32>(4).unwrap();
+    assert_eq!(later.len(), 4);
+    assert!(fake::device_write(later.dma_address(), &[1, 0, 0, 0]));
+    assert_eq!(later.read_at(0), Ok(1));
+    assert_ne!(first.dma_address(), later.dma_address());
+    assert!(dev.dma_context().lock().upgrade().is_some(), "one context");
+    assert_eq!(DmaDevice::new(&device("plain")).err(), Some(ENODEV));
 }
