@@ -72,6 +72,9 @@ struct Entry<B: BusType> {
     bound: Option<(&'static str, Binding)>,
     /// A probe is running for it.
     probing: bool,
+    /// The only driver that may bind it, matched by name alone
+    /// (Linux's `driver_override`).
+    driver_override: Option<&'static str>,
 }
 
 /// A device as [`Bus::devices`] lists it: its name, its node if it has
@@ -124,6 +127,7 @@ impl<B: BusType> Adder<'_, B> {
             parent,
             bound: None,
             probing: false,
+            driver_override: None,
         });
     }
 }
@@ -197,6 +201,27 @@ impl<B: BusType> Bus<B> {
                 // Children first: their drivers may still use the parent.
                 remove_children_everywhere(&dev);
                 binding.finish();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Let only the driver called `driver` bind the device called `name`
+    /// from now on, whatever its node says, or any matching driver again
+    /// with `None`: Linux's `driver_override` attribute. A bound driver
+    /// stays bound; the next [`reprobe`](Bus::reprobe) after
+    /// [`unbind`](Bus::unbind) honours it. False if there is no such
+    /// device.
+    pub fn set_driver_override(&'static self, name: &CStr, driver: Option<&'static str>) -> bool {
+        let mut state = self.state.lock();
+        match state
+            .devices
+            .iter_mut()
+            .find(|entry| B::device(&entry.base).name() == name)
+        {
+            Some(entry) => {
+                entry.driver_override = driver;
                 true
             }
             None => false,
@@ -280,7 +305,13 @@ impl<B: BusType> Bus<B> {
     pub(crate) fn probe_all(&'static self) {
         loop {
             let mut progress = false;
-            let candidates: Vec<(usize, B::Base, Option<FwNode>)> = {
+            type Candidate<B> = (
+                usize,
+                <B as BusType>::Base,
+                Option<FwNode>,
+                Option<&'static str>,
+            );
+            let candidates: Vec<Candidate<B>> = {
                 let mut state = self.state.lock();
                 state
                     .devices
@@ -289,23 +320,30 @@ impl<B: BusType> Bus<B> {
                     .filter(|(_, entry)| entry.bound.is_none() && !entry.probing)
                     .map(|(index, entry)| {
                         entry.probing = true;
-                        (index, entry.base.clone(), entry.node.clone())
+                        (
+                            index,
+                            entry.base.clone(),
+                            entry.node.clone(),
+                            entry.driver_override,
+                        )
                     })
                     .collect()
             };
             let drivers = self.state.lock().drivers.clone();
-            for (index, base, node) in candidates {
+            for (index, base, node, driver_override) in candidates {
                 let name = B::device(&base).name();
                 let match_name = B::match_name(&base);
                 let mut bound = None;
                 for driver in &drivers {
-                    let id = match &node {
-                        Some(node) => match driver.match_node(node) {
+                    let id = match (driver_override, &node) {
+                        (Some(only), _) if only == driver.name() => None,
+                        (Some(_), _) => continue,
+                        (None, Some(node)) => match driver.match_node(node) {
                             Some(id) => Some(id),
                             None => continue,
                         },
-                        None if driver.match_name(match_name) => None,
-                        None => continue,
+                        (None, None) if driver.match_name(match_name) => None,
+                        (None, None) => continue,
                     };
                     // The driver runs with no lock held.
                     match driver.bind(base.clone(), id) {
