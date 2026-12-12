@@ -405,6 +405,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: buffers read back, and come back zeroed",
         smmu::buffers_read_back_and_come_back_zeroed,
     ),
+    (
+        "dma: a long I2C read goes through the SMMU",
+        smmu::a_long_i2c_read_goes_through_the_smmu,
+    ),
 ];
 
 /// Run every test and return the number of failures.

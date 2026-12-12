@@ -120,3 +120,52 @@ pub fn buffers_read_back_and_come_back_zeroed() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The QUP wrapper of the fuel gauge's bus (i2c10), whose engines do DMA
+/// through it.
+const FUEL_GAUGE_QUP: &str = "geniqup@ac0000";
+
+/// A 32-byte read from the fuel gauge goes through the I2C engine's DMA:
+/// its wrapper's streams are attached to a space, the bytes agree with
+/// the same registers read through the FIFOs, and the SMMU blocked
+/// nothing. Read-only, like the other gauge test.
+pub fn a_long_i2c_read_goes_through_the_smmu() -> Result<(), String> {
+    if !have_smmu() {
+        return Ok(());
+    }
+    if !dma::masters()
+        .iter()
+        .any(|path| path.ends_with(FUEL_GAUGE_QUP))
+    {
+        return Err(alloc::format!(
+            "{FUEL_GAUGE_QUP} is not a DMA master: {:?}",
+            dma::masters()
+        ));
+    }
+    let adapter = kernel::i2c::I2cAdapter::get(super::qup::FUEL_GAUGE_BUS)
+        .map_err(|error| alloc::format!("{error:?}"))?;
+    // From Temperature() (0x02) on: 32 bytes, long enough for DMA.
+    let mut block = [0u8; 32];
+    super::qup::read_registers(&adapter, super::qup::FUEL_GAUGE, 0x02, &mut block)
+        .map_err(|error| alloc::format!("the long read: {error:?}"))?;
+    let mut word = [0u8; 2];
+    super::qup::read_registers(&adapter, super::qup::FUEL_GAUGE, 0x04, &mut word)
+        .map_err(|error| alloc::format!("Voltage(): {error:?}"))?;
+    let fifo = i32::from(u16::from_le_bytes(word));
+    let long = i32::from(u16::from_le_bytes([block[2], block[3]]));
+    kestrel_core::kprintln!("        Voltage(): {long} mV by DMA, {fifo} mV through the FIFO");
+    let faults = dma::faults();
+    if let Some(fault) = faults.first() {
+        return Err(alloc::format!(
+            "the SMMU blocked stream {:#x} at {:#x}",
+            fault.requester,
+            fault.address
+        ));
+    }
+    if (long - fifo).abs() > 50 {
+        return Err(alloc::format!(
+            "the long read says {long} mV, the short one {fifo} mV"
+        ));
+    }
+    Ok(())
+}

@@ -22,8 +22,8 @@ use kestrel_core::sync::SpinLock;
 
 /// The phone's I2C buses with chips the tests read: the fuel gauge's and
 /// the touchscreen's.
-const FUEL_GAUGE_BUS: i32 = 10;
-const FUEL_GAUGE: u16 = 0x55;
+pub(super) const FUEL_GAUGE_BUS: i32 = 10;
+pub(super) const FUEL_GAUGE: u16 = 0x55;
 const TOUCH_BUS: i32 = 12;
 const TOUCH: u16 = 0x20;
 
@@ -79,7 +79,12 @@ pub fn engines_bind() -> Result<(), String> {
 
 /// Read `buf.len()` bytes from `addr`'s register `reg`: the register
 /// number written, then the bytes read after a repeated start.
-fn read_registers(adapter: &I2cAdapter, addr: u16, reg: u8, buf: &mut [u8]) -> Result<()> {
+pub(super) fn read_registers(
+    adapter: &I2cAdapter,
+    addr: u16,
+    reg: u8,
+    buf: &mut [u8],
+) -> Result<()> {
     let mut pointer = [reg];
     let mut msgs = [
         I2cMsg::write(addr, 0, &mut pointer),

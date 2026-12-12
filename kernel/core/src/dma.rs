@@ -287,6 +287,20 @@ pub fn coherent() -> bool {
     iommu::coherent()
 }
 
+/// The device tree paths of the claimed [`DmaMaster`]s whose streams are
+/// attached to a space, for diagnostics.
+pub fn masters() -> Vec<String> {
+    in_kernel_heap(|| {
+        MASTERS
+            .lock()
+            .iter()
+            .flatten()
+            .filter(|master| master.space.is_some())
+            .map(|master| master.path.clone())
+            .collect()
+    })
+}
+
 /// The requests the IOMMU blocked since the last call, oldest first.
 pub fn faults() -> Vec<DmaFault> {
     let mut faults = FAULTS.lock();
