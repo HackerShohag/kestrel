@@ -413,6 +413,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: the Bluetooth UART receives through the SMMU",
         smmu::the_bluetooth_uart_receives_by_dma,
     ),
+    (
+        "dma: an unmapped IO address faults and is recorded",
+        smmu::an_unmapped_io_address_faults,
+    ),
 ];
 
 /// Run every test and return the number of failures.

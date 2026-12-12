@@ -139,6 +139,7 @@ pub const SE_DMA_TX_LEN: usize = 0xc3c;
 pub const SE_DMA_TX_IRQ_STAT: usize = 0xc40;
 pub const SE_DMA_TX_IRQ_CLR: usize = 0xc44;
 pub const SE_DMA_TX_IRQ_EN_SET: usize = 0xc4c;
+pub const SE_DMA_TX_IRQ_EN_CLR: usize = 0xc50;
 pub const SE_DMA_TX_LEN_IN: usize = 0xc54;
 pub const SE_DMA_TX_FSM_RST: usize = 0xc58;
 pub const SE_DMA_RX_PTR_L: usize = 0xd30;
@@ -148,6 +149,7 @@ pub const SE_DMA_RX_LEN: usize = 0xd3c;
 pub const SE_DMA_RX_IRQ_STAT: usize = 0xd40;
 pub const SE_DMA_RX_IRQ_CLR: usize = 0xd44;
 pub const SE_DMA_RX_IRQ_EN_SET: usize = 0xd4c;
+pub const SE_DMA_RX_IRQ_EN_CLR: usize = 0xd50;
 pub const SE_DMA_RX_LEN_IN: usize = 0xd54;
 pub const SE_DMA_RX_FSM_RST: usize = 0xd58;
 pub const SE_GSI_EVENT_EN: usize = 0xe18;
@@ -279,10 +281,10 @@ pub const RX_RESET_DONE: u32 = 1 << 3;
 pub const RX_FLUSH_DONE: u32 = 1 << 4;
 pub const RX_DMA_PARITY_ERR: u32 = 1 << 5;
 pub const RX_DMA_BREAK: u32 = 3 << 7;
-// SE_DMA_TX_IRQ_EN_SET / SE_DMA_RX_IRQ_EN_SET fields.
-const GENI_SE_DMA_DONE_EN: u32 = 1 << 0;
-const GENI_SE_DMA_EOT_EN: u32 = 1 << 1;
-const GENI_SE_DMA_AHB_ERR_EN: u32 = 1 << 2;
+// SE_DMA_TX/RX_IRQ_EN_SET and _EN_CLR fields.
+pub const GENI_SE_DMA_DONE_EN: u32 = 1 << 0;
+pub const GENI_SE_DMA_EOT_EN: u32 = 1 << 1;
+pub const GENI_SE_DMA_AHB_ERR_EN: u32 = 1 << 2;
 // SE_DMA_TX_ATTR fields.
 const GENI_SE_DMA_EOT_BUF: u32 = 1 << 0;
 // SE_IRQ_EN fields.

@@ -9,11 +9,23 @@
 //! space of the core's; neither may fault. Elsewhere there is no MMU-500
 //! and those tests say so. The buffer test runs wherever DMA does; on the
 //! phone, whose SMMU does not snoop the caches, it goes through the
-//! uncached pages.
+//! uncached pages. The last test makes a serial engine read memory it
+//! was given and lost, and checks that the SMMU stopped and recorded it.
 
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::time::Duration;
 
-use kestrel_core::dma::{self, DmaSpace, Stream};
+use kernel::device::Core;
+use kernel::platform::{self, Adapter, BUS};
+use kernel::prelude::*;
+use kestrel_core::dma::{self, DmaFault, DmaSpace, Stream};
+use kestrel_core::sync::SpinLock;
+use kestrel_qcom_soc::qcom_geni_se::{
+    GENI_SE_DMA_AHB_ERR_EN, GENI_SE_DMA_DONE_EN, GENI_SE_DMA_EOT_EN, GeniSe, SE_DMA_TX_FSM_RST,
+    SE_DMA_TX_IRQ_CLR, SE_DMA_TX_IRQ_EN_CLR, SE_DMA_TX_IRQ_STAT, TX_DMA_DONE, TX_EOT,
+    TX_RESET_DONE, TX_SBE, XferMode,
+};
 
 /// The phone's streams for the core's devices (`iommus` in sdm845.dtsi):
 /// the first USB controller, and the display controller's two.
@@ -205,5 +217,174 @@ pub fn the_bluetooth_uart_receives_by_dma() -> Result<(), String> {
             fault.address
         ));
     }
+    Ok(())
+}
+
+/// What the engine did with an address it no longer had.
+struct StaleRead {
+    /// The IO address of the buffer it was given and lost.
+    stale: u64,
+    /// Its transmit DMA status once the SMMU had answered.
+    status: u32,
+    /// Whether its transmit DMA could be reset afterwards.
+    reset: bool,
+    /// What the SMMU recorded meanwhile.
+    faults: Vec<DmaFault>,
+}
+
+/// The test driver's name, which the debug UART's driver override names.
+const STALE_DRIVER_NAME: &str = "geni-stale-dma-selftest";
+
+/// What the test driver found when it bound.
+static STALE_READ: SpinLock<Option<Result<StaleRead, String>>> = SpinLock::new(None);
+
+/// A driver for a GENI engine that keeps a buffer's IO address after
+/// letting go of it and points the engine's transmit DMA there. The
+/// engine runs no command, so nothing leaves it: its DMA only fills its
+/// FIFO, and the SMMU refuses the read.
+struct StaleDriver;
+
+impl platform::Driver for StaleDriver {
+    type IdInfo = ();
+    type Data<'bound> = ();
+    // Bound by the driver override alone.
+    const OF_ID_TABLE: Option<kernel::of::IdTable<()>> = None;
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<(), Error> + 'bound {
+        *STALE_READ.lock() = Some(read_a_lost_buffer(pdev));
+        Ok(())
+    }
+}
+
+static STALE_DRIVER: Adapter<StaleDriver> = Adapter::new(STALE_DRIVER_NAME);
+
+fn read_a_lost_buffer(pdev: &platform::Device<Core<'_>>) -> Result<StaleRead, String> {
+    let error = |what: &'static str| move |error: Error| alloc::format!("{what}: {error:?}");
+    let se = GeniSe::new(pdev).map_err(error("the engine"))?;
+    check!(se.dma_available(), "the engine's wrapper does no DMA");
+    // Unmapped once dropped; the space never hands the address out again.
+    let stale = se.alloc_dma(64).map_err(error("a DMA buffer"))?.iova();
+    se.resources_on().map_err(error("the clocks"))?;
+    let run = (|| -> Result<StaleRead> {
+        se.select_mode(XferMode::Dma)?;
+        let mut faults = dma::faults();
+        faults.clear();
+        se.tx_init_dma(stale, 64)?;
+        let mut status = 0;
+        for _ in 0..100 {
+            faults.extend(dma::faults());
+            status = se.readl(SE_DMA_TX_IRQ_STAT)?;
+            if !faults.is_empty() && status & (TX_SBE | TX_DMA_DONE) != 0 {
+                break;
+            }
+            kestrel_sched::sleep(Duration::from_millis(1));
+        }
+        // Stop it as the serial driver's stop_tx_dma does, with its
+        // interrupts off: nobody handles them.
+        se.writel(
+            GENI_SE_DMA_DONE_EN | GENI_SE_DMA_EOT_EN | GENI_SE_DMA_AHB_ERR_EN,
+            SE_DMA_TX_IRQ_EN_CLR,
+        )?;
+        se.writel(1, SE_DMA_TX_FSM_RST)?;
+        let mut reset = false;
+        for _ in 0..100 {
+            if se.readl(SE_DMA_TX_IRQ_STAT)? & TX_RESET_DONE != 0 {
+                reset = true;
+                break;
+            }
+            kestrel_sched::sleep(Duration::from_millis(1));
+        }
+        se.writel(
+            TX_DMA_DONE | TX_EOT | TX_SBE | TX_RESET_DONE,
+            SE_DMA_TX_IRQ_CLR,
+        )?;
+        se.select_mode(XferMode::Fifo)?;
+        faults.extend(dma::faults());
+        Ok(StaleRead {
+            stale,
+            status,
+            reset,
+            faults,
+        })
+    })();
+    se.resources_off();
+    run.map_err(error("the engine's registers"))
+}
+
+/// A device that reads an IO address it was given and lost faults, and
+/// the fault is recorded: the debug UART's engine (on the fuel gauge's
+/// wrapper, so behind a space of its own) is lent to [`StaleDriver`] by a
+/// driver override and given back to its driver afterwards. Nothing is
+/// sent; the port's pins are test points anyway.
+pub fn an_unmapped_io_address_faults() -> Result<(), String> {
+    if !have_smmu() {
+        return Ok(());
+    }
+    if !dma::masters()
+        .iter()
+        .any(|path| path.ends_with(FUEL_GAUGE_QUP))
+    {
+        return Err(alloc::format!(
+            "{FUEL_GAUGE_QUP} is not a DMA master: {:?}",
+            dma::masters()
+        ));
+    }
+    let (name, _, driver) = BUS
+        .devices()
+        .into_iter()
+        .find(|(_, node, _)| {
+            node.as_ref()
+                .is_some_and(|node| node.node().is_compatible("qcom,geni-debug-uart"))
+        })
+        .ok_or("no debug UART")?;
+    *STALE_READ.lock() = None;
+    let unbound = BUS.unbind(&name);
+    BUS.set_driver_override(&name, Some(STALE_DRIVER_NAME));
+    BUS.register(&STALE_DRIVER);
+    let read = STALE_READ.lock().take();
+    BUS.unregister(STALE_DRIVER_NAME);
+    BUS.set_driver_override(&name, None);
+    if unbound {
+        BUS.reprobe();
+        let back = BUS
+            .devices()
+            .into_iter()
+            .find(|(found, _, _)| *found == name)
+            .and_then(|(_, _, driver)| driver);
+        check!(
+            back == driver,
+            "the debug UART went back to {back:?}, not {driver:?}"
+        );
+    }
+    let read = read.ok_or("the test driver did not bind")??;
+    for fault in &read.faults {
+        kestrel_core::kprintln!(
+            "        blocked: stream {:#x} {} {:#x}",
+            fault.requester,
+            if fault.write { "writing" } else { "reading" },
+            fault.address
+        );
+    }
+    kestrel_core::kprintln!(
+        "        lost buffer at {:#x}; transmit DMA status {:#x}{}",
+        read.stale,
+        read.status,
+        if read.status & TX_SBE != 0 {
+            " (bus error)"
+        } else {
+            ""
+        }
+    );
+    check!(read.reset, "the transmit DMA did not reset");
+    check!(
+        read.faults
+            .iter()
+            .any(|fault| !fault.write && fault.address == read.stale & !0xfff),
+        "the read of {:#x} was not recorded",
+        read.stale
+    );
     Ok(())
 }
