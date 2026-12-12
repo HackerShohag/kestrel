@@ -409,6 +409,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: a long I2C read goes through the SMMU",
         smmu::a_long_i2c_read_goes_through_the_smmu,
     ),
+    (
+        "dma: the Bluetooth UART receives through the SMMU",
+        smmu::the_bluetooth_uart_receives_by_dma,
+    ),
 ];
 
 /// Run every test and return the number of failures.

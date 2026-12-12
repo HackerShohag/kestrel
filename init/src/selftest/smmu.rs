@@ -169,3 +169,41 @@ pub fn a_long_i2c_read_goes_through_the_smmu() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The QUP wrapper of the Bluetooth UART (uart6, `ttyHS1`).
+const BLUETOOTH_QUP: &str = "geniqup@8c0000";
+
+/// The Bluetooth UART (`qcom,geni-uart`) receives by DMA: opening it
+/// arms the receive DMA through the SMMU and closing it stops the
+/// transfer, with nothing blocked. Nothing is sent: the Bluetooth chip
+/// on the port is off.
+pub fn the_bluetooth_uart_receives_by_dma() -> Result<(), String> {
+    if !have_smmu() {
+        return Ok(());
+    }
+    if !dma::masters()
+        .iter()
+        .any(|path| path.ends_with(BLUETOOTH_QUP))
+    {
+        return Err(alloc::format!(
+            "{BLUETOOTH_QUP} is not a DMA master: {:?}",
+            dma::masters()
+        ));
+    }
+    let port = kernel::serial::ports()
+        .into_iter()
+        .find(|port| port.name() == "ttyHS1")
+        .ok_or("no ttyHS1")?;
+    port.open(alloc::sync::Arc::new(|_: &[u8]| {}))
+        .map_err(|error| alloc::format!("open: {error:?}"))?;
+    kestrel_sched::sleep(core::time::Duration::from_millis(20));
+    port.close();
+    if let Some(fault) = dma::faults().first() {
+        return Err(alloc::format!(
+            "the SMMU blocked stream {:#x} at {:#x}",
+            fault.requester,
+            fault.address
+        ));
+    }
+    Ok(())
+}
