@@ -222,6 +222,7 @@ fn find() -> Option<(usize, StreamMap)> {
 /// blocked.
 pub(crate) fn init() {
     let Some((base, map)) = find() else {
+        super::smmuv2::report();
         return;
     };
     crate::io::reserve(base, base + REGISTERS, false);
