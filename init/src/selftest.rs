@@ -437,6 +437,10 @@ const TESTS: &[(&str, Test)] = &[
         "busybox: a disk reads through /dev/sda",
         busybox::a_disk_reads_through_dev_sda,
     ),
+    (
+        "thermal: a phone's sensors read its temperatures",
+        thermal::a_phones_sensors_read_its_temperatures,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -488,6 +492,7 @@ mod rtc;
 mod smmu;
 mod supervision;
 mod sync;
+mod thermal;
 mod tier1;
 mod tier2;
 mod timing;
