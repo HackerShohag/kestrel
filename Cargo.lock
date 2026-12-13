@@ -123,6 +123,7 @@ dependencies = [
  "kestrel-mfd",
  "kestrel-power-reset",
  "kestrel-qcom-clk",
+ "kestrel-qcom-phy",
  "kestrel-qcom-pinctrl",
  "kestrel-qcom-pmdomain",
  "kestrel-qcom-soc",
@@ -198,6 +199,14 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-qcom-soc",
+ "kestrel-rfl",
+]
+
+[[package]]
+name = "kestrel-qcom-phy"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
  "kestrel-rfl",
 ]
 

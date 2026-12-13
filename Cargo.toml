@@ -15,6 +15,7 @@ members = [
     "drivers/ufs",
     "drivers/input",
     "drivers/mfd",
+    "drivers/phy/qualcomm",
     "drivers/pinctrl/qcom",
     "drivers/pmdomain/qcom",
     "drivers/power/reset",
@@ -76,6 +77,7 @@ kestrel-qcom-soc = { path = "drivers/soc/qcom" }
 kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }
 kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
+kestrel-qcom-phy = { path = "drivers/phy/qualcomm" }
 kestrel-regulator = { path = "drivers/regulator" }
 kestrel-spmi = { path = "drivers/spmi" }
 kestrel-mfd = { path = "drivers/mfd" }
