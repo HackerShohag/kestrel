@@ -71,6 +71,7 @@ check:
 	cargo test -p kestrel-i2c
 	cargo test -p kestrel-serial
 	cargo test -p kestrel-ufs
+	cargo test -p kestrel-qcom-thermal
 	cargo test -p xtask
 
 clean:
