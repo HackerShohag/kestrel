@@ -28,13 +28,14 @@ use crate::family::{self, Shared};
 pub const MAGIC: u64 = 0x9fa0;
 const DEVICE: u64 = 0x5052_4f43;
 
-const GLOBALS: [&str; 8] = [
+const GLOBALS: [&str; 9] = [
     "config.gz",
     "cpuinfo",
     "filesystems",
     "loadavg",
     "meminfo",
     "mounts",
+    "partitions",
     "uptime",
     "version",
 ];
@@ -542,6 +543,7 @@ impl ProcInode {
                     crate::abi::RELEASE
                 );
             }
+            "partitions" => out.push_str(&crate::blockdev::partitions()),
             "filesystems" => {
                 out.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\n\tkestrel-lfs\n\text2\n")
             }

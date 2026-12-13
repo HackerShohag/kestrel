@@ -5,26 +5,142 @@
 //! Block device files: a disk of `kestrel-blk` read and written as one
 //! long file, as `/dev/ram0` and its kind are on Linux.
 //!
-//! The kernel registers a disk under a device number ([`register`]); a
-//! node with that number opens as a [`BlockFile`]. Reads and writes go
-//! through whole blocks: a write that covers part of one reads it first.
-//! The size `ioctl`s programs ask (`BLKGETSIZE64` and the rest) are
-//! answered by [`BlockFile::ioctl`].
+//! The kernel registers a disk under a device number ([`register`]), or
+//! all the disks `kestrel_blk::genhd` lists under Linux's numbers for
+//! them ([`sync_disks`], [`crate::blocknum`]); a node with that number
+//! opens as a [`BlockFile`]. Reads and writes go through whole blocks: a
+//! write that covers part of one reads it first. The size `ioctl`s
+//! programs ask (`BLKGETSIZE64` and the rest) are answered by
+//! [`BlockFile::ioctl`]. A read-only disk does not open for writing
+//! (`EACCES`, as Linux's `bdev_permission`).
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
-use kestrel_blk::{BLOCK_SIZE, Disk};
+use kestrel_blk::{BLOCK_SIZE, Disk, genhd};
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, FileType, Metadata, OpenFile, Result, Whence};
 
+use crate::blocknum::Numbering;
 use crate::file::File;
 
-static DISKS: SpinLock<BTreeMap<(u32, u32), Arc<Disk>>> = SpinLock::new(BTreeMap::new());
+struct Registered {
+    disk: Arc<Disk>,
+    /// The `genhd` name, for disks registered by [`sync_disks`].
+    name: Option<String>,
+    /// The device's own block size (`BLKSSZGET`).
+    logical_block_size: u32,
+}
+
+struct Registry {
+    disks: BTreeMap<(u32, u32), Registered>,
+    numbers: Numbering,
+}
+
+static DISKS: SpinLock<Registry> = SpinLock::new(Registry {
+    disks: BTreeMap::new(),
+    numbers: Numbering::new(),
+});
 
 /// Make `disk` the block device numbered `rdev`.
 pub fn register(rdev: (u32, u32), disk: Arc<Disk>) {
-    DISKS.lock().insert(rdev, disk);
+    DISKS.lock().disks.insert(
+        rdev,
+        Registered {
+            disk,
+            name: None,
+            logical_block_size: 512,
+        },
+    );
+}
+
+/// Bring the registered disks in line with `kestrel_blk::genhd`: every
+/// disk and partition it lists gets Linux's number for it, and those it
+/// no longer lists are dropped. Returns the newly registered ones, name
+/// and number, for their nodes in `/dev`.
+pub fn sync_disks() -> Vec<(String, (u32, u32))> {
+    let listed = genhd::disks();
+    let mut registry = DISKS.lock();
+    let gone: Vec<(u32, u32)> = registry
+        .disks
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .name
+                .as_ref()
+                .is_some_and(|name| !listed.iter().any(|listed| &listed.name == name))
+        })
+        .map(|(&rdev, _)| rdev)
+        .collect();
+    let mut removed = Vec::new();
+    for rdev in gone {
+        registry.numbers.release(rdev);
+        removed.extend(registry.disks.remove(&rdev));
+    }
+    let mut added = Vec::new();
+    for entry in &listed {
+        let known = registry
+            .disks
+            .values()
+            .any(|known| known.name.as_ref() == Some(&entry.name));
+        if known {
+            continue;
+        }
+        let (disk, partition) = match (&entry.parent, &entry.partition) {
+            (Some(parent), Some(partition)) => (parent.as_str(), partition.number),
+            _ => (entry.name.as_str(), 0),
+        };
+        let Some(rdev) = registry.numbers.assign(disk, partition) else {
+            kestrel_core::warn!("blockdev: no device number left for {}", entry.name);
+            continue;
+        };
+        if registry.disks.contains_key(&rdev) {
+            kestrel_core::warn!(
+                "blockdev: {} would take {rdev:?}, which is in use",
+                entry.name
+            );
+            registry.numbers.release(rdev);
+            continue;
+        }
+        registry.disks.insert(
+            rdev,
+            Registered {
+                disk: Arc::new(Disk::new(entry.device.clone())),
+                name: Some(entry.name.clone()),
+                logical_block_size: entry.device.logical_block_size() as u32,
+            },
+        );
+        added.push((entry.name.clone(), rdev));
+    }
+    drop(registry);
+    // Disks dropped outside the lock.
+    drop(removed);
+    added
+}
+
+/// `/proc/partitions`: every disk [`sync_disks`] registered, with its
+/// number and its size in 1 KiB blocks, as Linux lists them.
+pub fn partitions() -> String {
+    use core::fmt::Write;
+    let mut out = String::from("major minor  #blocks  name\n\n");
+    let registry = DISKS.lock();
+    let mut named: Vec<(&String, (u32, u32), u64)> = registry
+        .disks
+        .iter()
+        .filter_map(|(&rdev, entry)| {
+            let kib = entry.disk.blocks() * (BLOCK_SIZE as u64 / 1024);
+            entry.name.as_ref().map(|name| (name, rdev, kib))
+        })
+        .collect();
+    // In the order genhd lists them: a disk, then its partitions.
+    let order = genhd::disks();
+    named.sort_by_key(|(name, ..)| order.iter().position(|entry| &entry.name == *name));
+    for (name, (major, minor), kib) in named {
+        let _ = writeln!(out, "{major:4} {minor:7} {kib:10} {name}");
+    }
+    out
 }
 
 /// The disk of the block device numbered `rdev`, for a file system to be
@@ -34,17 +150,32 @@ pub fn disk(rdev: (u32, u32)) -> Result<Arc<Disk>> {
     if rdev.0 == crate::loopdev::MAJOR {
         return crate::loopdev::device(rdev.1)?.disk();
     }
-    DISKS.lock().get(&rdev).cloned().ok_or(Errno::ENXIO)
+    DISKS
+        .lock()
+        .disks
+        .get(&rdev)
+        .map(|entry| entry.disk.clone())
+        .ok_or(Errno::ENXIO)
 }
 
 /// Open the block device a node numbered `rdev` stands for (`ENXIO` if
-/// there is none), as the open file `node`.
+/// there is none), as the open file `node`: `EACCES` for writing to a
+/// read-only one.
 pub fn open(rdev: (u32, u32), node: OpenFile) -> Result<Arc<dyn File>> {
-    let disk = DISKS.lock().get(&rdev).cloned().ok_or(Errno::ENXIO)?;
+    let (disk, logical_block_size) = DISKS
+        .lock()
+        .disks
+        .get(&rdev)
+        .map(|entry| (entry.disk.clone(), entry.logical_block_size))
+        .ok_or(Errno::ENXIO)?;
+    if node.options().write && disk.read_only() {
+        return Err(Errno::EACCES);
+    }
     Ok(Arc::new(BlockFile {
         disk,
         node,
         position: SpinLock::new(0),
+        logical_block_size,
     }))
 }
 
@@ -53,6 +184,7 @@ pub struct BlockFile {
     /// The node it was opened through, which `fstat` reports.
     node: OpenFile,
     position: SpinLock<u64>,
+    logical_block_size: u32,
 }
 
 impl BlockFile {
@@ -108,11 +240,13 @@ impl BlockFile {
         const BLKSSZGET: u64 = 0x1268;
         const BLKBSZGET: u64 = 0x8008_1270;
         const BLKFLSBUF: u64 = 0x1261;
+        const BLKROGET: u64 = 0x125e;
         Some(match request {
             BLKGETSIZE64 => Ok(self.size()),
             // In 512-byte sectors.
             BLKGETSIZE => Ok(self.size() / 512),
-            BLKSSZGET => Ok(512),
+            BLKSSZGET => Ok(u64::from(self.logical_block_size)),
+            BLKROGET => Ok(u64::from(self.disk.read_only())),
             BLKBSZGET => Ok(BLOCK_SIZE as u64),
             BLKFLSBUF => self.disk.flush().map(|()| 0),
             _ => return None,

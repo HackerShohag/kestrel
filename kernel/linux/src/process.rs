@@ -9527,6 +9527,7 @@ impl Process {
         const FIONBIO: u64 = 0x5421;
         const FIONREAD: u64 = 0x541B;
         const BLKSSZGET: u64 = 0x1268;
+        const BLKROGET: u64 = 0x125e;
         const BLKFLSBUF: u64 = 0x1261;
         let file = self.files().get(fd)?;
         if file.loop_device().is_some() || file.loop_control() {
@@ -9550,7 +9551,7 @@ impl Process {
             match request {
                 BLKFLSBUF => {}
                 // An int.
-                BLKSSZGET => self
+                BLKSSZGET | BLKROGET => self
                     .memory()
                     .write(argument, &(value as u32).to_le_bytes())?,
                 _ => self.memory().write(argument, &value.to_le_bytes())?,
