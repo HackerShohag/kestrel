@@ -120,6 +120,21 @@ pub fn sync_disks() -> Vec<(String, (u32, u32))> {
     added
 }
 
+/// A minor under `BLOCK_EXT_MAJOR` (259) for a block device that numbers
+/// its own (a loop device's partition): every user of the major takes its
+/// numbers here, so none is handed out twice.
+pub fn ext_minor() -> Option<u32> {
+    DISKS.lock().numbers.ext_minor()
+}
+
+/// Give back a minor [`ext_minor`] gave.
+pub fn release_ext_minor(minor: u32) {
+    DISKS
+        .lock()
+        .numbers
+        .release((crate::blocknum::EXT_MAJOR, minor));
+}
+
 /// `/proc/partitions`: every disk [`sync_disks`] registered, with its
 /// number and its size in 1 KiB blocks, as Linux lists them.
 pub fn partitions() -> String {

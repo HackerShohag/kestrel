@@ -7728,7 +7728,10 @@ impl Process {
             FileType::BlockDevice if metadata.rdev.0 == crate::loopdev::MAJOR => {
                 crate::loopdev::open(metadata.rdev.1, file)?
             }
-            FileType::BlockDevice if metadata.rdev.0 == crate::loopdev::PARTITION_MAJOR => {
+            FileType::BlockDevice
+                if metadata.rdev.0 == crate::loopdev::PARTITION_MAJOR
+                    && crate::loopdev::is_partition(metadata.rdev.1) =>
+            {
                 crate::loopdev::open_partition(metadata.rdev.1, file)?
             }
             FileType::BlockDevice => crate::blockdev::open(metadata.rdev, file)?,

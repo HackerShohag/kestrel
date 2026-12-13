@@ -23,7 +23,6 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::vfs::{OpenFile, OpenOptions};
@@ -45,9 +44,9 @@ const LO_FLAGS_DIRECT_IO: u32 = 16;
 const SETTABLE: u32 = LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN;
 const CLEARABLE: u32 = LO_FLAGS_AUTOCLEAR;
 
-/// Partitions' major: Linux's `BLOCK_EXT_MAJOR`, minors handed out in turn.
-pub const PARTITION_MAJOR: u32 = 259;
-static NEXT_PARTITION: AtomicU32 = AtomicU32::new(0);
+/// Partitions' major: Linux's `BLOCK_EXT_MAJOR`, whose minors
+/// `blockdev::ext_minor` hands out to every user of it.
+pub const PARTITION_MAJOR: u32 = crate::blocknum::EXT_MAJOR;
 
 /// A partition of a loop device: its number there, and its bytes.
 struct Partition {
@@ -89,7 +88,10 @@ fn drop_partitions(vfs: &Vfs, index: u32) {
             .collect();
         minors
             .into_iter()
-            .filter_map(|minor| partitions.remove(&minor))
+            .filter_map(|minor| {
+                crate::blockdev::release_ext_minor(minor);
+                partitions.remove(&minor)
+            })
             .collect()
     };
     let root = vfs.root();
@@ -117,7 +119,9 @@ pub fn scan(vfs: &Vfs, index: u32) -> Result<()> {
             continue;
         }
         let length = (count * 512).min(size - start);
-        let minor = NEXT_PARTITION.fetch_add(1, Ordering::Relaxed);
+        let Some(minor) = crate::blockdev::ext_minor() else {
+            return Err(Errno::ENOSPC);
+        };
         PARTITIONS.lock().insert(
             minor,
             Arc::new(Partition {
@@ -173,6 +177,12 @@ pub struct PartitionFile {
 }
 
 /// Open partition `minor` through `node`.
+/// Whether `minor` (under [`PARTITION_MAJOR`]) is a loop device's
+/// partition.
+pub fn is_partition(minor: u32) -> bool {
+    PARTITIONS.lock().contains_key(&minor)
+}
+
 pub fn open_partition(minor: u32, node: OpenFile) -> Result<Arc<dyn File>> {
     let partition = PARTITIONS.lock().get(&minor).cloned().ok_or(Errno::ENXIO)?;
     Ok(Arc::new(PartitionFile {

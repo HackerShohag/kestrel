@@ -77,9 +77,14 @@ impl Numbering {
         {
             return Some((major, first + partition));
         }
+        self.ext_minor().map(|minor| (EXT_MAJOR, minor))
+    }
+
+    /// The lowest free minor under [`EXT_MAJOR`], now taken.
+    pub fn ext_minor(&mut self) -> Option<u32> {
         let minor = (0..MINOR_LIMIT).find(|minor| !self.taken.contains(minor))?;
         self.taken.insert(minor);
-        Some((EXT_MAJOR, minor))
+        Some(minor)
     }
 
     /// Give back a number [`Numbering::assign`] gave.
