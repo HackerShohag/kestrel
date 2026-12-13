@@ -11,12 +11,14 @@
 
 extern crate alloc;
 
+pub mod ufs_qcom;
 pub mod ufshcd;
 pub mod ufshcd_pci;
+pub mod ufshcd_pltfrm;
 pub mod ufshci;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&ufshcd_pci::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] = &[&ufshcd_pci::THIS_MODULE, &ufs_qcom::THIS_MODULE];
 
 #[cfg(test)]
 mod tests;

@@ -41,9 +41,9 @@ N: Santosh Yaraganavi, Vinayak Holikatti and the other authors of Linux's UFS ho
 E: santosh.sy@samsung.com
 E: h.vinayak@samsung.com
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/ufs
-D: drivers/ufs/src/ufshci.rs, ufshcd.rs and ufshcd_pci.rs are translated in part
-D: from Linux 7.3.5's include/ufs/ufshci.h, include/ufs/ufs.h,
-D: drivers/ufs/core/ufshcd.c and drivers/ufs/host/ufshcd-pci.c
+D: drivers/ufs/src/ufshci.rs, ufshcd.rs, ufshcd_pci.rs and ufshcd_pltfrm.rs are
+D: translated in part from Linux 7.3.5's include/ufs/ufshci.h, include/ufs/ufs.h,
+D: drivers/ufs/core/ufshcd.c, drivers/ufs/host/ufshcd-pci.c and ufshcd-pltfrm.c
 D: (GPL-2.0-or-later; Copyright (C) 2011-2013 Samsung India Software
 D: Operations, Copyright (c) 2013-2016, The Linux Foundation).
 
@@ -88,6 +88,12 @@ D: and/or its subsidiaries.
 D: drivers/soc/qcom/src/qcom_geni_se.rs is translated from drivers/soc/qcom/qcom-geni-se.c
 D: and include/linux/soc/qcom/geni-se.h. Copyright (c) 2017-2018, The Linux
 D: Foundation; Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+D: drivers/ufs/src/ufs_qcom.rs is translated in part from drivers/ufs/host/ufs-qcom.c
+D: and ufs-qcom.h. Copyright (c) 2013-2016, Linux Foundation.
+D: drivers/phy/qualcomm/src/phy_qcom_qmp_ufs.rs is translated in part from
+D: drivers/phy/qualcomm/phy-qcom-qmp-ufs.c (written by Vivek Gautam),
+D: phy-qcom-qmp-common.h and the QMP v3 register headers.
+D: Copyright (c) 2017, The Linux Foundation.
 D: drivers/i2c/src/i2c_qcom_geni.rs is translated from drivers/i2c/busses/i2c-qcom-geni.c.
 D: Copyright (c) 2017-2018, The Linux Foundation.
 D: drivers/tty/serial/src/qcom_geni_serial.rs is translated from

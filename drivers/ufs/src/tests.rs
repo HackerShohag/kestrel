@@ -30,7 +30,7 @@ const SECTOR: usize = 4096;
 const SECTORS: usize = 64;
 
 /// A UFS controller and device, as far as the core uses them.
-struct Controller {
+pub(crate) struct Controller {
     region: Arc<Region>,
     /// Serialises the registers the controller and the driver both
     /// change (doorbell, interrupt status).
@@ -46,13 +46,20 @@ struct Controller {
     irq: AtomicU32,
     /// The thread that raises the interrupt.
     work: SpinLock<Option<mpsc::Sender<u32>>>,
+    /// UIC commands: the command, argument 1 (the attribute) and
+    /// argument 3 (the value set).
+    uic: SpinLock<Vec<(u32, u32, u32)>>,
 }
 
-fn reg(region: &Region, offset: usize) -> u32 {
+/// The simulated PCI functions are global, and every bus offers each of
+/// them to its drivers: one test at a time.
+pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn reg(region: &Region, offset: usize) -> u32 {
     region.get(offset, 4) as u32
 }
 
-fn set_reg(region: &Region, offset: usize, value: u32) {
+pub(crate) fn set_reg(region: &Region, offset: usize, value: u32) {
     region.set(offset, 4, u64::from(value))
 }
 
@@ -81,6 +88,7 @@ impl Controller {
             hang_reads: AtomicBool::new(false),
             irq: AtomicU32::new(irq),
             work: SpinLock::new(None),
+            uic: SpinLock::new(Vec::new()),
         });
         let (sender, receiver) = mpsc::channel::<u32>();
         *controller.work.lock() = Some(sender);
@@ -115,6 +123,11 @@ impl Controller {
                 set_reg(region, offset, status & !value);
             }
             REG_UIC_COMMAND => {
+                self.uic.lock().push((
+                    value,
+                    reg(region, REG_UIC_COMMAND_ARG_1),
+                    reg(region, REG_UIC_COMMAND_ARG_3),
+                ));
                 if value == UIC_CMD_DME_LINK_STARTUP {
                     let status = reg(region, REG_CONTROLLER_STATUS);
                     set_reg(region, REG_CONTROLLER_STATUS, status | DEVICE_PRESENT);
@@ -353,7 +366,12 @@ fn irq_of(device: u8) -> u32 {
 
 /// A function with a UFS controller; `interrupt` gives it MSI-X, else it
 /// has no interrupt at all.
-fn add_function(device: u8, device_id: u16, fill: u8, interrupt: bool) -> Arc<Controller> {
+pub(crate) fn add_function(
+    device: u8,
+    device_id: u16,
+    fill: u8,
+    interrupt: bool,
+) -> Arc<Controller> {
     let base = 0x1000_0000 + u64::from(device) * 0x10_0000;
     pci::fake::add(pci::fake::Description {
         bus: 0,
@@ -383,7 +401,7 @@ impl VariantOps for ReadOnlyVariant {
     }
 }
 
-struct TestRegs(Arc<kernel::pci::DevresBar<0x100>>);
+pub(crate) struct TestRegs(pub(crate) Arc<kernel::pci::DevresBar<0x100>>);
 
 impl Regs for TestRegs {
     fn readl(&self, offset: usize) -> Result<u32> {
@@ -479,6 +497,9 @@ fn queries_and_luns_are_limited_and_mapped_as_in_linux() {
 /// and a bus offers every one of them to its drivers.
 #[test]
 fn a_controller_comes_up_and_its_disk_reads_and_writes() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let ufs = add_function(UFS_FUNCTION, 0x0013, 0, true);
     let read_only = add_function(READ_ONLY_FUNCTION, 0x00fe, 0x80, false);
     let bus: &'static pci::Bus = Box::leak(Box::new(pci::Bus::new()));
@@ -601,3 +622,5 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
         "a disk still held fails once its host is gone"
     );
 }
+
+mod qcom;
