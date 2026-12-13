@@ -291,3 +291,36 @@ fn run_dedicated(cpus: usize, control: usize) -> Result<(), String> {
     remove_group(&group);
     outcome
 }
+
+/// Every online CPU counts its idle time (the core's [`cpu::idle_time`]),
+/// which grows while the CPU has nothing to do and never beyond the time
+/// that passed: what the frequency governor's load figures come from.
+pub fn each_cpu_counts_its_idle_time() -> Result<(), String> {
+    let cpus = cpu::online_count();
+    let before: Vec<Duration> = (0..cpus)
+        .map(|index| cpu::idle_time(index).ok_or(alloc::format!("CPU {index} has no idle time")))
+        .collect::<Result<_, _>>()?;
+    let start = time::now();
+    kestrel_sched::sleep(Duration::from_millis(50));
+    let passed = time::now() - start;
+    let mut grew = 0;
+    for (index, earlier) in before.iter().enumerate() {
+        let now = cpu::idle_time(index).ok_or("an idle time went away")?;
+        let idle = now
+            .checked_sub(*earlier)
+            .ok_or(alloc::format!("CPU {index}'s idle time went back"))?;
+        if idle > passed + Duration::from_millis(5) {
+            return Err(alloc::format!(
+                "CPU {index} was idle {idle:?} in {passed:?}"
+            ));
+        }
+        if idle > Duration::ZERO {
+            grew += 1;
+        }
+    }
+    // The CPU running this test sleeps too: at least one was idle.
+    if grew == 0 {
+        return Err(String::from("no CPU's idle time grew"));
+    }
+    Ok(())
+}

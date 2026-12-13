@@ -938,6 +938,7 @@ fn idle_loop() -> ! {
 pub(crate) fn prepare_idle(cpu: &CpuLocal) -> Option<usize> {
     let idle = Task::create("idle", Box::new(()), None, true, RUNNING)?;
     let top = idle._stack.top();
+    cpu.idle_shared.call_once(|| idle.clone());
     cpu.idle.set(Arc::into_raw(idle));
     Some(top)
 }
@@ -967,6 +968,7 @@ pub(crate) fn start(main: impl FnOnce() + Send + 'static) -> ! {
         RUNNABLE,
     )
     .expect("no memory for the idle task");
+    cpu.idle_shared.call_once(|| idle.clone());
     cpu.idle.set(Arc::into_raw(idle));
     let main = Task::create("main", Box::new(()), Some(Box::new(main)), false, RUNNING)
         .expect("no memory for the main task");

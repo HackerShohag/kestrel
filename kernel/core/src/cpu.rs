@@ -47,6 +47,8 @@ pub(crate) struct CpuLocal {
     pub(crate) current: Cell<*const Task>,
     /// This CPU's idle task; the slot owns one strong reference, forever.
     pub(crate) idle: Cell<*const Task>,
+    /// The same task, for other CPUs to read its CPU time ([`idle_time`]).
+    pub(crate) idle_shared: crate::sync::Once<Arc<Task>>,
     /// The task the CPU just switched away from and what to do with it.
     pub(crate) switch_prev: Cell<Option<(Arc<Task>, After)>>,
     /// Set by the timer interrupt when the running task should be preempted.
@@ -110,6 +112,7 @@ impl CpuLocal {
             online: AtomicBool::new(false),
             current: Cell::new(ptr::null()),
             idle: Cell::new(ptr::null()),
+            idle_shared: crate::sync::Once::new(),
             switch_prev: Cell::new(None),
             need_resched: Cell::new(false),
             quiescent: AtomicU64::new(0),
@@ -221,6 +224,13 @@ pub fn interrupts_taken(index: usize) -> Option<u64> {
     cpu.online
         .load(Ordering::Acquire)
         .then(|| cpu.interrupts.load(Ordering::Acquire))
+}
+
+/// How long CPU `index` has been idle since it started (its idle task's
+/// CPU time), if it has started: with the time since, a CPU's load, which
+/// a frequency governor works from.
+pub fn idle_time(index: usize) -> Option<core::time::Duration> {
+    get(index)?.idle_shared.get().map(|idle| idle.cpu_time())
 }
 
 /// Ask CPU `index` to print where it is, with an interrupt it cannot

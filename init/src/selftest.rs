@@ -58,6 +58,10 @@ const TESTS: &[(&str, Test)] = &[
         "core groups: a dedicated control CPU",
         cores::dedicated_control_core,
     ),
+    (
+        "each CPU counts its idle time",
+        cores::each_cpu_counts_its_idle_time,
+    ),
     ("mutex excludes", sync::mutex_excludes),
     ("read-write lock", sync::rwlock_readers_and_writers),
     ("condition variables: bounded queue", sync::condvar_queue),
