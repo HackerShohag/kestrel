@@ -56,6 +56,8 @@ pub fn start() {
     kestrel_input::evbug::init();
     kernel::module::init(kestrel_input::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
+    // Temperature sensors, whose zones the device tree's thermal-zones give.
+    kernel::module::init(kestrel_qcom_thermal::MODULES);
     // Storage: UFS host controllers (QEMU's is on PCI, a phone's on the
     // platform bus behind its PHY), and the SCSI disks behind them.
     kernel::module::init(kestrel_qcom_phy::MODULES);

@@ -23,6 +23,7 @@ members = [
     "drivers/rtc",
     "drivers/soc/qcom",
     "drivers/spmi",
+    "drivers/thermal/qcom",
     "drivers/tty/serial",
     "fs",
     "fs/ext2",
@@ -78,6 +79,7 @@ kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }
 kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
 kestrel-qcom-phy = { path = "drivers/phy/qualcomm" }
+kestrel-qcom-thermal = { path = "drivers/thermal/qcom" }
 kestrel-regulator = { path = "drivers/regulator" }
 kestrel-spmi = { path = "drivers/spmi" }
 kestrel-mfd = { path = "drivers/mfd" }

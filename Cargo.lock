@@ -127,6 +127,7 @@ dependencies = [
  "kestrel-qcom-pinctrl",
  "kestrel-qcom-pmdomain",
  "kestrel-qcom-soc",
+ "kestrel-qcom-thermal",
  "kestrel-regulator",
  "kestrel-rfl",
  "kestrel-rtc",
@@ -230,6 +231,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-qcom-soc"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
+name = "kestrel-qcom-thermal"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
