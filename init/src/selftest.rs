@@ -429,6 +429,10 @@ const TESTS: &[(&str, Test)] = &[
         "ufs: a phone's disks are read-only and have their partitions",
         ufs::a_phones_disks_are_read_only_and_have_partitions,
     ),
+    (
+        "busybox: a disk reads through /dev/sda",
+        busybox::a_disk_reads_through_dev_sda,
+    ),
 ];
 
 /// Run every test and return the number of failures.

@@ -219,6 +219,17 @@ pub fn root() -> &'static Vfs {
 /// Make `/dev/<name>`, character device `rdev`, readable and writable by
 /// root only, unless it is there already.
 pub fn add_device_node(name: &str, rdev: (u32, u32)) {
+    add_node(name, FileType::CharDevice, 0o600, rdev);
+}
+
+/// Make `/dev/<name>`, block device `rdev`, readable and writable by
+/// root and group 0 (Linux's `disk` group is udev's), unless it is there
+/// already.
+pub fn add_block_device_node(name: &str, rdev: (u32, u32)) {
+    add_node(name, FileType::BlockDevice, 0o660, rdev);
+}
+
+fn add_node(name: &str, kind: FileType, mode: u16, rdev: (u32, u32)) {
     let vfs = root();
     let top = vfs.root();
     let path = alloc::format!("/dev/{name}");
@@ -235,10 +246,13 @@ pub fn add_device_node(name: &str, rdev: (u32, u32)) {
         }
     }
     let made = vfs
-        .make_node(&top, &path, FileType::CharDevice, 0o600, rdev)
+        .make_node(&top, &path, kind, mode, rdev)
         .and_then(|_| vfs.stat(&top, &path, true));
     match made {
-        Ok(node) => kestrel_linux::file::register_node(rdev, node.device, node.inode),
+        Ok(node) if kind == FileType::CharDevice => {
+            kestrel_linux::file::register_node(rdev, node.device, node.inode)
+        }
+        Ok(_) => {}
         Err(error) => kestrel_core::warn!("cannot make {path}: {error:?}"),
     }
 }

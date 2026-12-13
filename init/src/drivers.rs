@@ -62,6 +62,10 @@ pub fn start() {
     kernel::module::init(kestrel_ufs::MODULES);
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
+    // The disks found so far, as block devices under Linux's numbers.
+    for (name, rdev) in kestrel_linux::blockdev::sync_disks() {
+        crate::rootfs::add_block_device_node(&name, rdev);
+    }
     kestrel_linux::rtcdev::init();
     kestrel_linux::evdev::init();
     for number in kestrel_linux::evdev::devices() {

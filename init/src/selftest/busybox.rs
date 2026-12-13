@@ -175,3 +175,49 @@ pub fn hwclock_reads_and_sets_rtc0() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// What the disk script does: `/proc/partitions` lists the first disk,
+/// `dd` reads its GPT header (block 1, of 4096 bytes) through `/dev/sda`,
+/// `blockdev` asks its block size and whether it is read-only; then a
+/// read-only disk refuses to open for writing, and a writable one shows
+/// the start of its first partition.
+const DISK_SCRIPT: &str = "grep -q ' sda$' /proc/partitions && echo listed; \
+                           dd if=/dev/sda bs=4096 skip=1 count=1 2>/dev/null | head -c 8; echo; \
+                           blockdev --getss /dev/sda; \
+                           if [ \"$(blockdev --getro /dev/sda)\" = 1 ]; then \
+                           (echo x > /dev/sda) 2>/dev/null && echo written || echo refused; \
+                           else head -c 16 /dev/sda1; echo; fi; exit 4";
+
+/// BusyBox reads the first UFS disk through `/dev/sda`, as a program
+/// finds disks on Linux; on a read-only disk (the phone's) it cannot
+/// open it for writing.
+pub fn a_disk_reads_through_dev_sda() -> Result<(), String> {
+    if kestrel_blk::genhd::find("sda").is_none() {
+        kestrel_core::kprintln!("        (no sda on this machine; not exercised)");
+        return Ok(());
+    }
+    if !present() {
+        return Ok(());
+    }
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", DISK_SCRIPT.as_bytes()];
+    let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    let expected = [
+        "listed\nEFI PART\n4096\nrefused\n",
+        "listed\nEFI PART\n4096\nKESTREL-UFS-TEST\n",
+    ];
+    if exit != Exit::Code(4) || !expected.contains(&text.as_str()) {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    kestrel_core::kprintln!(
+        "        (sda: {})",
+        if text.ends_with("refused\n") {
+            "read-only, refuses to open for writing"
+        } else {
+            "writable"
+        }
+    );
+    Ok(())
+}
