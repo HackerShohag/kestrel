@@ -77,6 +77,7 @@ pub mod sync;
 pub mod sysfs;
 #[cfg(not(target_os = "none"))]
 pub mod testing;
+pub mod thermal;
 pub mod time;
 pub mod transmute;
 pub mod types;
