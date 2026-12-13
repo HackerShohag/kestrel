@@ -231,6 +231,13 @@ pub fn debug_uart_loops_back() -> Result<(), String> {
         };
         port.set_termios(settings)
             .map_err(|error| format!("settings: {error:?}"))?;
+        // Until the loopback is on, the receiver hears its pin, which
+        // nothing drives on the phone: noise may come in as a byte (seen
+        // once the CPUs ran slower under cpufreq, which widens that
+        // window). Let what is under way arrive, over 20 characters'
+        // time, and leave it out.
+        kestrel_sched::sleep(Duration::from_millis(2));
+        received.lock().clear();
         // More than the FIFO's 64 bytes.
         let message: Vec<u8> = (0..100u8).map(|i| b'!' + i % 90).collect();
         let written = port
