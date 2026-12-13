@@ -88,6 +88,19 @@ pub trait VariantOps: Send + Sync {
         false
     }
 
+    /// Once, before the device is reset and the controller enabled.
+    fn init(&self, _hba: &Hba) -> Result {
+        Ok(())
+    }
+
+    /// Undo [`VariantOps::init`], once the controller is stopped.
+    fn exit(&self, _hba: &Hba) {}
+
+    /// Reset the device (by its reset pin); `EOPNOTSUPP` without one.
+    fn device_reset(&self, _hba: &Hba) -> Result {
+        Err(EOPNOTSUPP)
+    }
+
     /// Before (`post == false`) and after the controller is enabled.
     fn hce_enable_notify(&self, _hba: &Hba, _post: bool) -> Result {
         Ok(())
@@ -275,6 +288,13 @@ impl Hba {
         result
     }
 
+    /// Linux's `ufshcd_hba_exit`: stop the controller and undo the
+    /// variant's [`VariantOps::init`].
+    pub fn exit(&self) {
+        let _ = self.stop();
+        self.variant.exit(self);
+    }
+
     /// Linux's `ufshcd_hba_execute_hce`: reset and enable the controller.
     pub fn enable(&self) -> Result {
         for _ in 0..3 {
@@ -345,7 +365,46 @@ impl Hba {
 
     /// DME_GET of a local attribute.
     pub fn dme_get(&self, attr: u32) -> Result<u32> {
-        self.send_uic_cmd(UIC_CMD_DME_GET, uic_arg_mib(attr), 0, 0)
+        self.dme_get_sel(uic_arg_mib(attr))
+    }
+
+    /// DME_GET of a local attribute by its selector argument
+    /// ([`uic_arg_mib_sel`]).
+    pub fn dme_get_sel(&self, attr_sel: u32) -> Result<u32> {
+        self.send_uic_cmd(UIC_CMD_DME_GET, attr_sel, 0, 0)
+    }
+
+    /// DME_SET of a local attribute (`ufshcd_dme_set`): the host's own
+    /// UniPro and M-PHY settings, nothing the device stores.
+    pub fn dme_set(&self, attr_sel: u32, value: u32) -> Result {
+        self.send_uic_cmd(UIC_CMD_DME_SET, attr_sel, 0, value)
+            .map(|_| ())
+    }
+
+    /// Read, change the bits in `mask` to `value`, write
+    /// (`ufshcd_rmwl`).
+    pub fn rmwl(&self, mask: u32, value: u32, offset: usize) -> Result {
+        let old = self.readl(offset)?;
+        self.writel(old & !mask | value & mask, offset)
+    }
+
+    /// Linux's `ufshcd_disable_host_tx_lcc`: no line control commands on
+    /// the host's transmit lanes.
+    pub fn disable_host_tx_lcc(&self) -> Result {
+        let lanes = self.dme_get(PA_CONNECTEDTXDATALANES)?;
+        for lane in 0..lanes {
+            self.dme_set(
+                uic_arg_mib_sel(TX_LCC_ENABLE, uic_arg_mphy_tx_gen_sel_index(lane)),
+                0,
+            )
+            .inspect_err(|error| {
+                pr_err!(
+                    "{}: TX LCC Disable failed, peer = 0, lane = {lane}, err = {error:?}\n",
+                    self.name
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn is_device_present(&self) -> Result<bool> {
@@ -412,6 +471,15 @@ impl Hba {
     /// The probe sequence of `ufshcd_init` and `ufshcd_probe_hba`, up to
     /// the SCSI host: enable, start the link, wait for the device.
     pub fn init(&self) -> Result {
+        self.variant.init(self)?;
+        // Linux's `ufshcd_device_reset`: a variant without a reset pin
+        // leaves the device as it is.
+        match self.variant.device_reset(self) {
+            Err(error) if error != EOPNOTSUPP => {
+                pr_err!("{}: device reset failed: {error:?}\n", self.name)
+            }
+            _ => {}
+        }
         self.enable()?;
         self.link_startup()?;
         self.verify_dev_init()?;
@@ -727,6 +795,34 @@ impl Hba {
         Ok(count)
     }
 
+    /// Linux's `ufshcd_check_errors` and `ufshcd_update_uic_error`, as
+    /// far as reporting goes: the UIC error code registers are read
+    /// (which clears them); a UIC error interrupt none of them explains
+    /// (a line reset during link startup leaves one) is no error.
+    fn report_errors(&self, status: u32) {
+        let codes = [
+            REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER,
+            REG_UIC_ERROR_CODE_DATA_LINK_LAYER,
+            REG_UIC_ERROR_CODE_NETWORK_LAYER,
+            REG_UIC_ERROR_CODE_TRANSPORT_LAYER,
+            REG_UIC_ERROR_CODE_DME,
+        ]
+        .map(|register| self.readl(register).unwrap_or(0));
+        let uic = codes.iter().any(|code| code & UIC_LAYER_ERROR != 0);
+        if status & INT_FATAL_ERRORS == 0 && !uic {
+            return;
+        }
+        let count = self
+            .errors_reported
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if count < 8 {
+            pr_err!(
+                "{}: error interrupt: status {status:#x}, UIC error codes {codes:#x?}\n",
+                self.name
+            );
+        }
+    }
+
     /// The interrupt (`ufshcd_intr`): `true` if it was this controller's.
     fn interrupt(&self) -> bool {
         let Ok(status) = self.readl(REG_INTERRUPT_STATUS) else {
@@ -739,18 +835,7 @@ impl Hba {
         // UIC command completion is left for its poller.
         let _ = self.writel(handled, REG_INTERRUPT_STATUS);
         if handled & UFSHCD_ERROR_MASK != 0 {
-            let count = self
-                .errors_reported
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if count < 8 {
-                let uecpa = self
-                    .readl(REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER)
-                    .unwrap_or(0);
-                pr_err!(
-                    "{}: error interrupt: status {status:#x}, UECPA {uecpa:#x}\n",
-                    self.name
-                );
-            }
+            self.report_errors(status);
         }
         if handled & UTP_TRANSFER_REQ_COMPL != 0 {
             let mut slots = self.slots.lock();

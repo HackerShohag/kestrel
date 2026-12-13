@@ -21,6 +21,12 @@ pub const REG_INTERRUPT_ENABLE: usize = 0x24;
 pub const REG_CONTROLLER_STATUS: usize = 0x30;
 pub const REG_CONTROLLER_ENABLE: usize = 0x34;
 pub const REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER: usize = 0x38;
+pub const REG_UIC_ERROR_CODE_DATA_LINK_LAYER: usize = 0x3c;
+pub const REG_UIC_ERROR_CODE_NETWORK_LAYER: usize = 0x40;
+pub const REG_UIC_ERROR_CODE_TRANSPORT_LAYER: usize = 0x44;
+pub const REG_UIC_ERROR_CODE_DME: usize = 0x48;
+/// In each UIC error code register: the layer reported an error.
+pub const UIC_LAYER_ERROR: u32 = 0x8000_0000;
 pub const REG_UTP_TRANSFER_REQ_INT_AGG_CONTROL: usize = 0x4c;
 pub const REG_UTP_TRANSFER_REQ_LIST_BASE_L: usize = 0x50;
 pub const REG_UTP_TRANSFER_REQ_LIST_BASE_H: usize = 0x54;
@@ -83,9 +89,19 @@ pub const UIC_CMD_DME_LINK_STARTUP: u32 = 0x16;
 pub const MASK_UIC_COMMAND_RESULT: u32 = 0xff;
 pub const UIC_CMD_RESULT_SUCCESS: u32 = 0x00;
 
-/// The selector argument of DME_GET for attribute `attr`.
+/// The selector argument of DME_GET and DME_SET for attribute `attr`.
 pub const fn uic_arg_mib(attr: u32) -> u32 {
     (attr & 0xffff) << 16
+}
+
+/// The same for attribute `attr` of lane `sel` (`UIC_ARG_MIB_SEL`).
+pub const fn uic_arg_mib_sel(attr: u32, sel: u32) -> u32 {
+    (attr & 0xffff) << 16 | (sel & 0xffff)
+}
+
+/// `UIC_ARG_MPHY_TX_GEN_SEL_INDEX`: the selector of transmit lane `lane`.
+pub const fn uic_arg_mphy_tx_gen_sel_index(lane: u32) -> u32 {
+    lane
 }
 
 /// UniPro attributes read after link startup.
@@ -94,6 +110,9 @@ pub const PA_CONNECTEDRXDATALANES: u32 = 0x1581;
 pub const PA_PWRMODE: u32 = 0x1571;
 pub const PA_RXGEAR: u32 = 0x1583;
 pub const PA_TXGEAR: u32 = 0x1568;
+
+/// M-PHY: whether a transmit lane may use line control commands.
+pub const TX_LCC_ENABLE: u32 = 0x002c;
 
 /// A transfer request descriptor (`struct utp_transfer_req_desc`): 32
 /// bytes, little-endian.
