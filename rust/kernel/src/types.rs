@@ -48,3 +48,37 @@ pub type NotThreadSafe = core::marker::PhantomData<*mut ()>;
 /// The value of [`NotThreadSafe`].
 #[allow(non_upper_case_globals)]
 pub const NotThreadSafe: NotThreadSafe = core::marker::PhantomData;
+
+/// Data a driver hands to a subsystem to keep for it, and gets back
+/// borrowed (Linux's `ForeignOwnable`, the type of a cpufreq policy's
+/// `driver_data`). In Linux it goes through a C pointer; Kestrel keeps the
+/// value itself, so only the borrowing is left.
+pub trait ForeignOwnable: Send + Sync + 'static {
+    /// What a borrow gives.
+    type Borrowed<'a>;
+
+    /// Borrow `this`.
+    fn borrow(this: &Self) -> Self::Borrowed<'_>;
+}
+
+impl<T: Send + Sync + 'static> ForeignOwnable for crate::sync::Arc<T> {
+    type Borrowed<'a> = crate::sync::ArcBorrow<'a, T>;
+
+    fn borrow(this: &Self) -> crate::sync::ArcBorrow<'_, T> {
+        this.as_arc_borrow()
+    }
+}
+
+impl<T: Send + Sync + 'static> ForeignOwnable for crate::alloc::KBox<T> {
+    type Borrowed<'a> = &'a T;
+
+    fn borrow(this: &Self) -> &T {
+        this
+    }
+}
+
+impl ForeignOwnable for () {
+    type Borrowed<'a> = ();
+
+    fn borrow(_this: &Self) {}
+}

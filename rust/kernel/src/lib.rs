@@ -41,6 +41,8 @@ extern crate self as kernel;
 pub mod acpi;
 pub mod alloc;
 pub mod clk;
+pub mod cpu;
+pub mod cpumask;
 pub mod device;
 pub mod device_id;
 pub mod devres;

@@ -26,6 +26,8 @@ pub fn start() {
                 kestrel_core::info!("pm_domain: {domains} PSCI power domains, always on");
             }
         }
+        // The CPUs' devices, for drivers that find a CPU's node (cpufreq).
+        kernel::cpu::register(tree);
         let count = kernel::platform::BUS.populate(tree);
         kestrel_core::info!("platform: {count} devices in the device tree");
     }
