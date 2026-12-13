@@ -441,6 +441,14 @@ const TESTS: &[(&str, Test)] = &[
         "thermal: a phone's sensors read its temperatures",
         thermal::a_phones_sensors_read_its_temperatures,
     ),
+    (
+        "cpufreq: a software driver's policy follows its governors",
+        cpufreq::a_software_drivers_policy_follows_its_governors,
+    ),
+    (
+        "cpufreq: a phone's clusters run faster at a higher frequency",
+        cpufreq::a_phones_clusters_run_faster_at_a_higher_frequency,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -471,6 +479,7 @@ mod busybox;
 mod caps;
 mod classes;
 mod cores;
+mod cpufreq;
 #[cfg_attr(target_arch = "x86_64", path = "../../arch/x86/selftest/device.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "../../arch/arm64/selftest/device.rs")]
 mod device;

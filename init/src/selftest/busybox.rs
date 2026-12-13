@@ -23,7 +23,7 @@ const ENVIRONMENT: [&[u8]; 4] = [
 ];
 
 /// Whether the initramfs has BusyBox; says so when not.
-fn present() -> bool {
+pub(super) fn present() -> bool {
     let vfs = rootfs::root();
     let there = vfs.stat(&vfs.root(), "/bin/busybox", true).is_ok();
     if !there {
@@ -34,7 +34,7 @@ fn present() -> bool {
 
 /// Run the shell with `arguments`, standard input from `input`, output and
 /// errors captured; how it ended and what it wrote.
-fn shell(arguments: &[&[u8]], input: Arc<dyn File>) -> Result<(Exit, String), String> {
+pub(super) fn shell(arguments: &[&[u8]], input: Arc<dyn File>) -> Result<(Exit, String), String> {
     let vfs = rootfs::root();
     let output = Arc::new(Capture::default());
     let mut files = Files::default();
