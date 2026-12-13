@@ -504,3 +504,50 @@ fn a_command_that_never_finishes_is_aborted_and_its_tag_kept_if_that_fails() {
     assert_eq!(device.execute(&tur, Data::None, timeout), Err(ENODEV));
     assert_eq!(stuck.seen.lock().len(), before);
 }
+
+/// A host without an interrupt: it finishes commands only when polled.
+struct PolledHost {
+    inner: FakeHost,
+    queued: SpinLock<Vec<Arc<Command>>>,
+    polls: AtomicU32,
+}
+
+impl HostTemplate for PolledHost {
+    fn queuecommand(&self, cmd: Arc<Command>) -> Result {
+        self.queued.lock().push(cmd);
+        Ok(())
+    }
+
+    fn mq_poll(&self) -> usize {
+        // Finished on the third poll, as hardware takes a while.
+        if self.polls.fetch_add(1, Ordering::Relaxed) % 3 != 2 {
+            return 0;
+        }
+        let queued = core::mem::take(&mut *self.queued.lock());
+        for cmd in &queued {
+            self.inner.run(cmd);
+        }
+        queued.len()
+    }
+}
+
+#[test]
+fn a_polled_host_finishes_commands_through_mq_poll() {
+    let polled = Arc::new(PolledHost {
+        inner: FakeHost::new(vec![unit(0, 4096, vec![3; 4096 * 16])]),
+        queued: SpinLock::new(Vec::new()),
+        polls: AtomicU32::new(0),
+    });
+    let host = Host::new(
+        polled.clone(),
+        HostConfig {
+            polled: true,
+            ..config(false)
+        },
+    )
+    .unwrap();
+    host.scan().unwrap();
+    let disk = Disk::new(genhd::find(&host.disk_names()[0]).unwrap().device);
+    assert_eq!(disk.read(2, 1).unwrap(), vec![3; BLOCK_SIZE]);
+    assert!(polled.polls.load(Ordering::Relaxed) >= 3);
+}

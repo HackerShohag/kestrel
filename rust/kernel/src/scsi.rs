@@ -312,6 +312,13 @@ pub trait HostTemplate: Send + Sync {
     fn eh_host_reset_handler(&self) -> Result {
         Err(EOPNOTSUPP)
     }
+
+    /// Linux's `mq_poll`: finish what the hardware has finished, for a
+    /// host without an interrupt ([`HostConfig::polled`]). Returns how
+    /// many commands it finished.
+    fn mq_poll(&self) -> usize {
+        0
+    }
 }
 
 /// What a host adapter can do (the limits of `struct Scsi_Host`).
@@ -331,6 +338,9 @@ pub struct HostConfig {
     pub use_10_for_ms: bool,
     /// Refuse every command that changes what the units store.
     pub read_only: bool,
+    /// The host has no interrupt: commands are waited for by calling
+    /// [`HostTemplate::mq_poll`], as Linux's polled queues are.
+    pub polled: bool,
 }
 
 impl Default for HostConfig {
@@ -343,6 +353,7 @@ impl Default for HostConfig {
             max_cmd_len: 16,
             use_10_for_ms: false,
             read_only: false,
+            polled: false,
         }
     }
 }
@@ -445,7 +456,7 @@ impl Shared {
                 return Err(error);
             }
         };
-        let finished = self.waiters.wait_until_timeout(timeout, || {
+        let finished_or_gone = || {
             if let Some(result) = *cmd.result.lock() {
                 Some(result)
             } else if self.is_gone() {
@@ -453,7 +464,15 @@ impl Shared {
             } else {
                 None
             }
-        });
+        };
+        let finished = if self.config.polled {
+            poll_until(timeout, || {
+                template.mq_poll();
+                finished_or_gone()
+            })
+        } else {
+            self.waiters.wait_until_timeout(timeout, finished_or_gone)
+        };
         let Some(result) = finished else {
             self.time_out(&cmd, template);
             return Err(ETIMEDOUT);
@@ -531,6 +550,28 @@ impl Shared {
             );
         }
     }
+}
+
+/// Call `condition` until it gives something or `timeout` has passed:
+/// every 10 microseconds for the first millisecond, then every
+/// millisecond, sleeping.
+fn poll_until<R>(timeout: Delta, mut condition: impl FnMut() -> Option<R>) -> Option<R> {
+    use crate::time::delay::{fsleep, udelay};
+    const SPINS: i64 = 100;
+    let millis = (timeout.as_nanos().max(0) / 1_000_000).max(1);
+    for _ in 0..SPINS {
+        if let Some(result) = condition() {
+            return Some(result);
+        }
+        udelay(Delta::from_micros(10));
+    }
+    for _ in 0..millis {
+        if let Some(result) = condition() {
+            return Some(result);
+        }
+        fsleep(Delta::from_millis(1));
+    }
+    condition()
 }
 
 /// What INQUIRY said about a logical unit.
