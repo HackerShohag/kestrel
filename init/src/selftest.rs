@@ -425,6 +425,10 @@ const TESTS: &[(&str, Test)] = &[
         "ufs: QEMU's disk reads, writes and has its partitions",
         ufs::qemus_disk_reads_writes_and_has_partitions,
     ),
+    (
+        "ufs: a phone's disks are read-only and have their partitions",
+        ufs::a_phones_disks_are_read_only_and_have_partitions,
+    ),
 ];
 
 /// Run every test and return the number of failures.

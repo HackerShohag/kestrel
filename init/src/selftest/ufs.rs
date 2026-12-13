@@ -3,7 +3,9 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Self-tests of UFS storage: QEMU's UFS controller, whose disk image
-//! `cargo xtask` writes afresh for every run (tools/xtask/src/gpt.rs).
+//! `cargo xtask` writes afresh for every run (tools/xtask/src/gpt.rs), and
+//! a phone's, which holds everything the phone boots from and is only
+//! read.
 
 use alloc::string::String;
 use alloc::vec;
@@ -93,5 +95,80 @@ pub fn qemus_disk_reads_writes_and_has_partitions() -> Result<(), String> {
         data.name,
         scratch.name
     );
+    Ok(())
+}
+
+/// A phone's UFS controller (Qualcomm's, on the platform bus) comes up
+/// read-only: its logical units are SCSI disks of 4096-byte blocks that
+/// refuse writes before they reach the device, and the phone's GPT
+/// partitions are found on them.
+pub fn a_phones_disks_are_read_only_and_have_partitions() -> Result<(), String> {
+    let controller = kernel::platform::BUS
+        .devices()
+        .into_iter()
+        .find(|(_, node, _)| {
+            node.as_ref().is_some_and(|node| {
+                node.property_match_string(c"compatible", c"qcom,ufshc")
+                    .is_ok()
+            })
+        });
+    let Some((name, _, driver)) = controller else {
+        kestrel_core::kprintln!(
+            "        (no Qualcomm UFS controller on this machine; not exercised)"
+        );
+        return Ok(());
+    };
+    check!(
+        driver == Some("ufshcd-qcom"),
+        "{} is bound to {driver:?}",
+        name.to_str().unwrap_or("the controller")
+    );
+    let entries = genhd::disks();
+    let disks: alloc::vec::Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.parent.is_none() && entry.name.starts_with("sd"))
+        .collect();
+    check!(!disks.is_empty(), "no disk behind the controller");
+    let mut partitions = 0;
+    for entry in &disks {
+        check!(entry.device.read_only(), "{} is not read-only", entry.name);
+        check!(
+            entry.device.logical_block_size() == BLOCK_SIZE,
+            "{} has blocks of {} bytes",
+            entry.name,
+            entry.device.logical_block_size()
+        );
+        let disk = Disk::new(entry.device.clone());
+        check!(disk.blocks() > 0, "{} is empty", entry.name);
+        // The protective MBR's signature: the disk reads.
+        let first = disk.read(0, 1).map_err(error("reading block 0"))?;
+        check!(
+            first[510..512] == [0x55, 0xaa],
+            "{} does not start with a protective MBR",
+            entry.name
+        );
+        check!(
+            disk.write(0, vec![0; BLOCK_SIZE]) == Err(kestrel_vfs::Errno::EROFS),
+            "a write to {} was not refused",
+            entry.name
+        );
+        let own: alloc::vec::Vec<_> = entries
+            .iter()
+            .filter(|part| part.parent.as_deref() == Some(entry.name.as_str()))
+            .collect();
+        partitions += own.len();
+        let first_names: alloc::vec::Vec<&str> = own
+            .iter()
+            .filter_map(|part| part.partition.as_ref().map(|p| p.name.as_str()))
+            .take(3)
+            .collect();
+        kestrel_core::kprintln!(
+            "        ({}: {} MiB, {} partitions, first {first_names:?})",
+            entry.name,
+            (disk.blocks() * BLOCK_SIZE as u64) >> 20,
+            own.len()
+        );
+    }
+    check!(partitions > 0, "no partitions on the phone's disks");
     Ok(())
 }

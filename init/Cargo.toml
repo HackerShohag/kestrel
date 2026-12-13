@@ -31,6 +31,7 @@ kestrel-rtc.workspace = true
 kestrel-qcom-soc.workspace = true
 kestrel-i2c.workspace = true
 kestrel-ufs.workspace = true
+kestrel-qcom-phy.workspace = true
 kestrel-serial.workspace = true
 kestrel-qcom-clk.workspace = true
 kestrel-qcom-pinctrl.workspace = true
