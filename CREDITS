@@ -170,6 +170,13 @@ D: drivers/thermal/qcom/tsens.c, tsens-v2.c and tsens.h (GPL-2.0).
 D: Copyright (c) 2015, The Linux Foundation; Copyright (c) 2018, Linaro Limited;
 D: Copyright (c) 2019, 2020, Linaro Ltd.
 
+N: The Linux Foundation, Qualcomm and the other authors of Linux's Qualcomm CPUFreq HW driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/cpufreq/qcom-cpufreq-hw.c
+D: drivers/cpufreq/src/qcom_cpufreq_hw.rs is translated in part from Linux 7.3.5's
+D: drivers/cpufreq/qcom-cpufreq-hw.c (GPL-2.0).
+D: Copyright (c) 2018, The Linux Foundation; Copyright (c) Qualcomm Technologies, Inc.
+D: and/or its subsidiaries.
+
 N: The authors of the Linux device trees for the OnePlus 6 and 6T
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
 D: arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi and sdm845-oneplus-enchilada.dts,

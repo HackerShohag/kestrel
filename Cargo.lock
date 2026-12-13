@@ -45,6 +45,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-cpufreq"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-domain"
 version = "0.1.0"
 dependencies = [
@@ -111,6 +119,7 @@ dependencies = [
  "kestrel-blk",
  "kestrel-cap",
  "kestrel-core",
+ "kestrel-cpufreq",
  "kestrel-domain",
  "kestrel-driver",
  "kestrel-fbcon",

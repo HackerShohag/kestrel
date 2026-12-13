@@ -60,6 +60,8 @@ pub fn start() {
     kernel::module::init(kestrel_rtc::MODULES);
     // Temperature sensors, whose zones the device tree's thermal-zones give.
     kernel::module::init(kestrel_qcom_thermal::MODULES);
+    // CPU frequency scaling; its policies cool the thermal zones.
+    kernel::module::init(kestrel_cpufreq::MODULES);
     // Storage: UFS host controllers (QEMU's is on PCI, a phone's on the
     // platform bus behind its PHY), and the SCSI disks behind them.
     kernel::module::init(kestrel_qcom_phy::MODULES);

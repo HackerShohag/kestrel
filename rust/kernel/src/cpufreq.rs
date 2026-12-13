@@ -994,9 +994,9 @@ fn cpu_idle_time(cpu: CpuId) -> Option<Duration> {
 
 /// Run schedutil for the policies whose sample is due; how long until the
 /// next one is. What the governor task runs; host tests call it with
-/// their own idle times.
-#[cfg_attr(not(any(target_os = "none", test)), allow(dead_code))]
-fn run_schedutil(now: Duration, idle: &dyn Fn(CpuId) -> Option<Duration>) -> Option<Duration> {
+/// their own idle times, drivers' tests too.
+#[doc(hidden)]
+pub fn run_schedutil(now: Duration, idle: &dyn Fn(CpuId) -> Option<Duration>) -> Option<Duration> {
     let mut next: Option<Duration> = None;
     for shared in policies() {
         let mut policy = shared.policy.lock();

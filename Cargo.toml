@@ -9,6 +9,7 @@ members = [
     "block",
     "drivers/base",
     "drivers/clk/qcom",
+    "drivers/cpufreq",
     "drivers/fbcon",
     "drivers/gpio",
     "drivers/i2c",
@@ -80,6 +81,7 @@ kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }
 kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
 kestrel-qcom-phy = { path = "drivers/phy/qualcomm" }
 kestrel-qcom-thermal = { path = "drivers/thermal/qcom" }
+kestrel-cpufreq = { path = "drivers/cpufreq" }
 kestrel-regulator = { path = "drivers/regulator" }
 kestrel-spmi = { path = "drivers/spmi" }
 kestrel-mfd = { path = "drivers/mfd" }
