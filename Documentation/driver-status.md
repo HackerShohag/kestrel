@@ -35,7 +35,9 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | I2C bus | `kernel::i2c`: adapters numbered from their `i2cN` aliases, clients from the device tree, `i2c_transfer`, SMBus emulated over messages, Linux's Rust I2C client API (its two samples unchanged); `/dev/i2c-N` in `kestrel-linux` | 5.7 | done, works on the phone (fuel gauge read on i2c-10). No interrupts for I2C clients yet, no `i2c-stub` |
 | Serial | `kernel::serial`: UART drivers and ports, a transmit buffer, received bytes handed on without calling back into the driver, settings and modem lines; ports as terminals (`/dev/ttyMSM0`, `/dev/ttyHSn`) in `kestrel-linux` | 5.7 | done, works on the phone (debug UART in loopback). No kernel console on a port, no `TIOCMGET`/`TIOCMSET` ioctls yet |
 | IOMMU (SMMUv2) | DMA confinement on the phone (in the core); `kernel::dma` (Linux's Rust DMA API: coherent allocations and masks) on top | 5.8 | done, works on the phone (the GENI engines' DMA; a read of a freed buffer is blocked and reported) |
-| SCSI disk, partitions | UFS logical units as block devices, GPT | 5.9 | todo |
+| PCI drivers | `kernel::pci` (Linux's Rust PCI API): drivers and ID tables, BARs, bus mastering, interrupt vectors, configuration space, DMA through the IOMMU | 5.9 | done, drives QEMU's `edu` and UFS (MSI on x86, the pin on AArch64) |
+| SCSI disk, partitions | `kernel::scsi` (Kestrel's, shaped like Linux's midlayer: hosts, commands, LUN scans, error handling, read-only hosts) with `sd` translated in part; `kestrel-blk` GPT partitions (from Linux's `efi.c`), read-only disks, disks by name (`genhd`) | 5.9 | done, works on the phone (six logical units, 103 partitions) and on QEMU's UFS disk |
+| Generic PHYs | `kernel::phy` (Kestrel's, shaped like Linux's generic PHY framework): providers by node, consumers by name, Linux's init and power counts | 5.9 | done, works on the phone |
 | Thermal, cpufreq, OPP | Temperature zones and trips, CPU frequency scaling | 5.10 | todo |
 | virtio | PCI transport, virtqueues | 5.12 | todo |
 | Block (multi-queue) API of `kestrel-rfl` | For `rnull` and later NVMe | 5.13 | todo |
@@ -69,8 +71,8 @@ All Route B from Linux 7.3.5 unless noted.
 | GENI I2C | `drivers/i2c/busses/i2c-qcom-geni.c` | Touch and charger (next tier) | 5.7 | done, works on the phone (reads the fuel gauge; a bus held low by an unpowered device times out and is cancelled, as in Linux), and in host tests (simulated engine with chips: FIFO watermarks, NACK, cancel, DMA). Messages of 32 bytes or more by DMA, as in Linux (a 32-byte fuel gauge read on the phone matches the FIFO read); GPI DMA refused, no runtime PM, no `shutdown` |
 | SMMUv2 (MMU-500) | `drivers/iommu/arm/arm-smmu/arm-smmu.c`, `arm-smmu-qcom.c` | Safe DMA (in the core) | 5.8 | done, works on the phone: a context bank per DMA space, every device tree stream blocked until its device is attached, the boot loader's groups replaced (the display and the USB console keep identity-mapped spaces of their own memory), Qualcomm's wait-safe toggle through SCM; faults are read from the banks. `nosmmu` falls back to the boot loader's setup. Not used for the Adreno GPU's own SMMU |
 | SCM firmware calls | `drivers/firmware/qcom/qcom_scm.c` | Firmware services, where a driver needs them (in the core) | 5.8 | done, works on the phone (the firmware answers the ARM64 convention; the SMMU's wait-safe toggle). Only named calls with checked arguments; others come with the drivers that need them |
-| UFS host controller | `drivers/ufs/core/ufshcd.c`, `drivers/ufs/host/ufs-qcom.c` | Storage | 5.9 | todo |
-| UFS PHY | `drivers/phy/qualcomm/phy-qcom-qmp-ufs.c` | Storage | 5.9 | todo |
+| UFS host controller | `drivers/ufs/core/ufshcd.c`, `drivers/ufs/host/ufs-qcom.c`, `ufshcd-pltfrm.c` | Storage | 5.9 | done, works on the phone, read-only (UFSHCI 2.1, controller 3.1.1, the link at gear 1 on two lanes; six logical units with their GPT partitions read; writes refused before the device), and on QEMU's PCI UFS (`ufshcd-pci.c`), read and written. Left out: power mode change (stays at PWM gear 1), inline crypto, clock scaling and gating, runtime PM, task management, host reset, MCQ |
+| UFS PHY | `drivers/phy/qualcomm/phy-qcom-qmp-ufs.c` | Storage | 5.9 | done, works on the phone (SDM845 tables; the PCS reports ready), and in host tests. Left out: the symbol clocks it outputs |
 | Thermal sensors | `drivers/thermal/qcom/tsens.c`, `tsens-v2.c` | Temperature, throttling | 5.10 | todo |
 | CPU frequency | `drivers/cpufreq/qcom-cpufreq-hw.c` | Speed and power | 5.10 | todo |
 | Framebuffer console | Own (`drivers/fbcon`), on the boot loader's framebuffer | Screen | P.6 | done |
@@ -112,6 +114,7 @@ Every Rust driver in Linux 7.3.5 and when it can come over.
 | --- | --- | --- | --- | --- | --- |
 | Platform driver sample | `samples/rust/rust_driver_platform.rs` | none | proves the foundation | platform bus, properties | done (5.2): builds unchanged, host test |
 | I2C driver and client registration samples | `samples/rust/rust_driver_i2c.rs`, `rust_i2c_client.rs` | none | proves the I2C API | I2C core | done (5.7): build unchanged, host test |
+| PCI driver sample | `samples/rust/rust_driver_pci.rs` | QEMU's `pci-testdev` | proves the PCI API | PCI bus (done, 5.9), `kernel::io::register!` and `kernel::num::Bounded` for its register definitions | todo |
 | cpufreq-dt | `drivers/cpufreq/rcpufreq_dt.rs` | boards with OPP tables | API check (the phone uses cpufreq-hw) | cpufreq, OPP, clocks, regulators | todo (5.10) |
 | Null block | `drivers/block/rnull/` | none | block API, benchmarks | block multi-queue API, configfs | todo (5.13) |
 | ASIX AX88796B PHY, QT2025 PHY | `drivers/net/phy/ax88796b_rust.rs`, `qt2025.rs` | Ethernet PHYs | PHY API | phylib, firmware loading | todo (5.14) |
