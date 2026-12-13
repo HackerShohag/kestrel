@@ -25,8 +25,9 @@
 //! each bound cooling device one state up while the temperature rises
 //! past a trip and one down as it falls, and a device bound to several
 //! trips takes the deepest state any asks for. A critical trip calls
-//! [`ZoneOps::critical`], which by default switches the machine off, as
-//! Linux's `thermal_zone_device_critical` does.
+//! [`ZoneOps::critical`], which by default restarts the machine into its
+//! boot loader where Linux's `thermal_zone_device_critical` switches it
+//! off (see there for why).
 //!
 //! Each zone is `/sys/class/thermal/thermal_zoneN` (`type`, `temp`,
 //! `mode`, `policy`, `trip_point_K_temp`, `_type`, `_hyst`) and each
@@ -103,11 +104,18 @@ pub trait ZoneOps: Send + Sync {
     }
 
     /// A critical trip was reached in the zone `name`. Linux's default
-    /// (`thermal_zone_device_critical`) switches the machine off.
+    /// (`thermal_zone_device_critical`) switches the machine off. Kestrel
+    /// cannot cut the power yet (its power-off only stops the CPUs, and
+    /// leaves the clocks and regulators as they were), so it restarts the
+    /// machine into its boot loader instead, which brings the chip back
+    /// to the firmware's safe settings; on the phone the reboot reason is
+    /// the one PMIC register Kestrel may write.
     fn critical(&self, name: &str) {
-        crate::pr_emerg!("thermal: {name}: critical temperature reached, switching off\n");
+        crate::pr_emerg!(
+            "thermal: {name}: critical temperature reached, restarting into the boot loader\n"
+        );
         #[cfg(target_os = "none")]
-        crate::reboot::kernel_power_off();
+        crate::reboot::kernel_restart(Some("bootloader"));
     }
 }
 
