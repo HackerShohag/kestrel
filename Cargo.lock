@@ -240,10 +240,12 @@ name = "kestrel-rfl"
 version = "0.1.0"
 dependencies = [
  "kestrel-async",
+ "kestrel-blk",
  "kestrel-core",
  "kestrel-rfl-macros",
  "kestrel-sched",
  "kestrel-sync",
+ "kestrel-vfs",
 ]
 
 [[package]]

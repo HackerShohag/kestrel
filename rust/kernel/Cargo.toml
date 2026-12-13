@@ -17,7 +17,9 @@ name = "kernel"
 doctest = false
 
 [dependencies]
+kestrel-blk.workspace = true
 kestrel-core.workspace = true
+kestrel-vfs.workspace = true
 macros = { package = "kestrel-rfl-macros", path = "../macros" }
 
 [target.'cfg(target_os = "none")'.dependencies]
