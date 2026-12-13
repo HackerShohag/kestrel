@@ -56,6 +56,11 @@ pub fn start() {
     kestrel_input::evbug::init();
     kernel::module::init(kestrel_input::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
+    // Storage: UFS host controllers (QEMU's is on PCI), and the SCSI
+    // disks behind them.
+    kernel::module::init(kestrel_ufs::MODULES);
+    let functions = kernel::pci::BUS.populate();
+    kestrel_core::info!("pci: {functions} functions offered to drivers");
     kestrel_linux::rtcdev::init();
     kestrel_linux::evdev::init();
     for number in kestrel_linux::evdev::devices() {

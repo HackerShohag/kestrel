@@ -421,6 +421,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: an unmapped IO address faults and is recorded",
         smmu::an_unmapped_io_address_faults,
     ),
+    (
+        "ufs: QEMU's disk reads, writes and has its partitions",
+        ufs::qemus_disk_reads_writes_and_has_partitions,
+    ),
 ];
 
 /// Run every test and return the number of failures.
@@ -476,6 +480,7 @@ mod tier1;
 mod tier2;
 mod timing;
 mod tty;
+mod ufs;
 mod user;
 
 fn boot_info() -> Result<(), String> {
