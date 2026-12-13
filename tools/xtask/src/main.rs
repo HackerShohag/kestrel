@@ -25,6 +25,7 @@ mod busybox;
 mod config;
 mod cpio;
 mod fat;
+mod gpt;
 mod image;
 mod kconfig;
 mod linux;
@@ -738,6 +739,17 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
     } else {
         qemu_x86(options, esp)?
     };
+    // A UFS host controller with one logical unit on a GPT disk image,
+    // made afresh for every run (the self-test writes to it).
+    let disk = workspace_root().join(format!("target/ufs-{}.img", options.arch.dir()));
+    gpt::write(&disk)?;
+    command
+        .args([
+            "-drive",
+            &format!("if=none,id=ufs-disk,format=raw,file={}", disk.display()),
+        ])
+        .args(["-device", "ufs,id=ufs,serial=kestrel"])
+        .args(["-device", "ufs-lu,bus=ufs,drive=ufs-disk,lun=0"]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
         command.args(extra.split_whitespace());
     }
