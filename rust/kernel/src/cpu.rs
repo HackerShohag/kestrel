@@ -105,6 +105,19 @@ pub fn from_cpu(cpu: CpuId) -> Result<&'static Device> {
         .ok_or(ENODEV)
 }
 
+/// The CPU whose device `dev` is, if it is one.
+pub(crate) fn cpu_of(dev: &Device) -> Option<CpuId> {
+    let devices = DEVICES.lock();
+    devices
+        .iter()
+        .position(|device| {
+            device.is_some_and(|device| {
+                rust_alloc::sync::Arc::ptr_eq(device.inner_arc(), dev.inner_arc())
+            })
+        })
+        .map(|index| CpuId(index as u32))
+}
+
 /// The node under `/cpus` of `tree` whose hardware id (the first `reg`
 /// value) is `hardware_id`.
 fn cpu_node(tree: Fdt<'static>, hardware_id: u64) -> Option<FwNode> {
@@ -146,6 +159,10 @@ pub fn register_ids(tree: Fdt<'static>, ids: &[u64]) {
         .collect();
     *DEVICES.lock() = devices;
 }
+
+/// Serialises the host tests that register CPUs, which are global.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests;

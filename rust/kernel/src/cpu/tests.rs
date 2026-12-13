@@ -29,6 +29,9 @@ fn tree() -> Fdt<'static> {
 
 #[test]
 fn cpus_find_their_nodes_by_hardware_id_and_masks_hold_them() {
+    let _cpus = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // CPU 1 started before CPU 2's sibling: numbers follow start order.
     register_ids(tree(), &[0x0, 0x200, 0x100, 0x300]);
     let path = |cpu: u32| {
