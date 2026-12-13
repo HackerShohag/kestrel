@@ -11,6 +11,7 @@
 //!   device's size and puts it on the queue of the CPU it is made on, so
 //!   CPUs never share a block-layer lock.
 //! - [`cache::Cache`]: the page cache, write-back, in shards.
+//! - [`partitions`]: partition tables (GPT), and partitions as devices.
 //! - `ramdisk::RamDisk`: a device in memory (machine only).
 //!
 //! A request owns its buffer. The buffer goes to the driver with the
@@ -23,6 +24,7 @@
 extern crate alloc;
 
 pub mod cache;
+pub mod partitions;
 #[cfg(target_os = "none")]
 pub mod ramdisk;
 
@@ -117,6 +119,18 @@ pub trait Device: Send + Sync {
         1
     }
 
+    /// Whether it refuses writes (Linux's `get_disk_ro`): the block layer
+    /// fails them with `EROFS` before the driver sees them.
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    /// The size of its logical blocks (sectors), which partition tables
+    /// count in; a divisor of [`BLOCK_SIZE`].
+    fn logical_block_size(&self) -> usize {
+        BLOCK_SIZE
+    }
+
     /// Start `request` on queue `queue` (below [`queues`](Device::queues))
     /// and complete `done` when it has finished, perhaps before returning.
     /// The block layer has checked the request against the device's size.
@@ -157,6 +171,11 @@ impl Disk {
         self.submitted.len()
     }
 
+    /// Whether the device refuses writes.
+    pub fn read_only(&self) -> bool {
+        self.device.read_only()
+    }
+
     /// Requests made on queue `queue` so far.
     pub fn submitted(&self, queue: usize) -> u64 {
         self.submitted
@@ -166,8 +185,20 @@ impl Disk {
 
     /// Start a request on this CPU's queue. Requests outside the device or
     /// with a buffer that is not whole blocks are refused here, before the
-    /// driver sees them.
+    /// driver sees them, and so are writes to a read-only device; a flush
+    /// of one has nothing to do.
     pub fn submit(&self, request: Request) -> Result<Completion> {
+        if self.device.read_only() {
+            match request.operation {
+                Operation::Write => return Err(Errno::EROFS),
+                Operation::Flush => {
+                    let done = Completion::new();
+                    done.complete(Ok(Vec::new()));
+                    return Ok(done);
+                }
+                Operation::Read => {}
+            }
+        }
         if request.operation != Operation::Flush {
             let count = request.data.len() / BLOCK_SIZE;
             if count == 0 || !request.data.len().is_multiple_of(BLOCK_SIZE) {
@@ -237,6 +268,8 @@ pub mod memory {
         pub blocks: SpinLock<Vec<u8>>,
         pub queues: usize,
         pub writes: AtomicU64,
+        pub read_only: core::sync::atomic::AtomicBool,
+        pub sector: usize,
     }
 
     impl MemoryDisk {
@@ -249,6 +282,8 @@ pub mod memory {
                 blocks: SpinLock::new(image),
                 queues: 2,
                 writes: AtomicU64::new(0),
+                read_only: core::sync::atomic::AtomicBool::new(false),
+                sector: BLOCK_SIZE,
             })
         }
 
@@ -264,6 +299,14 @@ pub mod memory {
 
         fn queues(&self) -> usize {
             self.queues
+        }
+
+        fn read_only(&self) -> bool {
+            self.read_only.load(Ordering::Relaxed)
+        }
+
+        fn logical_block_size(&self) -> usize {
+            self.sector
         }
 
         fn submit(&self, _queue: usize, mut request: Request, done: Completion) {

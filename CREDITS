@@ -30,6 +30,13 @@ D: The API of Linux's Rust kernel crate (Linux 7.3.5, rust/kernel), whose names
 D: and signatures kestrel-rfl (rust/kernel here) implements on Kestrel, so that
 D: Linux's Rust drivers build on it. The implementation is Kestrel's own.
 
+N: Matt Domsch, Dell Inc. and the other authors of Linux's EFI GUID partition table code
+E: Matt_Domsch@dell.com
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/block/partitions/efi.c
+D: block/src/partitions/efi.rs is translated from Linux 7.3.5's
+D: block/partitions/efi.c and efi.h (GPL-2.0-or-later; Copyright 2000,2001,2002,2004
+D: Dell Inc.), with the later changes of Davidlohr Bueso and others.
+
 N: Paul Gortmaker, David Brownell and the other authors of Linux's CMOS RTC drivers
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/rtc/rtc-cmos.c
 D: drivers/rtc/src/rtc_cmos.rs and mc146818_lib.rs are translated from Linux
