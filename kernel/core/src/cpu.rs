@@ -233,6 +233,13 @@ pub fn idle_time(index: usize) -> Option<core::time::Duration> {
     get(index)?.idle_shared.get().map(|idle| idle.cpu_time())
 }
 
+/// The hardware id of CPU `index` (its MPIDR affinity on AArch64, its
+/// local APIC id on x86-64), if it exists: what the firmware's description
+/// of the CPU (the `reg` of its device tree node) names it by.
+pub fn hardware_id(index: usize) -> Option<u64> {
+    Some(get(index)?.hw_id.load(Ordering::Acquire))
+}
+
 /// Ask CPU `index` to print where it is, with an interrupt it cannot
 /// mask (a non-maskable interrupt on x86-64), for a CPU that answers no
 /// other. False where the architecture has no such interrupt (AArch64:
