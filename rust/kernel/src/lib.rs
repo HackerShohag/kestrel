@@ -74,6 +74,7 @@ pub mod serial;
 pub mod spmi;
 pub mod str;
 pub mod sync;
+pub mod sysfs;
 #[cfg(not(target_os = "none"))]
 pub mod testing;
 pub mod time;

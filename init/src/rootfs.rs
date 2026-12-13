@@ -125,7 +125,8 @@ pub fn mount_system() {
             )?;
         }
         vfs.mount(&top, "/proc", kestrel_linux::procfs::new(vfs))?;
-        vfs.mount(&top, "/sys", ramfs::new())?;
+        // The tree drivers add to (kernel::sysfs).
+        vfs.mount(&top, "/sys", kernel::sysfs::root())?;
         for index in 0..kestrel_linux::loopdev::INITIAL {
             kestrel_linux::loopdev::add(vfs, index)?;
         }
