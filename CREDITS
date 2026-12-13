@@ -24,6 +24,13 @@ W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sampl
 D: samples/rust/src/rust_driver_i2c.rs: Linux 7.3.5's samples/rust/rust_driver_i2c.rs,
 D: unchanged, built as a test of kestrel-rfl; co-author of rust_i2c_client.rs.
 
+N: Viresh Kumar and the other authors of Linux's Rust cpufreq-dt driver
+E: viresh.kumar@linaro.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/cpufreq/rcpufreq_dt.rs
+D: drivers/cpufreq/src/rcpufreq_dt.rs: Linux 7.3.5's drivers/cpufreq/rcpufreq_dt.rs,
+D: built as a test of kestrel-rfl, unchanged but for its three unsafe blocks, which
+D: kestrel-rfl's safe API does not need.
+
 N: The Rust for Linux project
 W: https://rust-for-linux.com
 D: The API of Linux's Rust kernel crate (Linux 7.3.5, rust/kernel), whose names

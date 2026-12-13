@@ -5,7 +5,8 @@
 //! The CPUFreq hardware driver on a simulated SDM845 OSM: two frequency
 //! domains of two CPUs each. Domain 0's CPUs have an OPP table in the
 //! device tree, as the phone's do; domain 1's have none, and per-core
-//! DCVS.
+//! DCVS. And Linux's Rust cpufreq-dt driver on CPUs with OPP tables and
+//! clocks.
 
 use std::boxed::Box;
 use std::time::Duration;
@@ -26,6 +27,16 @@ const XO_PHANDLE: u32 = 1;
 const GPLL0_PHANDLE: u32 = 2;
 const CPUFREQ_PHANDLE: u32 = 3;
 const OPP_PHANDLE: u32 = 4;
+
+/// The CPUs, the cpufreq driver and the kernel log are global: one test
+/// at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Every write to either domain: (domain, offset, value).
 static WRITES: SpinLock<Vec<(usize, usize, u64)>> = SpinLock::__new(Vec::new());
@@ -163,6 +174,7 @@ fn cpu_clock(index: u32) -> kernel::error::Result<Clk> {
 
 #[test]
 fn domains_follow_the_lut_and_switch_by_index() {
+    let _serial = serial();
     let soc = &QCOM_SOC_DATA;
     let d0 = domain(0, false, 2);
     let d1 = domain(1, true, 1);
@@ -257,4 +269,148 @@ fn domains_follow_the_lut_and_switch_by_index() {
     assert_eq!(opp_count(0), 0);
     assert_eq!(opp_count(2), 0);
     assert!(cpu_clock(0).is_err());
+}
+
+/// A CPU clock that runs at any rate it is asked for.
+struct CpuClock(std::sync::atomic::AtomicU64);
+
+impl kernel::clk::provider::ClkOps for CpuClock {
+    fn recalc_rate(&self, _parent_rate: u64) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn determine_rate(
+        &self,
+        _request: &mut kernel::clk::provider::RateRequest,
+        _flags: u32,
+        _current: u64,
+    ) -> kernel::error::Result {
+        Ok(())
+    }
+
+    fn set_rate(&self, rate: u64, _parent_rate: u64) -> kernel::error::Result {
+        self.0.store(rate, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+const DT_CLOCKS_PHANDLE: u32 = 1;
+
+/// Four CPUs in two clusters, each cluster with its clock and its shared
+/// OPP table: 500 and 1000 MHz and a 1500 MHz turbo OPP, and 600 and
+/// 1200 MHz.
+fn dt_tree() -> kestrel_core::fdt::Fdt<'static> {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[1]);
+    tree.begin("cpu-clocks");
+    tree.cells("#clock-cells", &[1]);
+    tree.cells("phandle", &[DT_CLOCKS_PHANDLE]);
+    tree.end();
+    tree.begin("cpus");
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[0]);
+    for index in 0..4u32 {
+        tree.begin(&format!("cpu@{index}"));
+        tree.strings("device_type", &["cpu"]);
+        tree.cells("reg", &[index]);
+        tree.cells("clocks", &[DT_CLOCKS_PHANDLE, index / 2]);
+        tree.cells("operating-points-v2", &[2 + index / 2]);
+        tree.end();
+    }
+    tree.end();
+    for (table, mhz) in [(0u32, &[500u64, 1000, 1500][..]), (1, &[600, 1200][..])] {
+        tree.begin(&format!("opp-table-{table}"));
+        tree.strings("compatible", &["operating-points-v2"]);
+        tree.flag("opp-shared");
+        tree.cells("phandle", &[2 + table]);
+        for &mhz in mhz {
+            let hz = mhz * 1_000_000;
+            tree.begin(&format!("opp-{hz}"));
+            tree.cells("opp-hz", &[(hz >> 32) as u32, hz as u32]);
+            tree.cells("clock-latency-ns", &[300_000]);
+            if mhz == 1500 {
+                tree.flag("turbo-mode");
+            }
+            tree.end();
+        }
+        tree.end();
+    }
+    tree.end();
+    tree.finish()
+}
+
+#[test]
+fn linux_cpufreq_dt_scales_cpus_through_their_opps() {
+    use kernel::clk::provider::{self, ClkInitData, OneCell};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let _serial = serial();
+    let fdt = dt_tree();
+    kernel::cpu::register_ids(fdt, &[0, 1, 2, 3]);
+    let root = FwNode::root(fdt).unwrap();
+    let node = (*root.get_child_by_name(c"cpu-clocks").unwrap()).clone();
+    let clocks: Vec<std::sync::Arc<CpuClock>> = (0..2)
+        .map(|_| std::sync::Arc::new(CpuClock(AtomicU64::new(700_000_000))))
+        .collect();
+    let hws: Vec<_> = clocks
+        .iter()
+        .enumerate()
+        .map(|(index, clock)| {
+            let init = ClkInitData {
+                name: kernel::str::CString::try_from_fmt(format_args!("test-cpu-clk{index}"))
+                    .unwrap(),
+                parents: Vec::new(),
+                flags: 0,
+            };
+            Some(provider::register(Some(&node), init, clock.clone()).unwrap())
+        })
+        .collect();
+    provider::add_hw_provider(&node, std::sync::Arc::new(OneCell(hws)));
+    let rate = |cluster: usize| clocks[cluster].0.load(Ordering::Relaxed);
+
+    // Each OPP table is a device the driver matches; the first registers
+    // the cpufreq driver, the second finds it registered.
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    bus.populate(fdt);
+    crate::rcpufreq_dt::THIS_MODULE.init_on(bus);
+    let name = bus
+        .devices()
+        .into_iter()
+        .find(|(_, _, bound)| *bound == Some("cpufreq-dt"))
+        .map(|(name, _, _)| name)
+        .expect("cpufreq-dt bound");
+
+    // A policy per cluster, from the CPUs that share an OPP table; boost
+    // is on, so the turbo OPP counts.
+    assert_eq!(read(0, "related_cpus"), "0 1");
+    assert_eq!(read(2, "related_cpus"), "2 3");
+    assert_eq!(read(0, "scaling_driver"), "cpufreq-dt");
+    assert_eq!(read(0, "scaling_available_frequencies"), "500000 1000000");
+    assert_eq!(read(0, "scaling_boost_frequencies"), "1500000");
+    assert_eq!(read(0, "cpuinfo_max_freq"), "1500000");
+    assert_eq!(read(0, "cpuinfo_transition_latency"), "300000");
+    assert_eq!(read(2, "scaling_available_frequencies"), "600000 1200000");
+    // 700 MHz is no OPP: each cluster starts at the next one up.
+    assert_eq!(rate(0), 1_000_000_000);
+    assert_eq!(rate(1), 1_200_000_000);
+    assert_eq!(read(0, "cpuinfo_cur_freq"), "1000000");
+
+    // A switch sets the OPP: here its clock.
+    write(0, "scaling_governor", "performance");
+    assert_eq!(rate(0), 1_500_000_000);
+    write(0, "scaling_governor", "powersave");
+    assert_eq!(rate(0), 500_000_000);
+    write(2, "scaling_governor", "userspace");
+    write(2, "scaling_setspeed", "700000");
+    assert_eq!(rate(1), 1_200_000_000);
+    write(2, "scaling_max_freq", "1000000");
+    assert_eq!(rate(1), 600_000_000, "within the new limit");
+    assert_eq!(read(0, "cpuinfo_cur_freq"), "500000", "the clock's rate");
+
+    // Unbinding the device that registered the driver takes it away.
+    assert!(bus.unbind(&name));
+    assert_eq!(kernel::cpufreq::quick_get(cpu(0)), 0);
+    assert!(kernel::sysfs::read("devices/system/cpu/cpufreq/policy0/related_cpus").is_err());
 }
