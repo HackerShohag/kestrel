@@ -38,6 +38,9 @@ extern crate alloc as rust_alloc;
 // crate as well.
 extern crate self as kernel;
 
+/// The procedural macros, as Linux's crate offers them.
+pub use macros;
+
 pub mod acpi;
 pub mod alloc;
 pub mod clk;
