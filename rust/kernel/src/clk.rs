@@ -813,6 +813,50 @@ impl Drop for Clk {
     }
 }
 
+/// Every clock of `dev`, in the order of its `clocks` (Linux's
+/// `clk_bulk_get_all`): none if it names none, `EPROBE_DEFER` while a
+/// provider has not come.
+pub fn bulk_get_all(dev: &Device) -> Result<Vec<Clk>> {
+    let Some(node) = dev.fwnode() else {
+        return Ok(Vec::new());
+    };
+    let mut clks = Vec::new();
+    for index in 0.. {
+        let reference = match node.property_get_reference_args(
+            c"clocks",
+            NArgs::Prop(c"#clock-cells"),
+            index,
+        ) {
+            Ok(reference) => reference,
+            Err(error) if error == ENOENT => break,
+            Err(error) => return Err(error),
+        };
+        let provider = provider_of(reference.fwnode().path()).ok_or(EPROBE_DEFER)?;
+        clks.push(Clk::from_core(provider.get(reference.as_slice())?.0));
+    }
+    Ok(clks)
+}
+
+/// Prepare and enable each clock, in order; on a failure, undo the
+/// clocks done (Linux's `clk_bulk_prepare_enable`).
+pub fn bulk_prepare_enable(clks: &[Clk]) -> Result {
+    for (count, clk) in clks.iter().enumerate() {
+        if let Err(error) = clk.prepare_enable() {
+            bulk_disable_unprepare(&clks[..count]);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Disable and unprepare each clock, last first (Linux's
+/// `clk_bulk_disable_unprepare`).
+pub fn bulk_disable_unprepare(clks: &[Clk]) {
+    for clk in clks.iter().rev() {
+        clk.disable_unprepare();
+    }
+}
+
 /// A clock a device may not have: [`OptionalClk::get`] succeeds without
 /// one, and then every operation does nothing.
 pub struct OptionalClk(Option<Clk>);

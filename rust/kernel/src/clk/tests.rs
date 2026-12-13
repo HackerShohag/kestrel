@@ -143,6 +143,16 @@ fn consumers_find_clocks_and_rates_follow_parents() {
     );
     let core = Clk::get(&dev, Some(c"core")).unwrap();
     assert_eq!(core.rate(), Hertz::from_khz(38_400));
+    // All of them, in the order of `clocks`; enabled together and undone
+    // last first.
+    let all = super::bulk_get_all(&dev).unwrap();
+    let names: Vec<_> = all.iter().map(|clk| clk.name().to_str().unwrap()).collect();
+    assert_eq!(names, ["a_rcg", "a_xo"]);
+    super::bulk_prepare_enable(&all).unwrap();
+    assert_eq!(rcg.enabled.load(Ordering::Acquire), 1);
+    super::bulk_disable_unprepare(&all);
+    assert_eq!(rcg.enabled.load(Ordering::Acquire), 0);
+    drop(all);
     assert_eq!(hw.parent_by_index(1).unwrap().get_rate(), 19_200_000);
 
     // Enabling reaches the parent; dropping the handle undoes it.
