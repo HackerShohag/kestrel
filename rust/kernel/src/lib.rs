@@ -57,6 +57,7 @@ pub mod irq;
 pub mod module;
 pub mod of;
 pub mod pci;
+pub mod phy;
 pub mod pinctrl;
 pub mod platform;
 pub mod pm_domain;
