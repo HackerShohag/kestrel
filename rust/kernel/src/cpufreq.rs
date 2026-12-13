@@ -16,7 +16,7 @@ use core::any::Any;
 use core::fmt::Write;
 use core::marker::PhantomData;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use rust_alloc::boxed::Box;
@@ -746,6 +746,8 @@ struct Shared {
     /// `policyN`: its first CPU's number.
     id: u32,
     policy: Mutex<Policy>,
+    /// The policy's cooling device, if the driver asked for one.
+    cdev: SpinLock<Option<crate::thermal::CoolingDevice>>,
 }
 
 /// The registered driver and its policies.
@@ -1141,7 +1143,85 @@ fn online(ops: &'static Ops, cpu: CpuId) -> Result<Arc<Shared>> {
     Ok(Arc::new(Shared {
         id: cpu.as_u32(),
         policy: Mutex::__new(policy),
+        cdev: SpinLock::new(None),
     }))
+}
+
+/// A policy as a cooling device (`cpufreq_cooling.c`): state `k` caps
+/// the policy at its `k`-th highest table frequency, state 0 at the
+/// highest. Like Linux it counts every valid entry, boost ones too.
+struct Cooling {
+    shared: Weak<Shared>,
+    /// The table's valid frequencies, highest first, in kHz.
+    freqs: Vec<u32>,
+    state: AtomicU64,
+}
+
+impl crate::thermal::CoolingOps for Cooling {
+    fn get_max_state(&self) -> Result<u64> {
+        Ok(self.freqs.len() as u64 - 1)
+    }
+
+    fn get_cur_state(&self) -> Result<u64> {
+        Ok(self.state.load(Ordering::Relaxed))
+    }
+
+    fn set_cur_state(&self, state: u64) -> Result {
+        let index = usize::try_from(state).map_err(|_| EINVAL)?;
+        let freq = *self.freqs.get(index).ok_or(EINVAL)?;
+        if self.state.load(Ordering::Relaxed) == state {
+            return Ok(());
+        }
+        let shared = self.shared.upgrade().ok_or(ENODEV)?;
+        let mut policy = shared.policy.lock();
+        policy.cooling_max = freq;
+        // The cap holds even if the driver fails to switch now; the next
+        // limits update tries again.
+        self.state.store(state, Ordering::Relaxed);
+        set_limits(&mut policy)
+    }
+}
+
+/// `of_cpufreq_cooling_register`, for a driver with `IS_COOLING_DEV`: a
+/// cooling device `cpufreq-cpuN` for the policy, if its CPU's node has
+/// `#cooling-cells`. Called with no lock held: registering may cool the
+/// policy at once, through [`Cooling::set_cur_state`].
+fn register_cooling(shared: &Arc<Shared>) -> Option<crate::thermal::CoolingDevice> {
+    let (cpu, freqs) = {
+        let policy = shared.policy.lock();
+        if policy.ops.flags & flags::IS_COOLING_DEV == 0 {
+            return None;
+        }
+        let mut freqs: Vec<u32> = policy
+            .freq_table
+            .as_ref()?
+            .valid()
+            .map(|(_, entry)| entry.frequency)
+            .collect();
+        freqs.sort_unstable_by(|a, b| b.cmp(a));
+        (policy.cpu, freqs)
+    };
+    if freqs.is_empty() {
+        return None;
+    }
+    let dev = crate::cpu::from_cpu(cpu).ok()?;
+    let node = dev.fwnode()?;
+    if !node.property_present(c"#cooling-cells") {
+        return None;
+    }
+    let name = format!("cpufreq-{}", dev.name().to_str().unwrap_or("cpu"));
+    let ops = Arc::new(Cooling {
+        shared: Arc::downgrade(shared),
+        freqs,
+        state: AtomicU64::new(0),
+    });
+    match crate::thermal::CoolingDevice::of_register(Some(node), &name, ops) {
+        Ok(cdev) => Some(cdev),
+        Err(error) => {
+            crate::pr_err!("cpufreq: {name}: cooling device: {error:?}\n");
+            None
+        }
+    }
 }
 
 /// Register the driver `ops`: a policy for each CPU not yet in one.
@@ -1164,7 +1244,9 @@ fn register(ops: &'static Ops) -> Result {
         match online(ops, cpu) {
             Ok(shared) => {
                 add_files(&shared);
-                POLICIES.lock().push(shared);
+                POLICIES.lock().push(shared.clone());
+                let cdev = register_cooling(&shared);
+                *shared.cdev.lock() = cdev;
             }
             Err(error) => {
                 deferred |= error == EPROBE_DEFER;
@@ -1184,14 +1266,18 @@ fn register(ops: &'static Ops) -> Result {
 
 /// Tear the policies down and forget the driver.
 fn unregister(ops: &'static Ops) {
-    let mut driver = DRIVER.lock();
     // Each use of a generic driver's `&Self::OPS` may be its own copy, so
-    // the driver is known by its name.
-    if !driver.is_some_and(|driver| driver.name == ops.name) {
+    // the driver is known by its name. It stays registered until its
+    // policies are gone, so no other driver comes in meanwhile.
+    if !DRIVER.lock().is_some_and(|driver| driver.name == ops.name) {
         return;
     }
     let policies = core::mem::take(&mut *POLICIES.lock());
     for shared in policies {
+        // Unregistering the cooling device lifts its cap, through the
+        // policy's lock: so before taking it.
+        let cdev = shared.cdev.lock().take();
+        drop(cdev);
         remove_files(&shared);
         let mut policy = shared.policy.lock();
         let data = policy.driver_data.take();
@@ -1199,7 +1285,7 @@ fn unregister(ops: &'static Ops) {
             let _ = exit(&mut policy, data);
         }
     }
-    *driver = None;
+    *DRIVER.lock() = None;
 }
 
 /// The frequency of the policy CPU `cpu` is in, in kHz, as last set

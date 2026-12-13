@@ -3,7 +3,7 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use super::*;
 use crate::cpu::{TEST_LOCK, register_ids};
@@ -27,7 +27,7 @@ struct Fake;
 #[macros::vtable]
 impl Driver for Fake {
     const NAME: &'static CStr = c"fake";
-    const FLAGS: u16 = flags::NEED_INITIAL_FREQ_CHECK;
+    const FLAGS: u16 = flags::NEED_INITIAL_FREQ_CHECK | flags::IS_COOLING_DEV;
     const BOOST_ENABLED: bool = false;
     type PData = crate::sync::Arc<Cluster>;
 
@@ -82,6 +82,8 @@ impl Driver for Fake {
 
 use crate::error::ENOENT;
 
+/// Four CPUs that can cool, and a zone whose passive trip at 50 C
+/// (hysteresis 2 C) CPU 0 cools.
 fn tree() -> kestrel_core::fdt::Fdt<'static> {
     let mut tree = FdtBuilder::new();
     tree.begin("");
@@ -92,11 +94,44 @@ fn tree() -> kestrel_core::fdt::Fdt<'static> {
         tree.begin(&format!("cpu@{cpu}"));
         tree.strings("device_type", &["cpu"]);
         tree.cells("reg", &[cpu]);
+        tree.cells("#cooling-cells", &[2]);
+        tree.cells("phandle", &[10 + cpu]);
         tree.end();
     }
     tree.end();
+    tree.begin("tsens");
+    tree.cells("#thermal-sensor-cells", &[1]);
+    tree.cells("phandle", &[1]);
+    tree.end();
+    tree.begin("thermal-zones");
+    tree.begin("cpu0-thermal");
+    tree.cells("thermal-sensors", &[1, 0]);
+    tree.begin("trips");
+    tree.begin("alert");
+    tree.cells("temperature", &[50000]);
+    tree.cells("hysteresis", &[2000]);
+    tree.strings("type", &["passive"]);
+    tree.cells("phandle", &[2]);
+    tree.end();
+    tree.end();
+    tree.begin("cooling-maps");
+    tree.begin("map0");
+    tree.cells("trip", &[2]);
+    tree.cells("cooling-device", &[10, 0xffff_ffff, 0xffff_ffff]);
+    tree.end();
+    tree.end();
+    tree.end();
+    tree.end();
     tree.end();
     tree.finish()
+}
+
+struct Sensor(AtomicI32);
+
+impl crate::thermal::ZoneOps for Sensor {
+    fn get_temp(&self) -> Result<i32> {
+        Ok(self.0.load(Ordering::Relaxed))
+    }
 }
 
 fn read(policy: u32, name: &str) -> String {
@@ -122,7 +157,8 @@ fn policies_follow_their_governors_and_limits() {
     let _cpus = TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    register_ids(tree(), &[0, 1, 2, 3]);
+    let fdt = tree();
+    register_ids(fdt, &[0, 1, 2, 3]);
     let registration = Registration::<Fake>::new().unwrap();
     assert_eq!(Registration::<Fake>::new().err(), Some(EEXIST));
 
@@ -210,8 +246,63 @@ fn policies_follow_their_governors_and_limits() {
     );
     assert_eq!(cur(1), 300_000, "powersave is not sampled");
 
+    // Cooling: each policy is a cooling device, state k capping it at
+    // its k-th highest frequency (boost included, as in Linux).
+    let cdev_id = |cpu: u32| {
+        let shared = shared_of(CpuId::from_u32(cpu).unwrap()).unwrap();
+        let id = shared.cdev.lock().as_ref().unwrap().id();
+        format!("class/thermal/cooling_device{id}")
+    };
+    let cdev0 = cdev_id(0);
+    assert_ne!(cdev_id(2), cdev0);
+    assert_eq!(
+        sysfs::read(&format!("{cdev0}/type")).unwrap(),
+        "cpufreq-cpu0\n"
+    );
+    assert_eq!(sysfs::read(&format!("{cdev0}/max_state")).unwrap(), "4\n");
+    write(0, "scaling_governor", "performance").unwrap();
+    assert_eq!(cur(0), 1_200_000);
+    let sensor = Arc::new(Sensor(AtomicI32::new(40000)));
+    let root = crate::device::property::FwNode::root(fdt).unwrap();
+    let sensor_node = (*root.get_child_by_name(c"tsens").unwrap()).clone();
+    let zone = crate::thermal::ThermalZone::of_register(&sensor_node, 0, sensor.clone()).unwrap();
+    let set = |temperature: i32| {
+        sensor.0.store(temperature, Ordering::Relaxed);
+        zone.update();
+    };
+    // Each step past the trip caps the policy a frequency lower; the
+    // first (1500 MHz, boost) changes nothing.
+    set(55000);
+    assert_eq!(cur(0), 1_200_000);
+    set(60000);
+    assert_eq!(cur(0), 900_000);
+    assert_eq!(read(0, "scaling_max_freq"), "900000");
+    // User space cannot lift the cap.
+    write(0, "scaling_max_freq", "1200000").unwrap();
+    assert_eq!(cur(0), 900_000);
+    set(61000);
+    set(62000);
+    set(63000);
+    assert_eq!(cur(0), 300_000, "the last state");
+    assert_eq!(sysfs::read(&format!("{cdev0}/cur_state")).unwrap(), "4\n");
+    assert_eq!(cur(1), 300_000, "the other policy is not in the zone");
+    // Cool again: the cap goes, and performance goes back up.
+    for _ in 0..5 {
+        set(40000);
+    }
+    assert_eq!(sysfs::read(&format!("{cdev0}/cur_state")).unwrap(), "0\n");
+    assert_eq!(cur(0), 1_200_000);
+    // Root may set a state by hand.
+    sysfs::write(&format!("{cdev0}/cur_state"), "3").unwrap();
+    assert_eq!(cur(0), 600_000);
+    drop(zone);
+
     drop(registration);
     assert_eq!(EXITS.load(Ordering::Relaxed), 2);
+    assert!(
+        sysfs::read(&format!("{cdev0}/type")).is_err(),
+        "the cooling device went with its policy"
+    );
     assert!(sysfs::read("devices/system/cpu/cpufreq/policy0/related_cpus").is_err());
     assert_eq!(quick_get(CpuId::from_u32(0).unwrap()), 0);
     assert!(
