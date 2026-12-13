@@ -290,6 +290,10 @@ const TESTS: &[(&str, Test)] = &[
         rfl::a_driver_binds_and_unbinds,
     ),
     (
+        "kestrel-rfl: a PCI driver takes interrupts and does DMA",
+        rfl::a_pci_driver_takes_interrupts_and_does_dma,
+    ),
+    (
         "user mode: syscalls, exceptions, demand mapping",
         user::syscalls_and_exceptions,
     ),

@@ -231,3 +231,193 @@ pub fn a_driver_binds_and_unbinds() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// QEMU's `edu` device, for the PCI driver below (see `pci::edu`).
+mod edu_pci {
+    use alloc::string::String;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::time::Duration;
+
+    use kernel::device::Core;
+    use kernel::dma::Coherent;
+    use kernel::io::Io;
+    use kernel::pci::{self, DeviceId, DevresBar, IrqTypes};
+    use kernel::prelude::*;
+    use kernel::sync::Arc;
+    use kernel::{irq, pci_device_table};
+
+    use super::super::pci::edu;
+    use super::super::wait_until;
+
+    const IDENTIFICATION_VALUE: u32 = 0x0100_00ed;
+
+    static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+    static OUTCOME: kestrel_core::sync::SpinLock<Option<Result<String, String>>> =
+        kestrel_core::sync::SpinLock::new(None);
+
+    /// Acknowledges the device's interrupt, so its line goes quiet.
+    struct Acknowledge {
+        bar: Arc<DevresBar<0x100>>,
+    }
+
+    impl irq::Handler for Acknowledge {
+        fn handle(&self) -> irq::IrqReturn {
+            let Some(bar) = self.bar.try_access() else {
+                return irq::IrqReturn::None;
+            };
+            let status = (&*bar).read32(edu::INTERRUPT_STATUS);
+            if status == 0 {
+                return irq::IrqReturn::None;
+            }
+            (&*bar).write32(status, edu::INTERRUPT_ACKNOWLEDGE);
+            INTERRUPTS.fetch_add(1, Ordering::AcqRel);
+            irq::IrqReturn::Handled
+        }
+    }
+
+    pub(super) struct EduDriver;
+
+    pub(super) struct EduData<'bound> {
+        _irq: irq::Registration<'bound, Arc<Acknowledge>>,
+    }
+
+    // The edu device's vendor (0x1234) has no name in Linux's list; its
+    // class, "unclassified, other", is unique on Kestrel's machines.
+    pci_device_table!(
+        TABLE,
+        <EduDriver as pci::Driver>::IdInfo,
+        [(DeviceId::from_class(0x00ff00, 0xffffff), ())]
+    );
+
+    impl pci::Driver for EduDriver {
+        type IdInfo = ();
+        type Data<'bound> = EduData<'bound>;
+        const ID_TABLE: pci::IdTable<()> = &TABLE;
+
+        fn probe<'bound>(
+            pdev: &'bound pci::Device<Core<'_>>,
+            _info: Option<&'bound ()>,
+        ) -> impl PinInit<EduData<'bound>, Error> + 'bound {
+            kernel::init::pin_init_from_fn(move || {
+                if pdev.vendor_id().as_raw() != edu::VENDOR || pdev.device_id() != edu::DEVICE {
+                    return Err(ENODEV);
+                }
+                pdev.enable_device_mem()?;
+                pdev.set_master();
+                let bar = Arc::new(
+                    pdev.iomap_region_sized::<0x100>(0, c"edu")?.into_devres()?,
+                    GFP_KERNEL,
+                )?;
+                let vectors = pdev.alloc_irq_vectors(1, 1, IrqTypes::all())?;
+                let kind = vectors.irq_type();
+                let registration = irq::Registration::new(
+                    vectors.index(0)?.into(),
+                    irq::Flags::SHARED,
+                    c"edu-rfl",
+                    Arc::new(Acknowledge { bar: bar.clone() }, GFP_KERNEL)?,
+                )
+                .__pinned_init()?;
+                *OUTCOME.lock() = Some(exercise(pdev, &bar, kind));
+                Ok(EduData { _irq: registration })
+            })
+        }
+    }
+
+    /// What the driver checks once it is set up: the registers, an
+    /// interrupt, and a round trip of DMA through the device's buffer.
+    fn exercise(
+        pdev: &pci::Device<Core<'_>>,
+        bar: &DevresBar<0x100>,
+        kind: pci::IrqType,
+    ) -> Result<String, String> {
+        let bar = bar.try_access().ok_or("the BAR went away")?;
+        let bar = &*bar;
+        let id = bar.read32(edu::IDENTIFICATION);
+        check!(id == IDENTIFICATION_VALUE, "identification {id:#x}");
+        bar.write32(0x5a5a_0000, edu::LIVENESS);
+        check!(
+            bar.read32(edu::LIVENESS) == !0x5a5a_0000u32,
+            "the liveness register did not invert"
+        );
+        bar.write32(1, edu::INTERRUPT_RAISE);
+        check!(
+            wait_until(Duration::from_secs(1), || INTERRUPTS
+                .load(Ordering::Acquire)
+                >= 1),
+            "no {kind:?} interrupt"
+        );
+
+        let dev = (**pdev).as_ref();
+        let pattern: alloc::vec::Vec<u8> = (0..4096u32).map(|at| (at % 253) as u8).collect();
+        let out = Coherent::from_slice(dev, &pattern, GFP_KERNEL)
+            .map_err(|error| alloc::format!("a DMA buffer: {error:?}"))?;
+        let back = Coherent::<u8>::zeroed_slice(dev, 4096, GFP_KERNEL)
+            .map_err(|error| alloc::format!("a DMA buffer: {error:?}"))?;
+        let copy = |source: u64, destination: u64, to_memory: bool| {
+            bar.write64(source, edu::DMA_SOURCE);
+            bar.write64(destination, edu::DMA_DESTINATION);
+            bar.write64(4096, edu::DMA_COUNT);
+            let direction = if to_memory { edu::DMA_TO_MEMORY } else { 0 };
+            bar.write64(edu::DMA_START | direction, edu::DMA_COMMAND);
+            wait_until(Duration::from_secs(2), || {
+                bar.read64(edu::DMA_COMMAND) & edu::DMA_START == 0
+            })
+        };
+        check!(
+            copy(out.dma_address(), edu::BUFFER, false)
+                && copy(edu::BUFFER, back.dma_address(), true),
+            "the device did not finish copying"
+        );
+        let mut got = alloc::vec![0u8; 4096];
+        back.read_slice(0, &mut got)
+            .map_err(|error| alloc::format!("{error:?}"))?;
+        check!(
+            got == pattern,
+            "the data did not come back through the device"
+        );
+        Ok(alloc::format!(
+            "{kind:?} interrupt, 4 KiB through the device by DMA"
+        ))
+    }
+
+    pub(super) fn take_outcome() -> Option<Result<String, String>> {
+        OUTCOME.lock().take()
+    }
+}
+
+static EDU_DRIVER: kernel::pci::Adapter<edu_pci::EduDriver> = kernel::pci::Adapter::new("edu-rfl");
+
+/// A PCI driver written against Linux's API binds QEMU's `edu` device on
+/// a bus of its own: it maps its registers, takes its interrupt (MSI on
+/// x86, the legacy pin on AArch64) and copies through it by DMA, then
+/// lets it go.
+pub fn a_pci_driver_takes_interrupts_and_does_dma() -> Result<(), String> {
+    if kestrel_core::pci::find(super::pci::edu::VENDOR, super::pci::edu::DEVICE).is_none() {
+        kestrel_core::kprintln!("        (no edu device on this machine; not exercised)");
+        return Ok(());
+    }
+    if !kestrel_core::dma::available() {
+        kestrel_core::kprintln!("        (no IOMMU on this machine; not exercised)");
+        return Ok(());
+    }
+    let bus: &'static kernel::pci::Bus = Box::leak(Box::new(kernel::pci::Bus::new()));
+    bus.register(&EDU_DRIVER);
+    bus.populate();
+    let bound = bus
+        .devices()
+        .into_iter()
+        .any(|(_, _, driver)| driver == Some("edu-rfl"));
+    let outcome = edu_pci::take_outcome();
+    bus.unregister("edu-rfl");
+    check!(bound, "the driver did not bind: {:?}", outcome);
+    let summary = outcome.ok_or("the driver did not run")??;
+    kestrel_core::kprintln!("        ({summary})");
+    // Unbound, the function is free for the core's own tests again.
+    let info = kestrel_core::pci::find(super::pci::edu::VENDOR, super::pci::edu::DEVICE)
+        .ok_or("the edu device went away")?;
+    check!(
+        kestrel_core::pci::PciFunction::claim(info.address).is_ok(),
+        "the function was not given back"
+    );
+    Ok(())
+}
