@@ -134,24 +134,29 @@ fn cpu_node(tree: Fdt<'static>, hardware_id: u64) -> Option<FwNode> {
 }
 
 /// Make the devices `cpu0`, `cpu1` and so on for the CPUs that have
-/// started, each with its node in `tree` (Linux's `register_cpu`).
-pub fn register(tree: Fdt<'static>) {
+/// started (Linux's `register_cpu`), each with its node in the device
+/// tree if there is one; a PC has its CPUs without one.
+pub fn register(tree: Option<Fdt<'static>>) {
     let ids: Vec<u64> = (0..core_cpu::count())
         .map_while(core_cpu::hardware_id)
         .collect();
-    register_ids(tree, &ids);
+    register_in(tree, &ids);
 }
 
 /// [`register`] for CPUs with the hardware ids `ids`, by number: what
 /// host tests use, as they have no CPUs of their own.
 #[doc(hidden)]
 pub fn register_ids(tree: Fdt<'static>, ids: &[u64]) {
+    register_in(Some(tree), ids);
+}
+
+fn register_in(tree: Option<Fdt<'static>>, ids: &[u64]) {
     let devices: Vec<Option<&'static Device>> = ids
         .iter()
         .enumerate()
         .map(|(index, &id)| {
             let name = CString::try_from_fmt(format_args!("cpu{index}")).ok()?;
-            let node = cpu_node(tree, id);
+            let node = tree.and_then(|tree| cpu_node(tree, id));
             let device: &'static Device =
                 Box::leak(Box::new(Device::from_inner(DeviceInner::new(name, node))));
             Some(device)

@@ -13,6 +13,9 @@ use kestrel_core::boot;
 /// the scheduler and the executors: drivers sleep, and interrupt
 /// handlers run on the executors.
 pub fn start() {
+    // The CPUs' devices, with their nodes for drivers that look at them
+    // (cpufreq).
+    kernel::cpu::register(boot::device_tree());
     if let Some(tree) = boot::device_tree() {
         // Clocks of a fixed rate first, as Linux's of_clk_init: every
         // other clock and many devices name them.
@@ -26,8 +29,6 @@ pub fn start() {
                 kestrel_core::info!("pm_domain: {domains} PSCI power domains, always on");
             }
         }
-        // The CPUs' devices, for drivers that find a CPU's node (cpufreq).
-        kernel::cpu::register(tree);
         let count = kernel::platform::BUS.populate(tree);
         kestrel_core::info!("platform: {count} devices in the device tree");
     }
