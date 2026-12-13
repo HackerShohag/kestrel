@@ -141,6 +141,14 @@ pub enum Source {
     /// An interrupt of a controller with an interrupt [`domain`], by its
     /// virtual number.
     Virtual(u32),
+    /// An interrupt of a bound PCI function (by its requester identifier
+    /// on segment 0): its legacy pin, its MSI, or MSI-X table entry
+    /// `entry`.
+    Pci {
+        requester: u16,
+        kind: crate::pci::IrqType,
+        entry: u16,
+    },
     /// Something Kestrel cannot route.
     Unsupported,
 }
@@ -152,6 +160,11 @@ impl Source {
             Source::Spi { number, .. } => number + 32,
             Source::Isa(irq) => u32::from(irq),
             Source::Virtual(virq) => virq,
+            // Linux numbers these from the interrupt domain of the bridge;
+            // a number of its own for each function and entry.
+            Source::Pci {
+                requester, entry, ..
+            } => 0x1_0000 + u32::from(requester) * 0x800 + u32::from(entry),
             Source::Unsupported => 0,
         }
     }
@@ -392,6 +405,11 @@ mod backend {
         pub(super) fn claim(source: Source, flow_type: u32) -> Result<Line> {
             match source {
                 Source::Virtual(virq) => VirqDesc::claim(virq, flow_type).map(Line::Virtual),
+                Source::Pci {
+                    requester,
+                    kind,
+                    entry,
+                } => crate::pci::irq_line(requester, kind, entry).map(Line::Core),
                 #[cfg(target_arch = "aarch64")]
                 Source::Spi { number, level } => IrqLine::spi(number, level)
                     .map(Line::Core)

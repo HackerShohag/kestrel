@@ -58,6 +58,13 @@ pub trait AnyDriver<B: BusType>: Sync {
     fn match_name(&self, name: &CStr) -> bool {
         name.to_bytes() == self.name().as_bytes()
     }
+    /// Which entry of the driver's table a device without a node matches
+    /// by what its bus knows of it (a PCI function's vendor, device and
+    /// class), before its name is tried.
+    fn match_base(&self, base: &B::Base) -> Option<usize> {
+        let _ = base;
+        None
+    }
     #[doc(hidden)]
     fn bind(&self, base: B::Base, id: Option<usize>) -> Result<Binding>;
 }
@@ -342,8 +349,11 @@ impl<B: BusType> Bus<B> {
                             Some(id) => Some(id),
                             None => continue,
                         },
-                        (None, None) if driver.match_name(match_name) => None,
-                        (None, None) => continue,
+                        (None, None) => match driver.match_base(&base) {
+                            Some(id) => Some(id),
+                            None if driver.match_name(match_name) => None,
+                            None => continue,
+                        },
                     };
                     // The driver runs with no lock held.
                     match driver.bind(base.clone(), id) {

@@ -481,12 +481,42 @@ impl DmaDevice {
 
 /// What a device's allocations share: its streams, claimed from the core,
 /// and the IO address space they are attached to. The device keeps a
-/// weak reference, so the claim lasts while an allocation does.
+/// weak reference, so the claim lasts while an allocation does. A PCI
+/// function's context is made by `set_master` and held while its driver
+/// is bound; the function itself is the claim.
 pub(crate) struct Context {
     #[cfg(target_os = "none")]
     space: kestrel_core::dma::DmaSpace,
     #[cfg(target_os = "none")]
-    _master: kestrel_core::dma::DmaMaster,
+    _master: Option<kestrel_core::dma::DmaMaster>,
+}
+
+/// Give PCI function `function`, which `dev` is, a DMA context: a space of
+/// its own, attached. Returns the one it has if it has one.
+#[cfg(target_os = "none")]
+pub(crate) fn pci_context(
+    dev: &device::Device<Bound>,
+    function: &kestrel_core::pci::PciFunction,
+) -> Result<Arc<Context>> {
+    let mut held = dev.dma_context().lock();
+    if let Some(context) = held.upgrade() {
+        return Ok(context);
+    }
+    let context = Arc::new(backend::pci_context(function)?);
+    *held = Arc::downgrade(&context);
+    Ok(context)
+}
+
+/// The same for a simulated PCI function: it is always behind an IOMMU.
+#[cfg(not(target_os = "none"))]
+pub(crate) fn pci_context(dev: &device::Device<Bound>) -> Result<Arc<Context>> {
+    let mut held = dev.dma_context().lock();
+    if let Some(context) = held.upgrade() {
+        return Ok(context);
+    }
+    let context = Arc::new(Context {});
+    *held = Arc::downgrade(&context);
+    Ok(context)
 }
 
 /// The device's context, made on first use.
@@ -525,7 +555,16 @@ mod backend {
         space.attach_master(&master).map_err(error)?;
         Ok(Context {
             space,
-            _master: master,
+            _master: Some(master),
+        })
+    }
+
+    pub(super) fn pci_context(function: &kestrel_core::pci::PciFunction) -> Result<Context> {
+        let space = DmaSpace::new().map_err(error)?;
+        space.attach(function).map_err(error)?;
+        Ok(Context {
+            space,
+            _master: None,
         })
     }
 

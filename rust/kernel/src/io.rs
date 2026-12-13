@@ -147,6 +147,12 @@ impl RawIo {
         }
     }
 
+    /// Registers the core already claimed (a PCI function's BAR).
+    #[cfg(target_os = "none")]
+    pub(crate) fn from_core(mem: kestrel_core::io::IoMem) -> RawIo {
+        RawIo { mem }
+    }
+
     /// The size of the range.
     pub fn len(&self) -> usize {
         self.mem.len()
