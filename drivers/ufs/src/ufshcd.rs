@@ -22,9 +22,9 @@
 //!
 //! Differences from Linux, all on the side of doing less:
 //! - Single doorbell mode only (no MCQ), no interrupt aggregation, no
-//!   power management, no WriteBooster, no crypto, no task management:
-//!   a command that times out is cleared from the list (UTRLCLR) without
-//!   an ABORT TASK, and there is no host reset.
+//!   power management, no WriteBooster, no crypto. Of task management,
+//!   QUERY TASK and ABORT TASK, for a command that times out; if that
+//!   fails the host is reset and restored (`ufshcd_reset_and_restore`).
 //! - The link stays in the power mode link startup leaves it in.
 //! - Data goes through one DMA buffer per slot, of [`MAX_TRANSFER`]
 //!   bytes, described by one PRD entry.
@@ -40,6 +40,7 @@ use kernel::dma::Coherent;
 use kernel::irq;
 use kernel::prelude::*;
 use kernel::scsi::{self, Command, DataDirection, HostConfig, HostTemplate};
+use kernel::sync::Mutex;
 use kernel::time::Delta;
 use kernel::time::delay::fsleep;
 use kestrel_core::sync::SpinLock;
@@ -67,6 +68,12 @@ const QUERY_REQ_TIMEOUT_MS: u32 = 1500;
 const FDEVICEINIT_COMPL_TIMEOUT_MS: u32 = 1500;
 const DME_LINKSTARTUP_RETRIES: u32 = 3;
 const UIC_CMD_TIMEOUT_MS: u32 = 500;
+/// Linux's `TM_CMD_TIMEOUT`.
+const TM_CMD_TIMEOUT_MS: u32 = 100;
+/// Linux's `MAX_HOST_RESET_RETRIES`.
+const MAX_HOST_RESET_RETRIES: u32 = 5;
+/// The task management slot this driver uses: one request at a time.
+const TM_SLOT: usize = 0;
 
 /// The interrupts the core handles; UIC command completion is polled.
 const UFSHCD_ENABLE_INTRS: u32 = UTP_TRANSFER_REQ_COMPL | UTP_TASK_REQ_COMPL | UFSHCD_ERROR_MASK;
@@ -149,6 +156,10 @@ pub struct Hba {
     errors_reported: core::sync::atomic::AtomicU32,
     /// No interrupt reaches the driver: completions are polled.
     polled: core::sync::atomic::AtomicBool,
+    /// One task management request at a time.
+    tm: Mutex<()>,
+    /// A host reset is under way: new commands are told to wait.
+    resetting: core::sync::atomic::AtomicBool,
 }
 
 /// Wait up to `timeout_ms` for `done`, looking every `interval_us`.
@@ -214,6 +225,8 @@ impl Hba {
             }),
             errors_reported: core::sync::atomic::AtomicU32::new(0),
             polled: core::sync::atomic::AtomicBool::new(false),
+            tm: Mutex::__new(()),
+            resetting: core::sync::atomic::AtomicBool::new(false),
         };
         hba.host_memory_configure()?;
         Ok(Arc::new(hba))
@@ -703,6 +716,147 @@ impl Hba {
         Ok(())
     }
 
+    /// Run a task management request (`__ufshcd_issue_tm_cmd`): `function`
+    /// for task `task_tag` of logical unit `lun` (its UPIU number).
+    /// Returns the device's service response.
+    fn issue_tm_cmd(&self, lun: u8, task_tag: u8, function: u8) -> Result<u8> {
+        let _one = self.tm.lock();
+        let at = TM_SLOT * UTMRD_SIZE;
+        let mut desc = [0u8; UTMRD_SIZE];
+        // The interrupt bit of the header's first word.
+        desc[UTRD_FLAGS] = 1;
+        desc[UTRD_OCS] = OCS_INVALID_COMMAND_STATUS;
+        let request = &mut desc[UTMRD_REQUEST..UTMRD_RESPONSE];
+        request[UPIU_TRANSACTION_CODE] = UPIU_TRANSACTION_TASK_REQ;
+        request[UPIU_LUN] = lun;
+        request[UPIU_TASK_TAG] = TM_SLOT as u8;
+        request[UPIU_TM_FUNCTION] = function;
+        request[UPIU_TM_INPUT_PARAM1..UPIU_TM_INPUT_PARAM1 + 4]
+            .copy_from_slice(&u32::from(lun).to_be_bytes());
+        request[UPIU_TM_INPUT_PARAM2..UPIU_TM_INPUT_PARAM2 + 4]
+            .copy_from_slice(&u32::from(task_tag).to_be_bytes());
+        self.utmrdl.write_slice(at, &desc)?;
+        self.writel(1 << TM_SLOT, REG_UTP_TASK_REQ_DOOR_BELL)?;
+        let done = poll(TM_CMD_TIMEOUT_MS, 100, || {
+            Ok(self.readl(REG_UTP_TASK_REQ_DOOR_BELL)? & (1 << TM_SLOT) == 0)
+        })?;
+        if !done {
+            pr_err!(
+                "{}: task management function {function:#x} timed out\n",
+                self.name
+            );
+            // `ufshcd_clear_tm_cmd`.
+            self.writel(!(1u32 << TM_SLOT), REG_UTP_TASK_REQ_LIST_CLEAR)?;
+            self.wait_for_register(REG_UTP_TASK_REQ_DOOR_BELL, 1 << TM_SLOT, 0, 1000, 1000)?;
+            return Err(ETIMEDOUT);
+        }
+        let mut ocs = [0u8];
+        self.utmrdl.read_slice(at + UTRD_OCS, &mut ocs)?;
+        if ocs[0] & MASK_OCS != OCS_SUCCESS {
+            pr_err!(
+                "{}: task management function {function:#x}: OCS {:#x}\n",
+                self.name,
+                ocs[0]
+            );
+            return Err(EIO);
+        }
+        let mut output = [0u8; 4];
+        self.utmrdl
+            .read_slice(at + UTMRD_RESPONSE + UPIU_TM_OUTPUT_PARAM1, &mut output)?;
+        Ok(output[3])
+    }
+
+    /// Linux's `ufshcd_try_to_abort_task`: ask the device whether it
+    /// holds the task in `slot` (whose task tag is the slot) until it
+    /// says so or the controller lets the slot go, then abort it in the
+    /// device and clear the slot.
+    fn try_to_abort_task(&self, lun: u8, slot: usize) -> Result {
+        let mut pending = false;
+        for _ in 0..100 {
+            match self.issue_tm_cmd(lun, slot as u8, UFS_QUERY_TASK)? {
+                UPIU_TASK_MANAGEMENT_FUNC_SUCCEEDED => {
+                    pending = true;
+                    break;
+                }
+                UPIU_TASK_MANAGEMENT_FUNC_COMPL => {
+                    // Not in the device. If the controller has let it go
+                    // too, it finished; otherwise it may yet reach the
+                    // device: ask again.
+                    let mut slots = self.slots.lock();
+                    if self.readl(REG_UTP_TRANSFER_REQ_DOOR_BELL)? & (1 << slot) == 0 {
+                        let _ = self.complete_finished(&mut slots);
+                        return Ok(());
+                    }
+                    drop(slots);
+                    fsleep(Delta::from_micros(200));
+                }
+                response => {
+                    pr_err!(
+                        "{}: QUERY TASK of slot {slot}: service response {response:#x}\n",
+                        self.name
+                    );
+                    return Err(EIO);
+                }
+            }
+        }
+        if !pending {
+            return Err(EBUSY);
+        }
+        match self.issue_tm_cmd(lun, slot as u8, UFS_ABORT_TASK)? {
+            UPIU_TASK_MANAGEMENT_FUNC_COMPL => self.clear_slot(slot),
+            response => {
+                pr_err!(
+                    "{}: ABORT TASK of slot {slot}: service response {response:#x}\n",
+                    self.name
+                );
+                Err(EIO)
+            }
+        }
+    }
+
+    /// Linux's `ufshcd_reset_and_restore`: reset the controller and the
+    /// device and bring the link up again, failing every command that
+    /// was outstanding. The link comes back in the mode link startup
+    /// leaves, as at probe.
+    pub fn reset_and_restore(&self) -> Result {
+        use core::sync::atomic::Ordering;
+        self.resetting.store(true, Ordering::Release);
+        let mut result = Err(EIO);
+        for _ in 0..MAX_HOST_RESET_RETRIES {
+            // `ufshcd_host_reset_and_restore`: the controller lets go of
+            // every list in reset; then what was outstanding is failed.
+            let _ = self.stop();
+            let lost: Vec<Arc<Command>> = {
+                let mut slots = self.slots.lock();
+                slots.outstanding = 0;
+                slots.commands.iter_mut().filter_map(Option::take).collect()
+            };
+            for cmd in lost {
+                cmd.done(Err(EIO));
+            }
+            match self.variant.device_reset(self) {
+                Err(error) if error != EOPNOTSUPP => {
+                    pr_err!("{}: device reset failed: {error:?}\n", self.name)
+                }
+                _ => {}
+            }
+            result = self
+                .enable()
+                .and_then(|()| self.link_startup())
+                .and_then(|()| self.verify_dev_init())
+                .and_then(|()| self.complete_dev_init());
+            if result.is_ok() {
+                break;
+            }
+        }
+        self.resetting.store(false, Ordering::Release);
+        match result {
+            Ok(()) => pr_info!("{}: host reset and restored\n", self.name),
+            Err(error) => pr_err!("{}: host reset failed: {error:?}\n", self.name),
+        }
+        result
+    }
+
     /// Have commands finish by polling ([`HostTemplate::mq_poll`]), for a
     /// controller whose interrupt does not reach the driver. Before
     /// [`add_scsi_host`](Hba::add_scsi_host).
@@ -848,6 +1002,9 @@ impl Hba {
 impl HostTemplate for Hba {
     /// Linux's `ufshcd_queuecommand`.
     fn queuecommand(&self, cmd: Arc<Command>) -> Result {
+        if self.resetting.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(EBUSY);
+        }
         let tag = cmd.tag() as usize;
         if tag >= self.can_queue as usize {
             return Err(EINVAL);
@@ -889,9 +1046,10 @@ impl HostTemplate for Hba {
         self.complete_finished(&mut slots).unwrap_or(0)
     }
 
-    /// Clear a command that timed out (Linux's `ufshcd_abort`, without
-    /// the ABORT TASK request). A command that had finished without an
-    /// interrupt is completed instead.
+    /// Abort a command that timed out (Linux's `ufshcd_abort`): a
+    /// command that had finished without an interrupt is completed
+    /// instead; otherwise the device is asked to drop it and the slot is
+    /// cleared.
     fn eh_abort_handler(&self, cmd: &Command) -> Result {
         let slot = cmd.tag() as usize + 1;
         {
@@ -902,12 +1060,25 @@ impl HostTemplate for Hba {
             }
         }
         pr_warn!(
-            "{}: clearing tag {} (opcode {:#x})\n",
+            "{}: aborting tag {} (opcode {:#x})\n",
             self.name,
             cmd.tag(),
             cmd.cdb()[0]
         );
-        self.clear_slot(slot)
+        let result = self.try_to_abort_task(scsi_to_upiu_lun(cmd.lun()), slot);
+        if let Err(error) = result {
+            pr_err!(
+                "{}: abort of tag {} failed: {error:?}\n",
+                self.name,
+                cmd.tag()
+            );
+        }
+        result
+    }
+
+    /// Linux's `eh_host_reset_handler` for UFS (`ufshcd_eh_host_reset_handler`).
+    fn eh_host_reset_handler(&self) -> Result {
+        self.reset_and_restore()
     }
 }
 

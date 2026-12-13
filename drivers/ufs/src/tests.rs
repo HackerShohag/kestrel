@@ -43,6 +43,12 @@ pub(crate) struct Controller {
     seen: SpinLock<Vec<(u8, u8)>>,
     /// READ(10) commands are taken and never finished.
     hang_reads: AtomicBool,
+    /// ABORT TASK fails (the device's service response).
+    refuse_abort: AtomicBool,
+    /// Task management requests: function and task tag, in order.
+    tm_seen: SpinLock<Vec<(u8, u8)>>,
+    /// Times the controller was enabled.
+    enables: AtomicU32,
     irq: AtomicU32,
     /// The thread that raises the interrupt.
     work: SpinLock<Option<mpsc::Sender<u32>>>,
@@ -86,6 +92,9 @@ impl Controller {
             device_init_set: AtomicBool::new(false),
             seen: SpinLock::new(Vec::new()),
             hang_reads: AtomicBool::new(false),
+            refuse_abort: AtomicBool::new(false),
+            tm_seen: SpinLock::new(Vec::new()),
+            enables: AtomicU32::new(0),
             irq: AtomicU32::new(irq),
             work: SpinLock::new(None),
             uic: SpinLock::new(Vec::new()),
@@ -112,11 +121,39 @@ impl Controller {
             REG_CONTROLLER_ENABLE => {
                 set_reg(region, offset, value & CONTROLLER_ENABLE);
                 let status = if value & CONTROLLER_ENABLE != 0 {
+                    self.enables.fetch_add(1, Ordering::Relaxed);
                     UFSHCD_STATUS_READY
                 } else {
+                    // In reset the controller lets go of every request.
+                    for register in [
+                        REG_UTP_TRANSFER_REQ_DOOR_BELL,
+                        REG_UTP_TRANSFER_REQ_LIST_RUN_STOP,
+                        REG_UTP_TASK_REQ_DOOR_BELL,
+                        REG_UTP_TASK_REQ_LIST_RUN_STOP,
+                    ] {
+                        set_reg(region, register, 0);
+                    }
                     0
                 };
                 set_reg(region, REG_CONTROLLER_STATUS, status);
+            }
+            REG_UTP_TASK_REQ_DOOR_BELL => {
+                assert_eq!(
+                    reg(region, REG_UTP_TASK_REQ_LIST_RUN_STOP),
+                    1,
+                    "a task request before the task list runs"
+                );
+                for slot in 0..8 {
+                    if value & (1 << slot) != 0 {
+                        self.run_task(region, slot);
+                    }
+                }
+                let status = reg(region, REG_INTERRUPT_STATUS);
+                set_reg(region, REG_INTERRUPT_STATUS, status | UTP_TASK_REQ_COMPL);
+            }
+            REG_UTP_TASK_REQ_LIST_CLEAR => {
+                let bell = reg(region, REG_UTP_TASK_REQ_DOOR_BELL);
+                set_reg(region, REG_UTP_TASK_REQ_DOOR_BELL, bell & value);
             }
             REG_INTERRUPT_STATUS => {
                 let status = reg(region, offset);
@@ -166,6 +203,40 @@ impl Controller {
             _ => return None,
         }
         Some(0)
+    }
+
+    /// A task management request in `slot` of the task list: QUERY TASK
+    /// says whether the task's transfer request is still in the
+    /// controller (the model's device holds whatever its controller
+    /// does); ABORT TASK leaves the request for the driver to clear.
+    fn run_task(&self, region: &Region, slot: usize) {
+        let list = u64::from(reg(region, REG_UTP_TASK_REQ_LIST_BASE_L))
+            | u64::from(reg(region, REG_UTP_TASK_REQ_LIST_BASE_H)) << 32;
+        let at = list + (slot * UTMRD_SIZE) as u64;
+        let desc = device_read(at, UTMRD_SIZE).expect("the task descriptor is in DMA memory");
+        assert_eq!(desc[UTRD_OCS], OCS_INVALID_COMMAND_STATUS);
+        let request = &desc[UTMRD_REQUEST..UTMRD_RESPONSE];
+        assert_eq!(request[UPIU_TRANSACTION_CODE], UPIU_TRANSACTION_TASK_REQ);
+        let be32 = |at: usize| u32::from_be_bytes(request[at..at + 4].try_into().unwrap());
+        assert_eq!(be32(UPIU_TM_INPUT_PARAM1), u32::from(request[UPIU_LUN]));
+        let (function, task) = (request[UPIU_TM_FUNCTION], be32(UPIU_TM_INPUT_PARAM2) as u8);
+        self.tm_seen.lock().push((function, task));
+        let held = reg(region, REG_UTP_TRANSFER_REQ_DOOR_BELL) & (1 << task) != 0;
+        let response = match function {
+            UFS_QUERY_TASK if held => UPIU_TASK_MANAGEMENT_FUNC_SUCCEEDED,
+            UFS_QUERY_TASK => UPIU_TASK_MANAGEMENT_FUNC_COMPL,
+            UFS_ABORT_TASK if self.refuse_abort.load(Ordering::Relaxed) => {
+                UPIU_TASK_MANAGEMENT_FUNC_FAILED
+            }
+            UFS_ABORT_TASK => UPIU_TASK_MANAGEMENT_FUNC_COMPL,
+            _ => UPIU_TASK_MANAGEMENT_FUNC_NOT_SUPPORTED,
+        };
+        let mut upiu = [0u8; 32];
+        upiu[UPIU_TRANSACTION_CODE] = UPIU_TRANSACTION_TASK_RSP;
+        upiu[UPIU_TASK_TAG] = request[UPIU_TASK_TAG];
+        upiu[UPIU_TM_OUTPUT_PARAM1 + 3] = response;
+        assert!(device_write(at + UTMRD_RESPONSE as u64, &upiu));
+        assert!(device_write(at + UTRD_OCS as u64, &[OCS_SUCCESS]));
     }
 
     /// The controller's side of a doorbell: run each request rung; true
@@ -585,8 +656,46 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
         0,
         "the slot was cleared"
     );
+    // The device was asked whether it held the read, then to abort it:
+    // tag 0 is slot 1.
+    assert_eq!(
+        *ufs.tm_seen.lock(),
+        [(UFS_QUERY_TASK, 1), (UFS_ABORT_TASK, 1)]
+    );
     ufs.hang_reads.store(false, Ordering::Relaxed);
     assert_eq!(disk.read(4, 1).unwrap(), vec![0xee; BLOCK_SIZE]);
+
+    // An abort the device refuses: the host is reset and restored (the
+    // controller enabled again, the device greeted again with NOP OUT
+    // and fDeviceInit), and the disk reads again afterwards.
+    let enables = ufs.enables.load(Ordering::Relaxed);
+    let nops = |seen: &[(u8, u8)]| {
+        seen.iter()
+            .filter(|&&(code, _)| code == UPIU_TRANSACTION_NOP_OUT)
+            .count()
+    };
+    let nops_before = nops(&ufs.seen.lock());
+    ufs.tm_seen.lock().clear();
+    ufs.refuse_abort.store(true, Ordering::Relaxed);
+    ufs.hang_reads.store(true, Ordering::Relaxed);
+    assert!(disk.read(0, 1).is_err(), "a hung read fails");
+    assert_eq!(
+        *ufs.tm_seen.lock(),
+        [(UFS_QUERY_TASK, 1), (UFS_ABORT_TASK, 1)]
+    );
+    assert_eq!(
+        ufs.enables.load(Ordering::Relaxed),
+        enables + 1,
+        "one host reset"
+    );
+    assert!(
+        nops(&ufs.seen.lock()) > nops_before,
+        "the device was greeted again"
+    );
+    assert_eq!(reg(&ufs.region, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP), 1);
+    ufs.refuse_abort.store(false, Ordering::Relaxed);
+    ufs.hang_reads.store(false, Ordering::Relaxed);
+    assert_eq!(disk.read(5, 1).unwrap(), vec![5; BLOCK_SIZE]);
 
     // The read-only controller, which has no interrupt: its commands
     // finish by polling; its disk refuses writes, and no command that

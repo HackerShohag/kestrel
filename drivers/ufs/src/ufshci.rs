@@ -35,6 +35,8 @@ pub const REG_UTP_TRANSFER_REQ_LIST_CLEAR: usize = 0x5c;
 pub const REG_UTP_TRANSFER_REQ_LIST_RUN_STOP: usize = 0x60;
 pub const REG_UTP_TASK_REQ_LIST_BASE_L: usize = 0x70;
 pub const REG_UTP_TASK_REQ_LIST_BASE_H: usize = 0x74;
+pub const REG_UTP_TASK_REQ_DOOR_BELL: usize = 0x78;
+pub const REG_UTP_TASK_REQ_LIST_CLEAR: usize = 0x7c;
 pub const REG_UTP_TASK_REQ_LIST_RUN_STOP: usize = 0x80;
 pub const REG_UIC_COMMAND: usize = 0x90;
 pub const REG_UIC_COMMAND_ARG_1: usize = 0x94;
@@ -150,9 +152,11 @@ pub const PRDT_DATA_BYTE_COUNT_MAX: usize = 256 * 1024;
 /// UPIU transaction codes.
 pub const UPIU_TRANSACTION_NOP_OUT: u8 = 0x00;
 pub const UPIU_TRANSACTION_COMMAND: u8 = 0x01;
+pub const UPIU_TRANSACTION_TASK_REQ: u8 = 0x04;
 pub const UPIU_TRANSACTION_QUERY_REQ: u8 = 0x16;
 pub const UPIU_TRANSACTION_NOP_IN: u8 = 0x20;
 pub const UPIU_TRANSACTION_RESPONSE: u8 = 0x21;
+pub const UPIU_TRANSACTION_TASK_RSP: u8 = 0x24;
 pub const UPIU_TRANSACTION_QUERY_RSP: u8 = 0x36;
 pub const UPIU_TRANSACTION_REJECT_UPIU: u8 = 0x3f;
 
@@ -219,3 +223,28 @@ pub const fn scsi_to_upiu_lun(lun: u64) -> u8 {
         (lun & UFS_UPIU_MAX_UNIT_NUM_ID) as u8
     }
 }
+
+/// A task management request descriptor (`struct utp_task_req_desc`):
+/// the header (interrupt bit and OCS as in a transfer request's), then
+/// the request UPIU and room for the response UPIU.
+pub const UTMRD_SIZE: usize = 80;
+pub const UTMRD_REQUEST: usize = 16;
+pub const UTMRD_RESPONSE: usize = 48;
+/// In the request UPIU: the task management function (header byte 5),
+/// then input parameters 1 (the LUN) and 2 (the task tag), big-endian.
+pub const UPIU_TM_FUNCTION: usize = 5;
+pub const UPIU_TM_INPUT_PARAM1: usize = 12;
+pub const UPIU_TM_INPUT_PARAM2: usize = 16;
+/// In the response UPIU: output parameter 1, whose low byte is the
+/// service response.
+pub const UPIU_TM_OUTPUT_PARAM1: usize = 12;
+
+/// Task management functions.
+pub const UFS_ABORT_TASK: u8 = 0x01;
+pub const UFS_QUERY_TASK: u8 = 0x80;
+
+/// Task management service responses.
+pub const UPIU_TASK_MANAGEMENT_FUNC_COMPL: u8 = 0x00;
+pub const UPIU_TASK_MANAGEMENT_FUNC_NOT_SUPPORTED: u8 = 0x04;
+pub const UPIU_TASK_MANAGEMENT_FUNC_FAILED: u8 = 0x05;
+pub const UPIU_TASK_MANAGEMENT_FUNC_SUCCEEDED: u8 = 0x08;
