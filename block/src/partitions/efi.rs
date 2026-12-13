@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 
 // Copyright 2000,2001,2002,2004 Dell Inc.
 
-// Translated from Linux 7.3.5's block/partitions/efi.c and efi.h
-// (GPL-2.0-or-later, by Matt Domsch and others).
+// Translated from Linux 7.3.5's block/partitions/efi.c and efi.h (by Matt
+// Domsch and others), which are GPL-2.0-or-later; this translation uses
+// them under version 2, as the rest of the tree is.
 
 //! EFI GUID partition tables (GPT).
 //!
