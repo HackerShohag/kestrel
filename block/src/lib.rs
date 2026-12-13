@@ -24,6 +24,7 @@
 extern crate alloc;
 
 pub mod cache;
+pub mod genhd;
 pub mod partitions;
 #[cfg(target_os = "none")]
 pub mod ramdisk;

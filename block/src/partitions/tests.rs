@@ -24,15 +24,15 @@ const LINUX_DATA: [u8; 16] = guid(
 
 /// One partition to put in an image: its first and last logical block,
 /// and its name.
-struct Entry {
-    first: u64,
-    last: u64,
-    name: &'static str,
+pub(crate) struct Entry {
+    pub first: u64,
+    pub last: u64,
+    pub name: &'static str,
 }
 
 /// A GPT disk of `lbas` logical blocks of `lba` bytes, with 128 entries
 /// after each header, as `sgdisk` makes them.
-fn image(lba: usize, lbas: u64, entries: &[Entry]) -> Vec<u8> {
+pub(crate) fn image(lba: usize, lbas: u64, entries: &[Entry]) -> Vec<u8> {
     let mut disk = vec![0u8; lba * lbas as usize];
     // Protective MBR: one record of type 0xee from LBA 1.
     disk[446 + 4] = 0xee;
@@ -85,7 +85,7 @@ fn disk_of(image: Vec<u8>, sector: usize) -> Arc<dyn Device> {
     disk
 }
 
-const TWO: [Entry; 2] = [
+pub(crate) const TWO: [Entry; 2] = [
     Entry {
         first: 8,
         last: 15,

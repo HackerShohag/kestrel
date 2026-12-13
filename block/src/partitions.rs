@@ -190,4 +190,4 @@ impl Device for PartitionDevice {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
