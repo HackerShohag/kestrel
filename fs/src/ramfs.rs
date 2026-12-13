@@ -49,6 +49,43 @@ enum Content {
     },
     Link(String),
     Node,
+    /// What a kernel object shows and takes (a sysfs attribute).
+    Attribute(Arc<dyn Attribute>),
+}
+
+/// A file whose contents a kernel object makes when it is read, and
+/// whose writes it takes, as Linux's sysfs attributes (`show` and
+/// `store`). Neither is called with a lock of the file system held, so
+/// either may sleep.
+pub trait Attribute: Send + Sync {
+    /// The file's contents now.
+    fn show(&self) -> String;
+
+    /// Take what was written (one write's bytes). Read-only by default.
+    fn store(&self, _text: &str) -> Result<()> {
+        Err(Errno::EACCES)
+    }
+}
+
+/// Add an attribute file `name`, with `permissions`, to `directory`, a
+/// directory of a RAM file system (`ENOTDIR` for anything else).
+pub fn add_attribute(
+    directory: &Arc<dyn Inode>,
+    name: &str,
+    permissions: u16,
+    attribute: Arc<dyn Attribute>,
+) -> Result<Arc<dyn Inode>> {
+    let directory = RamInode::own(directory).ok_or(Errno::ENOTDIR)?;
+    let child = RamInode::make(
+        &directory.shared,
+        FileType::Regular,
+        permissions,
+        (0, 0),
+        Weak::new(),
+    );
+    child.state.lock().content = Content::Attribute(attribute);
+    directory.insert(name, child.clone())?;
+    Ok(child)
 }
 
 struct State {
@@ -217,6 +254,8 @@ impl Inode for RamInode {
             Content::Link(target) => target.len() as u64,
             Content::Directory { entries, .. } => entries.len() as u64,
             Content::Node => 0,
+            // What Linux's sysfs says of every attribute.
+            Content::Attribute(_) => 4096,
         };
         Metadata {
             device: self.shared.device,
@@ -238,14 +277,29 @@ impl Inode for RamInode {
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         let state = self.state.lock();
-        let Content::File(data) = &state.content else {
-            return Err(self.not_a_file());
+        let attribute = match &state.content {
+            Content::File(data) => return Ok(data.read_at(offset, buffer)),
+            Content::Attribute(attribute) => attribute.clone(),
+            _ => return Err(self.not_a_file()),
         };
-        Ok(data.read_at(offset, buffer))
+        drop(state);
+        let text = attribute.show();
+        let bytes = text.as_bytes();
+        let start = (offset.min(bytes.len() as u64)) as usize;
+        let len = buffer.len().min(bytes.len() - start);
+        buffer[..len].copy_from_slice(&bytes[start..start + len]);
+        Ok(len)
     }
 
     fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
         let mut state = self.state.lock();
+        if let Content::Attribute(attribute) = &state.content {
+            let attribute = attribute.clone();
+            drop(state);
+            let text = core::str::from_utf8(bytes).map_err(|_| Errno::EINVAL)?;
+            attribute.store(text)?;
+            return Ok(bytes.len());
+        }
         let flags = state.flags;
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());
@@ -271,6 +325,11 @@ impl Inode for RamInode {
 
     fn truncate(&self, len: u64) -> Result<()> {
         let mut state = self.state.lock();
+        // Opening an attribute with O_TRUNC (`echo 1 > file`) changes
+        // nothing, as on sysfs.
+        if matches!(state.content, Content::Attribute(_)) {
+            return Ok(());
+        }
         fixed_by(state.flags)?;
         let Content::File(data) = &mut state.content else {
             return Err(self.not_a_file());

@@ -78,6 +78,71 @@ mod tests {
             .unwrap();
     }
 
+    /// A counter that shows its value and takes a new one.
+    struct Counter(kestrel_core::sync::SpinLock<u32>);
+
+    impl ramfs::Attribute for Counter {
+        fn show(&self) -> String {
+            let mut value = self.0.lock();
+            *value += 1;
+            alloc::format!("{}\n", *value)
+        }
+
+        fn store(&self, text: &str) -> Result<()> {
+            *self.0.lock() = text.trim().parse().map_err(|_| Errno::EINVAL)?;
+            Ok(())
+        }
+    }
+
+    struct Fixed;
+
+    impl ramfs::Attribute for Fixed {
+        fn show(&self) -> String {
+            String::from("fixed\n")
+        }
+    }
+
+    #[test]
+    fn attribute_files_show_and_store_through_their_object() {
+        let (vfs, root) = tree();
+        mkdir(&vfs, &root, "/sys");
+        let directory = vfs
+            .open(
+                &root,
+                "/sys",
+                OpenOptions {
+                    read: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+        let counter = Arc::new(Counter(kestrel_core::sync::SpinLock::new(41)));
+        ramfs::add_attribute(directory.inode(), "count", 0o644, counter.clone()).unwrap();
+        ramfs::add_attribute(directory.inode(), "fixed", 0o444, Arc::new(Fixed)).unwrap();
+        // Made when read: each open-and-read shows the value then.
+        assert_eq!(read(&vfs, &root, "/sys/count"), b"42\n");
+        write(&vfs, &root, "/sys/count", b"7\n");
+        assert_eq!(*counter.0.lock(), 7);
+        assert_eq!(vfs.stat(&root, "/sys/count", true).unwrap().size, 4096);
+        assert_eq!(read(&vfs, &root, "/sys/fixed"), b"fixed\n");
+        // Without a store a write is refused, even by root.
+        let file = vfs
+            .open(
+                &root,
+                "/sys/fixed",
+                OpenOptions {
+                    write: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(file.write(b"x"), Err(Errno::EACCES));
+        assert_eq!(
+            ramfs::add_attribute(directory.inode(), "count", 0o444, Arc::new(Fixed)).err(),
+            Some(Errno::EEXIST)
+        );
+    }
+
     #[test]
     fn tmpfs_stops_at_its_size() {
         let vfs = Vfs::new(ramfs::tmpfs(3 * 4096));
