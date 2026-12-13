@@ -37,6 +37,16 @@ D: block/src/partitions/efi.rs is translated from Linux 7.3.5's
 D: block/partitions/efi.c and efi.h (GPL-2.0-or-later; Copyright 2000,2001,2002,2004
 D: Dell Inc.), with the later changes of Davidlohr Bueso and others.
 
+N: Santosh Yaraganavi, Vinayak Holikatti and the other authors of Linux's UFS host controller driver
+E: santosh.sy@samsung.com
+E: h.vinayak@samsung.com
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/ufs
+D: drivers/ufs/src/ufshci.rs, ufshcd.rs and ufshcd_pci.rs are translated in part
+D: from Linux 7.3.5's include/ufs/ufshci.h, include/ufs/ufs.h,
+D: drivers/ufs/core/ufshcd.c and drivers/ufs/host/ufshcd-pci.c
+D: (GPL-2.0-or-later; Copyright (C) 2011-2013 Samsung India Software
+D: Operations, Copyright (c) 2013-2016, The Linux Foundation).
+
 N: Drew Eckhardt, Eric Youngdale and the other authors of Linux's SCSI disk driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/scsi/sd.c
 D: rust/kernel/src/scsi/sd.rs is translated in part from Linux 7.3.5's
