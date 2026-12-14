@@ -48,6 +48,10 @@ pub fn start() {
     kernel::module::init(kestrel_qcom_clk::MODULES);
     kernel::module::init(kestrel_qcom_pmdomain::MODULES);
     kernel::module::init(kestrel_regulator::MODULES);
+    // The boot loader's framebuffer holds on to the clocks, supplies and
+    // power domains of the display it left on, before anything turns off
+    // what nobody uses.
+    kernel::module::init(kestrel_fbdev::MODULES);
     // Controllers before the drivers of the chips on their buses.
     kernel::module::init(kestrel_i2c::MODULES);
     // Linux's I2C chip emulator, if the command line gives it chips

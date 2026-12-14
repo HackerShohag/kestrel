@@ -226,6 +226,12 @@ D: The mainline kernel for SDM845 phones that the OnePlus 6 device tree was
 D: checked against, and the boot image layout for the phone (page size,
 D: load offsets, device tree appended to the kernel)
 
+N: Stephen Warren and the other authors of Linux's simple framebuffer driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/video/fbdev/simplefb.c
+D: drivers/video/fbdev/src/simplefb.rs is translated in part (the clocks,
+D: regulators and power domains it holds) from Linux 7.3.5's
+D: drivers/video/fbdev/simplefb.c. Copyright (c) 2013, Stephen Warren.
+
 N: The designs Kestrel follows
 D: Its architecture combines published work: Asterinas and its OSTD
 D: (framekernel, all unsafe code in one small crate), RedLeaf (language

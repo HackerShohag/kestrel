@@ -38,6 +38,7 @@ kestrel-serial.workspace = true
 kestrel-qcom-clk.workspace = true
 kestrel-qcom-pinctrl.workspace = true
 kestrel-qcom-pmdomain.workspace = true
+kestrel-fbdev.workspace = true
 kestrel-regulator.workspace = true
 kestrel-spmi.workspace = true
 kestrel-mfd.workspace = true

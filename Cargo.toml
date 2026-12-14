@@ -26,6 +26,7 @@ members = [
     "drivers/spmi",
     "drivers/thermal/qcom",
     "drivers/tty/serial",
+    "drivers/video/fbdev",
     "fs",
     "fs/ext2",
     "fs/lfs",
@@ -88,6 +89,7 @@ kestrel-mfd = { path = "drivers/mfd" }
 kestrel-power-reset = { path = "drivers/power/reset" }
 kestrel-input = { path = "drivers/input" }
 kestrel-gpio = { path = "drivers/gpio" }
+kestrel-fbdev = { path = "drivers/video/fbdev" }
 kestrel-vfs = { path = "fs" }
 kestrel-mem = { path = "mm" }
 kestrel-sched = { path = "kernel/sched" }

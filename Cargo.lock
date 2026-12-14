@@ -84,6 +84,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-fbdev"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-gpio"
 version = "0.1.0"
 dependencies = [
@@ -123,6 +131,7 @@ dependencies = [
  "kestrel-domain",
  "kestrel-driver",
  "kestrel-fbcon",
+ "kestrel-fbdev",
  "kestrel-gpio",
  "kestrel-i2c",
  "kestrel-input",

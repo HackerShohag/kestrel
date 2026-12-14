@@ -822,19 +822,22 @@ pub fn bulk_get_all(dev: &Device) -> Result<Vec<Clk>> {
     };
     let mut clks = Vec::new();
     for index in 0.. {
-        let reference = match node.property_get_reference_args(
-            c"clocks",
-            NArgs::Prop(c"#clock-cells"),
-            index,
-        ) {
-            Ok(reference) => reference,
+        match of_get(node, index) {
+            Ok(clk) => clks.push(clk),
             Err(error) if error == ENOENT => break,
             Err(error) => return Err(error),
-        };
-        let provider = provider_of(reference.fwnode().path()).ok_or(EPROBE_DEFER)?;
-        clks.push(Clk::from_core(provider.get(reference.as_slice())?.0));
+        }
     }
     Ok(clks)
+}
+
+/// Entry `index` of `node`'s `clocks` (Linux's `of_clk_get`): `ENOENT`
+/// past the last, `EPROBE_DEFER` while its provider has not come.
+pub fn of_get(node: &FwNode, index: u32) -> Result<Clk> {
+    let reference =
+        node.property_get_reference_args(c"clocks", NArgs::Prop(c"#clock-cells"), index)?;
+    let provider = provider_of(reference.fwnode().path()).ok_or(EPROBE_DEFER)?;
+    Ok(Clk::from_core(provider.get(reference.as_slice())?.0))
 }
 
 /// Prepare and enable each clock, in order; on a failure, undo the
