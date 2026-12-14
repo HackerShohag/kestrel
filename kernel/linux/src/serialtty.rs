@@ -169,7 +169,45 @@ pub fn open(minor: u32) -> Result<Arc<dyn File>> {
         device.arrived.wake_all();
     }))
     .map_err(|error| Errno((-error.to_errno()) as u16))?;
+    // Room to write wakes pollers too, not only blocked writers.
+    port.set_room_notify(Some(Arc::new(crate::poll::notify)));
     Ok(Arc::new(SerialFile { tty, port }))
+}
+
+/// The modem-control `ioctl`s.
+pub const TIOCMGET: u32 = 0x5415;
+pub const TIOCMBIS: u32 = 0x5416;
+pub const TIOCMBIC: u32 = 0x5417;
+pub const TIOCMSET: u32 = 0x5418;
+/// The lines a program may change (`tty_tiocmset`): DTR, RTS, OUT1,
+/// OUT2 and loopback.
+const TIOCM_CHANGEABLE: u32 = 0x002 | 0x004 | 0x2000 | 0x4000 | 0x8000;
+
+/// The lines to set and to clear for a modem-control `request` with
+/// `value` (`tty_tiocmset`); `None` for another request.
+pub fn tiocm_change(request: u32, value: u32) -> Option<(u32, u32)> {
+    let (set, clear) = match request {
+        TIOCMSET => (value, !value),
+        TIOCMBIS => (value, 0),
+        TIOCMBIC => (0, value),
+        _ => return None,
+    };
+    Some((set & TIOCM_CHANGEABLE, clear & TIOCM_CHANGEABLE))
+}
+
+impl SerialFile {
+    /// `TIOCMGET`: the modem lines, the outputs as set and the inputs as
+    /// read (`uart_tiocmget`).
+    pub fn tiocmget(&self) -> Result<u32> {
+        self.port.tiocmget().map_err(|_| Errno::EIO)
+    }
+
+    /// `TIOCMSET`, `TIOCMBIS` or `TIOCMBIC` with `value`
+    /// (`uart_tiocmset`).
+    pub fn tiocmset(&self, request: u32, value: u32) -> Result<()> {
+        let (set, clear) = tiocm_change(request, value).ok_or(Errno::ENOTTY)?;
+        self.port.tiocmset(set, clear).map_err(|_| Errno::EIO)
+    }
 }
 
 impl Drop for SerialFile {
@@ -229,6 +267,10 @@ impl File for SerialFile {
 
     fn terminal(&self) -> Option<&'static Terminal> {
         Some(self.tty.terminal)
+    }
+
+    fn serial(&self) -> Option<&SerialFile> {
+        Some(self)
     }
 
     fn readiness(&self) -> Readiness {

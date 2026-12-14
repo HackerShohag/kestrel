@@ -9609,6 +9609,20 @@ impl Process {
             return inode.set_attribute_flags(flags).map(|()| 0);
         }
         let terminal = file.terminal().ok_or(Errno::ENOTTY)?;
+        let modem = request as u32;
+        if (crate::serialtty::TIOCMGET..=crate::serialtty::TIOCMSET).contains(&modem) {
+            // A terminal without modem lines (the console) has none.
+            let serial = file.serial().ok_or(Errno::ENOTTY)?;
+            if modem == crate::serialtty::TIOCMGET {
+                let lines = serial.tiocmget()?;
+                self.memory().write(argument, &lines.to_le_bytes())?;
+            } else {
+                let mut value = [0u8; 4];
+                self.memory().read(argument, &mut value)?;
+                serial.tiocmset(modem, u32::from_le_bytes(value))?;
+            }
+            return Ok(0);
+        }
         match request {
             TCGETS => {
                 self.memory()

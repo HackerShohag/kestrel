@@ -128,6 +128,12 @@ pub trait File: Send + Sync {
         false
     }
 
+    /// The serial port's terminal this is, if it is one (`/dev/ttyMSM0`
+    /// and the like), for the modem-control `ioctl`s.
+    fn serial(&self) -> Option<&crate::serialtty::SerialFile> {
+        None
+    }
+
     /// The real-time clock this is, if it is one (`/dev/rtcN`).
     fn rtc(&self) -> Option<&crate::rtcdev::RtcFile> {
         None

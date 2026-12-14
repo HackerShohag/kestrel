@@ -152,8 +152,8 @@ static SELFTEST_UART: kernel::serial::UartDriver = kernel::serial::UartDriver {
 };
 
 /// A serial port's terminal: bytes written go out of the port, come back
-/// in through the loopback, and are read through the line discipline;
-/// new settings reach the driver.
+/// in through the loopback (set by the modem-control `ioctl`s), and are
+/// read through the line discipline; new settings reach the driver.
 pub fn serial_port_terminal() -> Result<(), String> {
     use kestrel_linux::tty::{ECHO, ICANON, OPOST};
     let ops = Arc::new(LoopbackUart {
@@ -173,8 +173,27 @@ pub fn serial_port_terminal() -> Result<(), String> {
     // 115200 baud (B115200 is 0o010002).
     termios.control = (termios.control & !0o010017) | 0o010002;
     terminal.set_termios(termios);
-    port.tiocmset(kernel::serial::TIOCM_LOOP, 0)
-        .map_err(|error| alloc::format!("tiocmset: {error:?}"))?;
+    // Loopback on through the program's ioctl (TIOCMBIS); the lines
+    // read back with DTR and RTS raised at open and the driver's CTS.
+    use kernel::serial::{TIOCM_CTS, TIOCM_DTR, TIOCM_LOOP, TIOCM_RTS};
+    use kestrel_linux::serialtty::{TIOCMBIC, TIOCMBIS, TIOCMSET};
+    let serial = file.serial().ok_or("no modem lines")?;
+    let lines = || {
+        serial
+            .tiocmget()
+            .map_err(|error| alloc::format!("TIOCMGET: {error:?}"))
+    };
+    let change = |request, value| {
+        serial
+            .tiocmset(request, value)
+            .map_err(|error| alloc::format!("{request:#x}: {error:?}"))
+    };
+    change(TIOCMBIS, TIOCM_LOOP)?;
+    check!(
+        lines()? == TIOCM_DTR | TIOCM_RTS | TIOCM_LOOP | TIOCM_CTS,
+        "TIOCMGET gave {:#x}",
+        lines()?
+    );
     let written = file
         .write(b"ping\n")
         .map_err(|error| alloc::format!("write: {error:?}"))?;
@@ -197,6 +216,20 @@ pub fn serial_port_terminal() -> Result<(), String> {
     {
         return Err(alloc::format!("the driver saw {log:?}"));
     }
+    // Loopback off again; TIOCMSET sets exactly what it is given among
+    // the lines a program may change (CTS is an input).
+    change(TIOCMBIC, TIOCM_LOOP)?;
+    check!(
+        lines()? == TIOCM_DTR | TIOCM_RTS | TIOCM_CTS,
+        "after TIOCMBIC: {:#x}",
+        lines()?
+    );
+    change(TIOCMSET, TIOCM_DTR | TIOCM_CTS)?;
+    check!(
+        lines()? == TIOCM_DTR | TIOCM_CTS,
+        "after TIOCMSET: {:#x}",
+        lines()?
+    );
     drop(file);
     if ops.log.lock().last().map(String::as_str) != Some("shutdown") {
         return Err(String::from("closing did not shut the port down"));

@@ -110,6 +110,16 @@ fn bytes_go_round_and_the_port_comes_and_goes() {
     );
     assert_eq!(port.counts(), (11, 15));
 
+    // Room is told to whoever asked: each send that makes room, and the
+    // last close, which then forgets it.
+    let told = Arc::new(AtomicU32::new(0));
+    let counter = told.clone();
+    port.set_room_notify(Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    })));
+    assert_eq!(port.write(b"room"), Ok(4));
+    assert_eq!(told.load(Ordering::Relaxed), 1);
+
     // New settings: 115200 baud, 7 bits; an impossible rate becomes 9600.
     let mut termios = port.termios();
     termios.c_cflag = (termios.c_cflag & !(CBAUD | CSIZE)) | 0o010002 | CS7;
@@ -136,8 +146,16 @@ fn bytes_go_round_and_the_port_comes_and_goes() {
             .iter()
             .any(|line| line.starts_with("shutdown"))
     );
+    let before = told.load(Ordering::Relaxed);
     port.close();
     assert_eq!(ops.log.lock().unwrap().last().unwrap(), "shutdown ttyTEST1");
+    assert_eq!(
+        told.load(Ordering::Relaxed),
+        before + 1,
+        "told at the last close"
+    );
+    port.write_wakeup();
+    assert_eq!(told.load(Ordering::Relaxed), before + 1, "and forgotten");
 
     // Removed: its users get ENODEV, and the name keeps its number.
     let minor = port.minor();

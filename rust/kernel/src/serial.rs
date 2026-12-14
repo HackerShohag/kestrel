@@ -179,10 +179,15 @@ pub struct UartDriver {
 /// Where received bytes go: the terminal's queue.
 pub type Receiver = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Told when the port has room again (or is closed), for waiters its
+/// writers' queue does not reach: a terminal's pollers.
+pub type RoomNotify = Arc<dyn Fn() + Send + Sync>;
+
 struct PortState {
     xmit: VecDeque<u8>,
     ops: Option<Arc<dyn UartOps>>,
     receiver: Option<Receiver>,
+    room_notify: Option<RoomNotify>,
     opens: u32,
     termios: Ktermios,
     mctrl: u32,
@@ -249,9 +254,20 @@ impl UartPort {
         self.state.lock().xmit.len()
     }
 
-    /// Wake writers waiting for room (`uart_write_wakeup`).
+    /// Wake writers waiting for room (`uart_write_wakeup`), and tell the
+    /// [`RoomNotify`] (Linux's `tty_wakeup` reaching the tty's pollers).
     pub fn write_wakeup(&self) {
         self.room.wake_all();
+        let notify = self.state.lock().room_notify.clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    /// Whom to tell when there is room, while the port is open; the last
+    /// close forgets it.
+    pub fn set_room_notify(&self, notify: Option<RoomNotify>) {
+        self.state.lock().room_notify = notify;
     }
 
     /// Bytes received (Linux's `tty_insert_flip_string` and
@@ -320,7 +336,10 @@ impl UartPort {
         if last && let Some(ops) = self.ops() {
             ops.shutdown(self);
         }
-        self.room.wake_all();
+        self.write_wakeup();
+        if last {
+            self.state.lock().room_notify = None;
+        }
     }
 
     /// Queue as much of `data` as fits and start sending; how much was
@@ -461,6 +480,7 @@ pub fn add_one_port(
             xmit: VecDeque::new(),
             ops: Some(ops),
             receiver: None,
+            room_notify: None,
             opens: 0,
             termios: Ktermios::default(),
             mctrl: 0,
