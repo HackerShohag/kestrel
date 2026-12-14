@@ -8,6 +8,12 @@ All notable changes to Kestrel, newest first. Entries are grouped by the milesto
 
 ## Unreleased
 
+### Project
+
+#### 2026-12-14: a release name
+
+- The `Makefile` names the release, as Linux's does: "Jumpy Cat", the first one, for version 0.1.0. Like Linux's, the name is used nowhere.
+
 ### Phone
 
 #### 2026-12-14: the USB console's name and serial number

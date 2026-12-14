@@ -15,6 +15,10 @@
 #                         example XTASKFLAGS="--release --smp 8 --kvm"
 #
 
+# The name of the release, as Linux's Makefile has one. Nothing uses it.
+# The version number is in Cargo.toml (workspace.package.version).
+NAME = Jumpy Cat
+
 XTASK := cargo xtask
 ifneq ($(ARCH),)
 ARCHFLAGS := --arch $(ARCH)
