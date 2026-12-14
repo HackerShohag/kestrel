@@ -241,7 +241,7 @@ fn run_selftest() -> ExitCode {
 
 /// The value of the command-line option that starts with `name`, as in
 /// `name=value`.
-fn option(name: &str) -> Option<&'static str> {
+pub(crate) fn option(name: &str) -> Option<&'static str> {
     boot::cmdline()
         .split_whitespace()
         .find_map(|word| word.strip_prefix(name))

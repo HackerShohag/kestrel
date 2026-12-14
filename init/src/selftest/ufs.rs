@@ -5,7 +5,8 @@
 //! Self-tests of UFS storage: QEMU's UFS controller, whose disk image
 //! `cargo xtask` writes afresh for every run (tools/xtask/src/gpt.rs), and
 //! a phone's, which holds everything the phone boots from and is only
-//! read.
+//! read, except for its `userdata` partition when the command line opens
+//! it (`rw_partitions=userdata`).
 
 use alloc::string::String;
 use alloc::vec;
@@ -170,5 +171,115 @@ pub fn a_phones_disks_are_read_only_and_have_partitions() -> Result<(), String> 
         );
     }
     check!(partitions > 0, "no partitions on the phone's disks");
+    Ok(())
+}
+
+/// A phone's `userdata` partition, the one partition the command line may
+/// open for writes, is opened or not as asked, and nothing next to it
+/// ever is. Opened, it keeps what is written to it, as seen through the
+/// partition and through the whole disk; the blocks the test writes are
+/// put back as they were, so that Android still finds its data.
+pub fn the_phones_userdata_takes_writes_when_opened() -> Result<(), String> {
+    let found = genhd::disks().into_iter().find_map(|entry| {
+        let partition = entry.partition.clone()?;
+        let parent = entry.parent.clone()?;
+        (partition.name == "userdata" && parent.starts_with("sd"))
+            .then_some((entry, partition, parent))
+    });
+    let Some((entry, partition, parent)) = found else {
+        kestrel_core::kprintln!("        (no userdata partition on a SCSI disk; not exercised)");
+        return Ok(());
+    };
+    let whole = Disk::new(
+        genhd::find(&parent)
+            .ok_or_else(|| alloc::format!("{parent} is not listed"))?
+            .device,
+    );
+    let part = Disk::new(entry.device.clone());
+    let per_block = (BLOCK_SIZE / entry.device.logical_block_size().max(1)) as u64;
+    check!(
+        per_block > 0,
+        "{parent} has blocks larger than the block layer's"
+    );
+    let first = partition.start / per_block;
+    let end = first + part.blocks();
+    let opened = crate::option("rw_partitions=")
+        .is_some_and(|names| names.split(',').any(|name| name == "userdata"));
+    kestrel_core::kprintln!(
+        "        ({} is userdata: blocks {first}..{end} of {parent}'s {}, {} MiB; {})",
+        entry.name,
+        whole.blocks(),
+        (part.blocks() * BLOCK_SIZE as u64) >> 20,
+        if opened {
+            "opened for writes"
+        } else {
+            "read-only"
+        }
+    );
+    check!(
+        part.read_only() != opened,
+        "{} is {}read-only",
+        entry.name,
+        if part.read_only() { "" } else { "not " }
+    );
+    check!(whole.read_only(), "{parent} as a whole takes writes");
+
+    // Next to it: refused, opened or not. The write puts back what is
+    // there already, so a refusal that failed would change nothing.
+    check!(first > 0, "{} starts at block 0", entry.name);
+    let outside = [(first - 1, 1), (first - 1, 2), (end - 1, 2)];
+    for (block, count) in outside {
+        check!(
+            !whole.writable(block, count),
+            "{parent} takes {count} blocks from {block}"
+        );
+    }
+    let before = whole
+        .read(first - 1, 1)
+        .map_err(error("reading the block before userdata"))?;
+    check!(
+        whole.write(first - 1, before) == Err(kestrel_vfs::Errno::EROFS),
+        "the block before {} was not refused",
+        entry.name
+    );
+    if !opened {
+        return Ok(());
+    }
+
+    // Three blocks from the middle, each byte inverted, then put back.
+    let at = part.blocks() / 2;
+    let saved = part.read(at, 3).map_err(error("reading userdata"))?;
+    let pattern: alloc::vec::Vec<u8> = saved.iter().map(|byte| !byte).collect();
+    let written = part
+        .write(at, pattern.clone())
+        .and_then(|()| part.flush())
+        .map_err(error("writing userdata"));
+    let through_partition = part.read(at, 3).map_err(error("reading it back"));
+    let through_disk = whole
+        .read(first + at, 3)
+        .map_err(error("reading it back through the disk"));
+    let restored = part
+        .write(at, saved.clone())
+        .and_then(|()| part.flush())
+        .map_err(error("putting userdata back"));
+    let after = part
+        .read(at, 3)
+        .map_err(error("reading what was put back"))?;
+    written?;
+    check!(
+        through_partition? == pattern,
+        "userdata did not keep what was written"
+    );
+    check!(
+        through_disk? == pattern,
+        "{parent} does not show what was written to userdata"
+    );
+    restored?;
+    check!(after == saved, "userdata was not put back as it was");
+    kestrel_core::kprintln!(
+        "        (wrote, read back and restored blocks {}..{} of {parent})",
+        first + at,
+        first + at + 3
+    );
     Ok(())
 }

@@ -39,6 +39,12 @@ With `CONFIG_INPUT_EVBUG=y` (`scripts/config --enable INPUT_EVBUG`) every key pr
 
 Value 1 is a press, 0 a release; the alert slider reports its position (`ABS_SND_PROFILE`, 0 to 2). A longer `reboot=` gives more time, and `reboot=300,bootloader` ends in fastboot mode, ready for the next image.
 
+## Writing the user data partition
+
+The kernel reads the phone's storage but does not write it: the same chip holds the boot loaders, the modem's firmware and the phone's calibration (`persist`), which a reflash cannot bring back. One partition may be opened for writes, `userdata`, Android's data, which the boot loader recreates with `fastboot -w`: add `rw_partitions=userdata` to the command line, for example `cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=30,bootloader rw_partitions=userdata"`. The kernel refuses any other name. Only `userdata` becomes writable; the disk around it stays read-only, and the SCSI layer refuses any write command that reaches past it.
+
+With the option, the self-test writes three blocks in the middle of `userdata`, reads them back through the partition and through the whole disk, and puts back what was there, so Android still finds its data. If the phone stops between the write and the restore, Android may find those blocks damaged; `fastboot -w` makes the partition afresh, and Android starts as after a factory reset.
+
 ## What you should see
 
 White text on black, filling the screen from the top and starting again at the top when it reaches the bottom; the newest text is the block that ends above the blank line. It ends with:

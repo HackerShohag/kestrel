@@ -434,6 +434,10 @@ const TESTS: &[(&str, Test)] = &[
         ufs::a_phones_disks_are_read_only_and_have_partitions,
     ),
     (
+        "ufs: a phone's userdata takes writes only when opened",
+        ufs::the_phones_userdata_takes_writes_when_opened,
+    ),
+    (
         "busybox: a disk reads through /dev/sda",
         busybox::a_disk_reads_through_dev_sda,
     ),

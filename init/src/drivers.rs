@@ -69,6 +69,7 @@ pub fn start() {
     kernel::module::init(kestrel_ufs::MODULES);
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
+    open_partitions_for_writes();
     // The disks found so far, as block devices under Linux's numbers.
     for (name, rdev) in kestrel_linux::blockdev::sync_disks() {
         crate::rootfs::add_block_device_node(&name, rdev);
@@ -100,6 +101,29 @@ pub fn start() {
     for index in kernel::rtc::indices() {
         let name = alloc::format!("rtc{index}");
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
+    }
+}
+
+/// The partitions that may be written, though their disk is read-only (a
+/// phone's): those `rw_partitions=NAME,...` names. Only `userdata` may be
+/// named: the boot loader recreates it (`fastboot -w`), while the other
+/// partitions hold the boot loaders, the modem's firmware and the
+/// phone's calibration, which nothing here can restore.
+fn open_partitions_for_writes() {
+    const MAY_BE_WRITTEN: &[&str] = &["userdata"];
+    let Some(names) = crate::option("rw_partitions=") else {
+        return;
+    };
+    for name in names.split(',').filter(|name| !name.is_empty()) {
+        if !MAY_BE_WRITTEN.contains(&name) {
+            kestrel_core::warn!(
+                "rw_partitions: {name} stays read-only: only {MAY_BE_WRITTEN:?} may be opened"
+            );
+            continue;
+        }
+        if let Err(error) = kernel::scsi::sd::allow_partition_writes(name) {
+            kestrel_core::warn!("rw_partitions: {name} stays read-only: {error:?}");
+        }
     }
 }
 
