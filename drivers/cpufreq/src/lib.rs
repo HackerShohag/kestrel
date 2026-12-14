@@ -14,8 +14,9 @@ pub mod qcom_cpufreq_hw;
 // Linux's Rust cpufreq-dt driver, kept in Linux's formatting so that it
 // stays identical to Linux's but for its listed change. It is a test of
 // kestrel-rfl's cpufreq, OPP and cpumask API, not started by the kernel:
-// it would bind to every `operating-points-v2` node, and on the phone the
-// CPUFreq hardware driver drives the CPUs.
+// nothing makes the `cpufreq-dt` device it binds (Linux's
+// cpufreq-dt-platdev), and on the phone the CPUFreq hardware driver drives
+// the CPUs.
 #[rustfmt::skip]
 pub mod rcpufreq_dt;
 

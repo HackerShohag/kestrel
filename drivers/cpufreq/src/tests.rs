@@ -370,10 +370,12 @@ fn linux_cpufreq_dt_scales_cpus_through_their_opps() {
     provider::add_hw_provider(&node, std::sync::Arc::new(OneCell(hws)));
     let rate = |cluster: usize| clocks[cluster].0.load(Ordering::Relaxed);
 
-    // Each OPP table is a device the driver matches; the first registers
-    // the cpufreq driver, the second finds it registered.
+    // OPP tables are not devices: the driver binds the `cpufreq-dt`
+    // device that Linux's cpufreq-dt-platdev makes when CPU 0 has an OPP
+    // table, by its name.
     let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
     bus.populate(fdt);
+    bus.add_device(c"cpufreq-dt", Vec::new(), Vec::new());
     crate::rcpufreq_dt::THIS_MODULE.init_on(bus);
     let name = bus
         .devices()

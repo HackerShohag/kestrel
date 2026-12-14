@@ -240,3 +240,31 @@ fn interrupts_go_to_the_nearest_controller_above() {
     );
     assert!(super::interrupt_parent(&root.get_child_by_name(c"loop").unwrap()).is_none());
 }
+
+#[test]
+fn the_chosen_framebuffer_is_a_device_and_opp_tables_are_not() {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.begin("chosen");
+    tree.begin("fb-test-framebuffer");
+    tree.strings("compatible", &["simple-framebuffer"]);
+    tree.end();
+    tree.begin("fb-test-other");
+    tree.strings("compatible", &["test,not-a-framebuffer"]);
+    tree.end();
+    tree.end();
+    tree.begin("fb-test-opp-table");
+    tree.strings("compatible", &["operating-points-v2"]);
+    tree.end();
+    tree.end();
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    assert_eq!(bus.populate(tree.finish()), 1);
+    let devices = bus.devices();
+    assert!(
+        devices[0]
+            .0
+            .to_str()
+            .unwrap()
+            .contains("fb-test-framebuffer")
+    );
+}

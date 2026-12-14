@@ -580,7 +580,24 @@ fn scan(
             scan(&child, outer, found, false);
             continue;
         }
-        if node.property("compatible").is_none() || !node.is_enabled() {
+        if top && name == "chosen" {
+            // The boot loader's framebuffer, as Linux's
+            // `of_platform_default_populate_init` makes it a device.
+            for framebuffer in child.children() {
+                if framebuffer.node().is_compatible("simple-framebuffer")
+                    && framebuffer.node().is_enabled()
+                {
+                    let resources = resources(&framebuffer, outer);
+                    found.push(((*framebuffer).clone(), resources));
+                }
+            }
+            continue;
+        }
+        // Linux's `of_skipped_node_table`: OPP tables are not devices.
+        if node.property("compatible").is_none()
+            || !node.is_enabled()
+            || node.is_compatible("operating-points-v2")
+        {
             continue;
         }
         let resources = resources(&child, outer);
