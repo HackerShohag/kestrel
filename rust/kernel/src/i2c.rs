@@ -678,48 +678,50 @@ impl AdapterRegistration {
         algo: Arc<dyn Algorithm>,
     ) -> Result<AdapterRegistration> {
         let node = parent.and_then(|parent| parent.fwnode().cloned());
-        let nr = {
-            let adapters = ADAPTERS.lock();
-            let taken = |nr: i32| adapters.iter().any(|adapter| adapter.nr == nr);
-            match node.as_ref().and_then(|node| of::alias_get_id(node, "i2c")) {
-                Some(id) => {
-                    let id = i32::try_from(id).map_err(|_| EINVAL)?;
-                    if taken(id) {
-                        return Err(EBUSY);
-                    }
-                    id
-                }
-                None => {
-                    let first = node
-                        .as_ref()
-                        .and_then(|node| of::alias_get_highest_id(node, "i2c"))
-                        .map_or(0, |highest| highest as i32 + 1);
-                    (first..).find(|&nr| !taken(nr)).ok_or(EBUSY)?
-                }
-            }
+        let alias = match node.as_ref().and_then(|node| of::alias_get_id(node, "i2c")) {
+            Some(id) => Some(i32::try_from(id).map_err(|_| EINVAL)?),
+            None => None,
         };
-        let dev_name = CString::try_from_fmt(format_args!("i2c-{nr}"))?;
-        let inner = Arc::new(AdapterInner {
-            nr,
-            name: name.to_cstring()?,
-            algo,
-            dev: DeviceInner::new_child(
-                dev_name,
-                node.clone(),
-                parent.map(|parent| parent.inner_arc().clone()),
-            ),
-            bus_lock: crate::sync::Mutex::__new(()),
-            removed: AtomicBool::new(false),
-        });
-        {
+        let first = node
+            .as_ref()
+            .and_then(|node| of::alias_get_highest_id(node, "i2c"))
+            .map_or(0, |highest| highest as i32 + 1);
+        let inner = loop {
+            let nr = {
+                let adapters = ADAPTERS.lock();
+                let taken = |nr: i32| adapters.iter().any(|adapter| adapter.nr == nr);
+                match alias {
+                    Some(id) if taken(id) => return Err(EBUSY),
+                    Some(id) => id,
+                    None => (first..).find(|&nr| !taken(nr)).ok_or(EBUSY)?,
+                }
+            };
+            let dev_name = CString::try_from_fmt(format_args!("i2c-{nr}"))?;
+            let inner = Arc::new(AdapterInner {
+                nr,
+                name: name.to_cstring()?,
+                algo: algo.clone(),
+                dev: DeviceInner::new_child(
+                    dev_name,
+                    node.clone(),
+                    parent.map(|parent| parent.inner_arc().clone()),
+                ),
+                bus_lock: crate::sync::Mutex::__new(()),
+                removed: AtomicBool::new(false),
+            });
             let mut adapters = ADAPTERS.lock();
             // Numbered under the lock above; another adapter may have
-            // taken the number since.
-            if adapters.iter().any(|adapter| adapter.nr == nr) {
+            // taken the number since. The alias's number is then busy;
+            // a free number is looked for again, as Linux's IDR would
+            // have given the next one.
+            if !adapters.iter().any(|adapter| adapter.nr == nr) {
+                adapters.push(inner.clone());
+                break inner;
+            }
+            if alias.is_some() {
                 return Err(EBUSY);
             }
-            adapters.push(inner.clone());
-        }
+        };
         match parent {
             Some(parent) => crate::print::print(
                 Level::Info,

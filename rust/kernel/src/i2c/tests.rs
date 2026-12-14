@@ -485,7 +485,31 @@ fn an_adapter_may_do_smbus_itself_and_belong_to_no_device() {
             assert_eq!(algo.xfers.load(Ordering::Relaxed), 0);
         }
         drop(registration);
-        assert!(!I2cAdapter::indices().contains(&nr));
+        // Gone: its number may be another test's adapter by now.
         assert_eq!(read(I2C_SMBUS_BYTE_DATA), Err(ENODEV));
+    }
+}
+
+#[test]
+fn adapters_registered_at_once_get_numbers_of_their_own() {
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut numbers = Vec::new();
+                for _ in 0..25 {
+                    let algo = Arc::new(FakeBus::new(I2C_FUNC_I2C));
+                    let registration =
+                        AdapterRegistration::add_without_parent(c"racer", algo).unwrap();
+                    let nr = registration.adapter().index();
+                    assert_eq!(I2cAdapter::get(nr).unwrap().name(), c"racer");
+                    numbers.push(nr);
+                    drop(registration);
+                }
+                numbers
+            })
+        })
+        .collect();
+    for thread in threads {
+        assert_eq!(thread.join().unwrap().len(), 25);
     }
 }
