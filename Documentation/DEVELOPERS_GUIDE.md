@@ -51,7 +51,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.8 | Phone: SMMUv2 in the core, firmware calls | done |
 | 5.9 | Phone: UFS storage, read-only | done |
 | 5.10 | Phone: thermal sensors, CPU frequency | done |
-| 5.11 | Phone gate: a shell with storage, keys, real time, thermal and frequency scaling | todo |
+| 5.11 | Phone gate: a shell with storage, keys, real time, thermal and frequency scaling | done |
 | 5.12 | MSI-X, virtio PCI transport and rings | todo |
 | 5.13 | virtio-blk, BusyBox from a disk; Linux's `rnull` | todo |
 | 5.14 | virtio-net, a real network interface; Linux's Rust PHY drivers | todo |
