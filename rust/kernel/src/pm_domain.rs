@@ -18,9 +18,14 @@
 //! before probe, when its node names exactly one (`power-domains`), and
 //! powers the domain on; a device whose domain has no provider yet waits
 //! (`EPROBE_DEFER`). Domains are counted: a domain is on while a device
-//! in it, or a subdomain of it, is attached. A domain that was on when
-//! it was made stays on until its count first drops to zero (Linux turns
-//! off unused domains late in boot; Kestrel does not yet).
+//! in it, or a subdomain of it, is attached.
+//!
+//! A domain that was on when it was made (the boot loader left it on)
+//! stays on, whatever its count, until its provider's `sync_state`
+//! (Linux's `stay_on`): then every device that uses the provider has a
+//! driver, which holds what it needs. Late in boot the domains that are
+//! on with nobody in them and no such reason to stay are turned off
+//! ([`power_off_unused`], Linux's `genpd_power_off_unused`).
 //!
 //! A consumer's performance state is a vote: the domain runs at the
 //! highest vote. A device the bus attached votes through
@@ -55,6 +60,12 @@ pub trait PowerDomainOps: Send + Sync + 'static {
     }
 }
 
+/// Flags of a domain, Linux's `GENPD_FLAG_*`.
+pub mod flags {
+    /// Never powered off (`GENPD_FLAG_ALWAYS_ON`).
+    pub const GENPD_FLAG_ALWAYS_ON: u32 = 1 << 2;
+}
+
 /// Operations of a domain that is always on.
 pub struct AlwaysOn;
 
@@ -71,12 +82,32 @@ struct State {
     performance: u32,
     /// Domains this one is inside.
     parents: Vec<GenericPmDomain>,
+    /// On since it was made, and to stay on until its provider's
+    /// `sync_state`.
+    stay_on: bool,
+    /// The node of the provider that offers it.
+    provider: Option<FwNode>,
 }
 
 struct Inner {
     name: CString,
     ops: Arc<dyn PowerDomainOps>,
+    flags: u32,
     state: Mutex<State>,
+}
+
+/// Every domain there is, for [`power_off_unused`] and
+/// [`of_genpd_sync_state`].
+static DOMAINS: kestrel_core::sync::SpinLock<Vec<rust_alloc::sync::Weak<Inner>>> =
+    kestrel_core::sync::SpinLock::new(Vec::new());
+
+/// The domains alive now.
+fn domains() -> Vec<GenericPmDomain> {
+    let mut list = DOMAINS.lock();
+    list.retain(|weak| weak.strong_count() > 0);
+    list.iter()
+        .filter_map(|weak| Some(GenericPmDomain(weak.upgrade()?)))
+        .collect()
 }
 
 /// A power domain, Linux's `struct generic_pm_domain`.
@@ -89,17 +120,32 @@ impl GenericPmDomain {
     /// A power domain, on or off as the hardware is now (`is_off`), Linux's
     /// `pm_genpd_init`.
     pub fn new(name: &str, ops: Arc<dyn PowerDomainOps>, is_off: bool) -> Result<GenericPmDomain> {
-        Ok(GenericPmDomain(Arc::new(Inner {
+        Self::with_flags(name, ops, is_off, 0)
+    }
+
+    /// The same, with Linux's `genpd->flags` ([`flags`]).
+    pub fn with_flags(
+        name: &str,
+        ops: Arc<dyn PowerDomainOps>,
+        is_off: bool,
+        flags: u32,
+    ) -> Result<GenericPmDomain> {
+        let domain = GenericPmDomain(Arc::new(Inner {
             name: CString::try_from_str(name)?,
             ops,
+            flags,
             state: crate::sync::Mutex::__new(State {
                 on: !is_off,
                 users: 0,
                 votes: Vec::new(),
                 performance: 0,
                 parents: Vec::new(),
+                stay_on: !is_off,
+                provider: None,
             }),
-        })))
+        }));
+        DOMAINS.lock().push(Arc::downgrade(&domain.0));
+        Ok(domain)
     }
 
     /// The domain's name.
@@ -166,21 +212,40 @@ impl GenericPmDomain {
         Ok(())
     }
 
-    /// Drop a user, and power the domain off when it has none.
+    /// Drop a user, and power the domain off when it has none (unless it
+    /// is to stay on).
     pub fn put(&self) {
         let mut state = self.0.state.lock();
         state.users = state.users.saturating_sub(1);
-        if state.users == 0 && state.on {
-            if self.0.ops.power_off().is_err() {
-                return;
-            }
-            state.on = false;
-            let parents = state.parents.clone();
-            drop(state);
-            for parent in &parents {
-                parent.put();
-            }
+        self.power_off_locked(state);
+    }
+
+    /// Whether it stays on until its provider's `sync_state`.
+    pub fn stays_on(&self) -> bool {
+        self.0.state.lock().stay_on
+    }
+
+    /// Power the domain off if nothing needs it on, Linux's
+    /// `genpd_power_off`: no users, not always on, not to stay on. Its
+    /// parents lose it as a user. Whether it went off.
+    fn power_off_locked(&self, mut state: crate::sync::MutexGuard<'_, State>) -> bool {
+        if !state.on
+            || state.users > 0
+            || state.stay_on
+            || self.0.flags & flags::GENPD_FLAG_ALWAYS_ON != 0
+        {
+            return false;
         }
+        if self.0.ops.power_off().is_err() {
+            return false;
+        }
+        state.on = false;
+        let parents = state.parents.clone();
+        drop(state);
+        for parent in &parents {
+            parent.put();
+        }
+        true
     }
 
     /// Record `voter`'s performance vote and run at the highest vote.
@@ -239,19 +304,71 @@ pub fn add_provider(node: &FwNode, provider: Arc<dyn PmDomainProvider>) {
     providers.push((Arc::from(node.path()), provider));
 }
 
-/// Offer one domain for `node`.
+/// Offer one domain for `node`, Linux's `of_genpd_add_provider_simple`.
+/// Unless the provider's driver has a `sync_state` of its own, the
+/// domain's `stay_on` ends at the provider's ([`of_genpd_sync_state`]).
 pub fn add_provider_simple(node: &FwNode, domain: GenericPmDomain) {
+    domain.0.state.lock().provider = Some(node.clone());
     add_provider(node, Arc::new(Simple(domain)));
+    set_sync_state(node);
 }
 
-/// Offer numbered domains for `node`.
+/// Offer numbered domains for `node`, Linux's
+/// `of_genpd_add_provider_onecell`; `sync_state` as for
+/// [`add_provider_simple`].
 pub fn add_provider_onecell(node: &FwNode, domains: Vec<Option<GenericPmDomain>>) {
+    for domain in domains.iter().flatten() {
+        domain.0.state.lock().provider = Some(node.clone());
+    }
     add_provider(node, Arc::new(OneCell(domains)));
+    set_sync_state(node);
+}
+
+/// Linux's `dev_set_drv_sync_state(dev, genpd_sync_state)`: refused, and
+/// so left alone, when the provider's driver has its own.
+fn set_sync_state(node: &FwNode) {
+    let provider = node.clone();
+    let _ = crate::driver::sync_state::set(node, Arc::new(move || of_genpd_sync_state(&provider)));
 }
 
 /// Stop offering domains for `node`.
 pub fn del_provider(node: &FwNode) {
     PROVIDERS.lock().retain(|(path, _)| &**path != node.path());
+    crate::driver::sync_state::clear(node);
+}
+
+/// The domains of the provider at `node` need not stay on any more: each
+/// is powered off if nobody is in it. Linux's `of_genpd_sync_state`, a
+/// provider's `sync_state`.
+pub fn of_genpd_sync_state(node: &FwNode) {
+    for domain in domains() {
+        let mut state = domain.0.state.lock();
+        if state.provider.as_ref() == Some(node) {
+            state.stay_on = false;
+            domain.power_off_locked(state);
+        }
+    }
+}
+
+/// Power off the domains that are on with nobody in them, late in boot:
+/// Linux's `genpd_power_off_unused`. Those to stay on until their
+/// provider's `sync_state`, and those always on, stay. With `ignore`
+/// (Linux's `pd_ignore_unused` on the command line) nothing is touched.
+/// The names of the domains powered off.
+pub fn power_off_unused(ignore: bool) -> Vec<CString> {
+    if ignore {
+        crate::pr_warn!("Not disabling unused power domains\n");
+        return Vec::new();
+    }
+    crate::pr_info!("Disabling unused power domains\n");
+    let mut names = Vec::new();
+    for domain in domains() {
+        let state = domain.0.state.lock();
+        if domain.power_off_locked(state) {
+            names.push(domain.0.name.clone());
+        }
+    }
+    names
 }
 
 /// Entry `index` of `node`'s `power-domains`: `EPROBE_DEFER` while its
@@ -385,7 +502,12 @@ pub fn register_psci_domains(root: &FwNode) -> usize {
                 continue;
             }
             let name = child.node().name();
-            if let Ok(domain) = GenericPmDomain::new(name, Arc::new(AlwaysOn), false) {
+            if let Ok(domain) = GenericPmDomain::with_flags(
+                name,
+                Arc::new(AlwaysOn),
+                false,
+                flags::GENPD_FLAG_ALWAYS_ON,
+            ) {
                 add_provider_simple(&child, domain);
                 count += 1;
             }
@@ -397,6 +519,8 @@ pub fn register_psci_domains(root: &FwNode) -> usize {
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::AtomicU32;
+
+    use rust_alloc::string::{String, ToString};
 
     use super::*;
 
@@ -447,12 +571,86 @@ mod tests {
         assert_eq!(parent_ops.performance.load(Ordering::Acquire), 5);
         parent.vote(2, 0).unwrap();
         assert_eq!(parent.performance_state(), 3);
+    }
 
-        // A domain on at birth stays on until its users drop to none.
-        let on = GenericPmDomain::new("bootloader", Arc::new(Counting::default()), false).unwrap();
-        assert!(on.is_on());
-        on.get().unwrap();
-        on.put();
-        assert!(!on.is_on());
+    #[test]
+    fn domains_left_on_stay_on_until_their_providers_sync_state() {
+        let mut tree = crate::testing::FdtBuilder::new();
+        tree.begin("");
+        tree.begin("pd-test-provider");
+        tree.cells("#power-domain-cells", &[1]);
+        tree.cells("phandle", &[1]);
+        tree.end();
+        // A device in the child domain that no driver binds: the
+        // provider's sync_state waits for it.
+        tree.begin("pd-test-consumer");
+        tree.strings("compatible", &["test,pd-nobody"]);
+        tree.cells("power-domains", &[1, 1]);
+        tree.end();
+        tree.end();
+        let fdt = tree.finish();
+        let provider = FwNode::root(fdt)
+            .unwrap()
+            .get_child_by_name(c"pd-test-provider")
+            .map(|node| (*node).clone())
+            .unwrap();
+        let bus: &'static crate::platform::Bus =
+            rust_alloc::boxed::Box::leak(rust_alloc::boxed::Box::new(crate::platform::Bus::new()));
+        bus.populate(fdt);
+        crate::driver::sync_state::resume();
+
+        // A parent the boot loader left on, with a child also on and one
+        // off; an always-on domain; and an unused domain without provider.
+        let parent_ops = Arc::new(Counting::default());
+        let child_ops = Arc::new(Counting::default());
+        let parent = GenericPmDomain::new("pd_test_parent", parent_ops.clone(), false).unwrap();
+        let child = GenericPmDomain::new("pd_test_child", child_ops.clone(), false).unwrap();
+        let off = GenericPmDomain::new("pd_test_off", Arc::new(Counting::default()), true).unwrap();
+        let always_ops = Arc::new(Counting::default());
+        let always = GenericPmDomain::with_flags(
+            "pd_test_always",
+            always_ops.clone(),
+            false,
+            flags::GENPD_FLAG_ALWAYS_ON,
+        )
+        .unwrap();
+        parent.add_subdomain(&child).unwrap();
+        assert!(parent.stays_on() && child.stays_on() && !off.stays_on());
+        add_provider_onecell(
+            &provider,
+            [Some(parent.clone()), Some(child.clone()), Some(off.clone())].to_vec(),
+        );
+
+        // Users come and go; nothing goes off before sync_state.
+        child.get().unwrap();
+        child.put();
+        assert!(child.is_on());
+        let ours = |names: Vec<CString>| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| name.to_str().unwrap().to_string())
+                .filter(|name| name.starts_with("pd_test"))
+                .collect()
+        };
+        assert!(ours(power_off_unused(true)).is_empty());
+        assert!(ours(power_off_unused(false)).is_empty());
+        assert!(parent.is_on() && child.is_on() && always.is_on());
+
+        assert!(!crate::driver::sync_state::is_synced(&provider));
+        // The provider's sync_state: the child goes off, and so the parent.
+        of_genpd_sync_state(&provider);
+        assert!(!child.is_on() && !parent.is_on());
+        assert_eq!(child_ops.off.load(Ordering::Acquire), 1);
+        assert_eq!(parent_ops.off.load(Ordering::Acquire), 1);
+        assert!(always.is_on());
+
+        // Without a provider's sync_state, a domain left on stays: Linux's
+        // stay_on. One made off and then used and left goes off at once.
+        off.get().unwrap();
+        off.put();
+        assert!(!off.is_on());
+        assert!(ours(power_off_unused(false)).is_empty());
+        assert!(always.is_on() && always_ops.off.load(Ordering::Acquire) == 0);
+        del_provider(&provider);
     }
 }

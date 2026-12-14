@@ -112,14 +112,20 @@ pub fn start() {
     late_cleanup();
 }
 
-/// What Linux does in its late initcalls, once the drivers have taken
-/// what they use: the clocks the boot loader left on that nobody holds
-/// are turned off. `clk_ignore_unused` on the command line keeps them
-/// on, as in Linux; they are listed then.
+/// What Linux does in its late initcalls, once the drivers built in have
+/// probed: suppliers whose consumers all have drivers get their
+/// `sync_state` (those still waiting say for whom); then the clocks and
+/// power domains the boot loader left on that nobody holds are turned
+/// off. `clk_ignore_unused` and `pd_ignore_unused` on the command line
+/// keep them on, as in Linux; unused clocks are listed then.
 fn late_cleanup() {
-    let ignore = kestrel_core::boot::cmdline()
-        .split_whitespace()
-        .any(|word| word == "clk_ignore_unused");
+    let flag = |name: &str| {
+        kestrel_core::boot::cmdline()
+            .split_whitespace()
+            .any(|word| word == name)
+    };
+    kernel::driver::sync_state::resume();
+    let ignore = flag("clk_ignore_unused");
     let names = kernel::clk::disable_unused(ignore);
     if ignore {
         for name in &names {
@@ -127,6 +133,9 @@ fn late_cleanup() {
         }
     } else if !names.is_empty() {
         kestrel_core::info!("clk: {} unused clocks turned off", names.len());
+    }
+    for name in kernel::pm_domain::power_off_unused(flag("pd_ignore_unused")) {
+        kestrel_core::info!("genpd: {} powered off", kernel::fmt::Adapter(&name));
     }
 }
 

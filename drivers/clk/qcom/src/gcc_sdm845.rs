@@ -4319,11 +4319,20 @@ mod tests {
         // Its enable is a vote in the shared register.
         assert_ne!(region.get(0x5200c, 4) & 1 << 10, 0);
 
-        // The USB power switch was left on; it goes off with its last
-        // user and on again with the next.
+        // The USB power switch was left on. It stays on, users or not,
+        // until GCC's sync_state (the USB controller here has no driver,
+        // so that is called by hand); then it goes off with its last user
+        // and on again with the next.
         let gdsc = pm_domain::of_get(&usb, 0).unwrap();
-        assert!(gdsc.is_on());
+        assert!(gdsc.is_on() && gdsc.stays_on());
         gdsc.get().unwrap();
+        gdsc.put();
+        assert!(gdsc.is_on());
+        assert_eq!(region.get(0xf004, 4) & 1, 0);
+        let gcc = (*root.get_child_by_name(c"clock-controller@100000").unwrap()).clone();
+        gdsc.get().unwrap();
+        pm_domain::of_genpd_sync_state(&gcc);
+        assert!(gdsc.is_on(), "it has a user");
         gdsc.put();
         assert!(!gdsc.is_on());
         assert_eq!(region.get(0xf004, 4) & 1, 1);
