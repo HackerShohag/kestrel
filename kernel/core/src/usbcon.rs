@@ -11,7 +11,8 @@
 //! points it at memory of its own. It goes once real drivers (an SMMU
 //! driver and a USB stack in safe crates) exist, or once it has served its
 //! purpose. It is deliberately small: one CDC-ACM function at high speed,
-//! output only, polled.
+//! polled or woken by its interrupt. What the host types is kept for
+//! [`read_input`], for the console's terminal.
 //!
 //! It takes over the controller as the boot loader left it: powered,
 //! clocked, its PHY set up. The clocks are checked first, because on these
@@ -181,11 +182,14 @@ const DATA_IN: usize = 3;
 const BULK_PACKET: u32 = 512;
 
 /// The layout of the DMA page: event buffer elsewhere, this page holds the
-/// two descriptors and the control buffer.
+/// three descriptors, the control buffer and the receive buffer.
 const TRB_EP0: usize = 0x000;
 const TRB_DATA_IN: usize = 0x040;
+const TRB_DATA_OUT: usize = 0x080;
 const CONTROL_BUFFER: usize = 0x100;
 const CONTROL_BUFFER_LEN: usize = 0x200;
+/// One packet: an OUT transfer's length is a whole number of packets.
+const RECEIVE_BUFFER: usize = 0x400;
 const EVENT_BUFFER_LEN: usize = PAGE_SIZE;
 /// The buffer bulk transfers go out of.
 const OUT_PAGES: usize = 4;
@@ -206,6 +210,34 @@ static RING: SpinLock<Ring> = SpinLock::new(Ring {
     written: 0,
     taken: 0,
 });
+
+/// What the host typed and the console has not read yet. When it is full,
+/// what comes is dropped.
+const INPUT_LEN: usize = 4096;
+
+struct Input {
+    bytes: [u8; INPUT_LEN],
+    written: usize,
+    taken: usize,
+}
+
+static INPUT: SpinLock<Input> = SpinLock::new(Input {
+    bytes: [0; INPUT_LEN],
+    written: 0,
+    taken: 0,
+});
+
+/// Copy what the host typed into `buffer`, without waiting; how many
+/// bytes. More may have come after each [`poll`].
+pub fn read_input(buffer: &mut [u8]) -> usize {
+    let mut input = INPUT.lock();
+    let count = (input.written - input.taken).min(buffer.len());
+    for (index, slot) in buffer[..count].iter_mut().enumerate() {
+        *slot = input.bytes[(input.taken + index) % INPUT_LEN];
+    }
+    input.taken += count;
+    count
+}
 
 /// Keep `bytes` for the host, and start sending them if the controller is
 /// free. When the ring is full the oldest output is dropped. Called by the
@@ -666,6 +698,7 @@ impl Device {
     fn device_event(&mut self, kind: u32) {
         if kind == DEVICE_DISCONNECT || kind == DEVICE_RESET {
             self.end(DATA_IN);
+            self.end(DATA_OUT);
             // A control transfer cut short starts over with a setup stage;
             // the setup stage itself is still waiting.
             if self.control != Control::Setup {
@@ -709,6 +742,25 @@ impl Device {
             }
             (EP0_OUT | EP0_IN, ENDPOINT_TRANSFER_COMPLETE, Control::Finishing) => {
                 let _ = self.start_setup();
+            }
+            (DATA_OUT, ENDPOINT_TRANSFER_COMPLETE, _) => {
+                // The descriptor's size is what the transfer did not fill.
+                let left = self.page.read32(TRB_DATA_OUT + 8) as usize & 0xFF_FFFF;
+                let count = (BULK_PACKET as usize).saturating_sub(left);
+                {
+                    let mut input = INPUT.lock();
+                    for index in 0..count {
+                        if input.written - input.taken == INPUT_LEN {
+                            break;
+                        }
+                        let at = input.written % INPUT_LEN;
+                        input.bytes[at] = self.page.read8(RECEIVE_BUFFER + index);
+                        input.written += 1;
+                    }
+                }
+                if self.configured {
+                    let _ = self.receive();
+                }
             }
             (DATA_IN, ENDPOINT_TRANSFER_COMPLETE, _) => {
                 let mut ring = RING.lock();
@@ -812,7 +864,19 @@ impl Device {
         self.enable(DATA_IN, 2, BULK_PACKET, 0)?;
         self.configured = true;
         self.sending = false;
-        Ok(())
+        self.receive()
+    }
+
+    /// Wait for one packet from the host, ending early on a short one.
+    fn receive(&mut self) -> Result<(), &'static str> {
+        let buffer = self.page.paddr + RECEIVE_BUFFER;
+        self.transfer(
+            DATA_OUT,
+            TRB_DATA_OUT,
+            buffer,
+            BULK_PACKET as usize,
+            TRB_NORMAL | TRB_ISP_IMI,
+        )
     }
 
     /// Start sending what the ring holds, if nothing is in flight.

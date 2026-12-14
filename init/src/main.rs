@@ -133,7 +133,7 @@ fn start_usb_console() {
         kestrel_core::warn!("no console over USB serial: {why}");
         return;
     }
-    info!("console over USB serial: plug the phone in, read /dev/ttyACM0");
+    info!("console over USB serial: plug the phone in, use /dev/ttyACM0");
     let poller = kestrel_sched::spawn("usb console", || {
         // The controller interrupts when it has events, and whoever prints
         // starts sending (`usbcon::feed`): no timer, so an idle console
@@ -143,8 +143,18 @@ fn start_usb_console() {
         if line.is_some() {
             usbcon::unmask_interrupt();
         }
+        let mut typed = [0u8; 64];
         loop {
             let busy = usbcon::poll();
+            // What the host typed goes to the console's terminal, as the
+            // serial console's input does (`kestrel_linux::console`).
+            loop {
+                let count = usbcon::read_input(&mut typed);
+                if count == 0 {
+                    break;
+                }
+                kestrel_linux::console::console().type_bytes(&typed[..count]);
+            }
             match &line {
                 Some(line) => {
                     line.wait();
