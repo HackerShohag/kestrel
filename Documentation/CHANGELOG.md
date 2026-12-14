@@ -96,6 +96,13 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-14: the phone's user data partition can be written
+
+- The block layer: a read-only device may still take writes in some ranges (`Device::writable`); `Disk` refuses every write outside them with `EROFS` before the driver sees it, and a partition is writable only if its disk takes writes everywhere in it.
+- The SCSI midlayer: a unit of a read-only host can get write windows (`ScsiDevice::allow_writes`). WRITE(10) and WRITE(16) commands that lie wholly inside one, and SYNCHRONIZE CACHE on that unit, pass; every other command that writes is refused as before. `scsi::sd::allow_partition_writes` opens the partition with a given GPT label.
+- `rw_partitions=userdata` on the command line opens the phone's `userdata` partition, and no other: the boot loader recreates it (`fastboot -w`), while the other partitions hold the boot loaders, the modem's firmware and the phone's calibration. Without the option the phone's storage stays read-only.
+- On the OnePlus 6 the self-test wrote three blocks in the middle of `userdata` (sda17), read them back through the partition and the whole disk, and put back what was there; the blocks next to the partition were refused. Both runs, with and without the option, passed (143 tests).
+
 #### 2026-12-13: milestone 5.9, the phone's UFS storage, read-only
 
 - `kestrel-rfl` gained Linux's Rust PCI driver API (`kernel::pci`: `pci::Driver`, `pci_device_table!`, BARs, bus mastering, interrupt vectors, configuration-space reads, DMA through the core's IOMMU); a SCSI midlayer of Kestrel's own in the shape of Linux's C one (`kernel::scsi`: host templates, commands, logical unit scans, timeouts with abort and host reset, polled hosts) with the `sd` disk driver translated in part from Linux; generic PHYs (`kernel::phy`, counted as Linux counts them); and `clk::bulk_get_all` with its enable and disable.
