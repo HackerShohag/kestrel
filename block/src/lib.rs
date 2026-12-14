@@ -126,6 +126,15 @@ pub trait Device: Send + Sync {
         false
     }
 
+    /// Whether it takes a write of `blocks` blocks from `block` on. A
+    /// read-only device may still take writes in some places, a phone's
+    /// disk in the one partition opened for them, and says so here; the
+    /// block layer refuses every other write with `EROFS`.
+    fn writable(&self, block: u64, blocks: u64) -> bool {
+        let _ = (block, blocks);
+        !self.read_only()
+    }
+
     /// The size of its logical blocks (sectors), which partition tables
     /// count in; a divisor of [`BLOCK_SIZE`].
     fn logical_block_size(&self) -> usize {
@@ -177,6 +186,11 @@ impl Disk {
         self.device.read_only()
     }
 
+    /// Whether it takes a write of `blocks` blocks from `block` on.
+    pub fn writable(&self, block: u64, blocks: u64) -> bool {
+        self.device.writable(block, blocks)
+    }
+
     /// Requests made on queue `queue` so far.
     pub fn submitted(&self, queue: usize) -> u64 {
         self.submitted
@@ -186,21 +200,17 @@ impl Disk {
 
     /// Start a request on this CPU's queue. Requests outside the device or
     /// with a buffer that is not whole blocks are refused here, before the
-    /// driver sees them, and so are writes to a read-only device; a flush
-    /// of one has nothing to do.
+    /// driver sees them, and so are writes where the device does not take
+    /// them ([`Device::writable`]); a flush of a read-only device has
+    /// nothing to do.
     pub fn submit(&self, request: Request) -> Result<Completion> {
-        if self.device.read_only() {
-            match request.operation {
-                Operation::Write => return Err(Errno::EROFS),
-                Operation::Flush => {
-                    let done = Completion::new();
-                    done.complete(Ok(Vec::new()));
-                    return Ok(done);
-                }
-                Operation::Read => {}
+        if request.operation == Operation::Flush {
+            if self.device.read_only() {
+                let done = Completion::new();
+                done.complete(Ok(Vec::new()));
+                return Ok(done);
             }
-        }
-        if request.operation != Operation::Flush {
+        } else {
             let count = request.data.len() / BLOCK_SIZE;
             if count == 0 || !request.data.len().is_multiple_of(BLOCK_SIZE) {
                 return Err(Errno::EINVAL);
@@ -208,6 +218,11 @@ impl Disk {
             let end = request.block.checked_add(count as u64).ok_or(Errno::EIO)?;
             if end > self.blocks {
                 return Err(Errno::EIO);
+            }
+            if request.operation == Operation::Write
+                && !self.device.writable(request.block, count as u64)
+            {
+                return Err(Errno::EROFS);
             }
         }
         let queue = this_cpu() % self.submitted.len();
@@ -270,6 +285,8 @@ pub mod memory {
         pub queues: usize,
         pub writes: AtomicU64,
         pub read_only: core::sync::atomic::AtomicBool,
+        /// Blocks `start..end` that a read-only disk still takes writes to.
+        pub window: SpinLock<Option<(u64, u64)>>,
         pub sector: usize,
     }
 
@@ -284,6 +301,7 @@ pub mod memory {
                 queues: 2,
                 writes: AtomicU64::new(0),
                 read_only: core::sync::atomic::AtomicBool::new(false),
+                window: SpinLock::new(None),
                 sector: BLOCK_SIZE,
             })
         }
@@ -304,6 +322,14 @@ pub mod memory {
 
         fn read_only(&self) -> bool {
             self.read_only.load(Ordering::Relaxed)
+        }
+
+        fn writable(&self, block: u64, blocks: u64) -> bool {
+            !self.read_only()
+                || self
+                    .window
+                    .lock()
+                    .is_some_and(|(start, end)| block >= start && block + blocks <= end)
         }
 
         fn logical_block_size(&self) -> usize {

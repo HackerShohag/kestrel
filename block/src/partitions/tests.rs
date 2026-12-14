@@ -249,3 +249,45 @@ fn a_read_only_disk_refuses_writes() {
     assert_eq!(memory.writes.load(core::sync::atomic::Ordering::Relaxed), 0);
     let _ = efi::PARTITION_LINUX_RAID_GUID;
 }
+
+#[test]
+fn a_read_only_disk_takes_writes_only_in_its_window() {
+    let memory = MemoryDisk::from_image(image(BLOCK_SIZE, 64, &TWO));
+    let table = scan(&(memory.clone() as Arc<dyn Device>), false).unwrap();
+    memory
+        .read_only
+        .store(true, core::sync::atomic::Ordering::Relaxed);
+    // The window is the second partition, blocks 16..48.
+    *memory.window.lock() = Some((16, 48));
+    let whole = Disk::new(memory.clone());
+    let boot = Disk::new(Arc::new(
+        PartitionDevice::new(memory.clone(), table.partitions[0].clone()).unwrap(),
+    ));
+    let data = Disk::new(Arc::new(
+        PartitionDevice::new(memory.clone(), table.partitions[1].clone()).unwrap(),
+    ));
+    assert!(whole.read_only() && boot.read_only() && !data.read_only());
+
+    data.write(30, vec![5; 2 * BLOCK_SIZE]).unwrap();
+    data.flush().unwrap();
+    assert_eq!(whole.read(47, 1).unwrap(), vec![5; BLOCK_SIZE]);
+    // The whole disk takes writes inside the window too, and nowhere else.
+    whole.write(16, vec![6; BLOCK_SIZE]).unwrap();
+    assert_eq!(data.read(0, 1).unwrap(), vec![6; BLOCK_SIZE]);
+    assert_eq!(whole.write(15, vec![1; 2 * BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(whole.write(47, vec![1; 2 * BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(whole.write(0, vec![1; BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(boot.write(0, vec![1; BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(
+        data.write(32, vec![1; BLOCK_SIZE]),
+        Err(Errno::EIO),
+        "past its end"
+    );
+    assert_eq!(memory.writes.load(core::sync::atomic::Ordering::Relaxed), 2);
+
+    // A window that covers only part of a partition leaves it read-only.
+    *memory.window.lock() = Some((16, 47));
+    assert!(data.read_only());
+    assert_eq!(data.write(0, vec![1; BLOCK_SIZE]), Ok(()));
+    assert_eq!(data.write(31, vec![1; BLOCK_SIZE]), Err(Errno::EROFS));
+}

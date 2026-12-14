@@ -173,8 +173,17 @@ impl Device for PartitionDevice {
         self.disk.queues()
     }
 
+    /// Read-only unless its disk takes writes everywhere in it: a
+    /// partition is opened for writes as a whole or not at all.
     fn read_only(&self) -> bool {
-        self.disk.read_only()
+        !self.disk.writable(self.start, self.blocks)
+    }
+
+    fn writable(&self, block: u64, blocks: u64) -> bool {
+        block
+            .checked_add(blocks)
+            .is_some_and(|end| end <= self.blocks)
+            && self.disk.writable(self.start + block, blocks)
     }
 
     fn logical_block_size(&self) -> usize {
