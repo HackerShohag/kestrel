@@ -261,3 +261,74 @@ fn regulators_follow_their_constraints_supplies_and_consumers() {
     drop(_ldo2);
     assert_eq!(take(), ["vph off"]);
 }
+
+#[test]
+fn late_cleanup_turns_off_what_is_on_and_unused() {
+    static LOG: crate::sync::SpinLock<Vec<String>> = crate::sync::SpinLock::__new(Vec::new());
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    // On from boot, nobody uses it: turned off.
+    tree.begin("lc-boot");
+    tree.flag("regulator-boot-on");
+    tree.end();
+    tree.begin("lc-always");
+    tree.flag("regulator-always-on");
+    tree.end();
+    // On from boot, and a consumer has it on.
+    tree.begin("lc-used");
+    tree.flag("regulator-boot-on");
+    tree.cells("phandle", &[1]);
+    tree.end();
+    // Never voted: its state cannot be read, so it counts as off.
+    tree.begin("lc-unknown");
+    tree.end();
+    tree.begin("lc-consumer");
+    tree.cells("vcc-supply", &[1]);
+    tree.end();
+    tree.end();
+    let root = FwNode::root(tree.finish()).unwrap();
+    let names = ["lc-boot", "lc-always", "lc-used", "lc-unknown"];
+    let registrations: Vec<Registration> = names
+        .iter()
+        .map(|name| {
+            let node = (*root
+                .get_child_by_name(&CString::try_from_str(name).unwrap())
+                .unwrap())
+            .clone();
+            let desc = RegulatorDesc {
+                n_voltages: 1,
+                fixed_uv: 1_800_000,
+                ..RegulatorDesc::new(CString::try_from_str(name).unwrap())
+            };
+            driver::register(
+                desc.clone(),
+                Fake::new(name, &LOG),
+                RegulatorConfig {
+                    constraints: of_get_regulator_init_data(&node, &desc),
+                    node: Some(node),
+                    dev_node: None,
+                    ena_gpiod: None,
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let consumer = device(&root, c"lc-consumer");
+    let used = Regulator::<Enabled>::get(&consumer, c"vcc").unwrap();
+    LOG.lock().clear();
+
+    assert!(late_cleanup(true).is_empty());
+    assert_eq!(*LOG.lock(), [] as [&str; 0]);
+
+    let list: Vec<Arc<Rdev>> = registrations.iter().map(|r| r.0.clone()).collect();
+    let disabled = late_cleanup_of(&list);
+    assert_eq!(disabled.len(), 1);
+    assert_eq!(disabled[0].to_str(), Ok("lc-boot"));
+    assert_eq!(*LOG.lock(), ["lc-boot off"]);
+
+    // The consumer lets go: the regulator is off, and a second cleanup
+    // finds nothing on.
+    drop(used);
+    assert_eq!(*LOG.lock(), ["lc-boot off", "lc-used off"]);
+    assert!(late_cleanup_of(&list).is_empty());
+}

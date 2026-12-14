@@ -1192,6 +1192,51 @@ fn unregister(rdev: &Arc<Rdev>) {
     }
 }
 
+/// Turn off the regulators that are on but that no consumer uses, Linux's
+/// `regulator_init_complete_work_function` (`regulator_ignore_unused`
+/// is `ignore`). Linux runs it 30 s after late init, for drivers loaded
+/// from user space; when is up to the caller. Device tree machines have
+/// full constraints, so Linux does it whenever the constraints allow the
+/// status to change; a regulator always on, or that cannot say whether it
+/// is on, is left alone. Returns the names of those turned off.
+pub fn late_cleanup(ignore: bool) -> Vec<CString> {
+    if ignore {
+        crate::pr_warn!("regulator: Not disabling unused regulators\n");
+        return Vec::new();
+    }
+    let list = LIST.lock().clone();
+    late_cleanup_of(&list)
+}
+
+/// `regulator_late_cleanup` for each of `list`.
+fn late_cleanup_of(list: &[Arc<Rdev>]) -> Vec<CString> {
+    let mut disabled = Vec::new();
+    for rdev in list {
+        if rdev.always_on() || !rdev.ops_valid(REGULATOR_CHANGE_STATUS) {
+            continue;
+        }
+        let _guard = REGULATORS.lock();
+        let in_use = {
+            let state = rdev.state.lock();
+            !state.registered || state.use_count > 0
+        };
+        if in_use {
+            continue;
+        }
+        // If reading the status failed, assume that it's off.
+        if rdev.is_enabled() != Ok(true) {
+            continue;
+        }
+        // Logged, since this may kill the system if it goes wrong.
+        crate::pr_info!("{}: disabling\n", rdev.name);
+        match rdev.do_disable() {
+            Ok(()) => disabled.push(rdev.name.clone()),
+            Err(error) => crate::pr_err!("{}: couldn't disable: {:?}\n", rdev.name, error),
+        }
+    }
+    disabled
+}
+
 /// The regulator a device gets when its node names no supply, as Linux's
 /// dummy regulator: always on, any voltage.
 fn dummy() -> Arc<Rdev> {

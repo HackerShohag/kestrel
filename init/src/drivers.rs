@@ -120,7 +120,8 @@ pub fn start() {
 /// probed: suppliers whose consumers all have drivers get their
 /// `sync_state` (those still waiting say for whom); then the clocks and
 /// power domains the boot loader left on that nobody holds are turned
-/// off. `clk_ignore_unused` and `pd_ignore_unused` on the command line
+/// off, and the regulators 30 s later. `clk_ignore_unused`,
+/// `pd_ignore_unused` and `regulator_ignore_unused` on the command line
 /// keep them on, as in Linux; unused clocks are listed then.
 fn late_cleanup() {
     let flag = |name: &str| {
@@ -140,6 +141,16 @@ fn late_cleanup() {
     }
     for name in kernel::pm_domain::power_off_unused(flag("pd_ignore_unused")) {
         kestrel_core::info!("genpd: {} powered off", kernel::fmt::Adapter(&name));
+    }
+    // Regulators 30 s later, as Linux's regulator_init_complete: drivers
+    // loaded from user space get theirs first.
+    let ignore = flag("regulator_ignore_unused");
+    let started = kestrel_sched::spawn("regulator cleanup", move || {
+        kestrel_sched::sleep(Duration::from_secs(30));
+        kernel::regulator::late_cleanup(ignore);
+    });
+    if started.is_none() {
+        kestrel_core::warn!("regulator: unused regulators stay on: no task to turn them off");
     }
 }
 
