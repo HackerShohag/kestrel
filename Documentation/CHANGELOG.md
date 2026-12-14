@@ -96,6 +96,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-14: milestone 5.10, the phone's thermal sensors and CPU frequency
+
+- `kestrel-rfl` gained Linux's Rust `kernel::cpu`, `kernel::cpumask`, `kernel::opp` and `kernel::cpufreq` (drivers, policies and frequency tables; the `performance`, `powersave`, `userspace` and `schedutil` governors; a policy as a cooling device; `/sys/devices/system/cpu/cpufreq`), and, of Kestrel's own, `kernel::sysfs` (the tree mounted at `/sys`) and `kernel::thermal` (zones from the device tree's `thermal-zones`, trips with hysteresis, the `step_wise` governor, cooling maps, `/sys/class/thermal`). A critical temperature restarts the machine into its boot loader. The core reports each CPU's idle time, for `schedutil`, and its hardware id, to find its device tree node.
+- OPPs now vote for the power domain level their `required-opps` name, as Linux's do, and run the clock at the rate asked for; the QUP serial engines set their rate through their OPP tables, so an open UART votes for the CX level it needs (level 48 seen on the phone).
+- New drivers translated from Linux 7.3.5: Qualcomm's TSENS v2 temperature sensors (`kestrel-qcom-thermal`) and its CPUFreq HW (`kestrel-cpufreq`). Linux's own Rust `cpufreq-dt` driver builds against `kestrel-rfl` as a check of its API, with a host test.
+- Disks are block device files under Linux's numbers (`/dev/sda`, `/dev/sda1`, ...), with `/proc/partitions`; BusyBox reads the phone's disk through `/dev/sda`. UFS commands that time out are aborted (QUERY TASK, ABORT TASK), and if that fails the host is reset and restored.
+- On the OnePlus 6: both TSENS controllers (v2.4) read 21 zones; the silver cluster runs from 300 to 1766.4 MHz and the gold one from 825.6 to 2803.2 MHz, where a timed loop runs 5.8 and 3.2 times faster than at the lowest frequency. The self-test passes (143 tests).
+
 #### 2026-12-14: the phone's user data partition can be written
 
 - The block layer: a read-only device may still take writes in some ranges (`Device::writable`); `Disk` refuses every write outside them with `EROFS` before the driver sees it, and a partition is writable only if its disk takes writes everywhere in it.
