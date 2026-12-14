@@ -25,7 +25,10 @@
 //! A host can be read-only ([`HostConfig::read_only`]): then only
 //! commands that read pass ([`allowed_on_read_only`]) and every other
 //! one fails with `EROFS` before the driver sees it, whatever asks for
-//! it.
+//! it. The one exception is a write window opened on a unit with
+//! [`ScsiDevice::allow_writes`]: WRITE commands whose every block lies in
+//! one, and SYNCHRONIZE CACHE on that unit, pass too
+//! ([`allowed_in_windows`]).
 
 pub mod sd;
 #[cfg(test)]
@@ -218,6 +221,45 @@ pub fn allowed_on_read_only(cdb: &[u8]) -> bool {
     }
 }
 
+/// The blocks a WRITE(10) or WRITE(16) writes, `(first, count)`; `None`
+/// for any other command, a short CDB or one that asks for write
+/// protection information to be checked or sent (WRPROTECT).
+fn write_range(cdb: &[u8]) -> Option<(u64, u64)> {
+    match *cdb.first()? {
+        opcode::WRITE_10 if cdb.len() >= 10 && cdb[1] & 0xe0 == 0 => Some((
+            u64::from(u32::from_be_bytes(cdb[2..6].try_into().ok()?)),
+            u64::from(u16::from_be_bytes(cdb[7..9].try_into().ok()?)),
+        )),
+        opcode::WRITE_16 if cdb.len() >= 16 && cdb[1] & 0xe0 == 0 => Some((
+            u64::from_be_bytes(cdb[2..10].try_into().ok()?),
+            u64::from(u32::from_be_bytes(cdb[10..14].try_into().ok()?)),
+        )),
+        _ => None,
+    }
+}
+
+/// Whether a read-only host passes `cdb` to a unit with the write
+/// windows `windows` (`first..end` in logical blocks): a WRITE of at least
+/// one block that lies wholly in one window, or SYNCHRONIZE CACHE, which
+/// stores nothing new, if the unit has a window at all.
+pub fn allowed_in_windows(cdb: &[u8], windows: &[(u64, u64)]) -> bool {
+    if cdb.first() == Some(&opcode::SYNCHRONIZE_CACHE) {
+        return !windows.is_empty();
+    }
+    write_range(cdb).is_some_and(|(first, count)| in_windows(first, count, windows))
+}
+
+/// Whether the `count` blocks from `first` on are at least one and lie
+/// wholly in one of `windows`.
+fn in_windows(first: u64, count: u64, windows: &[(u64, u64)]) -> bool {
+    first.checked_add(count).is_some_and(|end| {
+        count > 0
+            && windows
+                .iter()
+                .any(|&(start, stop)| first >= start && end <= stop)
+    })
+}
+
 /// One command, as the host driver sees it (Linux's `struct scsi_cmnd`).
 pub struct Command {
     host: Weak<Shared>,
@@ -368,6 +410,9 @@ struct Shared {
     tags: SpinLock<u64>,
     /// Woken when a command finishes, a tag is freed or the host goes.
     waiters: WaitQueue,
+    /// On a read-only host, the blocks each unit still takes writes to:
+    /// `(lun, first, end)`.
+    windows: SpinLock<Vec<(u64, u64, u64)>>,
 }
 
 /// Host numbers are not reused, so that messages stay unambiguous.
@@ -385,6 +430,16 @@ impl Shared {
 
     fn is_gone(&self) -> bool {
         self.template.lock().is_none()
+    }
+
+    /// The write windows of `lun`.
+    fn windows_of(&self, lun: u64) -> Vec<(u64, u64)> {
+        self.windows
+            .lock()
+            .iter()
+            .filter(|window| window.0 == lun)
+            .map(|window| (window.1, window.2))
+            .collect()
     }
 
     fn try_get_tag(&self) -> Option<u32> {
@@ -411,7 +466,10 @@ impl Shared {
         if cdb.is_empty() || cdb.len() > self.config.max_cmd_len.min(16) {
             return Err(EINVAL);
         }
-        if self.config.read_only && !allowed_on_read_only(cdb) {
+        if self.config.read_only
+            && !allowed_on_read_only(cdb)
+            && !allowed_in_windows(cdb, &self.windows_of(lun))
+        {
             log(
                 crate::print::Level::Warning,
                 format_args!(
@@ -672,6 +730,30 @@ impl ScsiDevice {
         &self.host.config
     }
 
+    /// Let writes to the `count` logical blocks from `first` on through,
+    /// though the host is read-only: the one way a read-only unit is
+    /// written, meant for one partition that may be lost (a phone's user
+    /// data) on a unit whose other blocks must not be. `EINVAL` for an
+    /// empty range or one past the end of the unit's `capacity`, which
+    /// the caller has read.
+    pub fn allow_writes(&self, first: u64, count: u64, capacity: u64) -> Result {
+        let end = first.checked_add(count).ok_or(EINVAL)?;
+        if count == 0 || end > capacity {
+            return Err(EINVAL);
+        }
+        let mut windows = self.host.windows.lock();
+        if !windows.contains(&(self.lun, first, end)) {
+            windows.push((self.lun, first, end));
+        }
+        Ok(())
+    }
+
+    /// Whether the host passes a write of the `count` logical blocks from
+    /// `first` on.
+    pub fn writable(&self, first: u64, count: u64) -> bool {
+        !self.host.config.read_only || in_windows(first, count, &self.host.windows_of(self.lun))
+    }
+
     /// Issue `cdb` once and wait at most `timeout` for it.
     pub fn execute(&self, cdb: &[u8], data: Data<'_>, timeout: Delta) -> Result<Outcome> {
         self.host.execute(self.lun, cdb, data, timeout)
@@ -754,6 +836,7 @@ impl Host {
                 template: SpinLock::new(Some(template)),
                 tags: SpinLock::new(0),
                 waiters: WaitQueue::new(),
+                windows: SpinLock::new(Vec::new()),
             }),
             devices: SpinLock::new(Vec::new()),
         })

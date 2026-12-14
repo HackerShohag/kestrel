@@ -204,6 +204,11 @@ const LINUX_DATA: [u8; 16] = guid(
 /// A GPT disk of `lbas` sectors of `lba` bytes with one Linux partition
 /// over sectors `first..=last`, with both headers, as `sgdisk` writes it.
 fn gpt_image(lba: usize, lbas: u64, first: u64, last: u64) -> Vec<u8> {
+    gpt_image_named(lba, lbas, first, last, "")
+}
+
+/// A GPT disk with one partition from `first` to `last`, labelled `name`.
+fn gpt_image_named(lba: usize, lbas: u64, first: u64, last: u64, name: &str) -> Vec<u8> {
     let mut disk = vec![0u8; lba * lbas as usize];
     disk[446 + 4] = 0xee;
     disk[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
@@ -215,6 +220,9 @@ fn gpt_image(lba: usize, lbas: u64, first: u64, last: u64) -> Vec<u8> {
     array[16] = 1;
     array[32..40].copy_from_slice(&first.to_le_bytes());
     array[40..48].copy_from_slice(&last.to_le_bytes());
+    for (unit, c) in name.encode_utf16().enumerate() {
+        array[56 + 2 * unit..58 + 2 * unit].copy_from_slice(&c.to_le_bytes());
+    }
     let array_lbas = (array.len() / lba) as u64;
     for (my, alternate, entries) in [(1, lbas - 1, 2), (lbas - 1, 1, lbas - 1 - array_lbas)] {
         let mut h = vec![0u8; 92];
@@ -426,6 +434,112 @@ fn a_read_only_host_refuses_writes_before_the_driver() {
         "{seen:x?}"
     );
     assert!(fake.units[0].image.lock().iter().all(|&b| b == 7));
+}
+
+#[test]
+fn write_windows_pass_only_writes_wholly_inside_them() {
+    let windows = [(6, 10)];
+    let w10 = |lba: u32, count: u16| {
+        let mut cdb = [0u8; 10];
+        cdb[0] = opcode::WRITE_10;
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&count.to_be_bytes());
+        cdb
+    };
+    let w16 = |lba: u64, count: u32| {
+        let mut cdb = [0u8; 16];
+        cdb[0] = opcode::WRITE_16;
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&count.to_be_bytes());
+        cdb
+    };
+    assert!(allowed_in_windows(&w10(6, 4), &windows));
+    assert!(allowed_in_windows(&w16(9, 1), &windows));
+    assert!(!allowed_in_windows(&w10(5, 2), &windows), "starts before");
+    assert!(!allowed_in_windows(&w10(9, 2), &windows), "ends after");
+    assert!(!allowed_in_windows(&w10(6, 0), &windows), "no blocks");
+    assert!(!allowed_in_windows(&w16(u64::MAX, 2), &windows), "wraps");
+    assert!(!allowed_in_windows(&w10(6, 1)[..9], &windows), "short");
+    assert!(!allowed_in_windows(&w10(6, 1), &[]));
+    let mut protected = w10(6, 1);
+    protected[1] = 0x20;
+    assert!(!allowed_in_windows(&protected, &windows), "WRPROTECT");
+    let sync = [opcode::SYNCHRONIZE_CACHE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(allowed_in_windows(&sync, &windows));
+    assert!(!allowed_in_windows(&sync, &[]));
+    for op in [opcode::UNMAP, opcode::MODE_SELECT, opcode::WRITE_BUFFER] {
+        let mut cdb = w10(6, 1);
+        cdb[0] = op;
+        assert!(!allowed_in_windows(&cdb, &windows), "0x{op:02x}");
+    }
+}
+
+#[test]
+fn a_partition_opened_for_writes_is_the_only_writable_part_of_a_read_only_host() {
+    use kestrel_vfs::Errno;
+    // Sectors 6..10 of 16 are the partition.
+    let labelled = unit(0, 4096, gpt_image_named(4096, 16, 6, 9, "rfl-window"));
+    let other = unit(1, 4096, vec![3; 4096 * 16]);
+    let fake = Arc::new(FakeHost::new(vec![labelled, other]));
+    let host = Host::new(fake.clone(), config(true)).unwrap();
+    host.scan().unwrap();
+    let names = host.disk_names();
+    let before = fake.units[0].image.lock().clone();
+    assert_eq!(sd::allow_partition_writes("rfl-window-none"), Err(ENOENT));
+    let partition = sd::allow_partition_writes("rfl-window").unwrap();
+    assert_eq!(partition, rust_alloc::format!("{}1", names[0]));
+
+    let part = Disk::new(genhd::find(&partition).unwrap().device);
+    let whole = Disk::new(genhd::find(&names[0]).unwrap().device);
+    let other = Disk::new(genhd::find(&names[1]).unwrap().device);
+    assert!(!part.read_only() && whole.read_only() && other.read_only());
+    assert!(whole.writable(6, 4) && !whole.writable(5, 1) && !whole.writable(6, 5));
+    part.write(1, vec![0xa5; 3 * BLOCK_SIZE]).unwrap();
+    part.flush().unwrap();
+    assert!(fake.saw(opcode::SYNCHRONIZE_CACHE));
+    assert_eq!(whole.read(7, 3).unwrap(), vec![0xa5; 3 * BLOCK_SIZE]);
+    whole.write(6, vec![0x5a; BLOCK_SIZE]).unwrap();
+    assert_eq!(part.read(0, 1).unwrap(), vec![0x5a; BLOCK_SIZE]);
+    assert_eq!(whole.write(0, vec![0; BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(whole.write(5, vec![0; 2 * BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(whole.write(9, vec![0; 2 * BLOCK_SIZE]), Err(Errno::EROFS));
+    assert_eq!(other.write(6, vec![0; BLOCK_SIZE]), Err(Errno::EROFS));
+
+    // The midlayer holds the line on its own, whatever asks.
+    let devices = host.devices();
+    let mut outside = rw10_write();
+    outside[5] = 5;
+    outside[8] = 2;
+    assert_eq!(
+        devices[0].execute(&outside, Data::ToDevice(&[0; 2 * 4096]), SD_TIMEOUT),
+        Err(EROFS)
+    );
+    let sync = [opcode::SYNCHRONIZE_CACHE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        devices[1].execute(&sync, Data::None, SD_TIMEOUT),
+        Err(EROFS)
+    );
+    let mut inside = rw10_write();
+    inside[5] = 6;
+    assert_eq!(
+        devices[1].execute(&inside, Data::ToDevice(&[0; 4096]), SD_TIMEOUT),
+        Err(EROFS),
+        "the window is the first unit's"
+    );
+
+    // Two commands of two sectors for the partition's write, one for the
+    // whole disk's: nothing refused reached the driver.
+    let writes = fake
+        .seen
+        .lock()
+        .iter()
+        .filter(|&&op| op == opcode::WRITE_10)
+        .count();
+    assert_eq!(writes, 3);
+    let image = fake.units[0].image.lock().clone();
+    assert_eq!(image[..6 * 4096], before[..6 * 4096]);
+    assert_eq!(image[10 * 4096..], before[10 * 4096..]);
+    assert!(fake.units[1].image.lock().iter().all(|&b| b == 3));
 }
 
 fn rw10_write() -> [u8; 10] {

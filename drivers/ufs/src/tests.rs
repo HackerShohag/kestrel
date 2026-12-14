@@ -426,6 +426,53 @@ impl Controller {
     }
 }
 
+/// Put a GPT on `image` (of [`SECTORS`] sectors) with one partition,
+/// `name`, on sectors `first..=last`, keeping the first byte, which tells
+/// the test's disks apart.
+fn put_gpt(image: &mut [u8], first: u64, last: u64, name: &str) {
+    use kestrel_blk::partitions::efi::efi_crc32;
+    let lbas = SECTORS as u64;
+    image[1..SECTOR].fill(0);
+    image[446 + 4] = 0xee;
+    image[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    image[446 + 12..446 + 16].copy_from_slice(&((lbas - 1) as u32).to_le_bytes());
+    image[510] = 0x55;
+    image[511] = 0xaa;
+    let mut array = vec![0u8; 128 * 128];
+    // Linux's filesystem data type.
+    array[0..16].copy_from_slice(&[
+        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d,
+        0xe4,
+    ]);
+    array[16] = 1;
+    array[32..40].copy_from_slice(&first.to_le_bytes());
+    array[40..48].copy_from_slice(&last.to_le_bytes());
+    for (unit, c) in name.encode_utf16().enumerate() {
+        array[56 + 2 * unit..58 + 2 * unit].copy_from_slice(&c.to_le_bytes());
+    }
+    let array_lbas = (array.len() / SECTOR) as u64;
+    for (my, alternate, entries) in [(1, lbas - 1, 2), (lbas - 1, 1, lbas - 1 - array_lbas)] {
+        let mut h = vec![0u8; SECTOR];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my.to_le_bytes());
+        h[32..40].copy_from_slice(&alternate.to_le_bytes());
+        h[40..48].copy_from_slice(&(2 + array_lbas).to_le_bytes());
+        h[48..56].copy_from_slice(&(lbas - 2 - array_lbas).to_le_bytes());
+        h[72..80].copy_from_slice(&entries.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&efi_crc32(&array).to_le_bytes());
+        let crc = efi_crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        let at = my as usize * SECTOR;
+        image[at..at + SECTOR].copy_from_slice(&h);
+        let at = entries as usize * SECTOR;
+        image[at..at + array.len()].copy_from_slice(&array);
+    }
+}
+
 const UFS_FUNCTION: u8 = 4;
 const READ_ONLY_FUNCTION: u8 = 5;
 
@@ -573,6 +620,8 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let ufs = add_function(UFS_FUNCTION, 0x0013, 0, true);
     let read_only = add_function(READ_ONLY_FUNCTION, 0x00fe, 0x80, false);
+    // A phone's disk: one partition, sectors 20..30, may be written.
+    put_gpt(&mut read_only.image.lock(), 20, 29, "ufs-userdata");
     let bus: &'static pci::Bus = Box::leak(Box::new(pci::Bus::new()));
     static UFS_PCI: pci::Adapter<crate::ufshcd_pci::UfshcdPci> = pci::Adapter::new("ufshcd-pci");
     bus.register(&UFS_PCI);
@@ -702,9 +751,9 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
     // writes reached the device.
     let (ro_name, ro) = by_first_byte(0x80);
     assert!(ro.read_only());
-    assert_eq!(ro.read(1, 1).unwrap(), vec![0x81; BLOCK_SIZE]);
+    assert_eq!(ro.read(10, 1).unwrap(), vec![0x8a; BLOCK_SIZE]);
     assert_eq!(
-        ro.write(1, vec![0; BLOCK_SIZE]),
+        ro.write(10, vec![0; BLOCK_SIZE]),
         Err(kestrel_vfs::Errno::EROFS)
     );
     let seen = read_only.seen.lock().clone();
@@ -714,11 +763,34 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
                 || scsi::allowed_on_read_only(&[op, 0x10])),
         "{seen:x?}"
     );
-    assert!(
-        read_only.image.lock()[SECTOR..2 * SECTOR]
-            .iter()
-            .all(|&b| b == 0x81)
+
+    // Its partition opened for writes: written there and nowhere else.
+    let before = read_only.image.lock().clone();
+    let userdata = scsi::sd::allow_partition_writes("ufs-userdata").unwrap();
+    assert_eq!(userdata, alloc::format!("{ro_name}1"));
+    let part = Disk::new(genhd::find(&userdata).unwrap().device);
+    assert!(!part.read_only() && ro.read_only());
+    part.write(9, vec![0x77; BLOCK_SIZE]).unwrap();
+    part.flush().unwrap();
+    assert_eq!(ro.read(29, 1).unwrap(), vec![0x77; BLOCK_SIZE]);
+    assert!(part.write(10, vec![0; BLOCK_SIZE]).is_err(), "past its end");
+    assert_eq!(
+        ro.write(30, vec![0; BLOCK_SIZE]),
+        Err(kestrel_vfs::Errno::EROFS)
     );
+    let image = read_only.image.lock().clone();
+    assert_eq!(image[..29 * SECTOR], before[..29 * SECTOR]);
+    assert_eq!(image[30 * SECTOR..], before[30 * SECTOR..]);
+    let commands: Vec<u8> = read_only
+        .seen
+        .lock()
+        .iter()
+        .filter(|&&(code, op)| {
+            code == UPIU_TRANSACTION_COMMAND && !scsi::allowed_on_read_only(&[op, 0x10])
+        })
+        .map(|&(_, op)| op)
+        .collect();
+    assert_eq!(commands, [opcode::WRITE_10, opcode::SYNCHRONIZE_CACHE]);
 
     // Unbinding takes the disks away and stops the controllers.
     bus.unregister("ufshcd-pci");

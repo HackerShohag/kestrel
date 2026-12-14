@@ -20,9 +20,14 @@
 //! Requests are issued as READ/WRITE(10), or (16) on a disk beyond 2^32
 //! sectors, split at the host's transfer limit, one after another from
 //! the submitter's thread, each with [`SD_TIMEOUT`].
+//!
+//! [`allow_partition_writes`] opens one partition of a disk on a
+//! read-only host for writes: it becomes a writable block device, the
+//! rest of the disk stays read-only, and the host still refuses every
+//! write outside it.
 
 use rust_alloc::string::String;
-use rust_alloc::sync::Arc;
+use rust_alloc::sync::{Arc, Weak};
 use rust_alloc::vec::Vec;
 
 use kestrel_blk::genhd::{self, DiskHandle};
@@ -41,6 +46,55 @@ const RC16_LEN: usize = 32;
 
 /// Which `sd` indices are taken (Linux's `sd_index_ida`).
 static INDICES: SpinLock<Vec<bool>> = SpinLock::new(Vec::new());
+
+/// The disks `sd` made, for [`allow_partition_writes`].
+static DISKS: SpinLock<Vec<Weak<Disk>>> = SpinLock::new(Vec::new());
+
+/// Open the partition labelled `name` for writes, though its disk's host
+/// is read-only, and only it: no other blocks of the disk become
+/// writable. The label has to name exactly one partition among all disks
+/// (`ENOENT` if none, `EINVAL` if more than one), on a disk of `sd`'s
+/// (`ENODEV` otherwise). Returns the partition's device name, `sda17` for
+/// example.
+pub fn allow_partition_writes(name: &str) -> Result<String> {
+    let mut found = genhd::disks()
+        .into_iter()
+        .filter(|entry| entry.partition.as_ref().is_some_and(|p| p.name == name));
+    let entry = found.next().ok_or(ENOENT)?;
+    if found.next().is_some() {
+        return Err(EINVAL);
+    }
+    let (Some(partition), Some(parent)) = (&entry.partition, &entry.parent) else {
+        return Err(EINVAL);
+    };
+    let disk = {
+        let mut disks = DISKS.lock();
+        disks.retain(|disk| disk.strong_count() > 0);
+        disks
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|disk| &disk.name == parent)
+            .ok_or(ENODEV)?
+    };
+    if disk.write_protect {
+        return Err(EROFS);
+    }
+    // A partition's start and length count the disk's logical blocks.
+    disk.device
+        .allow_writes(partition.start, partition.len, disk.capacity)?;
+    log(
+        Level::Notice,
+        format_args!(
+            "sd {}: [{}] {} ({name}) opened for writes: sectors {}..{}",
+            disk.device.name(),
+            disk.name,
+            entry.name,
+            partition.start,
+            partition.start + partition.len
+        ),
+    );
+    Ok(entry.name)
+}
 
 fn take_index() -> usize {
     let mut taken = INDICES.lock();
@@ -164,6 +218,7 @@ impl ScsiDisk {
             max_sectors,
         });
         let (handle, warnings) = genhd::add_disk(&name, disk.clone()).map_err(super::from_errno)?;
+        DISKS.lock().push(Arc::downgrade(&disk));
         for warning in warnings {
             log(Level::Warning, format_args!("{prefix} {warning}"));
         }
@@ -569,6 +624,16 @@ impl Disk {
         self.write_protect || self.device.host_config().read_only
     }
 
+    /// Whether a write of `blocks` blocks of the block layer from `block`
+    /// on would pass the host.
+    fn writable(&self, block: u64, blocks: u64) -> bool {
+        let per_block = (BLOCK_SIZE / self.sector_size) as u64;
+        match (block.checked_mul(per_block), blocks.checked_mul(per_block)) {
+            (Some(lba), Some(count)) => !self.write_protect && self.device.writable(lba, count),
+            _ => false,
+        }
+    }
+
     /// Transfer `data` from sector `lba` on, in commands of at most
     /// `max_sectors`.
     fn transfer(&self, write: bool, lba: u64, data: &mut [u8]) -> Result {
@@ -637,6 +702,10 @@ impl kestrel_blk::Device for Disk {
 
     fn read_only(&self) -> bool {
         Disk::read_only(self)
+    }
+
+    fn writable(&self, block: u64, blocks: u64) -> bool {
+        Disk::writable(self, block, blocks)
     }
 
     fn logical_block_size(&self) -> usize {
