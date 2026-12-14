@@ -306,30 +306,45 @@ pub fn halt_loop() -> ! {
     }
 }
 
-/// Copy `len` bytes from `source` to `target`, one at a time.
+/// Copy `len` bytes from `source` to `target`: 16 at a time, then the
+/// rest one at a time.
 ///
 /// The copy is opaque to the compiler, which makes it the right tool for
-/// memory that something outside the kernel (user code) may be changing at
-/// the same time.
+/// memory that something outside the kernel (user code, a device) may be
+/// changing at the same time. Wide accesses matter for DMA buffers, which
+/// are uncached on machines whose devices do not snoop the caches: there
+/// every load is a bus transaction. Unaligned pairs are fine on normal
+/// memory (alignment checking is off, see `boot.rs`); the copy is never
+/// used on device memory.
 ///
 /// # Safety
-/// `source` must be readable and `target` writable for `len` bytes, and the
-/// ranges must not overlap.
+/// `source` must be readable and `target` writable for `len` bytes, both
+/// normal memory, and the ranges must not overlap.
 pub(crate) unsafe fn copy_bytes(target: *mut u8, source: *const u8, len: usize) {
     // SAFETY: the caller vouches for both ranges.
     unsafe {
         asm!(
-            "cbz {len}, 3f",
+            "cmp {len}, #16",
+            "b.lo 3f",
             "2:",
-            "ldrb {byte:w}, [{source}], #1",
-            "strb {byte:w}, [{target}], #1",
-            "subs {len}, {len}, #1",
-            "b.ne 2b",
+            "ldp {low}, {high}, [{source}], #16",
+            "stp {low}, {high}, [{target}], #16",
+            "sub {len}, {len}, #16",
+            "cmp {len}, #16",
+            "b.hs 2b",
             "3:",
+            "cbz {len}, 5f",
+            "4:",
+            "ldrb {low:w}, [{source}], #1",
+            "strb {low:w}, [{target}], #1",
+            "subs {len}, {len}, #1",
+            "b.ne 4b",
+            "5:",
             len = inout(reg) len => _,
             source = inout(reg) source => _,
             target = inout(reg) target => _,
-            byte = out(reg) _,
+            low = out(reg) _,
+            high = out(reg) _,
             options(nostack),
         );
     }

@@ -217,6 +217,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: a device reaches only its buffers",
         pci::dma_reaches_only_its_buffers,
     ),
+    (
+        "dma: copies arrive whole at any offset and length",
+        pci::dma_copies_arrive_whole,
+    ),
     ("pci: a device's MSI arrives", pci::msi_arrives),
     (
         "pci: a device's legacy interrupt arrives",

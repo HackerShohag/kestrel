@@ -171,6 +171,50 @@ fn no_iommu() -> Result<(), String> {
     Ok(())
 }
 
+/// The CPU's copies in and out of a DMA buffer (`arch::copy_bytes`, wide
+/// where it can be) arrive whole at every offset and length, across a
+/// page boundary too, and touch nothing around them.
+pub fn dma_copies_arrive_whole() -> Result<(), String> {
+    if !dma::available() {
+        return no_iommu();
+    }
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    let buffer = space.allocate(8192, true).map_err(error("a buffer"))?;
+    let pattern: Vec<u8> = (0..8192)
+        .map(|index| (index * 13 % 251) as u8 + 1)
+        .collect();
+    let mut back = alloc::vec![0u8; 8192];
+    for base in [0, 4096 - 40] {
+        for offset in 0..17 {
+            for len in (0..70).chain([4096 - 17]) {
+                let at = base + offset;
+                buffer.write(0, &[0; 8192]);
+                buffer.write(at, &pattern[at..at + len]);
+                buffer.read(0, &mut back);
+                check!(
+                    back[at..at + len] == pattern[at..at + len],
+                    "{len} bytes written at {at} came back changed"
+                );
+                check!(
+                    back[..at]
+                        .iter()
+                        .chain(&back[at + len..])
+                        .all(|&byte| byte == 0),
+                    "writing {len} bytes at {at} changed bytes around them"
+                );
+                let mut part = alloc::vec![0u8; len];
+                buffer.read(at, &mut part);
+                check!(
+                    part == pattern[at..at + len],
+                    "{len} bytes read at {at} differ"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn dma_reaches_only_its_buffers() -> Result<(), String> {
     let Some(info) = find_edu() else {
         return Ok(());
