@@ -18,6 +18,19 @@ use crate::of;
 use crate::platform::{Adapter, Bus, Device, Driver};
 use crate::testing::FdtBuilder;
 
+/// The count `hook` has reached once it is `expected`, or after a few
+/// seconds: another test's bind can claim a hook that is due and call it a
+/// moment after our own bind returns.
+fn settled(count: &AtomicU32, expected: u32) -> u32 {
+    let start = std::time::Instant::now();
+    while count.load(Ordering::Acquire) < expected
+        && start.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::yield_now();
+    }
+    count.load(Ordering::Acquire)
+}
+
 macro_rules! test_driver {
     ($driver:ident, $table:ident, $adapter:ident, $compatible:literal, $name:literal) => {
         struct $driver;
@@ -144,7 +157,7 @@ fn a_supplier_is_synced_once_its_consumers_are_bound() {
     assert!(ours.1.to_str().unwrap().starts_with("ss-holder"));
 
     bus.register(&HOLDER);
-    assert_eq!(synced.load(Ordering::Acquire), 1);
+    assert_eq!(settled(&synced, 1), 1);
     assert!(super::is_synced(&supplier));
     assert!(!super::pending().iter().any(|(node, _)| *node == supplier));
     // Once only.
@@ -206,7 +219,7 @@ fn a_supplier_does_not_wait_for_its_own_device() {
         }),
     )
     .unwrap();
-    assert_eq!(synced.load(Ordering::Acquire), 1);
+    assert_eq!(settled(&synced, 1), 1);
     super::clear(&cluster);
 }
 
@@ -250,6 +263,6 @@ fn a_consumer_bound_on_one_bus_is_bound_whatever_other_buses_hold() {
     .unwrap();
     assert_eq!(synced.load(Ordering::Acquire), 0);
     bus.register(&TWIN);
-    assert_eq!(synced.load(Ordering::Acquire), 1);
+    assert_eq!(settled(&synced, 1), 1);
     super::clear(&source);
 }
