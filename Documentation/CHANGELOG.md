@@ -96,6 +96,16 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-14: milestone 5.11, a shell on the phone (its first tier complete)
+
+- The USB console takes input: what is typed on the computer reaches the kernel's console, so BusyBox's shell runs on the phone with `usbcon rdinit=/bin/sh` (`Documentation/arch/arm64/oneplus-enchilada.md`, "A shell").
+- UFS links change to high speed after they come up, as Linux does (HS-G3 on the phone), and AArch64 copies memory 16 bytes at a time: the phone reads its storage at 32 MB/s.
+- Serial terminals have the modem-control ioctls (`TIOCMGET`, `TIOCMSET`, `TIOCMBIS`, `TIOCMBIC`) and wake `poll` when there is room to write.
+- I2C: adapters that speak SMBus themselves (`Algorithm::smbus_xfer`), adapters without a parent device, and adapter numbers that stay unique when adapters register at the same time. Linux's `i2c-stub` is translated (`i2c_stub.chip_addr=0x50` on the command line, as its module parameters), and the self-test runs BusyBox's i2c tools on it. `/sys/class/i2c-dev` lists the buses for `i2cdetect -l`.
+- Late in boot the kernel turns off what nobody uses, as Linux does: `kernel::driver::sync_state` tells a provider when every device that uses it has a driver (fw_devlink's strict `sync_state`); unused clocks go off (`clk_disable_unused`), then unused power domains (`genpd_power_off_unused`; a domain left on by the boot loader stays on until its provider's `sync_state`), and 30 s later unused regulators (`regulator_late_cleanup`). `clk_ignore_unused`, `pd_ignore_unused` and `regulator_ignore_unused` keep them on. The RPMh power domains drop to their consumers' votes at `sync_state`.
+- `/chosen`'s `simple-framebuffer` is a platform device and OPP tables are not, as in Linux. `kestrel-fbdev` translates the part of Linux's `simplefb.c` that holds the framebuffer's clocks, supplies and power domains, and the phone's device tree gets a file of Kestrel's own (`sdm845-oneplus-enchilada-kestrel.dtsi`) that names the panel's supplies on the framebuffer; `xtask` takes any number of such files per board.
+- On the OnePlus 6: BusyBox's shell runs over USB with the six UFS units and their partitions, the PMIC clock, the four input devices, 21 thermal zones and both CPU frequency policies, and the I2C buses. Late in boot 23 unused clocks go off; the power domains wait for `sync_state` (the modem, the RNG, the video codec and the display have no drivers yet), and no regulator is left unused. The self-test passes (144 tests).
+
 #### 2026-12-14: milestone 5.10, the phone's thermal sensors and CPU frequency
 
 - `kestrel-rfl` gained Linux's Rust `kernel::cpu`, `kernel::cpumask`, `kernel::opp` and `kernel::cpufreq` (drivers, policies and frequency tables; the `performance`, `powersave`, `userspace` and `schedutil` governors; a policy as a cooling device; `/sys/devices/system/cpu/cpufreq`), and, of Kestrel's own, `kernel::sysfs` (the tree mounted at `/sys`) and `kernel::thermal` (zones from the device tree's `thermal-zones`, trips with hysteresis, the `step_wise` governor, cooling maps, `/sys/class/thermal`). A critical temperature restarts the machine into its boot loader. The core reports each CPU's idle time, for `schedutil`, and its hardware id, to find its device tree node.
