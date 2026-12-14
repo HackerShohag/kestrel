@@ -7,18 +7,26 @@
 //! performance level and bandwidth each needs, from the device tree's
 //! `operating-points-v2` tables or added by a driver; and switching a
 //! device to one of them (`dev_pm_opp_set_rate`), which sets its clock
-//! and, if it has regulators, their voltage.
+//! and, if it has regulators, their voltage, and votes for the
+//! performance state its `required-opps` name in the power domain the bus
+//! attached it to.
 //!
 //! The implementation is Kestrel's own, shaped like Linux's OPP core
 //! (`drivers/opp`): devices whose table node has `opp-shared` share one
 //! table, a table's static OPPs stay while any device that added them
 //! keeps its [`Table`], and dynamic ones while their [`Token`] lives.
 //!
+//! A required OPP's performance state is its `opp-level`, as Linux's
+//! genpd takes it by default; the vote goes to the device's own power
+//! domain ([`crate::pm_domain::set_performance_state`]), so only the
+//! first `required-opps` entry counts, and a device without a domain
+//! votes nowhere.
+//!
 //! Left out, with what they need: interconnect bandwidth votes (the
-//! `opp-peak-kBps` values are kept for [`Table::opp_from_bw`]), power
-//! domain performance states (`required-opps`), the energy model, and
-//! `ConfigOps::config_regulators`, whose Linux signature passes C
-//! pointers.
+//! `opp-peak-kBps` values are kept for [`Table::opp_from_bw`]), required
+//! OPPs of devices with several power domains (`required_devs`), the
+//! energy model, and `ConfigOps::config_regulators`, whose Linux
+//! signature passes C pointers.
 
 use rust_alloc::string::String;
 use rust_alloc::sync::Arc;
@@ -72,6 +80,8 @@ struct Entry {
     dynamic: bool,
     /// Peak bandwidth of each interconnect path, in kB/s.
     bandwidth: Vec<u32>,
+    /// The performance state of each `required-opps` entry.
+    required: Vec<u32>,
 }
 
 /// What [`Config::set`] gave a table.
@@ -96,8 +106,10 @@ struct State {
     of_users: usize,
     /// The largest `clock-latency-ns` of the OPPs.
     clock_latency_ns: u64,
-    /// The rate last set.
+    /// The OPP last set, by rate, and the rate its clock was set to;
+    /// `None` while the table is disabled.
     current: Option<u64>,
+    current_clk: Option<u64>,
 }
 
 /// A table, shared by its devices (`struct opp_table`).
@@ -146,6 +158,7 @@ fn table_of(dev: &Device) -> Arc<TableInner> {
             of_users: 0,
             clock_latency_ns: 0,
             current: None,
+            current_clk: None,
         }),
         config: Mutex::__new(None),
         clk: Mutex::__new(None),
@@ -240,8 +253,26 @@ fn parse_opp(node: &FwNode, prop_name: Option<&CStr>, supplies: usize) -> Option
         available: true,
         dynamic: false,
         bandwidth: read_array::<u32>(node, c"opp-peak-kBps").unwrap_or_default(),
+        required: required_states(node),
     };
     Some((entry, latency.into()))
+}
+
+/// The performance states of the OPPs `node`'s `required-opps` names:
+/// each one's `opp-level` (0 without one).
+fn required_states(node: &FwNode) -> Vec<u32> {
+    (0..)
+        .map_while(|index| {
+            node.property_get_reference_args(c"required-opps", NArgs::N(0), index)
+                .ok()
+        })
+        .map(|args| {
+            args.fwnode()
+                .property_read::<u32>(c"opp-level")
+                .optional()
+                .unwrap_or(0)
+        })
+        .collect()
 }
 
 /// Insert `entry` in rate order; `EEXIST` if the rate is there.
@@ -395,6 +426,7 @@ impl Data {
             available: true,
             dynamic: true,
             bandwidth: Vec::new(),
+            required: Vec::new(),
         };
         insert(&mut table.state.lock().opps, entry)?;
         Ok(Token {
@@ -500,7 +532,7 @@ impl<T: ConfigOps + Default> Config<T> {
     }
 
     /// The device whose OPP table `required-opps` entry `index` names.
-    /// Kept; Kestrel has no performance states to set through it.
+    /// Kept, not used: Kestrel votes in the device's own power domain.
     pub fn set_required_dev(mut self, dev: ARef<Device>, index: u32) -> Result<Self> {
         if self.required_dev.is_some() {
             return Err(EBUSY);
@@ -745,17 +777,59 @@ impl Table {
         Ok(FreqTable(builder.to_table()?))
     }
 
-    /// Switch the device to the lowest OPP at or above `freq`
-    /// (`dev_pm_opp_set_rate`); with no OPPs, set its clock to `freq`.
+    /// Run the device's clock at `freq`, as its clock rounds it, under
+    /// the lowest OPP at or above that rate (`dev_pm_opp_set_rate`): the
+    /// OPP's supplies and required performance state, with the clock at
+    /// the rounded rate, which may lie below the OPP's own. With no OPPs,
+    /// the clock alone is set. A rate of 0 disables the table: its
+    /// performance votes are dropped and the clock is left as it is, for
+    /// its driver to turn off.
     pub fn set_rate(&self, freq: Hertz) -> Result {
+        if freq.as_hz() == 0 {
+            return self.disable();
+        }
         if self.available().is_empty() {
             return match self.clk()? {
                 Some(clk) => clk.set_rate(freq),
                 None => Ok(()),
             };
         }
-        let opp = self.opp_from_freq(freq, None, None, SearchType::Ceil)?;
-        self.set_opp(&opp)
+        let rounded = match self.clk()? {
+            Some(clk) => match clk.round_rate(freq).as_hz() {
+                0 => freq.as_hz(),
+                rounded => rounded,
+            },
+            None => freq.as_hz(),
+        };
+        let opp = self.opp_from_freq(Hertz(rounded as _), None, None, SearchType::Ceil)?;
+        self.switch(&opp, rounded)
+    }
+
+    /// `_disable_opp_table`: no OPP from now on, and no votes.
+    fn disable(&self) -> Result {
+        let _switching = self.inner.switching.lock();
+        let voted = {
+            let mut state = self.inner.state.lock();
+            state.current_clk = None;
+            state.current.take().is_some()
+                && state.opps.iter().any(|entry| !entry.required.is_empty())
+        };
+        if voted {
+            self.set_required(&[0])?;
+        }
+        Ok(())
+    }
+
+    /// Vote for the performance states `required` in the device's power
+    /// domain; a device in none has nobody to vote with.
+    fn set_required(&self, required: &[u32]) -> Result {
+        let Some(&state) = required.first() else {
+            return Ok(());
+        };
+        match crate::pm_domain::set_performance_state(&self.dev, state) {
+            Err(error) if error == ENODEV => Ok(()),
+            result => result,
+        }
     }
 
     /// The device's clock (`_update_opp_table_clk`), looked up once.
@@ -783,11 +857,19 @@ impl Table {
         Ok(found)
     }
 
-    /// Switch the device to `opp` (`dev_pm_opp_set_opp`): up, the supplies
-    /// first and then the clock; down, the other way round.
+    /// Switch the device to `opp` (`dev_pm_opp_set_opp`), its clock at
+    /// the OPP's rate.
     pub fn set_opp(&self, opp: &OPP) -> Result {
+        self.switch(opp, opp.rate)
+    }
+
+    /// Switch the device to `opp` with its clock at `clk_rate` (`_set_opp`):
+    /// up, the supplies and the performance vote first and then the
+    /// clock; down, the other way round. Nothing is done if the OPP and
+    /// the clock's rate are both what they are.
+    fn switch(&self, opp: &OPP, clk_rate: u64) -> Result {
         let _switching = self.inner.switching.lock();
-        let entry = {
+        let (entry, current) = {
             let state = self.inner.state.lock();
             let entry = state
                 .opps
@@ -795,15 +877,15 @@ impl Table {
                 .find(|entry| entry.rate == opp.rate && entry.level == opp.level)
                 .cloned()
                 .ok_or(EINVAL)?;
-            if state.current == Some(entry.rate) {
+            if state.current == Some(entry.rate) && state.current_clk == Some(clk_rate) {
                 return Ok(());
             }
-            entry
+            (entry, state.current)
         };
-        let current = self.inner.state.lock().current;
         let scaling_down = current.is_some_and(|current| entry.rate < current);
         if !scaling_down {
             self.set_supplies(&entry)?;
+            self.set_required(&entry.required)?;
         }
         let config_clks = self
             .inner
@@ -815,14 +897,17 @@ impl Table {
             Some(config_clks) => config_clks(&self.dev, self, opp, scaling_down)?,
             None => {
                 if let Some(clk) = self.clk()? {
-                    clk.set_rate(Hertz(entry.rate))?;
+                    clk.set_rate(Hertz(clk_rate as _))?;
                 }
             }
         }
         if scaling_down {
+            self.set_required(&entry.required)?;
             self.set_supplies(&entry)?;
         }
-        self.inner.state.lock().current = Some(entry.rate);
+        let mut state = self.inner.state.lock();
+        state.current = Some(entry.rate);
+        state.current_clk = Some(clk_rate);
         Ok(())
     }
 
@@ -968,6 +1053,7 @@ pub struct OPP {
     level: u32,
     power: u64,
     turbo: bool,
+    required: Vec<u32>,
 }
 
 impl AlwaysRefCounted for OPP {}
@@ -980,6 +1066,7 @@ impl OPP {
             level: entry.level,
             power: entry.power,
             turbo: entry.turbo,
+            required: entry.required.clone(),
         }
     }
 
@@ -1003,10 +1090,10 @@ impl OPP {
         MicroWatt(self.power)
     }
 
-    /// The performance state of required OPP `index`: Kestrel reads no
-    /// `required-opps`.
-    pub fn required_pstate(&self, _index: u32) -> u32 {
-        0
+    /// The performance state of required OPP `index` (its `opp-level`), 0
+    /// if there is no such entry.
+    pub fn required_pstate(&self, index: u32) -> u32 {
+        self.required.get(index as usize).copied().unwrap_or(0)
     }
 
     /// Whether it is a turbo (boost) OPP.

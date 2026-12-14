@@ -23,7 +23,9 @@
 //! off unused domains late in boot; Kestrel does not yet).
 //!
 //! A consumer's performance state is a vote: the domain runs at the
-//! highest vote.
+//! highest vote. A device the bus attached votes through
+//! [`set_performance_state`] (`dev_pm_genpd_set_performance_state`), as
+//! the OPP core does for its `required-opps`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,7 +34,7 @@ use rust_alloc::vec::Vec;
 
 use crate::device::Device;
 use crate::device::property::{FwNode, NArgs};
-use crate::error::{EINVAL, EPROBE_DEFER, Result};
+use crate::error::{EINVAL, ENODEV, EPROBE_DEFER, Result};
 use crate::str::CString;
 use crate::sync::Mutex;
 
@@ -288,6 +290,31 @@ pub fn count(node: &FwNode) -> usize {
 pub struct Attached {
     domain: GenericPmDomain,
     voter: u64,
+    /// The device, when the bus attached it and it is in [`BY_DEVICE`].
+    device: Option<usize>,
+}
+
+/// The devices the bus attached, by the address of their shared state:
+/// the domain and the voter of each, for [`set_performance_state`].
+static BY_DEVICE: kestrel_core::sync::SpinLock<Vec<(usize, GenericPmDomain, u64)>> =
+    kestrel_core::sync::SpinLock::new(Vec::new());
+
+fn device_key(dev: &Device) -> usize {
+    Arc::as_ptr(dev.inner_arc()) as usize
+}
+
+/// Vote for performance state `state` of the power domain the bus
+/// attached `dev` to (Linux's `dev_pm_genpd_set_performance_state`):
+/// `ENODEV` if it attached none.
+pub fn set_performance_state(dev: &Device, state: u32) -> Result {
+    let key = device_key(dev);
+    let found = BY_DEVICE
+        .lock()
+        .iter()
+        .find(|(device, _, _)| *device == key)
+        .map(|(_, domain, voter)| (domain.clone(), *voter));
+    let (domain, voter) = found.ok_or(ENODEV)?;
+    domain.vote(voter, state)
 }
 
 impl Attached {
@@ -300,6 +327,7 @@ impl Attached {
         Ok(Attached {
             domain,
             voter: NEXT_VOTER.fetch_add(1, Ordering::Relaxed),
+            device: None,
         })
     }
 
@@ -317,6 +345,9 @@ impl Attached {
 
 impl Drop for Attached {
     fn drop(&mut self) {
+        if let Some(key) = self.device {
+            BY_DEVICE.lock().retain(|(device, _, _)| *device != key);
+        }
         let _ = self.domain.vote(self.voter, 0);
         self.domain.put();
     }
@@ -327,7 +358,15 @@ impl Drop for Attached {
 /// with several attach them themselves ([`Attached::by_index`]).
 pub fn attach(dev: &Device) -> Result<Option<Attached>> {
     match dev.fwnode() {
-        Some(node) if count(node) == 1 => Attached::by_index(dev, 0).map(Some),
+        Some(node) if count(node) == 1 => {
+            let mut attached = Attached::by_index(dev, 0)?;
+            let key = device_key(dev);
+            attached.device = Some(key);
+            BY_DEVICE
+                .lock()
+                .push((key, attached.domain.clone(), attached.voter));
+            Ok(Some(attached))
+        }
         _ => Ok(None),
     }
 }

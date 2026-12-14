@@ -155,9 +155,22 @@ fn cpus_share_tables_from_the_tree_and_switch_their_clock() {
     );
     assert!(freqs.freq(crate::cpufreq::TableIndex::new(3)).is_err());
 
-    // A rate between OPPs gets the one above; none above is an error.
+    // A rate between OPPs runs under the one above, the clock at the
+    // rate asked for (as the clock rounds it); none above is an error.
     table.set_rate(Hertz::from_mhz(500)).unwrap();
-    assert_eq!(pll.rate.load(Ordering::Acquire), 600_000_000);
+    assert_eq!(pll.rate.load(Ordering::Acquire), 500_000_000);
+    table
+        .set_opp(
+            &table
+                .opp_from_freq(Hertz::from_mhz(600), Some(true), None, SearchType::Exact)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        pll.rate.load(Ordering::Acquire),
+        600_000_000,
+        "same OPP, new rate"
+    );
     assert_eq!(table.set_rate(Hertz::from_mhz(2000)), Err(ERANGE));
     let floor = table
         .opp_from_freq(Hertz::from_mhz(899), None, None, SearchType::Floor)
@@ -179,8 +192,10 @@ fn cpus_share_tables_from_the_tree_and_switch_their_clock() {
     // An unavailable OPP is skipped.
     table.disable_opp(Hertz::from_mhz(600)).unwrap();
     assert_eq!(table.opp_count().unwrap(), 2);
-    table.set_rate(Hertz::from_mhz(500)).unwrap();
-    assert_eq!(pll.rate.load(Ordering::Acquire), 900_000_000);
+    let under = table
+        .opp_from_freq(Hertz::from_mhz(500), None, None, SearchType::Ceil)
+        .unwrap();
+    assert_eq!(under.freq(None), Hertz::from_mhz(900));
     table.enable_opp(Hertz::from_mhz(600)).unwrap();
 
     // A dynamic OPP lives as long as its token.
@@ -224,4 +239,137 @@ fn cpus_share_tables_from_the_tree_and_switch_their_clock() {
     drop(own_table);
     drop(config);
     assert!(Config::<Ops>::new().set(&dev2).is_ok());
+}
+
+/// A power domain that records the performance state it runs at.
+#[derive(Default)]
+struct Rail {
+    state: core::sync::atomic::AtomicU32,
+}
+
+impl crate::pm_domain::PowerDomainOps for Rail {
+    fn set_performance_state(&self, state: u32) -> Result {
+        self.state.store(state, Ordering::Release);
+        Ok(())
+    }
+}
+
+const RAIL: u32 = 20;
+const RAIL_TABLE: u32 = 21;
+const QUP_TABLE: u32 = 22;
+const REQ_PLL: u32 = 23;
+/// The rail's levels, as RPMh's (`RPMH_REGULATOR_LEVEL_*`).
+const LEVELS: [(u32, u32); 3] = [(30, 48), (31, 64), (32, 128)];
+
+/// A serial engine-like CPU in a rail whose OPP table names the rail's
+/// levels as `required-opps`, as SDM845's QUP engines do.
+fn rail_tree() -> kestrel_core::fdt::Fdt<'static> {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.begin("cpus");
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[0]);
+    tree.begin("cpu@0");
+    tree.strings("device_type", &["cpu"]);
+    tree.cells("reg", &[0]);
+    tree.cells("clocks", &[REQ_PLL, 0]);
+    tree.cells("power-domains", &[RAIL]);
+    tree.cells("operating-points-v2", &[QUP_TABLE]);
+    tree.end();
+    tree.end();
+    tree.begin("req-pll");
+    tree.cells("#clock-cells", &[1]);
+    tree.cells("phandle", &[REQ_PLL]);
+    tree.end();
+    tree.begin("rail");
+    tree.cells("#power-domain-cells", &[0]);
+    tree.cells("phandle", &[RAIL]);
+    tree.cells("operating-points-v2", &[RAIL_TABLE]);
+    tree.begin("opp-table");
+    tree.strings("compatible", &["operating-points-v2"]);
+    tree.cells("phandle", &[RAIL_TABLE]);
+    for (phandle, level) in LEVELS {
+        tree.begin(&format!("opp{level}"));
+        tree.cells("opp-level", &[level]);
+        tree.cells("phandle", &[phandle]);
+        tree.end();
+    }
+    tree.end();
+    tree.end();
+    tree.begin("opp-table-qup");
+    tree.strings("compatible", &["operating-points-v2"]);
+    tree.cells("phandle", &[QUP_TABLE]);
+    for (mhz, (phandle, _)) in [50, 75, 100].into_iter().zip(LEVELS) {
+        opp(&mut tree, mhz, |tree| {
+            tree.cells("required-opps", &[phandle])
+        });
+    }
+    tree.end();
+    tree.end();
+    tree.finish()
+}
+
+#[test]
+fn required_opps_are_voted_in_the_devices_power_domain() {
+    let _cpus = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tree = rail_tree();
+    register_ids(tree, &[0]);
+    let root = FwNode::root(tree).unwrap();
+    let pll_node = (*root.get_child_by_name(c"req-pll").unwrap()).clone();
+    let pll = StdArc::new(Pll {
+        rate: AtomicU64::new(19_200_000),
+    });
+    let init = ClkInitData {
+        name: CString::try_from_str("opp_req_test_pll").unwrap(),
+        parents: Vec::new(),
+        flags: 0,
+    };
+    let hw = provider::register(Some(&pll_node), init, pll.clone()).unwrap();
+    provider::add_hw_provider(&pll_node, StdArc::new(provider::OneCell(vec![Some(hw)])));
+    let rail_node = (*root.get_child_by_name(c"rail").unwrap()).clone();
+    let rail = StdArc::new(Rail::default());
+    let domain = crate::pm_domain::GenericPmDomain::new("cx", rail.clone(), false).unwrap();
+    crate::pm_domain::add_provider_simple(&rail_node, domain);
+    let level = || rail.state.load(Ordering::Acquire);
+
+    let dev = ARef::from(cpu(0));
+    let table = Table::from_of(&dev, 0).unwrap();
+    let opp = table
+        .opp_from_freq(Hertz::from_mhz(75), Some(true), None, SearchType::Exact)
+        .unwrap();
+    assert_eq!((opp.required_pstate(0), opp.required_pstate(1)), (64, 0));
+
+    // Not in its domain yet: the clock is set, and nobody votes.
+    table.set_rate(Hertz(7_372_800)).unwrap();
+    assert_eq!(pll.rate.load(Ordering::Acquire), 7_372_800);
+    assert_eq!(level(), 0);
+    table.set_rate(Hertz(0)).unwrap();
+
+    let attached = crate::pm_domain::attach(&dev)
+        .unwrap()
+        .expect("one power domain");
+    // A UART's rate: its clock as asked, the rail at the 50 MHz OPP's
+    // level.
+    table.set_rate(Hertz(7_372_800)).unwrap();
+    assert_eq!(pll.rate.load(Ordering::Acquire), 7_372_800);
+    assert_eq!(level(), 48);
+    table.set_rate(Hertz::from_mhz(100)).unwrap();
+    assert_eq!(level(), 128);
+    table.set_rate(Hertz::from_mhz(60)).unwrap();
+    assert_eq!(
+        (pll.rate.load(Ordering::Acquire), level()),
+        (60_000_000, 64)
+    );
+    // Rate 0 drops the vote and leaves the clock to its driver.
+    table.set_rate(Hertz(0)).unwrap();
+    assert_eq!((pll.rate.load(Ordering::Acquire), level()), (60_000_000, 0));
+    table.set_rate(Hertz::from_mhz(60)).unwrap();
+    assert_eq!(level(), 64, "voted again after the table was disabled");
+    // Leaving the domain takes the vote away.
+    drop(attached);
+    assert_eq!(level(), 0);
+    assert!(table.set_rate(Hertz::from_mhz(75)).is_ok());
+    assert_eq!(level(), 0);
 }
