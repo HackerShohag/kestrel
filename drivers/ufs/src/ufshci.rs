@@ -77,6 +77,11 @@ pub const UIC_COMMAND_READY: u32 = 0x8;
 pub const UFSHCD_STATUS_READY: u32 =
     UTP_TRANSFER_REQ_LIST_READY | UTP_TASK_REQ_LIST_READY | UIC_COMMAND_READY;
 pub const UIC_POWER_MODE_CHANGE_REQ_STATUS_MASK: u32 = 0x7 << 8;
+/// Interrupt status: a power mode change finished (UPMS).
+pub const UIC_POWER_MODE: u32 = 0x10;
+/// The power mode change request status (UPMCRS) of a change that
+/// worked.
+pub const PWR_LOCAL: u32 = 0x01;
 
 pub const CONTROLLER_ENABLE: u32 = 0x1;
 pub const CONTROLLER_DISABLE: u32 = 0x0;
@@ -87,6 +92,7 @@ pub const UTP_TASK_REQ_LIST_RUN_STOP_BIT: u32 = 0x1;
 pub const UIC_CMD_DME_GET: u32 = 0x01;
 pub const UIC_CMD_DME_SET: u32 = 0x02;
 pub const UIC_CMD_DME_PEER_GET: u32 = 0x03;
+pub const UIC_CMD_DME_PEER_SET: u32 = 0x04;
 pub const UIC_CMD_DME_LINK_STARTUP: u32 = 0x16;
 pub const MASK_UIC_COMMAND_RESULT: u32 = 0xff;
 pub const UIC_CMD_RESULT_SUCCESS: u32 = 0x00;
@@ -112,6 +118,52 @@ pub const PA_CONNECTEDRXDATALANES: u32 = 0x1581;
 pub const PA_PWRMODE: u32 = 0x1571;
 pub const PA_RXGEAR: u32 = 0x1583;
 pub const PA_TXGEAR: u32 = 0x1568;
+
+/// UniPro attributes of a power mode change (`unipro.h`).
+pub const PA_ACTIVETXDATALANES: u32 = 0x1560;
+pub const PA_TXTERMINATION: u32 = 0x1569;
+pub const PA_HSSERIES: u32 = 0x156a;
+pub const PA_ACTIVERXDATALANES: u32 = 0x1580;
+pub const PA_RXTERMINATION: u32 = 0x1584;
+pub const PA_MAXRXPWMGEAR: u32 = 0x1586;
+pub const PA_MAXRXHSGEAR: u32 = 0x1587;
+pub const PA_HIBERN8TIME: u32 = 0x15a7;
+pub const PA_TACTIVATE: u32 = 0x15a8;
+pub const PA_GRANULARITY: u32 = 0x15aa;
+pub const PA_PWRMODEUSERDATA0: u32 = 0x15b0;
+pub const PA_PWRMODEUSERDATA1: u32 = 0x15b1;
+pub const PA_PWRMODEUSERDATA2: u32 = 0x15b2;
+pub const PA_PWRMODEUSERDATA3: u32 = 0x15b3;
+pub const PA_PWRMODEUSERDATA4: u32 = 0x15b4;
+pub const PA_PWRMODEUSERDATA5: u32 = 0x15b5;
+pub const DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL: u32 = 0xd041;
+pub const DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL: u32 = 0xd042;
+pub const DME_LOCAL_AFC0_REQ_TIMEOUT_VAL: u32 = 0xd043;
+/// The data link layer's default timeouts.
+pub const DL_FC0_PROTECTION_TIMEOUT_VAL_DEFAULT: u32 = 8191;
+pub const DL_TC0_REPLAY_TIMEOUT_VAL_DEFAULT: u32 = 65535;
+pub const DL_AFC0_REQ_TIMEOUT_VAL_DEFAULT: u32 = 32767;
+pub const DL_FC1_PROTECTION_TIMEOUT_VAL_DEFAULT: u32 = 8191;
+pub const DL_TC1_REPLAY_TIMEOUT_VAL_DEFAULT: u32 = 65535;
+pub const DL_AFC1_REQ_TIMEOUT_VAL_DEFAULT: u32 = 32767;
+pub const PA_GRANULARITY_MIN_VAL: u32 = 1;
+pub const PA_GRANULARITY_MAX_VAL: u32 = 6;
+
+/// Power modes (`PA_PWRMODE` holds rx << 4 | tx).
+pub const FAST_MODE: u32 = 1;
+pub const SLOW_MODE: u32 = 2;
+pub const FASTAUTO_MODE: u32 = 4;
+pub const SLOWAUTO_MODE: u32 = 5;
+/// HS series.
+pub const PA_HS_MODE_A: u32 = 1;
+pub const PA_HS_MODE_B: u32 = 2;
+pub const UFS_PWM_G1: u32 = 1;
+pub const UFS_PWM_G4: u32 = 4;
+pub const UFS_HS_G2: u32 = 2;
+pub const UFS_HS_G3: u32 = 3;
+pub const UFS_LANE_1: u32 = 1;
+pub const UFS_LANE_2: u32 = 2;
+pub const UFS_MAX_LANES: u32 = 2;
 
 /// M-PHY: whether a transmit lane may use line control commands.
 pub const TX_LCC_ENABLE: u32 = 0x002c;
@@ -206,6 +258,15 @@ pub const UPIU_QUERY_OPCODE_CLEAR_FLAG: u8 = 0x7;
 pub const UPIU_QUERY_OPCODE_TOGGLE_FLAG: u8 = 0x8;
 
 pub const QUERY_FLAG_IDN_FDEVICEINIT: u8 = 0x01;
+pub const QUERY_ATTR_IDN_REF_CLK_FREQ: u8 = 0x0a;
+pub const QUERY_DESC_IDN_DEVICE: u8 = 0x00;
+/// The device descriptor's wManufacturerID (big-endian).
+pub const DEVICE_DESC_PARAM_MANF_ID: usize = 0x18;
+pub const QUERY_DESC_MAX_SIZE: usize = 255;
+/// Query UPIU: the data segment's length (descriptors), and where the
+/// data starts.
+pub const UPIU_QUERY_LENGTH: usize = 18;
+pub const UPIU_HEADER_SIZE: usize = 32;
 pub const QUERY_RESULT_SUCCESS: u8 = 0x00;
 
 /// LUNs: well-known LUs have bit 7 set in a UPIU, and are SCSI LUNs from

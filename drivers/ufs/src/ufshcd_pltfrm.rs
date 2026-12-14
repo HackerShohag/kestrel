@@ -19,7 +19,8 @@
 //! The clocks run at the rates the boot loader left: Linux sets them from
 //! the operating points only when it scales them (devfreq), and Kestrel
 //! does not scale. Left out: clock scaling and the OPP table, the static
-//! TX equalisation settings, runtime PM.
+//! TX equalisation settings, the gear limits of the device tree
+//! (`limit-hs-gear`, `limit-gear-rate`), runtime PM.
 
 use alloc::format;
 use alloc::string::String;
@@ -36,8 +37,8 @@ use kernel::str::CString;
 use kernel::{irq, platform, scsi};
 use kestrel_core::sync::SpinLock;
 
-use crate::ufshcd::{Hba, Interrupt, Regs, VariantOps};
-use crate::ufshci::UFSHCI_REG_SPACE_SIZE;
+use crate::ufshcd::{Hba, Interrupt, PaLayerAttr, Regs, VariantOps};
+use crate::ufshci::*;
 
 /// The registers the drivers use: the standard ones and the vendor ones
 /// after them (Qualcomm's end at 0xe8).
@@ -56,6 +57,81 @@ impl Regs for MmioRegs {
         let io = self.0.try_access().ok_or(ENODEV)?;
         (&*io).try_write32(value, offset)
     }
+}
+
+/// What a host can do and prefers (Linux's `struct ufs_host_params`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostParams {
+    pub hs_rx_gear: u32,
+    pub hs_tx_gear: u32,
+    pub pwm_rx_gear: u32,
+    pub pwm_tx_gear: u32,
+    pub rx_lanes: u32,
+    pub tx_lanes: u32,
+    pub rx_pwr_pwm: u32,
+    pub tx_pwr_pwm: u32,
+    pub rx_pwr_hs: u32,
+    pub tx_pwr_hs: u32,
+    pub hs_rate: u32,
+    /// High speed, or PWM only.
+    pub desired_hs: bool,
+}
+
+impl Default for HostParams {
+    /// Linux's `ufshcd_init_host_params`: two lanes, HS-G3 rate B.
+    fn default() -> HostParams {
+        HostParams {
+            tx_lanes: UFS_LANE_2,
+            rx_lanes: UFS_LANE_2,
+            hs_rx_gear: UFS_HS_G3,
+            hs_tx_gear: UFS_HS_G3,
+            pwm_rx_gear: UFS_PWM_G4,
+            pwm_tx_gear: UFS_PWM_G4,
+            rx_pwr_pwm: SLOW_MODE,
+            tx_pwr_pwm: SLOW_MODE,
+            rx_pwr_hs: FAST_MODE,
+            tx_pwr_hs: FAST_MODE,
+            hs_rate: PA_HS_MODE_B,
+            desired_hs: true,
+        }
+    }
+}
+
+/// Linux's `ufshcd_negotiate_pwr_params`: the mode for a host with
+/// `host` and a link that can do `dev_max`. `ENOTSUPP` if the host wants
+/// high speed and the device has none.
+pub fn negotiate_pwr_params(host: &HostParams, dev_max: &PaLayerAttr) -> Result<PaLayerAttr> {
+    let dev_hs = dev_max.pwr_rx == FAST_MODE;
+    if !dev_hs && host.desired_hs {
+        pr_info!("negotiate_pwr_params: device doesn't support HS\n");
+        return Err(ENOTSUPP);
+    }
+    let (pwr, min_host_gear) = if host.desired_hs {
+        // Both high speed: FAST or FASTAUTO as the host says.
+        (host.rx_pwr_hs, host.hs_rx_gear.min(host.hs_tx_gear))
+    } else {
+        // The host wants PWM, whatever the device can do.
+        (host.rx_pwr_pwm, host.pwm_rx_gear.min(host.pwm_tx_gear))
+    };
+    let min_dev_gear = dev_max.gear_rx.min(dev_max.gear_tx);
+    // If one end is PWM and the other HS, the PWM end chose the mode
+    // and chooses the gear.
+    let gear = if dev_hs == host.desired_hs {
+        min_dev_gear.min(min_host_gear)
+    } else if !dev_hs {
+        min_dev_gear
+    } else {
+        min_host_gear
+    };
+    Ok(PaLayerAttr {
+        gear_rx: gear,
+        gear_tx: gear,
+        lane_rx: dev_max.lane_rx.min(host.rx_lanes),
+        lane_tx: dev_max.lane_tx.min(host.tx_lanes),
+        pwr_rx: pwr,
+        pwr_tx: pwr,
+        hs_rate: host.hs_rate,
+    })
 }
 
 /// Linux's `ufshcd_populate_vreg`: supply `name`, if the node names
@@ -142,6 +218,9 @@ pub fn init<'bound>(
         .map(|name| populate_vreg(dev, name))
         .collect::<Result<Vec<_>>>()?;
     let clks = clk::bulk_get_all(dev)?;
+    // `ufshcd_init_clocks`: the device's reference clock, whose rate the
+    // device must know before high speed.
+    let ref_clk = clk::OptionalClk::get(dev, Some(c"ref_clk"))?;
     let variant = make_variant(&regs)?;
     // `ufshcd_hba_init`: vdd-hba, the clocks, then the device's supplies.
     let mut supplies = supplies.into_iter();
@@ -163,6 +242,10 @@ pub fn init<'bound>(
     }
     let name = String::from(dev.name().to_str().map_err(|_| EINVAL)?);
     let hba = Hba::new(dev, name, regs, variant)?;
+    let ref_hz = ref_clk.rate().as_hz();
+    if ref_hz != 0 {
+        hba.set_dev_ref_clk_hz(ref_hz);
+    }
     let registration = pdev
         .request_irq_by_index(
             irq::Flags::SHARED,

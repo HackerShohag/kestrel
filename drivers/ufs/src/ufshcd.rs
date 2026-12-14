@@ -7,8 +7,9 @@
 // Santosh Yaraganavi, Vinayak Holikatti and others), which is
 // GPL-2.0-or-later; this translation uses it under version 2, as the rest
 // of the tree is: enabling the controller, UIC commands, link startup,
-// making the controller operational, NOP OUT and fDeviceInit, building
-// UTP transfer requests and reading their responses. The SCSI host is
+// making the controller operational, NOP OUT and fDeviceInit, queries,
+// the device's quirks, the power mode change, building UTP transfer
+// requests and reading their responses. The SCSI host is
 // Kestrel's `kernel::scsi`.
 
 //! The UFS host controller core (Linux's `ufshcd`), for the glue drivers
@@ -25,7 +26,10 @@
 //!   power management, no WriteBooster, no crypto. Of task management,
 //!   QUERY TASK and ABORT TASK, for a command that times out; if that
 //!   fails the host is reset and restored (`ufshcd_reset_and_restore`).
-//! - The link stays in the power mode link startup leaves it in.
+//! - The link changes to the fastest power mode both ends can do, as
+//!   in Linux, unless the device's `bRefClkFreq` would have to be
+//!   written first; if the change fails the link stays in PWM. No
+//!   hibern8, no gear scaling, no TX equalisation training.
 //! - Data goes through one DMA buffer per slot, of [`MAX_TRANSFER`]
 //!   bytes, described by one PRD entry.
 //! - Query requests are limited to reads, and to setting fDeviceInit
@@ -45,6 +49,7 @@ use kernel::time::Delta;
 use kernel::time::delay::fsleep;
 use kestrel_core::sync::SpinLock;
 
+use crate::ufs_quirks;
 use crate::ufshci::*;
 
 /// The largest transfer of one command: one slot's DMA buffer.
@@ -68,6 +73,8 @@ const QUERY_REQ_TIMEOUT_MS: u32 = 1500;
 const FDEVICEINIT_COMPL_TIMEOUT_MS: u32 = 1500;
 const DME_LINKSTARTUP_RETRIES: u32 = 3;
 const UIC_CMD_TIMEOUT_MS: u32 = 500;
+/// Linux's `UFS_UIC_COMMAND_RETRIES`, for peer accesses.
+const UFS_UIC_COMMAND_RETRIES: u32 = 3;
 /// Linux's `TM_CMD_TIMEOUT`.
 const TM_CMD_TIMEOUT_MS: u32 = 100;
 /// Linux's `MAX_HOST_RESET_RETRIES`.
@@ -117,6 +124,62 @@ pub trait VariantOps: Send + Sync {
     fn link_startup_notify(&self, _hba: &Hba, _post: bool) -> Result {
         Ok(())
     }
+
+    /// The power mode to ask for, from the most the link can do
+    /// (`negotiate_pwr_mode`); `ENOTSUPP` to take that as it is.
+    fn negotiate_pwr_mode(&self, _hba: &Hba, _dev_max: &PaLayerAttr) -> Result<PaLayerAttr> {
+        Err(ENOTSUPP)
+    }
+
+    /// Before (`post == false`) and after a power mode change to
+    /// `params`; [`Hba::pwr_info`] is the mode before the change in the
+    /// first call and `params` in the second.
+    fn pwr_change_notify(&self, _hba: &Hba, _post: bool, _params: &PaLayerAttr) -> Result {
+        Ok(())
+    }
+
+    /// The variant's own device quirks, from the manufacturer
+    /// (`fixup_dev_quirks`).
+    fn fixup_dev_quirks(&self, _manufacturer: u16) -> u32 {
+        0
+    }
+
+    /// Set the link up for the device's quirks, before the power mode
+    /// change (`apply_dev_quirks`).
+    fn apply_dev_quirks(&self, _hba: &Hba) -> Result {
+        Ok(())
+    }
+}
+
+/// A link power mode (Linux's `struct ufs_pa_layer_attr`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaLayerAttr {
+    pub gear_rx: u32,
+    pub gear_tx: u32,
+    pub lane_rx: u32,
+    pub lane_tx: u32,
+    pub pwr_rx: u32,
+    pub pwr_tx: u32,
+    pub hs_rate: u32,
+}
+
+impl PaLayerAttr {
+    /// The mode after power on (`ufshcd_init_pwr_info`).
+    pub const POWER_ON: PaLayerAttr = PaLayerAttr {
+        gear_rx: UFS_PWM_G1,
+        gear_tx: UFS_PWM_G1,
+        lane_rx: UFS_LANE_1,
+        lane_tx: UFS_LANE_1,
+        pwr_rx: SLOWAUTO_MODE,
+        pwr_tx: SLOWAUTO_MODE,
+        hs_rate: 0,
+    };
+
+    /// Both directions in high speed (`ufshcd_is_hs_mode`).
+    pub fn is_hs(&self) -> bool {
+        matches!(self.pwr_rx, FAST_MODE | FASTAUTO_MODE)
+            && matches!(self.pwr_tx, FAST_MODE | FASTAUTO_MODE)
+    }
 }
 
 /// Which query requests may reach the device: reads of descriptors,
@@ -160,7 +223,32 @@ pub struct Hba {
     tm: Mutex<()>,
     /// A host reset is under way: new commands are told to wait.
     resetting: core::sync::atomic::AtomicBool,
+    /// The link's power mode, and the most it can do once known.
+    pwr_info: SpinLock<PaLayerAttr>,
+    max_pwr_info: SpinLock<Option<PaLayerAttr>>,
+    /// The device's quirks (`ufs_quirks`), once its descriptor is read.
+    dev_quirks: core::sync::atomic::AtomicU32,
+    /// The device reference clock's `bRefClkFreq` value, if the glue
+    /// driver knows the clock.
+    dev_ref_clk_freq: core::sync::atomic::AtomicU32,
+    /// A change to high speed failed: the link stays in PWM.
+    hs_refused: core::sync::atomic::AtomicBool,
 }
+
+/// The `bRefClkFreq` value of a reference clock rate
+/// (`ufs_get_bref_clk_from_hz`), `None` for a rate a device cannot take.
+pub fn bref_clk_from_hz(hz: u64) -> Option<u32> {
+    match hz {
+        19_200_000 => Some(0),
+        26_000_000 => Some(1),
+        38_400_000 => Some(2),
+        52_000_000 => Some(3),
+        _ => None,
+    }
+}
+
+/// No reference clock rate known (`REF_CLK_FREQ_INVAL`).
+const REF_CLK_FREQ_INVAL: u32 = u32::MAX;
 
 /// Wait up to `timeout_ms` for `done`, looking every `interval_us`.
 fn poll(timeout_ms: u32, interval_us: u32, mut done: impl FnMut() -> Result<bool>) -> Result<bool> {
@@ -227,6 +315,11 @@ impl Hba {
             polled: core::sync::atomic::AtomicBool::new(false),
             tm: Mutex::__new(()),
             resetting: core::sync::atomic::AtomicBool::new(false),
+            pwr_info: SpinLock::new(PaLayerAttr::POWER_ON),
+            max_pwr_info: SpinLock::new(None),
+            dev_quirks: core::sync::atomic::AtomicU32::new(0),
+            dev_ref_clk_freq: core::sync::atomic::AtomicU32::new(REF_CLK_FREQ_INVAL),
+            hs_refused: core::sync::atomic::AtomicBool::new(false),
         };
         hba.host_memory_configure()?;
         Ok(Arc::new(hba))
@@ -394,6 +487,35 @@ impl Hba {
             .map(|_| ())
     }
 
+    /// DME_PEER_GET of an attribute of the device's end of the link
+    /// (`ufshcd_dme_peer_get`, tried up to three times).
+    pub fn dme_peer_get(&self, attr_sel: u32) -> Result<u32> {
+        let mut last = Err(EIO);
+        for _ in 0..UFS_UIC_COMMAND_RETRIES {
+            last = self.send_uic_cmd(UIC_CMD_DME_PEER_GET, attr_sel, 0, 0);
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+
+    /// DME_PEER_SET (`ufshcd_dme_peer_set`): a UniPro setting of the
+    /// device's end of the link, which the device forgets at its next
+    /// reset; nothing it stores.
+    pub fn dme_peer_set(&self, attr_sel: u32, value: u32) -> Result {
+        let mut last = Err(EIO);
+        for _ in 0..UFS_UIC_COMMAND_RETRIES {
+            last = self
+                .send_uic_cmd(UIC_CMD_DME_PEER_SET, attr_sel, 0, value)
+                .map(|_| ());
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+
     /// Read, change the bits in `mask` to `value`, write
     /// (`ufshcd_rmwl`).
     pub fn rmwl(&self, mask: u32, value: u32, offset: usize) -> Result {
@@ -482,22 +604,361 @@ impl Hba {
     }
 
     /// The probe sequence of `ufshcd_init` and `ufshcd_probe_hba`, up to
-    /// the SCSI host: enable, start the link, wait for the device.
+    /// the SCSI host: enable, start the link, wait for the device, change
+    /// to the fastest mode both ends can do.
     pub fn init(&self) -> Result {
         self.variant.init(self)?;
-        // Linux's `ufshcd_device_reset`: a variant without a reset pin
-        // leaves the device as it is.
+        self.device_reset();
+        self.bring_up()?;
+        self.print_pwr_info();
+        Ok(())
+    }
+
+    /// Linux's `ufshcd_device_reset`: a variant without a reset pin
+    /// leaves the device as it is.
+    fn device_reset(&self) {
         match self.variant.device_reset(self) {
             Err(error) if error != EOPNOTSUPP => {
                 pr_err!("{}: device reset failed: {error:?}\n", self.name)
             }
             _ => {}
         }
+    }
+
+    /// Enable the controller, start the link and wait for the device
+    /// (`ufshcd_device_init` before the power mode): the link is in its
+    /// power-on mode again.
+    fn device_init(&self) -> Result {
+        *self.pwr_info.lock() = PaLayerAttr::POWER_ON;
         self.enable()?;
         self.link_startup()?;
         self.verify_dev_init()?;
-        self.complete_dev_init()?;
-        self.print_pwr_info();
+        self.complete_dev_init()
+    }
+
+    /// [`Hba::device_init`], then the change to high speed. If that
+    /// fails, Linux's error handler resets the host and tries again; here
+    /// the device is reset and the link brought up once more, to stay in
+    /// PWM for good: slow, but the disks work.
+    fn bring_up(&self) -> Result {
+        self.device_init()?;
+        if let Err(error) = self.gear_up() {
+            pr_err!(
+                "{}: Failed setting power mode, err = {error:?}; the link stays in PWM\n",
+                self.name
+            );
+            self.hs_refused
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+            let _ = self.stop();
+            self.device_reset();
+            self.device_init()?;
+        }
+        Ok(())
+    }
+
+    /// The link's power mode.
+    pub fn pwr_info(&self) -> PaLayerAttr {
+        *self.pwr_info.lock()
+    }
+
+    /// The device's quirks ([`crate::ufs_quirks`]).
+    pub fn dev_quirks(&self) -> u32 {
+        self.dev_quirks.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The device reference clock's rate (`ufshcd_parse_dev_ref_clk_freq`),
+    /// before [`Hba::init`].
+    pub fn set_dev_ref_clk_hz(&self, hz: u64) {
+        match bref_clk_from_hz(hz) {
+            Some(value) => self
+                .dev_ref_clk_freq
+                .store(value, core::sync::atomic::Ordering::Relaxed),
+            None => pr_err!("{}: invalid ref_clk setting = {hz}\n", self.name),
+        }
+    }
+
+    /// The device descriptor's manufacturer, and the quirks the tables
+    /// give it (`ufs_get_device_desc`, `ufs_fixup_device_setup`).
+    fn get_device_desc(&self) -> Result {
+        let desc = self
+            .read_desc(QUERY_DESC_IDN_DEVICE, 0)
+            .inspect_err(|error| {
+                pr_err!(
+                    "{}: Failed reading Device Desc. err = {error:?}\n",
+                    self.name
+                )
+            })?;
+        if desc.len() < DEVICE_DESC_PARAM_MANF_ID + 2 {
+            return Err(EINVAL);
+        }
+        let manufacturer = be16(&desc[DEVICE_DESC_PARAM_MANF_ID..]);
+        let quirks = ufs_quirks::fixup_dev_quirks(ufs_quirks::UFS_FIXUPS, manufacturer)
+            | self.variant.fixup_dev_quirks(manufacturer);
+        self.dev_quirks
+            .store(quirks, core::sync::atomic::Ordering::Relaxed);
+        pr_info!(
+            "{}: device of manufacturer {manufacturer:#06x}, quirks {quirks:#x}\n",
+            self.name
+        );
+        Ok(())
+    }
+
+    /// Linux's `ufshcd_get_max_pwr_mode`: the lanes connected and the
+    /// fastest gear each end receives in.
+    fn get_max_pwr_mode(&self) -> Result<PaLayerAttr> {
+        let lane_rx = self.dme_get(PA_CONNECTEDRXDATALANES)?;
+        let lane_tx = self.dme_get(PA_CONNECTEDTXDATALANES)?;
+        if lane_rx == 0 || lane_tx == 0 || lane_rx > UFS_MAX_LANES || lane_tx > UFS_MAX_LANES {
+            pr_err!(
+                "{}: invalid connected lanes value. rx={lane_rx}, tx={lane_tx}\n",
+                self.name
+            );
+            return Err(EINVAL);
+        }
+        if lane_rx != lane_tx {
+            pr_err!(
+                "{}: asymmetric connected lanes. rx={lane_rx}, tx={lane_tx}\n",
+                self.name
+            );
+            return Err(EINVAL);
+        }
+        let mut info = PaLayerAttr {
+            lane_rx,
+            lane_tx,
+            pwr_rx: FAST_MODE,
+            pwr_tx: FAST_MODE,
+            hs_rate: PA_HS_MODE_B,
+            ..PaLayerAttr::default()
+        };
+        // The host's receive gears, then the device's, which are the
+        // host's transmit gears; a zero HS gear means PWM only.
+        info.gear_rx = self.dme_get(PA_MAXRXHSGEAR)?;
+        if info.gear_rx == 0 {
+            info.gear_rx = self.dme_get(PA_MAXRXPWMGEAR)?;
+            info.pwr_rx = SLOW_MODE;
+        }
+        info.gear_tx = self.dme_peer_get(uic_arg_mib(PA_MAXRXHSGEAR))?;
+        if info.gear_tx == 0 {
+            info.gear_tx = self.dme_peer_get(uic_arg_mib(PA_MAXRXPWMGEAR))?;
+            info.pwr_tx = SLOW_MODE;
+        }
+        if info.gear_rx == 0 || info.gear_tx == 0 {
+            pr_err!(
+                "{}: invalid max gears read: rx {}, tx {}\n",
+                self.name,
+                info.gear_rx,
+                info.gear_tx
+            );
+            return Err(EINVAL);
+        }
+        Ok(info)
+    }
+
+    /// Linux's `ufshcd_quirk_tune_host_pa_tactivate`: make the device's
+    /// PA_TACTIVATE longer than the host's.
+    fn quirk_tune_host_pa_tactivate(&self) -> Result {
+        const GRAN_TO_US: [u32; 6] = [1, 4, 8, 16, 32, 100];
+        let granularity = self.dme_get(PA_GRANULARITY)?;
+        let peer_granularity = self.dme_peer_get(uic_arg_mib(PA_GRANULARITY))?;
+        for (who, value) in [("host", granularity), ("device", peer_granularity)] {
+            if !(PA_GRANULARITY_MIN_VAL..=PA_GRANULARITY_MAX_VAL).contains(&value) {
+                pr_err!("{}: invalid {who} PA_GRANULARITY {value}\n", self.name);
+                return Err(EINVAL);
+            }
+        }
+        let pa_tactivate = self.dme_get(PA_TACTIVATE)?;
+        let peer_pa_tactivate = self.dme_peer_get(uic_arg_mib(PA_TACTIVATE))?;
+        let unit = GRAN_TO_US[granularity as usize - 1];
+        let peer_unit = GRAN_TO_US[peer_granularity as usize - 1];
+        let pa_tactivate_us = pa_tactivate.saturating_mul(unit);
+        if pa_tactivate_us >= peer_pa_tactivate.saturating_mul(peer_unit) {
+            self.dme_peer_set(uic_arg_mib(PA_TACTIVATE), pa_tactivate_us / peer_unit + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Linux's `ufshcd_tune_unipro_params`: the variant's settings for
+    /// the device, then the general ones its quirks ask for.
+    fn tune_unipro_params(&self) {
+        if let Err(error) = self.variant.apply_dev_quirks(self) {
+            pr_err!("{}: applying device quirks failed: {error:?}\n", self.name);
+        }
+        let quirks = self.dev_quirks();
+        if quirks & ufs_quirks::UFS_DEVICE_QUIRK_PA_TACTIVATE != 0 {
+            // 1 ms.
+            let _ = self.dme_set(uic_arg_mib(PA_TACTIVATE), 10);
+        }
+        if quirks & ufs_quirks::UFS_DEVICE_QUIRK_HOST_PA_TACTIVATE != 0 {
+            let _ = self.quirk_tune_host_pa_tactivate();
+        }
+        if quirks & ufs_quirks::UFS_DEVICE_QUIRK_PA_HIBER8TIME != 0 {
+            // `ufshcd_quirk_override_pa_h8time`: 100 us longer.
+            match self.dme_get(PA_HIBERN8TIME) {
+                Ok(time) => {
+                    if let Err(error) = self.dme_set(uic_arg_mib(PA_HIBERN8TIME), time + 1) {
+                        pr_err!("{}: Failed updating PA_HIBERN8TIME: {error:?}\n", self.name);
+                    }
+                }
+                Err(error) => {
+                    pr_err!("{}: Failed to get PA_HIBERN8TIME: {error:?}\n", self.name)
+                }
+            }
+        }
+    }
+
+    /// Linux's `ufshcd_set_dev_ref_clk` without its write: the device's
+    /// `bRefClkFreq` must already match the clock. Kestrel changes
+    /// nothing a device stores, so a device that expects another rate
+    /// stays in PWM (`EROFS`).
+    fn check_dev_ref_clk(&self) -> Result {
+        let freq = self
+            .dev_ref_clk_freq
+            .load(core::sync::atomic::Ordering::Relaxed);
+        if freq == REF_CLK_FREQ_INVAL {
+            return Ok(());
+        }
+        let current = self
+            .query_attr_read(QUERY_ATTR_IDN_REF_CLK_FREQ)
+            .inspect_err(|error| {
+                pr_err!(
+                    "{}: failed reading bRefClkFreq. err = {error:?}\n",
+                    self.name
+                )
+            })?;
+        if current != freq {
+            pr_err!(
+                "{}: bRefClkFreq is {current}, the clock needs {freq}; not written\n",
+                self.name
+            );
+            return Err(EROFS);
+        }
+        Ok(())
+    }
+
+    /// Linux's `ufshcd_device_params_init` (its part for the link) and
+    /// `ufshcd_post_device_init`: the device's quirks and the fastest
+    /// mode, once; the settings for the quirks and the change, at every
+    /// bring-up.
+    fn gear_up(&self) -> Result {
+        if self.hs_refused.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let known = *self.max_pwr_info.lock();
+        let max = match known {
+            Some(max) => max,
+            None => {
+                self.get_device_desc()?;
+                let max = self.get_max_pwr_mode().inspect_err(|_| {
+                    pr_err!("{}: Failed getting max supported power mode\n", self.name)
+                })?;
+                *self.max_pwr_info.lock() = Some(max);
+                max
+            }
+        };
+        self.tune_unipro_params();
+        if !self.pwr_info().is_hs() {
+            self.check_dev_ref_clk()?;
+        }
+        self.config_pwr_mode(&max)
+    }
+
+    /// Linux's `ufshcd_config_pwr_mode`: agree with the variant on a mode
+    /// no faster than `desired`, and change to it.
+    pub fn config_pwr_mode(&self, desired: &PaLayerAttr) -> Result {
+        let params = match self.variant.negotiate_pwr_mode(self, desired) {
+            Ok(params) => params,
+            Err(error) => {
+                if error != ENOTSUPP {
+                    pr_err!(
+                        "{}: Failed to negotiate power mode: {error:?}, use desired as is\n",
+                        self.name
+                    );
+                }
+                *desired
+            }
+        };
+        // `ufshcd_change_power_mode`; Linux goes on when a notification
+        // fails, as here.
+        let _ = self.variant.pwr_change_notify(self, false, &params);
+        self.dme_change_power_mode(&params)?;
+        let _ = self.variant.pwr_change_notify(self, true, &params);
+        Ok(())
+    }
+
+    /// Linux's `ufshcd_dme_change_power_mode`: set the gears, lanes,
+    /// termination, HS series and the data link layer's timeouts, then
+    /// start the change.
+    fn dme_change_power_mode(&self, mode: &PaLayerAttr) -> Result {
+        if *mode == self.pwr_info() {
+            return Ok(());
+        }
+        let set = |attr, value| self.dme_set(uic_arg_mib(attr), value);
+        let fast = |pwr| matches!(pwr, FAST_MODE | FASTAUTO_MODE);
+        set(PA_RXGEAR, mode.gear_rx)?;
+        set(PA_ACTIVERXDATALANES, mode.lane_rx)?;
+        set(PA_RXTERMINATION, u32::from(fast(mode.pwr_rx)))?;
+        set(PA_TXGEAR, mode.gear_tx)?;
+        set(PA_ACTIVETXDATALANES, mode.lane_tx)?;
+        set(PA_TXTERMINATION, u32::from(fast(mode.pwr_tx)))?;
+        if fast(mode.pwr_rx) || fast(mode.pwr_tx) {
+            set(PA_HSSERIES, mode.hs_rate)?;
+        }
+        for (attr, value) in [
+            (PA_PWRMODEUSERDATA0, DL_FC0_PROTECTION_TIMEOUT_VAL_DEFAULT),
+            (PA_PWRMODEUSERDATA1, DL_TC0_REPLAY_TIMEOUT_VAL_DEFAULT),
+            (PA_PWRMODEUSERDATA2, DL_AFC0_REQ_TIMEOUT_VAL_DEFAULT),
+            (PA_PWRMODEUSERDATA3, DL_FC1_PROTECTION_TIMEOUT_VAL_DEFAULT),
+            (PA_PWRMODEUSERDATA4, DL_TC1_REPLAY_TIMEOUT_VAL_DEFAULT),
+            (PA_PWRMODEUSERDATA5, DL_AFC1_REQ_TIMEOUT_VAL_DEFAULT),
+            (
+                DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL,
+                DL_FC0_PROTECTION_TIMEOUT_VAL_DEFAULT,
+            ),
+            (
+                DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL,
+                DL_TC0_REPLAY_TIMEOUT_VAL_DEFAULT,
+            ),
+            (
+                DME_LOCAL_AFC0_REQ_TIMEOUT_VAL,
+                DL_AFC0_REQ_TIMEOUT_VAL_DEFAULT,
+            ),
+        ] {
+            set(attr, value)?;
+        }
+        self.uic_change_pwr_mode(mode.pwr_rx << 4 | mode.pwr_tx)
+            .inspect_err(|error| pr_err!("{}: power mode change failed {error:?}\n", self.name))?;
+        *self.pwr_info.lock() = *mode;
+        Ok(())
+    }
+
+    /// Linux's `ufshcd_uic_change_pwr_mode` and `ufshcd_uic_pwr_ctrl`:
+    /// setting PA_PWRMODE starts the change; when it ends the controller
+    /// says how it went (UPMCRS), `PWR_LOCAL` if it worked.
+    fn uic_change_pwr_mode(&self, mode: u32) -> Result {
+        self.writel(UIC_POWER_MODE, REG_INTERRUPT_STATUS)?;
+        self.send_uic_cmd(UIC_CMD_DME_SET, uic_arg_mib(PA_PWRMODE), 0, mode)?;
+        let finished = poll(UIC_CMD_TIMEOUT_MS, 100, || {
+            Ok(self.readl(REG_INTERRUPT_STATUS)? & UIC_POWER_MODE != 0)
+        })?;
+        if finished {
+            self.writel(UIC_POWER_MODE, REG_INTERRUPT_STATUS)?;
+        } else {
+            // As Linux: the command itself completed, so the status may
+            // still say how the change went.
+            pr_err!(
+                "{}: pwr ctrl cmd with mode {mode:#x} completion timeout, go check UPMCRS\n",
+                self.name
+            );
+        }
+        let status =
+            (self.readl(REG_CONTROLLER_STATUS)? & UIC_POWER_MODE_CHANGE_REQ_STATUS_MASK) >> 8;
+        if status != PWR_LOCAL {
+            pr_err!(
+                "{}: pwr ctrl cmd with mode {mode:#x} failed, host upmcrs:{status:#x}\n",
+                self.name
+            );
+            return Err(EIO);
+        }
         Ok(())
     }
 
@@ -647,10 +1108,11 @@ impl Hba {
         last
     }
 
-    /// A query request for a flag (`ufshcd_query_flag`): its value for a
-    /// read, `false` otherwise. Refused with `EROFS` unless
+    /// Send a query request and wait for its response UPIU
+    /// (`ufshcd_exec_dev_cmd` of a query): `length` bytes of descriptor
+    /// for a descriptor read. Refused with `EROFS` unless
     /// [`query_allowed`].
-    pub fn query_flag(&self, opcode: u8, idn: u8) -> Result<bool> {
+    fn query(&self, opcode: u8, idn: u8, index: u8, length: u16) -> Result<[u8; UPIU_SIZE]> {
         if !query_allowed(opcode, idn) {
             pr_warn!(
                 "{}: query opcode {opcode:#x} idn {idn:#x} refused\n",
@@ -658,10 +1120,11 @@ impl Hba {
             );
             return Err(EROFS);
         }
-        let function = if opcode == UPIU_QUERY_OPCODE_READ_FLAG {
-            UPIU_QUERY_FUNC_STANDARD_READ_REQUEST
-        } else {
-            UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST
+        let function = match opcode {
+            UPIU_QUERY_OPCODE_READ_DESC
+            | UPIU_QUERY_OPCODE_READ_ATTR
+            | UPIU_QUERY_OPCODE_READ_FLAG => UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+            _ => UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,
         };
         let mut upiu = [0u8; UPIU_SIZE];
         upiu[UPIU_TRANSACTION_CODE] = UPIU_TRANSACTION_QUERY_REQ;
@@ -669,6 +1132,8 @@ impl Hba {
         upiu[UPIU_QUERY_FUNCTION] = function;
         upiu[UPIU_QUERY_OPCODE] = opcode;
         upiu[UPIU_QUERY_IDN] = idn;
+        upiu[UPIU_QUERY_INDEX] = index;
+        upiu[UPIU_QUERY_LENGTH..UPIU_QUERY_LENGTH + 2].copy_from_slice(&length.to_be_bytes());
         let response = self.exec_dev_cmd(&upiu, QUERY_REQ_TIMEOUT_MS)?;
         if response[UPIU_TRANSACTION_CODE] != UPIU_TRANSACTION_QUERY_RSP {
             return Err(EIO);
@@ -681,12 +1146,54 @@ impl Hba {
             );
             return Err(EINVAL);
         }
-        let value = u32::from_be_bytes(
+        Ok(response)
+    }
+
+    fn query_value(response: &[u8; UPIU_SIZE]) -> u32 {
+        u32::from_be_bytes(
             response[UPIU_QUERY_VALUE..UPIU_QUERY_VALUE + 4]
                 .try_into()
                 .expect("four bytes"),
-        );
-        Ok(value & 0x1 != 0)
+        )
+    }
+
+    /// A query request for a flag (`ufshcd_query_flag`): its value for a
+    /// read, `false` otherwise.
+    pub fn query_flag(&self, opcode: u8, idn: u8) -> Result<bool> {
+        let response = self.query(opcode, idn, 0, 0)?;
+        Ok(Self::query_value(&response) & 0x1 != 0)
+    }
+
+    /// Read attribute `idn` (`ufshcd_query_attr_retry`).
+    pub fn query_attr_read(&self, idn: u8) -> Result<u32> {
+        let mut last = Err(EIO);
+        for _ in 0..QUERY_REQ_RETRIES {
+            last = self
+                .query(UPIU_QUERY_OPCODE_READ_ATTR, idn, 0, 0)
+                .map(|response| Self::query_value(&response));
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+
+    /// Read descriptor `idn` number `index` (`ufshcd_read_desc_param` of
+    /// all of it).
+    pub fn read_desc(&self, idn: u8, index: u8) -> Result<Vec<u8>> {
+        let response = self.query(
+            UPIU_QUERY_OPCODE_READ_DESC,
+            idn,
+            index,
+            QUERY_DESC_MAX_SIZE as u16,
+        )?;
+        let length = usize::from(be16(&response[UPIU_QUERY_LENGTH..])).min(QUERY_DESC_MAX_SIZE);
+        let mut data = alloc::vec![0u8; length];
+        self.ucdl.read_slice(
+            DEV_SLOT * UCD_SIZE + ALIGNED_UPIU_SIZE + UPIU_HEADER_SIZE,
+            &mut data,
+        )?;
+        Ok(data)
     }
 
     /// Linux's `ufshcd_complete_dev_init`: set fDeviceInit and wait for
@@ -816,8 +1323,7 @@ impl Hba {
 
     /// Linux's `ufshcd_reset_and_restore`: reset the controller and the
     /// device and bring the link up again, failing every command that
-    /// was outstanding. The link comes back in the mode link startup
-    /// leaves, as at probe.
+    /// was outstanding. The link comes back in the mode it had.
     pub fn reset_and_restore(&self) -> Result {
         use core::sync::atomic::Ordering;
         self.resetting.store(true, Ordering::Release);
@@ -834,17 +1340,8 @@ impl Hba {
             for cmd in lost {
                 cmd.done(Err(EIO));
             }
-            match self.variant.device_reset(self) {
-                Err(error) if error != EOPNOTSUPP => {
-                    pr_err!("{}: device reset failed: {error:?}\n", self.name)
-                }
-                _ => {}
-            }
-            result = self
-                .enable()
-                .and_then(|()| self.link_startup())
-                .and_then(|()| self.verify_dev_init())
-                .and_then(|()| self.complete_dev_init());
+            self.device_reset();
+            result = self.bring_up();
             if result.is_ok() {
                 break;
             }

@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod ufs_qcom;
+pub mod ufs_quirks;
 pub mod ufshcd;
 pub mod ufshcd_pci;
 pub mod ufshcd_pltfrm;

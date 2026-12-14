@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use kernel::device::Core;
 use kernel::device::property::FwNode;
@@ -141,7 +142,7 @@ static QCOM_HOST: SpinLock<Option<kernel::scsi::Host>> = SpinLock::new(None);
 
 /// A glue that drives the simulated controller with the Qualcomm variant,
 /// as `ufs_qcom`'s probe does with the device tree's resources: the
-/// unipro clock at 37.5 MHz.
+/// unipro clock at 37.5 MHz, the reference clock at 19.2 MHz.
 struct QcomGlue;
 
 struct QcomData {
@@ -185,6 +186,8 @@ impl pci::Driver for QcomGlue {
             );
             let hba = Hba::new(pdev.as_ref(), "ufs-qcom".into(), regs, Arc::new(variant))?;
             hba.set_polled();
+            // The phone's reference clock, the crystal's 19.2 MHz.
+            hba.set_dev_ref_clk_hz(19_200_000);
             hba.init()?;
             *QCOM_HOST.lock() = Some(hba.add_scsi_host()?);
             let _ = phy_node;
@@ -195,6 +198,11 @@ impl pci::Driver for QcomGlue {
     fn unbind(_dev: &pci::Device<Core<'_>>, this: core::pin::Pin<&QcomData>) {
         drop(QCOM_HOST.lock().take());
         this.hba.exit();
+        // The PHY's reset held the registers mapped, as the driver's
+        // `ResetProvider` would.
+        if let Some((_, host, _)) = NODES.lock().clone() {
+            reset::del_controller(&host);
+        }
     }
 }
 
@@ -275,14 +283,40 @@ fn the_qualcomm_variant_powers_the_phy_up_and_stays_read_only() {
         hibern8 < clk_ctrl && clk_ctrl < lcc && lcc < startup,
         "{uic:x?}"
     );
-    // Nothing but the host's own attributes was set.
+    // Before link startup, nothing but the host's own attributes was
+    // set.
     assert!(
-        uic.iter()
+        uic[..startup]
+            .iter()
             .filter(|(command, ..)| *command == UIC_CMD_DME_SET)
             .all(|(_, attr, _)| *attr == uic_arg_mib(DME_VS_CORE_CLK_CTRL)
                 || *attr == uic_arg_mib_sel(TX_LCC_ENABLE, 0)),
         "{uic:x?}"
     );
+
+    // Then high speed: bRefClkFreq read and found right (19.2 MHz), the
+    // Samsung device's longer HS-G1 sync, no de-emphasis on the one
+    // lane, the device's reference clock on, and the change, to the
+    // gear the simulated link offers (1, below the host's 3).
+    let seen = controller.seen.lock().clone();
+    assert!(seen.contains(&(UPIU_TRANSACTION_QUERY_REQ, UPIU_QUERY_OPCODE_READ_ATTR)));
+    let order = [
+        startup,
+        at((
+            UIC_CMD_DME_PEER_SET,
+            uic_arg_mib(PA_TX_HSG1_SYNC_LENGTH),
+            PA_TX_HSG1_SYNC_LENGTH_VAL,
+        )),
+        at((UIC_CMD_DME_SET, uic_arg_mib_sel(TX_HS_EQUALIZER, 0), 0)),
+        at((UIC_CMD_DME_SET, uic_arg_mib(PA_TXGEAR), 1)),
+        at((
+            UIC_CMD_DME_SET,
+            uic_arg_mib(PA_PWRMODE),
+            FAST_MODE << 4 | FAST_MODE,
+        )),
+    ];
+    assert!(order.is_sorted(), "{order:?} in {uic:x?}");
+    assert_ne!(reg(&controller.region, REG_UFS_CFG1) & DEV_REF_CLK_EN, 0);
 
     // The disk reads, and refuses to write.
     let entry = genhd::disks()
@@ -303,6 +337,57 @@ fn the_qualcomm_variant_powers_the_phy_up_and_stays_read_only() {
     bus.unregister("ufs-qcom-test");
     assert!(genhd::find(&entry.name).is_none());
     assert_eq!(*LOG.lock(), [phy("off"), phy("exit")]);
+    // The disk held its controller's registers mapped.
+    drop((disk, entry));
+
+    // A device that expects another reference clock: its bRefClkFreq
+    // would have to be written, which Kestrel does not do. The device is
+    // reset, the link brought up again and left in PWM; the disk reads.
+    let pwr_mode_changes = |controller: &Controller| {
+        controller
+            .uic
+            .lock()
+            .iter()
+            .filter(|seen| seen.0 == UIC_CMD_DME_SET && seen.1 == uic_arg_mib(PA_PWRMODE))
+            .count()
+    };
+    let link_startups = |controller: &Controller| {
+        controller
+            .uic
+            .lock()
+            .iter()
+            .filter(|seen| seen.0 == UIC_CMD_DME_LINK_STARTUP)
+            .count()
+    };
+    let reads_again = || {
+        let entry = genhd::disks()
+            .into_iter()
+            .filter(|entry| entry.parent.is_none())
+            .find(|entry| Disk::new(entry.device.clone()).read(0, 1).unwrap()[0] == 0x40)
+            .expect("the disk is listed");
+        let disk = Disk::new(entry.device.clone());
+        assert_eq!(disk.read(3, 1).unwrap(), vec![0x43; BLOCK_SIZE]);
+    };
+    controller.uic.lock().clear();
+    controller.ref_clk_freq.store(1, Ordering::Relaxed);
+    bus.register(&QCOM_GLUE);
+    bus.populate();
+    assert_eq!(pwr_mode_changes(&controller), 0);
+    assert_eq!(link_startups(&controller), 2, "brought up again");
+    reads_again();
+    bus.unregister("ufs-qcom-test");
+
+    // A change that fails: brought up again, in PWM.
+    controller.uic.lock().clear();
+    controller.ref_clk_freq.store(0, Ordering::Relaxed);
+    controller.fail_pwr_mode.store(true, Ordering::Relaxed);
+    bus.register(&QCOM_GLUE);
+    bus.populate();
+    assert_eq!(pwr_mode_changes(&controller), 1);
+    assert_eq!(link_startups(&controller), 2, "brought up again");
+    reads_again();
+    bus.unregister("ufs-qcom-test");
+    controller.fail_pwr_mode.store(false, Ordering::Relaxed);
 
     // A controller of another version is refused before anything is
     // powered.

@@ -53,6 +53,9 @@ D: translated in part from Linux 7.3.5's include/ufs/ufshci.h, include/ufs/ufs.h
 D: drivers/ufs/core/ufshcd.c, drivers/ufs/host/ufshcd-pci.c and ufshcd-pltfrm.c
 D: (GPL-2.0-or-later; Copyright (C) 2011-2013 Samsung India Software
 D: Operations, Copyright (c) 2013-2016, The Linux Foundation).
+D: drivers/ufs/src/ufs_quirks.rs is translated in part from include/ufs/ufs_quirks.h
+D: and ufshcd.c's device table (GPL-2.0-only; Copyright (c) 2014-2016, The Linux
+D: Foundation).
 
 N: Drew Eckhardt, Eric Youngdale and the other authors of Linux's SCSI disk driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/scsi/sd.c

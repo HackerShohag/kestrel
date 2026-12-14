@@ -5,8 +5,9 @@
 // Translated in part from Linux 7.3.5's drivers/ufs/host/ufs-qcom.c and
 // ufs-qcom.h, which are GPL-2.0-only: the variant init, the PHY's power
 // up sequence, the hooks around enabling the controller and starting the
-// link, the device reset and the PHY's reset controller, for the
-// controllers of version 3 (SDM845).
+// link, the power mode change and the device quirks, the device reset
+// and the PHY's reset controller, for the controllers of version 3
+// (SDM845).
 
 //! Qualcomm's UFS host controller (Linux's `ufs-qcom`): a standard
 //! UFSHCI with a QMP PHY, vendor registers after the standard ones, and a
@@ -16,13 +17,15 @@
 //! The host is read-only: it holds the phone's storage, which nothing
 //! here may change (see [`crate::ufshcd::VariantOps::writable`]).
 //!
+//! The link goes to HS-G3 rate B on both lanes, as in Linux, with the
+//! device's reference clock turned on first and the device quirks of
+//! Linux's tables applied.
+//!
 //! Differences from Linux, all on the side of doing less: only version 3
-//! controllers (SDM845) are driven, the others are refused; the link
-//! stays in the mode link startup leaves (PWM-G1), so there is no power
-//! mode change, no device reference clock control (needed for HS) and
-//! no TX equalisation; no inline crypto (ICE stays off after the host
-//! reset), no clock gating or scaling, no auto-hibern8, no interconnect
-//! votes (no framework: the boot loader's stay), no MCQ, no suspend.
+//! controllers (SDM845) are driven, the others are refused; no inline
+//! crypto (ICE stays off after the host reset), no clock gating or
+//! scaling, no hibern8, no interconnect votes (no framework: the boot
+//! loader's stay), no MCQ, no suspend.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -42,9 +45,10 @@ use kernel::reset::{self, ResetControl, ResetOps};
 use kernel::time::Delta;
 use kernel::time::delay::fsleep;
 
-use crate::ufshcd::{Hba, Regs, VariantOps};
-use crate::ufshcd_pltfrm::{self, UfshcdPltfrm};
-use crate::ufshci::uic_arg_mib_sel;
+use crate::ufs_quirks::{self, DevQuirk, UFS_VENDOR_SAMSUNG, UFS_VENDOR_SKHYNIX, UFS_VENDOR_WDC};
+use crate::ufshcd::{Hba, PaLayerAttr, Regs, VariantOps};
+use crate::ufshcd_pltfrm::{self, HostParams, UfshcdPltfrm};
+use crate::ufshci::{UFS_HS_G2, UFS_HS_G3, uic_arg_mib, uic_arg_mib_sel};
 
 /// Vendor registers (`enum` in `ufs-qcom.h`).
 pub const REG_UFS_SYS1CLK_1US: usize = 0xc0;
@@ -71,8 +75,40 @@ pub const MPHY_TX_FSM_STATE: u32 = 0x41;
 pub const TX_FSM_HIBERN8: u32 = 0x1;
 const HBRN8_POLL_TOUT_MS: i64 = 100;
 
-/// UFS gears.
-const UFS_HS_G2: u32 = 2;
+/// REG_UFS_CFG1: the device's reference clock, which high speed needs
+/// (`dev_ref_clk_en_mask`).
+pub const DEV_REF_CLK_EN: u32 = 1 << 26;
+/// Linux's `UFSHCD_REF_CLK_GATING_WAIT_US`, for devices before UFS 3.0
+/// (Kestrel does not read their `bRefClkGatingWaitTime`).
+const REF_CLK_GATING_WAIT_US: i64 = 0xff;
+
+/// QUniPro attributes of the host, and the device's PA_TX_HSG1_SYNC_LENGTH.
+pub const PA_TX_HSG1_SYNC_LENGTH: u32 = 0x1552;
+pub const PA_TX_HSG1_SYNC_LENGTH_VAL: u32 = 0x4a;
+pub const PA_VS_CONFIG_REG1: u32 = 0x9000;
+pub const TX_HS_EQUALIZER: u32 = 0x0037;
+const NO_DEEMPHASIS: u32 = 0x0;
+const DEEMPHASIS_3_5_DB: u32 = 0x04;
+
+/// Device quirks of this host (`ufs-qcom.h`).
+pub const UFS_DEVICE_QUIRK_PA_TX_HSG1_SYNC_LENGTH: u32 = 1 << 16;
+pub const UFS_DEVICE_QUIRK_PA_TX_DEEMPHASIS_TUNING: u32 = 1 << 17;
+
+/// Linux's `ufs_qcom_dev_fixups`.
+static UFS_QCOM_DEV_FIXUPS: &[DevQuirk] = &[
+    DevQuirk {
+        wmanufacturerid: UFS_VENDOR_SKHYNIX,
+        quirk: ufs_quirks::UFS_DEVICE_QUIRK_DELAY_BEFORE_LPM,
+    },
+    DevQuirk {
+        wmanufacturerid: UFS_VENDOR_WDC,
+        quirk: ufs_quirks::UFS_DEVICE_QUIRK_HOST_PA_TACTIVATE,
+    },
+    DevQuirk {
+        wmanufacturerid: UFS_VENDOR_SAMSUNG,
+        quirk: UFS_DEVICE_QUIRK_PA_TX_HSG1_SYNC_LENGTH | UFS_DEVICE_QUIRK_PA_TX_DEEMPHASIS_TUNING,
+    },
+];
 
 /// The unipro core clock's rate Linux assumes without one (in MHz).
 const DEFAULT_UNIPRO_CYCLES_PER_US: u32 = 150;
@@ -157,6 +193,8 @@ pub struct UfsQcomHost {
     /// The unipro core clock's cycles per microsecond.
     unipro_cycles_per_us: u32,
     hw_major: AtomicU32,
+    /// What the host can do (`ufs_qcom_set_host_params`).
+    host_params: HostParams,
     _reset_provider: Option<ResetProvider>,
 }
 
@@ -188,6 +226,12 @@ impl UfsQcomHost {
             lane_clks_enabled: AtomicBool::new(false),
             unipro_cycles_per_us,
             hw_major: AtomicU32::new(0),
+            // `ufs_qcom_get_hs_gear`: HS-G3 before version 4.
+            host_params: HostParams {
+                hs_rx_gear: UFS_HS_G3,
+                hs_tx_gear: UFS_HS_G3,
+                ..HostParams::default()
+            },
             _reset_provider: None,
         }
     }
@@ -283,6 +327,34 @@ impl UfsQcomHost {
         }
     }
 
+    /// `ufs_qcom_dev_ref_clk_ctrl`: the device's reference clock on or
+    /// off. Whether it is on is read from the register rather than
+    /// remembered, so that a host reset that clears it is seen.
+    fn dev_ref_clk_ctrl(&self, hba: &Hba, enable: bool) -> Result {
+        let value = hba.readl(REG_UFS_CFG1)?;
+        if (value & DEV_REF_CLK_EN != 0) == enable {
+            return Ok(());
+        }
+        if !enable {
+            // The device needs the clock for a while after it leaves
+            // high speed.
+            fsleep(Delta::from_micros(REF_CLK_GATING_WAIT_US + 10));
+        }
+        let value = if enable {
+            value | DEV_REF_CLK_EN
+        } else {
+            value & !DEV_REF_CLK_EN
+        };
+        hba.writel(value, REG_UFS_CFG1)?;
+        // Make sure the write reached the hardware, then let the clock
+        // settle for 1 us before the link uses it.
+        hba.readl(REG_UFS_CFG1)?;
+        if enable {
+            fsleep(Delta::from_micros(1));
+        }
+        Ok(())
+    }
+
     /// `ufs_qcom_set_core_clk_ctrl` for controllers before version 4:
     /// the unipro clock's cycles per microsecond, and no divider.
     fn set_core_clk_ctrl(&self, hba: &Hba) -> Result {
@@ -373,6 +445,76 @@ impl VariantOps for UfsQcomHost {
             pr_err!("{}: cfg core clk ctrl failed\n", self.name);
         }
         hba.disable_host_tx_lcc()
+    }
+
+    /// `ufs_qcom_negotiate_pwr_mode`.
+    fn negotiate_pwr_mode(&self, _hba: &Hba, dev_max: &PaLayerAttr) -> Result<PaLayerAttr> {
+        ufshcd_pltfrm::negotiate_pwr_params(&self.host_params, dev_max)
+    }
+
+    /// `ufs_qcom_pwr_change_notify`. Before: the device's reference
+    /// clock on when going to high speed, and the transmitter's
+    /// de-emphasis for devices that need it. After: the clock off when
+    /// leaving high speed. (Linux's interconnect votes are left out:
+    /// the boot loader's stay.)
+    fn pwr_change_notify(&self, hba: &Hba, post: bool, params: &PaLayerAttr) -> Result {
+        let current = hba.pwr_info();
+        if !post {
+            if !current.is_hs() && params.is_hs() {
+                self.dev_ref_clk_ctrl(hba, true)?;
+            }
+            if hba.dev_quirks() & UFS_DEVICE_QUIRK_PA_TX_DEEMPHASIS_TUNING != 0 {
+                // `ufs_qcom_set_tx_hs_equalizer`.
+                let value = if params.gear_tx == 5 {
+                    DEEMPHASIS_3_5_DB
+                } else {
+                    NO_DEEMPHASIS
+                };
+                for lane in 0..params.lane_tx {
+                    if hba
+                        .dme_set(uic_arg_mib_sel(TX_HS_EQUALIZER, lane), value)
+                        .is_err()
+                    {
+                        pr_err!("{}: failed equalizer lane {lane}\n", self.name);
+                    }
+                }
+            }
+        } else if current.is_hs() && !params.is_hs() {
+            self.dev_ref_clk_ctrl(hba, false)?;
+        }
+        Ok(())
+    }
+
+    /// `ufs_qcom_fixup_dev_quirks`.
+    fn fixup_dev_quirks(&self, manufacturer: u16) -> u32 {
+        ufs_quirks::fixup_dev_quirks(UFS_QCOM_DEV_FIXUPS, manufacturer)
+    }
+
+    /// `ufs_qcom_apply_dev_quirks` (the TX adapt fix-up is for version 7
+    /// only).
+    fn apply_dev_quirks(&self, hba: &Hba) -> Result {
+        let quirks = hba.dev_quirks();
+        let mut result = Ok(());
+        if quirks & ufs_quirks::UFS_DEVICE_QUIRK_HOST_PA_SAVECONFIGTIME != 0 {
+            // `ufs_qcom_quirk_host_pa_saveconfigtime`: let the MSBs of
+            // PA_SaveConfigTime extend it.
+            result = hba
+                .dme_get(PA_VS_CONFIG_REG1)
+                .and_then(|value| hba.dme_set(uic_arg_mib(PA_VS_CONFIG_REG1), value | 1 << 12));
+        }
+        if quirks & UFS_DEVICE_QUIRK_PA_TX_HSG1_SYNC_LENGTH != 0 {
+            // `ufs_qcom_override_pa_tx_hsg1_sync_len`.
+            if let Err(error) = hba.dme_peer_set(
+                uic_arg_mib(PA_TX_HSG1_SYNC_LENGTH),
+                PA_TX_HSG1_SYNC_LENGTH_VAL,
+            ) {
+                pr_err!(
+                    "{}: Failed ({error:?}) set PA_TX_HSG1_SYNC_LENGTH\n",
+                    self.name
+                );
+            }
+        }
+        result
     }
 }
 

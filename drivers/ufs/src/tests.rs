@@ -55,6 +55,12 @@ pub(crate) struct Controller {
     /// UIC commands: the command, argument 1 (the attribute) and
     /// argument 3 (the value set).
     uic: SpinLock<Vec<(u32, u32, u32)>>,
+    /// The device descriptor's wManufacturerID.
+    manufacturer: AtomicU32,
+    /// The device's bRefClkFreq.
+    ref_clk_freq: AtomicU32,
+    /// Power mode changes fail.
+    fail_pwr_mode: AtomicBool,
 }
 
 /// The simulated PCI functions are global, and every bus offers each of
@@ -98,6 +104,9 @@ impl Controller {
             irq: AtomicU32::new(irq),
             work: SpinLock::new(None),
             uic: SpinLock::new(Vec::new()),
+            manufacturer: AtomicU32::new(u32::from(crate::ufs_quirks::UFS_VENDOR_SAMSUNG)),
+            ref_clk_freq: AtomicU32::new(0),
+            fail_pwr_mode: AtomicBool::new(false),
         });
         let (sender, receiver) = mpsc::channel::<u32>();
         *controller.work.lock() = Some(sender);
@@ -168,6 +177,22 @@ impl Controller {
                 if value == UIC_CMD_DME_LINK_STARTUP {
                     let status = reg(region, REG_CONTROLLER_STATUS);
                     set_reg(region, REG_CONTROLLER_STATUS, status | DEVICE_PRESENT);
+                }
+                // Setting PA_PWRMODE changes the power mode: done, and
+                // how it went (PWR_ERROR_CAP when it fails).
+                if value == UIC_CMD_DME_SET
+                    && reg(region, REG_UIC_COMMAND_ARG_1) == uic_arg_mib(PA_PWRMODE)
+                {
+                    let result = if self.fail_pwr_mode.load(Ordering::Relaxed) {
+                        0x4
+                    } else {
+                        PWR_LOCAL
+                    };
+                    let status =
+                        reg(region, REG_CONTROLLER_STATUS) & !UIC_POWER_MODE_CHANGE_REQ_STATUS_MASK;
+                    set_reg(region, REG_CONTROLLER_STATUS, status | result << 8);
+                    let status = reg(region, REG_INTERRUPT_STATUS);
+                    set_reg(region, REG_INTERRUPT_STATUS, status | UIC_POWER_MODE);
                 }
                 // DME_GET answers 1 for every attribute.
                 set_reg(region, REG_UIC_COMMAND_ARG_2, UIC_CMD_RESULT_SUCCESS);
@@ -293,9 +318,40 @@ impl Controller {
             UPIU_TRANSACTION_QUERY_REQ => {
                 let (op, idn) = (upiu[UPIU_QUERY_OPCODE], upiu[UPIU_QUERY_IDN]);
                 self.seen.lock().push((code, op));
-                assert_eq!(idn, QUERY_FLAG_IDN_FDEVICEINIT);
+                if matches!(op, UPIU_QUERY_OPCODE_SET_FLAG | UPIU_QUERY_OPCODE_READ_FLAG) {
+                    assert_eq!(idn, QUERY_FLAG_IDN_FDEVICEINIT);
+                }
                 response[UPIU_TRANSACTION_CODE] = UPIU_TRANSACTION_QUERY_RSP;
                 match op {
+                    UPIU_QUERY_OPCODE_READ_DESC => {
+                        assert_eq!(idn, QUERY_DESC_IDN_DEVICE);
+                        assert_eq!(
+                            upiu[UPIU_QUERY_FUNCTION],
+                            UPIU_QUERY_FUNC_STANDARD_READ_REQUEST
+                        );
+                        // A UFS 2.1 device descriptor: its length, and the
+                        // manufacturer.
+                        let mut desc = [0u8; 0x40];
+                        desc[0] = 0x40;
+                        let manufacturer = self.manufacturer.load(Ordering::Relaxed) as u16;
+                        desc[DEVICE_DESC_PARAM_MANF_ID..DEVICE_DESC_PARAM_MANF_ID + 2]
+                            .copy_from_slice(&manufacturer.to_be_bytes());
+                        let asked = usize::from(u16::from_be_bytes([
+                            upiu[UPIU_QUERY_LENGTH],
+                            upiu[UPIU_QUERY_LENGTH + 1],
+                        ]));
+                        let length = desc.len().min(asked);
+                        response[UPIU_QUERY_LENGTH..UPIU_QUERY_LENGTH + 2]
+                            .copy_from_slice(&(length as u16).to_be_bytes());
+                        response.truncate(UPIU_HEADER_SIZE);
+                        response.extend_from_slice(&desc[..length]);
+                    }
+                    UPIU_QUERY_OPCODE_READ_ATTR => {
+                        assert_eq!(idn, QUERY_ATTR_IDN_REF_CLK_FREQ);
+                        let value = self.ref_clk_freq.load(Ordering::Relaxed);
+                        response[UPIU_QUERY_VALUE..UPIU_QUERY_VALUE + 4]
+                            .copy_from_slice(&value.to_be_bytes());
+                    }
                     UPIU_QUERY_OPCODE_SET_FLAG => {
                         assert_eq!(
                             upiu[UPIU_QUERY_FUNCTION],
@@ -590,6 +646,50 @@ impl pci::Driver for ReadOnlyGlue {
 static READ_ONLY_GLUE: pci::Adapter<ReadOnlyGlue> = pci::Adapter::new("ufs-ro");
 
 #[test]
+fn the_power_mode_is_negotiated_as_in_linux() {
+    use crate::ufshcd::PaLayerAttr;
+    use crate::ufshcd_pltfrm::{HostParams, negotiate_pwr_params};
+    let host = HostParams::default();
+    let device = |gear, lanes, pwr| PaLayerAttr {
+        gear_rx: gear,
+        gear_tx: gear,
+        lane_rx: lanes,
+        lane_tx: lanes,
+        pwr_rx: pwr,
+        pwr_tx: pwr,
+        hs_rate: PA_HS_MODE_B,
+    };
+    // A device of HS-G4 on two lanes: the host's HS-G3.
+    let agreed = negotiate_pwr_params(&host, &device(4, 2, FAST_MODE)).unwrap();
+    assert_eq!(agreed, device(3, 2, FAST_MODE));
+    assert!(agreed.is_hs());
+    // A slower device on one lane sets gear and lanes.
+    let agreed = negotiate_pwr_params(&host, &device(2, 1, FAST_MODE)).unwrap();
+    assert_eq!(agreed, device(2, 1, FAST_MODE));
+    // A device without high speed, for a host that wants it.
+    assert_eq!(
+        negotiate_pwr_params(&host, &device(4, 2, SLOW_MODE)),
+        Err(ENOTSUPP)
+    );
+    // A host that wants PWM: SLOW at the lower of the PWM gears.
+    let pwm = HostParams {
+        desired_hs: false,
+        ..host
+    };
+    let agreed = negotiate_pwr_params(&pwm, &device(3, 2, SLOW_MODE)).unwrap();
+    assert_eq!(agreed, device(3, 2, SLOW_MODE));
+    assert!(!agreed.is_hs());
+    assert_eq!(
+        negotiate_pwr_params(&pwm, &device(3, 2, FAST_MODE))
+            .unwrap()
+            .gear_rx,
+        UFS_PWM_G4
+    );
+    assert_eq!(crate::ufshcd::bref_clk_from_hz(19_200_000), Some(0));
+    assert_eq!(crate::ufshcd::bref_clk_from_hz(25_000_000), None);
+}
+
+#[test]
 fn queries_and_luns_are_limited_and_mapped_as_in_linux() {
     assert!(query_allowed(UPIU_QUERY_OPCODE_READ_DESC, 0));
     assert!(query_allowed(UPIU_QUERY_OPCODE_READ_FLAG, 0x0e));
@@ -650,6 +750,42 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
         .count();
     assert_eq!(flag_reads, 3, "read until the device cleared it");
     assert_eq!(reg(&ufs.region, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP), 1);
+
+    // Then the device descriptor (a Samsung device), the settings its
+    // quirks ask for, and the change to the fastest mode both ends can
+    // do. The simulated link answers 1 to every DME_GET: HS-G1 on one
+    // lane, FAST both ways, rate B. The device's PA_TACTIVATE must be
+    // longer than the host's 1 us: 2.
+    assert!(seen.contains(&(UPIU_TRANSACTION_QUERY_REQ, UPIU_QUERY_OPCODE_READ_DESC)));
+    let uic = ufs.uic.lock().clone();
+    let at = |command: (u32, u32, u32)| {
+        uic.iter()
+            .position(|seen| *seen == command)
+            .unwrap_or_else(|| panic!("{command:x?} not in {uic:x?}"))
+    };
+    let set = |attr: u32, value: u32| (UIC_CMD_DME_SET, uic_arg_mib(attr), value);
+    let order = [
+        (UIC_CMD_DME_LINK_STARTUP, 0, 0),
+        (UIC_CMD_DME_PEER_SET, uic_arg_mib(PA_TACTIVATE), 2),
+        set(PA_HIBERN8TIME, 2),
+        set(PA_RXGEAR, 1),
+        set(PA_ACTIVERXDATALANES, 1),
+        set(PA_RXTERMINATION, 1),
+        set(PA_TXGEAR, 1),
+        set(PA_HSSERIES, PA_HS_MODE_B),
+        set(PA_PWRMODEUSERDATA1, DL_TC0_REPLAY_TIMEOUT_VAL_DEFAULT),
+        set(PA_PWRMODE, FAST_MODE << 4 | FAST_MODE),
+    ]
+    .map(at);
+    assert!(order.is_sorted(), "{order:?} in {uic:x?}");
+    let pwr_mode_changes = |uic: &[(u32, u32, u32)]| {
+        uic.iter()
+            .filter(|seen| seen.0 == UIC_CMD_DME_SET && seen.1 == uic_arg_mib(PA_PWRMODE))
+            .count()
+    };
+    assert_eq!(pwr_mode_changes(&uic), 1);
+    // No reference clock is known on PCI: bRefClkFreq is not looked at.
+    assert!(!seen.contains(&(UPIU_TRANSACTION_QUERY_REQ, UPIU_QUERY_OPCODE_READ_ATTR)));
 
     // One disk per controller, told apart by their contents.
     let disks: Vec<_> = genhd::disks()
@@ -736,6 +872,11 @@ fn a_controller_comes_up_and_its_disk_reads_and_writes() {
         ufs.enables.load(Ordering::Relaxed),
         enables + 1,
         "one host reset"
+    );
+    assert_eq!(
+        pwr_mode_changes(&ufs.uic.lock()),
+        2,
+        "the link went back to high speed"
     );
     assert!(
         nops(&ufs.seen.lock()) > nops_before,
