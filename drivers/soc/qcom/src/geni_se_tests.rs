@@ -5,8 +5,8 @@
 //! Host tests of the GENI wrapper and its serial engine helpers against a
 //! simulated QUP.
 
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use kernel::device::Core;
 use kernel::platform::{self, Adapter, Bus};
@@ -356,4 +356,149 @@ fn engines_behind_an_iommu_do_dma_through_the_wrapper() {
     assert!(bus.unbind(c"a80000.geni-dma"));
     assert!(bus.unbind(c"ac0000.geniqup"));
     assert!(!qup.any_clock_on());
+}
+
+/// What [`OppProto`] saw: whether the engine had an OPP table, and the
+/// rail's level after each step.
+static RAIL_SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+
+/// A rail that records the performance state it runs at, as RPMh's CX.
+#[derive(Default)]
+struct Rail(core::sync::atomic::AtomicU32);
+
+impl kernel::pm_domain::PowerDomainOps for Rail {
+    fn set_performance_state(&self, state: u32) -> Result {
+        self.0.store(state, Ordering::Release);
+        Ok(())
+    }
+}
+
+static RAIL: Mutex<Option<Arc<Rail>>> = Mutex::new(None);
+
+fn rail_level() -> u32 {
+    RAIL.lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |rail| rail.0.load(Ordering::Acquire))
+}
+
+/// A protocol driver that sets the engine's rate as `qcom_geni_serial`
+/// does.
+struct OppProto;
+
+kernel::of_device_table!(
+    OPP_PROTO_TABLE,
+    (),
+    [(kernel::of::DeviceId::new(c"test,geni-opp"), ())]
+);
+
+impl platform::Driver for OppProto {
+    type IdInfo = ();
+    type Data<'bound> = GeniSe;
+    const OF_ID_TABLE: Option<kernel::of::IdTable<()>> = Some(&OPP_PROTO_TABLE);
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<GeniSe, Error> + 'bound {
+        let se = GeniSe::new(pdev)?;
+        let mut seen = RAIL_SEEN.lock().unwrap();
+        seen.push(("has_opp", u32::from(se.has_opp())));
+        se.resources_on()?;
+        // A UART at 115200 baud: 7.3728 MHz, under the 50 MHz OPP.
+        se.set_rate(SE_RATES[0])?;
+        seen.push(("uart", rail_level()));
+        se.set_rate(80_000_000)?;
+        seen.push(("80 MHz", rail_level()));
+        se.resources_off();
+        seen.push(("off", rail_level()));
+        se.resources_on()?;
+        se.set_rate(SE_RATES[2])?;
+        seen.push(("on again", rail_level()));
+        Ok(se)
+    }
+}
+
+static OPP_PROTO: Adapter<OppProto> = Adapter::new("geni-opp");
+
+/// SDM845's QUP OPP table, and the CX rail's levels it requires. The
+/// test puts them, and the rail, inside the engine's node: references
+/// reach them wherever they are.
+fn opp_tree() -> kestrel_core::fdt::Fdt<'static> {
+    const RAIL_PHANDLE: u32 = 0x40;
+    const TABLE: u32 = 0x41;
+    // RPMH_REGULATOR_LEVEL_MIN_SVS, LOW_SVS, SVS and NOM.
+    const LEVELS: [(u32, u32); 4] = [(0x42, 48), (0x43, 64), (0x44, 128), (0x45, 256)];
+    qup::tree(|tree| {
+        qup::engine_node(tree, "test,geni-opp", |tree| {
+            tree.cells("power-domains", &[RAIL_PHANDLE]);
+            tree.cells("operating-points-v2", &[TABLE]);
+            tree.begin("rail");
+            tree.cells("#power-domain-cells", &[0]);
+            tree.cells("phandle", &[RAIL_PHANDLE]);
+            tree.begin("opp-table");
+            tree.strings("compatible", &["operating-points-v2"]);
+            for (phandle, level) in LEVELS {
+                tree.begin(&format!("opp{level}"));
+                tree.cells("opp-level", &[level]);
+                tree.cells("phandle", &[phandle]);
+                tree.end();
+            }
+            tree.end();
+            tree.end();
+            tree.begin("opp-table-qup");
+            tree.strings("compatible", &["operating-points-v2"]);
+            tree.cells("phandle", &[TABLE]);
+            for (mhz, (phandle, _)) in [50u64, 75, 100, 128].into_iter().zip(LEVELS) {
+                let hz = mhz * 1_000_000;
+                tree.begin(&format!("opp-{hz}"));
+                tree.cells("opp-hz", &[(hz >> 32) as u32, hz as u32]);
+                tree.cells("required-opps", &[phandle]);
+                tree.end();
+            }
+            tree.end();
+        })
+    })
+}
+
+#[test]
+fn an_engines_rate_votes_for_the_rail_level_its_opp_needs() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    RAIL_SEEN.lock().unwrap().clear();
+    let qup = qup::fake_qup(GENI_SE_UART, None);
+    let tree = opp_tree();
+    let rail_node = kernel::device::property::FwNode::root(tree)
+        .and_then(|root| root.get_child_by_name(c"geniqup@ac0000"))
+        .and_then(|wrapper| wrapper.get_child_by_name(c"geni-opp@a80000"))
+        .and_then(|engine| engine.get_child_by_name(c"rail"))
+        .expect("the rail's node");
+    let rail = Arc::new(Rail::default());
+    *RAIL.lock().unwrap() = Some(rail.clone());
+    let domain = kernel::pm_domain::GenericPmDomain::new("cx", rail, false).unwrap();
+    kernel::pm_domain::add_provider_simple(&rail_node, domain);
+
+    let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
+    bus.register(&OPP_PROTO);
+    bus.populate(tree);
+    crate::qcom_geni_se::THIS_MODULE.init_on(bus);
+    assert_eq!(
+        *RAIL_SEEN.lock().unwrap(),
+        [
+            ("has_opp", 1),
+            ("uart", 48),
+            ("80 MHz", 128),
+            ("off", 0),
+            ("on again", 48)
+        ]
+    );
+    assert_eq!(
+        qup.se_rate(),
+        SE_RATES[2],
+        "the clock runs at the rate asked for"
+    );
+
+    // Unbound, the engine's vote goes.
+    assert!(bus.unbind(c"ac0000.geniqup"));
+    assert_eq!(rail_level(), 0);
+    assert_eq!(qup.unclocked.load(Ordering::Acquire), 0);
 }

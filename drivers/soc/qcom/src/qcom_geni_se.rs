@@ -9,6 +9,12 @@
 //! Qualcomm's GENI serial engines: the QUP wrapper and what its serial
 //! engines (SEs) share.
 //!
+//! An engine with an OPP table (`operating-points-v2`) sets its clock
+//! through it, as Linux's `dev_pm_opp_set_rate` does: the table's
+//! `required-opps` give the level of the CX rail the rate needs, voted
+//! in the engine's power domain, and turning the resources off drops the
+//! vote.
+//!
 //! A QUP wrapper (`qcom,geni-se-qup`) holds up to eight serial engines,
 //! each loaded with the firmware of one protocol (I2C, UART, SPI). The
 //! wrapper's driver gets the wrapper's AHB clocks and makes devices of its
@@ -35,9 +41,7 @@
 //! which needs a driver for the GPI DMA engine, and is refused;
 //! interconnect votes (`geni_icc_*`: no
 //! interconnect framework yet, so the boot loader's votes stay, as in
-//! Linux built without `CONFIG_INTERCONNECT`); OPP performance votes
-//! (`dev_pm_opp_set_rate`: [`GeniSe::set_rate`] sets the clock alone;
-//! the CX rail is held at its highest level meanwhile); pin sleep states
+//! Linux built without `CONFIG_INTERCONNECT`); pin sleep states
 //! and runtime PM (an engine's resources stay on while its driver is
 //! bound; SDM845's engines have no sleep pin states); loading engine
 //! firmware (`geni_load_se_firmware`, for chips newer than SDM845, whose
@@ -52,6 +56,7 @@ use kernel::device::{Core, Device};
 use kernel::dma::{Coherent, DmaAddress, DmaDevice};
 use kernel::io::Io;
 use kernel::io::mem::DevresIoMem;
+use kernel::opp;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{Mutex, SpinLock};
@@ -386,6 +391,10 @@ pub struct GeniSe {
     wrapper: Arc<GeniWrapper>,
     clk: Clk,
     core_clk: OptionalClk,
+    /// The engine's OPP table and the configuration naming its clock, if
+    /// the tree gives it one (Linux's `has_opp`). Dropped after the
+    /// resources are off (see `Drop`).
+    opp: Option<(opp::Table, opp::ConfigToken)>,
     /// The rates the engine's clock can run at (`clk_perf_tbl`).
     clk_perf_tbl: SpinLock<Option<Vec<u64>>>,
     /// Whether the clocks are on: held across every register access, so
@@ -420,12 +429,25 @@ impl GeniSe {
                 dev_err!(dev, "Failed to get SE clk: {:?}\n", error);
             }
         })?;
+        let config = opp::Config::<OppConfig>::new()
+            .set_clk_names(kernel::kvec![CString::try_from_str("se")?]?)?
+            .set(dev)?;
+        let dev_ref: ARef<Device> = dev.into();
+        let opp = match opp::Table::from_of(&dev_ref, 0) {
+            Ok(table) => Some((table, config)),
+            Err(error) if error == ENODEV => None,
+            Err(error) => {
+                dev_err!(dev, "Failed to add OPP table: {:?}\n", error);
+                return Err(error);
+            }
+        };
         Ok(GeniSe {
-            dev: dev.into(),
+            dev: dev_ref,
             base,
             wrapper,
             clk,
             core_clk,
+            opp,
             clk_perf_tbl: SpinLock::__new(None),
             powered: SpinLock::__new(false),
             switching: Mutex::__new(()),
@@ -788,8 +810,9 @@ impl GeniSe {
         Ok(())
     }
 
-    /// Turn them off again (`geni_se_resources_off`); register access is
-    /// refused from then on. Nothing happens if they are off.
+    /// Turn them off again (`geni_se_resources_off`): the performance
+    /// vote first, then the clocks; register access is refused from then
+    /// on. Nothing happens if they are off.
     pub fn resources_off(&self) {
         let _switching = self.switching.lock();
         {
@@ -799,6 +822,9 @@ impl GeniSe {
             }
             // No access is under way: each holds this lock.
             *powered = false;
+        }
+        if let Some((table, _)) = &self.opp {
+            let _ = table.set_rate(Hertz(0));
         }
         self.clk.disable_unprepare();
         self.wrapper.clks_off();
@@ -837,10 +863,19 @@ impl GeniSe {
         clk_freq_match(&table, req_freq, exact)
     }
 
-    /// Set the engine's clock to `rate` (Linux: `dev_pm_opp_set_rate`,
-    /// which also votes for the CX rail's level; see the module's notes).
+    /// Whether the engine has an OPP table (Linux's `has_opp`).
+    pub fn has_opp(&self) -> bool {
+        self.opp.is_some()
+    }
+
+    /// Set the engine's clock to `rate` (`dev_pm_opp_set_rate`): through
+    /// its OPP table if it has one, which votes for the CX rail's level
+    /// the rate needs, else the clock alone.
     pub fn set_rate(&self, rate: u64) -> Result {
-        self.clk.set_rate(Hertz(rate as _))
+        match &self.opp {
+            Some((table, _)) => table.set_rate(Hertz(rate as _)),
+            None => self.clk.set_rate(Hertz(rate as _)),
+        }
     }
 }
 
@@ -849,6 +884,13 @@ impl Drop for GeniSe {
         self.resources_off();
     }
 }
+
+/// The engines' OPP configuration: the clock's name, nothing else.
+#[derive(Default)]
+struct OppConfig;
+
+#[vtable]
+impl opp::ConfigOps for OppConfig {}
 
 /// `geni_se_clk_freq_match` over `table`.
 pub fn clk_freq_match(table: &[u64], req_freq: u64, exact: bool) -> Result<(u32, u64)> {
