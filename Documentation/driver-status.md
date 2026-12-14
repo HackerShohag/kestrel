@@ -39,6 +39,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | SCSI disk, partitions | `kernel::scsi` (Kestrel's, shaped like Linux's midlayer: hosts, commands, LUN scans, error handling, read-only hosts) with `sd` translated in part; `kestrel-blk` GPT partitions (from Linux's `efi.c`), read-only disks, disks by name (`genhd`) | 5.9 | done, works on the phone (six logical units, 103 partitions) and on QEMU's UFS disk |
 | Generic PHYs | `kernel::phy` (Kestrel's, shaped like Linux's generic PHY framework): providers by node, consumers by name, Linux's init and power counts | 5.9 | done, works on the phone |
 | Thermal, cpufreq, OPP | `kernel::thermal` (Kestrel's, shaped like Linux's thermal core: zones from `thermal-zones`, trips, `step_wise`, cooling maps), `kernel::cpufreq`, `kernel::opp`, `kernel::cpu`, `kernel::cpumask` (Linux's Rust APIs; governors including `schedutil`; OPP `required-opps` voted in power domains), `kernel::sysfs` | 5.10 | done, works on the phone |
+| `sync_state`, late cleanups | `kernel::driver::sync_state` (fw_devlink's `sync_state`, strict), and what Linux turns off late in boot: unused clocks (`clk_disable_unused`), power domains (`genpd_power_off_unused`, with `stay_on` until `sync_state`) and regulators (`regulator_late_cleanup`, 30 s on) | 5.11 | done, works on the phone (23 unused clocks off; the power domains wait for `sync_state`; no regulator is left unused) |
 | virtio | PCI transport, virtqueues | 5.12 | todo |
 | Block (multi-queue) API of `kestrel-rfl` | For `rnull` and later NVMe | 5.13 | todo |
 | Network PHY API | For Linux's Rust PHY drivers | 5.14 | todo |
@@ -47,7 +48,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 
 ## OnePlus 6 (SDM845): boots, usable from a shell
 
-All Route B from Linux 7.3.5 unless noted.
+All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11): every driver below binds on the phone, and BusyBox's shell runs on the USB console with the storage, the real-time clock, the keys, the temperatures and the CPU frequencies (`Documentation/arch/arm64/oneplus-enchilada.md`, "A shell").
 
 | Driver | Linux source | Needed for | Milestone | State |
 | --- | --- | --- | --- | --- |
@@ -58,7 +59,7 @@ All Route B from Linux 7.3.5 unless noted.
 | GDSC power domains | `drivers/clk/qcom/gdsc.c` | Power for UFS, USB and others | 5.4 | done, registered on the phone. Supplies, memory retention bits and I/O clamps left out (no SDM845 GCC switch has them) |
 | RPMh regulators | `drivers/regulator/qcom-rpmh-regulator.c` | Supplies for UFS and its PHY | 5.5 | done, works on the phone. PM8998, PMI8998 and PM8005 tables only |
 | Fixed regulators | `drivers/regulator/fixed.c` | The battery rail, the always-on 1.8 V rail, the panel and touchscreen load switches | 5.5 | done, works on the phone. `regulator-fixed` only (not the clock or power domain variants); no under-voltage interrupt, no shared enable GPIOs |
-| RPMh power domains | `drivers/pmdomain/qcom/rpmhpd.c` | CX/MX power levels | 5.4 | done, binds on the phone; held at the highest level (no `sync_state` yet) |
+| RPMh power domains | `drivers/pmdomain/qcom/rpmhpd.c` | CX/MX power levels | 5.4 | done, binds on the phone. Held at the highest level until `sync_state` (5.11), which on the phone waits for drivers of the modem, the video codec and the display, as it would on Linux without them |
 | TLMM pin control and GPIO | `drivers/pinctrl/qcom/pinctrl-msm.c`, `pinctrl-sdm845.c` | Pins of every peripheral, GPIO interrupts | 5.5 | done, works on the phone. GPIO wakeup through the PDC and the PS_HOLD restart handler left out |
 | SPMI controller | `drivers/spmi/spmi-pmic-arb.c` | PMIC access | 5.6 | done, works on the phone (arbiter v5, four slaves). Versions 1 and 7+ refused |
 | PMICs | `drivers/mfd/qcom-spmi-pmic.c` | The PM8998 and PMI8998 and their functions | 5.6 | done, works on the phone (revisions read: PM8998 v2.0, PMI8998 v2.1) |
@@ -76,6 +77,7 @@ All Route B from Linux 7.3.5 unless noted.
 | Thermal sensors | `drivers/thermal/qcom/tsens.c`, `tsens-v2.c` | Temperature, throttling | 5.10 | done, works on the phone (two v2.4 controllers, 13 and 8 sensors, 21 zones read). Versions before 2 left out; the watchdog left as the firmware set it |
 | CPU frequency | `drivers/cpufreq/qcom-cpufreq-hw.c` | Speed and power | 5.10 | done, works on the phone (silver 300 to 1766.4 MHz, gold 825.6 to 2803.2 MHz; a timed loop runs 5.8 and 3.2 times faster at the top). LMh throttling, interconnect votes and the energy model left out |
 | Framebuffer console | Own (`drivers/fbcon`), on the boot loader's framebuffer | Screen | P.6 | done |
+| Simple framebuffer | `drivers/video/fbdev/simplefb.c` (in part: the clocks, supplies and power domains it holds) | Keeps the boot loader's display powered once unused regulators are turned off | 5.11 | done, works on the phone (holds the panel's three supplies, which Kestrel's own device tree file names on the framebuffer) |
 | USB serial console | Own, in the core (`kernel/core/src/usbcon.rs`), debugging only | Console over USB until the USB stack exists | port | done (to be removed) |
 | Watchdog pet | Own (`init/src/board.rs`) | Keeps the boot loader's watchdog quiet | port | done |
 

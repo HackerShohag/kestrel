@@ -39,6 +39,26 @@ With `CONFIG_INPUT_EVBUG=y` (`scripts/config --enable INPUT_EVBUG`) every key pr
 
 Value 1 is a press, 0 a release; the alert slider reports its position (`ABS_SND_PROFILE`, 0 to 2). A longer `reboot=` gives more time, and `reboot=300,bootloader` ends in fastboot mode, ready for the next image.
 
+## A shell
+
+With `usbcon rdinit=/bin/sh` on the command line the kernel starts BusyBox's shell on the USB console (below) instead of running the self-test:
+
+```
+cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=30,bootloader usbcon rdinit=/bin/sh"
+fastboot boot target/boards/oneplus-enchilada/boot.img
+picocom /dev/ttyACM0
+```
+
+Any terminal program does (`screen /dev/ttyACM0` too); with picocom, Ctrl-A Ctrl-X leaves it. The shell prompt follows the boot messages once the drivers have started. `exit` ends the shell, and the phone restarts after the `reboot=` delay, here into fastboot mode.
+
+What it has, as tried on one phone (2026-12-14):
+
+- Storage: `cat /proc/partitions` lists the six UFS logical units (`sda` to `sdf`) and their GPT partitions. Everything is read-only but `userdata` with `rw_partitions=userdata` (see below). The link runs at HS-G3: `dd if=/dev/sda17 of=/dev/null bs=1M count=256` reads at 32 MB/s.
+- Time: `date` and `hwclock -r` read the PMIC's real-time clock, which shows a day in February 1970. That is the PMIC's raw counter: Android keeps the offset to the real date elsewhere (an nvmem cell or a UEFI variable), the device tree names neither, and mainline Linux shows the same date on this tree. Setting the clock is refused, as in Linux without `allow-set-time`.
+- Keys: `/dev/input/event0` to `event3` are the four input devices (the power key, the volume keys, the alert slider and the hall sensor); `hexdump` on one of them shows the events as keys are pressed.
+- Temperatures and frequencies: `/sys/class/thermal/thermal_zone*` (21 zones, about 40 °C at rest, with their trip points), and `/sys/devices/system/cpu/cpufreq/policy0` (the small cores) and `policy4` (the big ones) with the `schedutil` governor. Writing a lower `scaling_max_freq` takes effect at once.
+- I2C: `i2cdetect -l` lists the buses, `/dev/i2c-N` reaches them.
+
 ## Writing the user data partition
 
 The kernel reads the phone's storage but does not write it: the same chip holds the boot loaders, the modem's firmware and the phone's calibration (`persist`), which a reflash cannot bring back. One partition may be opened for writes, `userdata`, Android's data, which the boot loader recreates with `fastboot -w`: add `rw_partitions=userdata` to the command line, for example `cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=30,bootloader rw_partitions=userdata"`. The kernel refuses any other name. Only `userdata` becomes writable; the disk around it stays read-only, and the SCSI layer refuses any write command that reaches past it.
@@ -90,11 +110,13 @@ Once (2026-11-30) the boot loader answered `fastboot boot` with `FAILED (remote:
 
 ## No serial console
 
-The phone has a debug UART (GENI, `uart9` in the device tree), but Kestrel has no driver for it yet (milestone 5.7), and the core's own serial console only drives PL011s: its clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen is the console. It scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen.
+The phone has a debug UART (GENI, `uart9` in the device tree). Its driver (milestone 5.7) makes it a terminal for programs, but the kernel console does not use it: the core's own serial console only drives PL011s, and this one's clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen and the USB console are the consoles. It scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen.
 
-## Console over USB serial (temporary, in progress)
+## Console over USB serial (temporary)
 
 `CONFIG_USB_CONSOLE` (on in this board's defconfig) makes the phone a USB serial device (CDC-ACM, `1209:0001`): plugged into a computer, the kernel console appears on `/dev/ttyACM0` (`cat /dev/ttyACM0`, or `screen /dev/ttyACM0`; the user needs to be in the `uucp` or `dialout` group). Everything printed since boot is kept until the computer opens the device, up to 64 KiB.
+
+What is typed on the computer reaches the kernel's console as input, so a shell runs on it ("A shell" above).
 
 It is a debugging aid, in the trusted core (`kernel/core/src/usbcon.rs`) by exception: the USB controller does DMA, and the kernel does not drive this phone's IOMMU yet. It goes once real drivers exist.
 
