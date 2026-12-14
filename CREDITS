@@ -78,6 +78,12 @@ D: drivers/rtc/src/rtc_pl031.rs is translated from Linux 7.3.5's
 D: drivers/rtc/rtc-pl031.c. Copyright 2006 MontaVista Software, Inc.;
 D: Copyright 2010 ST-Ericsson AB.
 
+N: Mark M. Hoffman, Jean Delvare and the other authors of Linux's I2C/SMBus chip emulator
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/i2c/i2c-stub.c
+D: drivers/i2c/src/i2c_stub.rs is translated from Linux 7.3.5's
+D: drivers/i2c/i2c-stub.c (GPL-2.0-or-later; Copyright (c) 2004 Mark M. Hoffman,
+D: Copyright (C) 2007-2014 Jean Delvare).
+
 N: The Linux Foundation and Qualcomm Innovation Center, for Linux's Qualcomm SoC drivers
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/soc/qcom
 D: drivers/soc/qcom/src/cmd_db.rs, rpmh_rsc.rs and rpmh.rs are translated from

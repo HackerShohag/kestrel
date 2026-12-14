@@ -50,6 +50,13 @@ pub fn start() {
     kernel::module::init(kestrel_regulator::MODULES);
     // Controllers before the drivers of the chips on their buses.
     kernel::module::init(kestrel_i2c::MODULES);
+    // Linux's I2C chip emulator, if the command line gives it chips
+    // (`i2c_stub.chip_addr=0x50`), as `modprobe i2c-stub chip_addr=0x50`.
+    if let Err(error) =
+        kestrel_i2c::i2c_stub::load(|name| crate::option(&alloc::format!("i2c_stub.{name}=")))
+    {
+        kestrel_core::warn!("i2c-stub: not loaded: {error:?}");
+    }
     kernel::module::init(kestrel_serial::MODULES);
     kernel::module::init(kestrel_spmi::MODULES);
     kernel::module::init(kestrel_mfd::MODULES);

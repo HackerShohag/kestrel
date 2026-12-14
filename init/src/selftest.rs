@@ -391,6 +391,10 @@ const TESTS: &[(&str, Test)] = &[
         tty::serial_port_terminal,
     ),
     (
+        "i2c: BusyBox's i2c tools talk to the stub's chip",
+        i2c::the_tools_talk_to_the_stub,
+    ),
+    (
         "input: the power button reaches /dev/input/eventN",
         input::power_button_reaches_evdev,
     ),
@@ -496,6 +500,7 @@ mod driver;
 mod exchange;
 mod fs;
 mod futures;
+mod i2c;
 mod input;
 mod interfaces;
 mod keys;
