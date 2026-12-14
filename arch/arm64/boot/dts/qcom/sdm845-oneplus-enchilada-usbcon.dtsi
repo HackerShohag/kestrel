@@ -9,9 +9,12 @@
  * Linux's does, which would take the controller's master clock down to
  * the crystal's 19.2 MHz under the running console. So the console's two
  * generators are protected: the driver leaves them alone, as it does the
- * clocks the phone's firmware owns. The first five entries are the
- * phone's own list (sdm845-oneplus-common.dtsi), which this replaces.
- * It goes with the console.
+ * clocks the phone's firmware owns. So are the clocks of the controller
+ * and of its USB 2 PHY (usb_1's and usb_1_hsphy's `clocks`): no driver
+ * holds them, and the clock framework turns unused clocks off late in
+ * boot. The first five entries are the phone's own list
+ * (sdm845-oneplus-common.dtsi), which this replaces. It goes with the
+ * console.
  */
 
 &gcc {
@@ -21,5 +24,11 @@
 			   <GCC_LPASS_Q6_AXI_CLK>,
 			   <GCC_LPASS_SWAY_CLK>,
 			   <GCC_USB30_PRIM_MASTER_CLK_SRC>,
-			   <GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC>;
+			   <GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC>,
+			   <GCC_CFG_NOC_USB3_PRIM_AXI_CLK>,
+			   <GCC_USB30_PRIM_MASTER_CLK>,
+			   <GCC_AGGRE_USB3_PRIM_AXI_CLK>,
+			   <GCC_USB30_PRIM_SLEEP_CLK>,
+			   <GCC_USB30_PRIM_MOCK_UTMI_CLK>,
+			   <GCC_USB_PHY_CFG_AHB2PHY_CLK>;
 };

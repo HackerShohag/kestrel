@@ -267,3 +267,74 @@ fn reparenting_moves_the_counts_and_critical_clocks_stay_on() {
     };
     assert!(provider::register(None, again, critical).is_err());
 }
+
+/// A gate whose hardware state is read back, left on or off by the boot
+/// loader, logging what is done to it.
+struct Gate {
+    name: &'static str,
+    on: std::sync::atomic::AtomicBool,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ClkOps for Gate {
+    fn enable(&self) -> Result {
+        self.on.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn disable(&self) {
+        self.on.store(false, Ordering::Release);
+        self.log.lock().unwrap().push(format!("off {}", self.name));
+    }
+    fn is_enabled(&self) -> Option<bool> {
+        Some(self.on.load(Ordering::Acquire))
+    }
+}
+
+#[test]
+fn unused_clocks_are_turned_off_leaves_first() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gate = |name: &'static str, parent: Option<&'static str>, on: bool, flags: u32| {
+        let ops = Arc::new(Gate {
+            name,
+            on: std::sync::atomic::AtomicBool::new(on),
+            log: log.clone(),
+        });
+        let init = ClkInitData {
+            name: CString::try_from_str(name).unwrap(),
+            parents: parent.map(ParentData::name).into_iter().collect(),
+            flags,
+        };
+        (provider::register(None, init, ops.clone()).unwrap(), ops)
+    };
+    // u_root feeds u_mid, which feeds u_leaf; u_root also feeds u_used,
+    // which a consumer holds. u_kept is marked to be left alone, u_off
+    // is off already.
+    let (_root, root) = gate("u_root", None, true, 0);
+    let (_mid, mid) = gate("u_mid", Some("u_root"), true, 0);
+    let (_leaf, leaf) = gate("u_leaf", Some("u_mid"), true, 0);
+    let (used_hw, used) = gate("u_used", Some("u_root"), true, 0);
+    let (_kept, kept) = gate("u_kept", None, true, flags::CLK_IGNORE_UNUSED);
+    let (_off, _) = gate("u_off", None, false, 0);
+    let consumer = Clk::from_hw(&used_hw);
+    consumer.prepare_enable().unwrap();
+
+    let ours = |names: Vec<CString>| -> Vec<String> {
+        names
+            .iter()
+            .map(|name| name.to_str().unwrap().to_string())
+            .filter(|name| name.starts_with("u_"))
+            .collect()
+    };
+    // Ignored: reported, untouched.
+    assert_eq!(ours(super::disable_unused(true)), ["u_leaf", "u_mid"]);
+    assert!(log.lock().unwrap().is_empty());
+    assert!(leaf.on.load(Ordering::Acquire) && mid.on.load(Ordering::Acquire));
+
+    assert_eq!(ours(super::disable_unused(false)), ["u_leaf", "u_mid"]);
+    assert_eq!(*log.lock().unwrap(), ["off u_leaf", "off u_mid"]);
+    assert!(root.on.load(Ordering::Acquire) && used.on.load(Ordering::Acquire));
+    assert!(kept.on.load(Ordering::Acquire));
+    // Nothing more the second time.
+    assert!(ours(super::disable_unused(false)).is_empty());
+    drop(consumer);
+}

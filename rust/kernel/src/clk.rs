@@ -857,6 +857,74 @@ pub fn bulk_disable_unprepare(clks: &[Clk]) {
     }
 }
 
+/// Turn off the clocks the hardware has on that nobody uses, Linux's
+/// `clk_disable_unused` (run late in boot, once the drivers have taken
+/// their clocks): a clock not enabled through the framework, without
+/// `CLK_IGNORE_UNUSED`, that its `is_enabled` says is on, is disabled,
+/// children before their parents. With `ignore` (Linux's
+/// `clk_ignore_unused` on the command line) nothing is touched. The
+/// names of the clocks turned off, or that would have been.
+///
+/// Linux also unprepares clocks its `is_prepared` operation says are
+/// prepared; the operations here have none, which Linux takes as "not
+/// prepared", so there is nothing to unprepare.
+pub fn disable_unused(ignore: bool) -> Vec<crate::str::CString> {
+    if ignore {
+        crate::pr_warn!("Not disabling unused clocks\n");
+    } else {
+        crate::pr_info!("Disabling unused clocks\n");
+    }
+    let _change = CHANGE.lock();
+    let mut clocks: Vec<(u32, Arc<ClkCore>)> = LISTS
+        .lock()
+        .clocks
+        .iter()
+        .map(|core| (0, core.clone()))
+        .collect();
+    for (depth, core) in clocks.iter_mut() {
+        let mut parent = current_parent(core);
+        while let Some(above) = parent {
+            *depth += 1;
+            if *depth >= 64 {
+                break;
+            }
+            parent = current_parent(&above);
+        }
+    }
+    // Deepest first: a clock goes before its parent, as Linux walks each
+    // subtree from its leaves.
+    clocks.sort_by_key(|(depth, _)| core::cmp::Reverse(*depth));
+    let mut names = Vec::new();
+    for (_, core) in &clocks {
+        // The parent runs while the clock's operations do.
+        let parent = (core.flags & provider::flags::CLK_OPS_PARENT_ENABLE != 0)
+            .then(|| current_parent(core))
+            .flatten()
+            .filter(|parent| prepare_locked(parent).is_ok())
+            .filter(|parent| {
+                let enabled = enable_locked(parent).is_ok();
+                if !enabled {
+                    unprepare_locked(parent);
+                }
+                enabled
+            });
+        let unused = core.counts.lock().enable == 0
+            && core.flags & provider::flags::CLK_IGNORE_UNUSED == 0
+            && core.ops.is_enabled() == Some(true);
+        if unused {
+            if !ignore {
+                core.ops.disable();
+            }
+            names.push(core.name.clone());
+        }
+        if let Some(parent) = parent {
+            disable_locked(&parent);
+            unprepare_locked(&parent);
+        }
+    }
+    names
+}
+
 /// A clock a device may not have: [`OptionalClk::get`] succeeds without
 /// one, and then every operation does nothing.
 pub struct OptionalClk(Option<Clk>);

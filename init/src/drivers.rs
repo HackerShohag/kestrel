@@ -109,6 +109,25 @@ pub fn start() {
         let name = alloc::format!("rtc{index}");
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
     }
+    late_cleanup();
+}
+
+/// What Linux does in its late initcalls, once the drivers have taken
+/// what they use: the clocks the boot loader left on that nobody holds
+/// are turned off. `clk_ignore_unused` on the command line keeps them
+/// on, as in Linux; they are listed then.
+fn late_cleanup() {
+    let ignore = kestrel_core::boot::cmdline()
+        .split_whitespace()
+        .any(|word| word == "clk_ignore_unused");
+    let names = kernel::clk::disable_unused(ignore);
+    if ignore {
+        for name in &names {
+            kestrel_core::info!("clk: {} is on and unused", kernel::fmt::Adapter(name));
+        }
+    } else if !names.is_empty() {
+        kestrel_core::info!("clk: {} unused clocks turned off", names.len());
+    }
 }
 
 /// The partitions that may be written, though their disk is read-only (a
