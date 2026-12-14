@@ -114,7 +114,8 @@ State: works. The phone enumerates as "Kestrel console" (`1209:0001`), and the w
 
 - `sdm845-oneplus-enchilada.dts` and the files it includes (`sdm845-oneplus-common.dtsi`, `sdm845.dtsi`, `sdm845-wcd9340.dtsi`, `pm8998.dtsi`, `pmi8998.dtsi`, and the headers under `include/dt-bindings/`): Linux 7.3.5's own files, unchanged (listed in `FROM-LINUX`), so that every device of the phone is described as Linux describes it. `cargo xtask bootimg` runs them through `cpp` and `dtc`, as Linux's build does, and adds the overlay sink.
 - `sdm845-oneplus-enchilada.overlay-labels`: the labels the phone's overlays refer to.
-- `sdm845-oneplus-enchilada-usbcon.dtsi`: Kestrel's own, included only when `CONFIG_USB_CONSOLE` is set. It adds the USB controller's two shared root clock generators to the clock controller's `protected-clocks`, so that its driver does not park them on the crystal under the running USB console. It goes with the console.
+- `sdm845-oneplus-enchilada-kestrel.dtsi`: Kestrel's own, always included. It names the panel's supplies (`vreg_l14a_1p88`, `panel_vci_3v3`, `panel_vddi_poc_1p8`) on the `simple-framebuffer` node, whose driver then holds them on: the panel has no driver, and the late regulator cleanup would otherwise turn them off 30 s after boot and blank the screen.
+- `sdm845-oneplus-enchilada-usbcon.dtsi`: Kestrel's own, included last and only when `CONFIG_USB_CONSOLE` is set. It adds the USB controller's two shared root clock generators to the clock controller's `protected-clocks`, so that its driver does not park them on the crystal under the running USB console, and the controller's and its USB 2 PHY's clocks, which no driver holds, so that the late clock cleanup leaves them on. It goes with the console.
 - `arch/arm64/configs/oneplus-enchilada_defconfig`: the phone's configuration.
 - `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
 - `drivers/fbcon`: the console on the framebuffer.

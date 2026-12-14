@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+ *
+ * Added to the OnePlus 6's tree by `cargo xtask bootimg`: what Kestrel
+ * needs that Linux's tree does not say.
+ *
+ * The panel the boot loader left on is fed by supplies only the panel's
+ * node names (sdm845-oneplus-common.dtsi), and the panel has no driver
+ * here. Linux turns regulators that nobody uses off 30 s after boot, which
+ * would blank the screen and with it the console on the framebuffer. The
+ * simple-framebuffer driver holds every `*-supply` of its node while it is
+ * bound, as it does on machines whose trees put the display's supplies
+ * there, so the framebuffer node names the panel's.
+ */
+
+&framebuffer {
+	vddio-supply = <&vreg_l14a_1p88>;
+	vci-supply = <&panel_vci_3v3>;
+	poc-supply = <&panel_vddi_poc_1p8>;
+};
