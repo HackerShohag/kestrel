@@ -8,6 +8,13 @@ All notable changes to Kestrel, newest first. Entries are grouped by the milesto
 
 ## Unreleased
 
+### Phone
+
+#### 2026-12-14: the USB console's name and serial number
+
+- The OnePlus 6's USB serial console names itself after the machine: manufacturer "Kestrel", the device tree's model as its product, and the phone's own serial number. Before, it said "Kestrel console" with serial number "0001" on every phone.
+- Nothing of it is fixed in the code: the serial number is the boot loader's `androidboot.serialno` and the product is the model in the device tree the kernel is given, as Linux reads them. A string the kernel does not find is left out. With OnePlus's overlay in the phone's `dtbo` partition, the boot loader overwrites the model, and the product reads "Qualcomm Technologies, Inc. SDM845 v2.1 MTP PVT".
+
 ### Project
 
 #### 2026-11-14: license

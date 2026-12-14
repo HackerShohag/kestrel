@@ -114,7 +114,7 @@ The phone has a debug UART (GENI, `uart9` in the device tree). Its driver (miles
 
 ## Console over USB serial (temporary)
 
-`CONFIG_USB_CONSOLE` (on in this board's defconfig) makes the phone a USB serial device (CDC-ACM, `1209:0001`): plugged into a computer, the kernel console appears on `/dev/ttyACM0` (`cat /dev/ttyACM0`, or `screen /dev/ttyACM0`; the user needs to be in the `uucp` or `dialout` group). Everything printed since boot is kept until the computer opens the device, up to 64 KiB.
+`CONFIG_USB_CONSOLE` (on in this board's defconfig) makes the phone a USB serial device (CDC-ACM, `1209:0001`): plugged into a computer, the kernel console appears on `/dev/ttyACM0` (`cat /dev/ttyACM0`, or `screen /dev/ttyACM0`; the user needs to be in the `uucp` or `dialout` group). Everything printed since boot is kept until the computer opens the device, up to 64 KiB. On the computer it shows up with the device tree's model as its product, manufacturer "Kestrel", and the phone's own serial number, the one `fastboot devices` lists, from the boot loader's `androidboot.serialno`. All are read at boot, as the kernel finds them. While the phone's `dtbo` partition holds OnePlus's overlay, the boot loader overwrites the tree's model "OnePlus 6" with the overlay's, so the product reads "Qualcomm Technologies, Inc. SDM845 v2.1 MTP PVT", as it would under Linux; without that overlay it reads "OnePlus 6".
 
 What is typed on the computer reaches the kernel's console as input, so a shell runs on it ("A shell" above).
 
@@ -124,7 +124,7 @@ What the boot loader leaves behind, as read on one phone: the USB power domain a
 
 What it takes, as found on one phone: the USB 2 PHY is left powered down (the console powers it up, trusting the boot loader's tuning and supplies), and the SMMU faults every stream it has no entry for, which the firmware treats as fatal: the first try took the phone into Qualcomm's crash-dump mode (`05c6:900e`; hold power and volume down to leave it). The console gives the USB stream (`0x740`) an entry; the hypervisor turns a written bypass into fault, so, as Linux does, it goes through a spare context bank with translation off. Because a mistake here takes the phone down, the controller only starts with `usbcon` on the command line: `cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300 usbcon"`.
 
-State: works. The phone enumerates as "Kestrel console" (`1209:0001`), and the whole run, from the first line to `KESTREL-SELFTEST: PASS`, arrives on `/dev/ttyACM0`; everything printed before the computer opens the device is kept for it (64 KiB). Open the device that appears, which may be `ttyACM1` if another program still holds `ttyACM0`. The console waits on the controller's interrupt and needs no timer, so it leaves idle CPUs idle.
+State: works. The phone enumerates as a USB serial device (`1209:0001`), and the whole run, from the first line to `KESTREL-SELFTEST: PASS`, arrives on `/dev/ttyACM0`; everything printed before the computer opens the device is kept for it (64 KiB). Open the device that appears, which may be `ttyACM1` if another program still holds `ttyACM0`. The console waits on the controller's interrupt and needs no timer, so it leaves idle CPUs idle.
 
 ## Where the numbers come from
 

@@ -48,7 +48,7 @@ fn main() {
     };
     board::init();
     info!(
-        "Kestrel {}{} on {} ({})",
+        "{NAME} {}{} on {} ({})",
         env!("CARGO_PKG_VERSION"),
         env!("CONFIG_LOCALVERSION"),
         architecture,
@@ -129,7 +129,18 @@ fn start_usb_console() {
     } else {
         usbcon::open_stream().map(drop)
     };
-    if let Err(why) = opened.and_then(|()| usbcon::init()) {
+    // Kestrel's device on the machine the device tree names, as the kernel
+    // finds it, with the serial number the boot loader passes (Android's
+    // do, as `androidboot.serialno`).
+    let model = boot::device_tree()
+        .and_then(|tree| tree.root())
+        .and_then(|root| root.string("model"));
+    let names = usbcon::Names {
+        manufacturer: NAME,
+        product: model,
+        serial: option("androidboot.serialno="),
+    };
+    if let Err(why) = opened.and_then(|()| usbcon::init(&names)) {
         kestrel_core::warn!("no console over USB serial: {why}");
         return;
     }
@@ -251,6 +262,9 @@ fn run_selftest() -> ExitCode {
 
 /// The value of the command-line option that starts with `name`, as in
 /// `name=value`.
+/// The kernel's name, in its banner and wherever it names itself.
+const NAME: &str = "Kestrel";
+
 pub(crate) fn option(name: &str) -> Option<&'static str> {
     boot::cmdline()
         .split_whitespace()

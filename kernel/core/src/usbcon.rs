@@ -378,6 +378,12 @@ struct Device {
     resources: [Option<u32>; 6],
     /// Events handled so far.
     seen: u64,
+    /// The device descriptor, which names the serial number if there is
+    /// one.
+    descriptor: [u8; 18],
+    /// The manufacturer, product and serial number, string descriptors
+    /// 1 to 3.
+    strings: [StringDescriptor; 3],
 }
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
@@ -408,9 +414,19 @@ fn map(address: usize, len: usize) -> Option<Registers> {
     Some(Registers(base + (address - start)))
 }
 
+/// The strings the device tells the host: string descriptors 1 to 3.
+pub struct Names<'a> {
+    pub manufacturer: &'a str,
+    /// None (or empty): the device names no product.
+    pub product: Option<&'a str>,
+    /// None (or empty): the device has no serial number.
+    pub serial: Option<&'a str>,
+}
+
 /// Take over the controller, if the machine has one, clocked, in the
-/// device tree. Returns what happened, for the log.
-pub fn init() -> Result<(), &'static str> {
+/// device tree, and tell hosts `names`. Returns what happened, for the
+/// log.
+pub fn init(names: &Names) -> Result<(), &'static str> {
     let (gcc, gcc_len) = device_tree_reg("qcom,gcc-sdm845").ok_or("no clock controller")?;
     let (core, core_len) = device_tree_reg("snps,dwc3").ok_or("no DWC3 controller")?;
     let (glue, glue_len) = device_tree_reg("qcom,dwc3").ok_or("no Qualcomm glue")?;
@@ -509,7 +525,21 @@ pub fn init() -> Result<(), &'static str> {
         in_flight: 0,
         resources: [None; 6],
         seen: 0,
+        descriptor: DEVICE_DESCRIPTOR,
+        strings: [
+            StringDescriptor::new(names.manufacturer),
+            StringDescriptor::new(names.product.unwrap_or("")),
+            StringDescriptor::new(names.serial.unwrap_or("")),
+        ],
     };
+    // A string that is not there is named by no index in the device
+    // descriptor, and hosts show none.
+    let given = [Some(names.manufacturer), names.product, names.serial];
+    for (index, text) in given.iter().enumerate() {
+        if text.is_none_or(str::is_empty) {
+            device.descriptor[14 + index] = 0;
+        }
+    }
     device.command(EP0_OUT, DEPCMD_DEPSTARTCFG, [0, 0, 0], 0)?;
     device.enable(EP0_OUT, 0, 64, 0)?;
     device.enable(EP0_IN, 0, 64, 0)?;
@@ -785,12 +815,10 @@ impl Device {
             (0x81 | 0x82, 0x00) => Some(&[0, 0]),
             // GET_DESCRIPTOR.
             (0x80, 0x06) => match (value >> 8, value & 0xFF) {
-                (1, _) => Some(&DEVICE_DESCRIPTOR),
+                (1, _) => Some(&self.descriptor),
                 (2, _) => Some(&CONFIGURATION),
                 (3, 0) => Some(&[4, 3, 0x09, 0x04]),
-                (3, 1) => Some(&MANUFACTURER),
-                (3, 2) => Some(&PRODUCT),
-                (3, 3) => Some(&SERIAL),
+                (3, index @ 1..=3) => Some(self.strings[usize::from(index) - 1].as_bytes()),
                 _ => None,
             },
             // GET_CONFIGURATION.
@@ -910,23 +938,43 @@ impl Device {
     }
 }
 
-/// A string descriptor of ASCII text, at compile time.
-const fn string<const N: usize>(text: &str) -> [u8; N] {
-    let mut out = [0u8; N];
-    out[0] = N as u8;
-    out[1] = 3;
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        out[2 + 2 * index] = bytes[index];
-        index += 1;
-    }
-    out
+/// The longest string a descriptor carries, in bytes of UTF-8: Linux's
+/// `USB_MAX_STRING_LEN`.
+const MAX_STRING: usize = 126;
+
+/// A string descriptor, made at boot.
+struct StringDescriptor {
+    bytes: [u8; 2 + 2 * MAX_STRING],
 }
 
-const MANUFACTURER: [u8; 16] = string("Kestrel");
-const PRODUCT: [u8; 32] = string("Kestrel console");
-const SERIAL: [u8; 10] = string("0001");
+impl StringDescriptor {
+    /// `text` in UTF-16, cut after [`MAX_STRING`] bytes of UTF-8 as Linux's
+    /// `usb_gadget_get_string` cuts it (here at a character boundary).
+    fn new(text: &str) -> Self {
+        let mut bytes = [0u8; 2 + 2 * MAX_STRING];
+        let mut len = 2;
+        let mut taken = 0;
+        for character in text.chars() {
+            taken += character.len_utf8();
+            if taken > MAX_STRING {
+                break;
+            }
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                bytes[len..len + 2].copy_from_slice(&unit.to_le_bytes());
+                len += 2;
+            }
+        }
+        // At most 2 + 2 * 126 bytes: a UTF-16 unit takes at least one
+        // byte of UTF-8.
+        bytes[0] = len as u8;
+        bytes[1] = 3;
+        Self { bytes }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.bytes[0])]
+    }
+}
 
 /// USB 2.0, class from the interfaces, 64-byte control packets, the
 /// pid.codes test identifiers 1209:0001.
