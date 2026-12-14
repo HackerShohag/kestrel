@@ -202,9 +202,22 @@ fn touch_bus_unpowered() -> Result<(), String> {
     Ok(())
 }
 
+/// The performance state the debug UART's power domain (CX) runs at, by
+/// the votes of its devices.
+fn debug_uart_rail_level() -> Option<u32> {
+    let node = kernel::platform::BUS
+        .devices()
+        .into_iter()
+        .filter_map(|(_, node, _)| node)
+        .find(|node| node.node().is_compatible("qcom,geni-debug-uart"))?;
+    let domain = kernel::pm_domain::of_get(&node, 0).ok()?;
+    Some(domain.performance_state())
+}
+
 /// The debug UART (UART 9, `ttyMSM0`) in internal loopback receives what
 /// it sends, at 115200 baud through its FIFOs. Its pins are test points
-/// on the board.
+/// on the board. Its clock rate needs a level of the CX rail
+/// (`required-opps`), which it votes for while it is open.
 pub fn debug_uart_loops_back() -> Result<(), String> {
     if !have_qup() {
         return Ok(());
@@ -231,6 +244,10 @@ pub fn debug_uart_loops_back() -> Result<(), String> {
         };
         port.set_termios(settings)
             .map_err(|error| format!("settings: {error:?}"))?;
+        if let Some(level) = debug_uart_rail_level() {
+            kestrel_core::kprintln!("        CX level while the port is open: {level}");
+            check!(level > 0, "the open port votes for no CX level");
+        }
         // Until the loopback is on, the receiver hears its pin, which
         // nothing drives on the phone: noise may come in as a byte (seen
         // once the CPUs ran slower under cpufreq, which widens that
@@ -261,5 +278,8 @@ pub fn debug_uart_loops_back() -> Result<(), String> {
         Ok(())
     })();
     port.close();
+    if let Some(level) = debug_uart_rail_level() {
+        kestrel_core::kprintln!("        CX level after it closed: {level}");
+    }
     result
 }

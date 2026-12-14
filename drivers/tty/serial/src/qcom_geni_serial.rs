@@ -188,6 +188,9 @@ pub struct GeniSerialPort {
     state: SpinLock<PortState>,
     /// The registered port, for the interrupt handler.
     uport: SpinLock<Option<Arc<UartPort>>>,
+    /// The engine's clock rate last set (`clk_rate`), set again when the
+    /// port starts, as Linux's runtime resume does.
+    clk_rate: core::sync::atomic::AtomicU64,
 }
 
 /// The number of bytes a frame of `cflag` takes on the wire, start and
@@ -669,6 +672,8 @@ impl GeniSerialPort {
             return Err(EINVAL);
         }
         self.se.set_rate(clk_rate)?;
+        self.clk_rate
+            .store(clk_rate, core::sync::atomic::Ordering::Relaxed);
         let ser_clk_cfg = SER_CLK_EN | ((clk_div as u32) << CLK_DIV_SHFT);
         self.se.writel(ser_clk_cfg, GENI_SER_M_CLK_CFG)?;
         self.se.writel(ser_clk_cfg, GENI_SER_S_CLK_CFG)?;
@@ -736,6 +741,16 @@ impl UartOps for GeniSerialPort {
         self.se.resources_on().inspect_err(|error| {
             dev_err!(dev, "Failed to resume and get {:?}\n", error);
         })?;
+        // `qcom_geni_serial_runtime_resume`: the rate's performance vote
+        // went with the resources.
+        let clk_rate = self.clk_rate.load(core::sync::atomic::Ordering::Relaxed);
+        if self.se.has_opp()
+            && clk_rate != 0
+            && let Err(error) = self.se.set_rate(clk_rate)
+        {
+            self.se.resources_off();
+            return Err(error);
+        }
         let mut state = self.state.lock();
         if !state.setup
             && let Err(error) = self.port_setup(&mut state)
@@ -955,6 +970,7 @@ impl platform::Driver for GeniSerialDriver {
             rx_dma,
             rx_tx_swap: node.property_read_bool(c"rx-tx-swap"),
             cts_rts_swap: node.property_read_bool(c"cts-rts-swap"),
+            clk_rate: core::sync::atomic::AtomicU64::new(0),
             state: SpinLock::__new(PortState {
                 started: false,
                 setup: false,
