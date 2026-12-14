@@ -213,6 +213,30 @@ pub trait Algorithm: Send + Sync + 'static {
     /// address, `ETIMEDOUT`, `EAGAIN` for lost arbitration).
     fn xfer(&self, msgs: &mut [I2cMsg<'_>]) -> Result<usize>;
 
+    /// Whether [`Algorithm::xfer`] does anything (Linux's `master_xfer`
+    /// is set): an adapter that only speaks SMBus says no, and its
+    /// `xfer` is never called.
+    fn has_xfer(&self) -> bool {
+        true
+    }
+
+    /// An SMBus transaction done by the adapter itself (Linux's
+    /// `smbus_xfer`), with the arguments of [`I2cAdapter::smbus_xfer`];
+    /// `None` if it has no such thing, and SMBus is emulated over
+    /// [`Algorithm::xfer`]. Called with the bus locked.
+    fn smbus_xfer(
+        &self,
+        addr: u16,
+        flags: u16,
+        read_write: u8,
+        command: u8,
+        size: u32,
+        data: &mut I2cSmbusData,
+    ) -> Option<Result> {
+        let _ = (addr, flags, read_write, command, size, data);
+        None
+    }
+
     /// `I2C_FUNC_*`: what it can do.
     fn functionality(&self) -> u32;
 }
@@ -293,6 +317,9 @@ impl I2cAdapter {
     /// Run `msgs` as one transaction: `i2c_transfer`. Returns how many
     /// messages went through.
     pub fn transfer(&self, msgs: &mut [I2cMsg<'_>]) -> Result<usize> {
+        if !self.0.algo.has_xfer() {
+            return Err(EOPNOTSUPP);
+        }
         if msgs.is_empty() {
             return Err(EINVAL);
         }
@@ -336,9 +363,11 @@ impl I2cAdapter {
         Ok(len)
     }
 
-    /// An SMBus transaction (`i2c_smbus_xfer`), emulated over I2C
-    /// messages as Linux's `i2c_smbus_xfer_emulated` does: `size` is the
-    /// transaction (`I2C_SMBUS_*`), `data` what it sends and receives.
+    /// An SMBus transaction (`i2c_smbus_xfer`): `size` is the transaction
+    /// (`I2C_SMBUS_*`), `data` what it sends and receives. The adapter's
+    /// own SMBus if it has one ([`Algorithm::smbus_xfer`]), else (or if
+    /// that cannot do this one, and the adapter does I2C) emulated over
+    /// I2C messages as Linux's `i2c_smbus_xfer_emulated` does.
     pub fn smbus_xfer(
         &self,
         addr: u16,
@@ -358,6 +387,18 @@ impl I2cAdapter {
             return Err(EINVAL);
         }
         let flags = flags & (I2C_M_TEN | I2C_CLIENT_PEC);
+        {
+            if self.0.removed.load(Ordering::Acquire) {
+                return Err(ENODEV);
+            }
+            let _bus = self.0.bus_lock.lock();
+            let algo = &self.0.algo;
+            if let Some(result) = algo.smbus_xfer(addr, flags, read_write, command, size, data)
+                && (result != Err(EOPNOTSUPP) || !algo.has_xfer())
+            {
+                return result;
+            }
+        }
         smbus_xfer_emulated(self, addr, flags, read_write, command, size, data)
     }
 }
@@ -618,7 +659,25 @@ impl AdapterRegistration {
         name: &CStr,
         algo: Arc<dyn Algorithm>,
     ) -> Result<AdapterRegistration> {
-        let node = parent.fwnode().cloned();
+        Self::register(Some(parent), name, algo)
+    }
+
+    /// Register an adapter that belongs to no device, as Linux's
+    /// `i2c_add_adapter` takes one without a parent (`i2c-stub`): the
+    /// first free number, and no clients.
+    pub fn add_without_parent(
+        name: &CStr,
+        algo: Arc<dyn Algorithm>,
+    ) -> Result<AdapterRegistration> {
+        Self::register(None, name, algo)
+    }
+
+    fn register(
+        parent: Option<&device::Device<Bound>>,
+        name: &CStr,
+        algo: Arc<dyn Algorithm>,
+    ) -> Result<AdapterRegistration> {
+        let node = parent.and_then(|parent| parent.fwnode().cloned());
         let nr = {
             let adapters = ADAPTERS.lock();
             let taken = |nr: i32| adapters.iter().any(|adapter| adapter.nr == nr);
@@ -644,7 +703,11 @@ impl AdapterRegistration {
             nr,
             name: name.to_cstring()?,
             algo,
-            dev: DeviceInner::new_child(dev_name, node.clone(), Some(parent.inner_arc().clone())),
+            dev: DeviceInner::new_child(
+                dev_name,
+                node.clone(),
+                parent.map(|parent| parent.inner_arc().clone()),
+            ),
             bus_lock: crate::sync::Mutex::__new(()),
             removed: AtomicBool::new(false),
         });
@@ -657,16 +720,27 @@ impl AdapterRegistration {
             }
             adapters.push(inner.clone());
         }
-        crate::print::print(
-            Level::Info,
-            "i2c",
-            format_args!(
-                "{}: {} on {}\n",
-                crate::fmt::Adapter(inner.dev.name()),
-                crate::fmt::Adapter(&inner.name),
-                crate::fmt::Adapter(parent.name())
+        match parent {
+            Some(parent) => crate::print::print(
+                Level::Info,
+                "i2c",
+                format_args!(
+                    "{}: {} on {}\n",
+                    crate::fmt::Adapter(inner.dev.name()),
+                    crate::fmt::Adapter(&inner.name),
+                    crate::fmt::Adapter(parent.name())
+                ),
             ),
-        );
+            None => crate::print::print(
+                Level::Info,
+                "i2c",
+                format_args!(
+                    "{}: {}\n",
+                    crate::fmt::Adapter(inner.dev.name()),
+                    crate::fmt::Adapter(&inner.name)
+                ),
+            ),
+        }
         if let Some(node) = node {
             register_of_clients(&inner, &node);
         }

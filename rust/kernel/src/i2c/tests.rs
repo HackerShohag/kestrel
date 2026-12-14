@@ -416,3 +416,76 @@ fn smbus_with_pec_appends_and_checks_it() {
         assert_eq!(last[2], smbus_pec(0, &[0x22 << 1, 0x02, 0x77]));
     }
 }
+
+#[test]
+fn an_adapter_may_do_smbus_itself_and_belong_to_no_device() {
+    /// An adapter whose SMBus reads bytes (0x5a) but not words, with or
+    /// without I2C transfers.
+    struct Native {
+        i2c: bool,
+        xfers: AtomicU32,
+    }
+    impl Algorithm for Native {
+        fn xfer(&self, msgs: &mut [I2cMsg<'_>]) -> Result<usize> {
+            assert!(self.i2c, "xfer called on an SMBus-only adapter");
+            self.xfers.fetch_add(1, Ordering::Relaxed);
+            Ok(msgs.len())
+        }
+        fn has_xfer(&self) -> bool {
+            self.i2c
+        }
+        fn smbus_xfer(
+            &self,
+            _addr: u16,
+            _flags: u16,
+            _read_write: u8,
+            _command: u8,
+            size: u32,
+            data: &mut I2cSmbusData,
+        ) -> Option<Result> {
+            Some(match size {
+                I2C_SMBUS_BYTE_DATA => {
+                    data.set_byte(0x5a);
+                    Ok(())
+                }
+                _ => Err(EOPNOTSUPP),
+            })
+        }
+        fn functionality(&self) -> u32 {
+            I2C_FUNC_SMBUS_BYTE_DATA
+        }
+    }
+    for i2c in [false, true] {
+        let algo = Arc::new(Native {
+            i2c,
+            xfers: AtomicU32::new(0),
+        });
+        let registration =
+            AdapterRegistration::add_without_parent(c"native", algo.clone()).unwrap();
+        let adapter = registration.adapter();
+        let nr = adapter.index();
+        assert!(I2cAdapter::indices().contains(&nr));
+        let read = |size| {
+            let mut data = I2cSmbusData::default();
+            adapter
+                .smbus_xfer(0x50, 0, I2C_SMBUS_READ, 0x10, size, &mut data)
+                .map(|()| data)
+        };
+        // The adapter's own SMBus, not messages.
+        assert_eq!(read(I2C_SMBUS_BYTE_DATA).unwrap().byte(), 0x5a);
+        assert_eq!(algo.xfers.load(Ordering::Relaxed), 0);
+        // What it cannot do is emulated if it does I2C, else refused.
+        if i2c {
+            assert!(read(I2C_SMBUS_WORD_DATA).is_ok());
+            assert_eq!(algo.xfers.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(read(I2C_SMBUS_WORD_DATA), Err(EOPNOTSUPP));
+            let mut byte = [0u8; 1];
+            assert_eq!(adapter.master_recv(0x50, 0, &mut byte), Err(EOPNOTSUPP));
+            assert_eq!(algo.xfers.load(Ordering::Relaxed), 0);
+        }
+        drop(registration);
+        assert!(!I2cAdapter::indices().contains(&nr));
+        assert_eq!(read(I2C_SMBUS_BYTE_DATA), Err(ENODEV));
+    }
+}
