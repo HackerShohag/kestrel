@@ -451,5 +451,38 @@ mod file {
 #[cfg(target_os = "none")]
 pub use file::{I2cDevFile, open};
 
+/// Make `/sys/class/i2c-dev/i2c-N`, the class device Linux's i2c-dev
+/// makes with `/dev/i2c-N`: its `name` (the adapter's, `name_show`) and
+/// its `dev` (major and minor). `i2cdetect -l` lists the buses from it.
+#[cfg(target_os = "none")]
+pub fn add_class_device(index: i32) {
+    use alloc::sync::Arc;
+    use kernel::sysfs::{self, ShowFn};
+
+    let dir = alloc::format!("class/i2c-dev/i2c-{index}");
+    let name = ShowFn(move || {
+        kernel::i2c::I2cAdapter::get(index)
+            .ok()
+            .and_then(|adapter| adapter.name().to_str().ok().map(|name| name.into()))
+            .map(|name: alloc::string::String| name + "\n")
+            .unwrap_or_default()
+    });
+    let dev = ShowFn(move || alloc::format!("{I2C_MAJOR}:{index}\n"));
+    for (file, attribute) in [
+        ("name", Arc::new(name) as Arc<dyn sysfs::Attribute>),
+        ("dev", Arc::new(dev)),
+    ] {
+        if let Err(error) = sysfs::create_file(&alloc::format!("{dir}/{file}"), 0o444, attribute) {
+            kestrel_core::warn!("i2c-dev: {dir}/{file}: {error:?}");
+        }
+    }
+}
+
+/// Remove what [`add_class_device`] made, when the adapter goes.
+#[cfg(target_os = "none")]
+pub fn remove_class_device(index: i32) {
+    let _ = kernel::sysfs::remove(&alloc::format!("class/i2c-dev/i2c-{index}"));
+}
+
 #[cfg(test)]
 mod tests;

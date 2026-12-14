@@ -108,6 +108,7 @@ pub fn start() {
             &alloc::format!("i2c-{index}"),
             (kestrel_linux::i2cdev::I2C_MAJOR, index as u32),
         );
+        kestrel_linux::i2cdev::add_class_device(index);
     }
     for index in kernel::rtc::indices() {
         let name = alloc::format!("rtc{index}");
