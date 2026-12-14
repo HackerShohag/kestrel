@@ -13,11 +13,11 @@
 //! "active only" peer that votes only while the processors are up; a
 //! domain and its peer aggregate their votes.
 //!
-//! As in Linux before `sync_state` (which runs once every consumer of the
-//! domains has probed), a domain that is switched on is voted to its
-//! highest level: Kestrel does not track that point yet, so domains stay
-//! there, which is safe and costs some power. Only the SDM845's table is
-//! translated.
+//! Until `sync_state` (once every device whose node uses the domains has
+//! a driver), a domain that is switched on is voted to its highest level,
+//! for the devices the boot loader left running that have no driver yet.
+//! Then each domain drops to what its consumers vote for, or off. Only the
+//! SDM845's table is translated.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -249,6 +249,31 @@ impl PowerDomainOps for Rpmhpd {
     }
 }
 
+/// `rpmhpd_sync_state`: the domains' consumers all have drivers, so each
+/// domain may drop from its highest level to what they vote for.
+fn rpmhpd_sync_state(shared: &Arc<Shared>, node: &kernel::device::property::FwNode) {
+    pm_domain::of_genpd_sync_state(node);
+
+    let mut states = shared.states.lock();
+    for (index, desc) in shared.descs.iter().enumerate() {
+        let Some(desc) = desc else { continue };
+        states[index].state_synced = true;
+        let pd = states[index];
+        let corner = if pd.enabled {
+            pd.corner.max(pd.enable_corner)
+        } else {
+            0
+        };
+        let domain = Rpmhpd {
+            shared: shared.clone(),
+            index,
+        };
+        if domain.aggregate_corner(&mut states, corner).is_err() {
+            dev_err!(&shared.dev, "failed to sync {}\n", desc.res_name);
+        }
+    }
+}
+
 /// Read a domain's levels from Command DB.
 fn update_level_mapping(desc: &RpmhpdDesc, pd: &mut RpmhpdState) -> Result {
     let buf = cmd_db::cmd_db_read_aux_data(desc.res_name)?;
@@ -381,6 +406,14 @@ impl platform::Driver for RpmhpdDriver {
         }
 
         pm_domain::add_provider_onecell(&node, domains);
+        // The driver's own sync_state, which Linux gives the driver
+        // (`.sync_state`) and so takes the place of genpd's.
+        kernel::driver::sync_state::clear(&node);
+        let synced = node.clone();
+        let _ = kernel::driver::sync_state::set(
+            &node,
+            Arc::new(move || rpmhpd_sync_state(&shared, &synced)),
+        );
         Ok(RpmhpdData { node })
     }
 }

@@ -47,6 +47,29 @@ mod tests {
 
     static IN_CX: Adapter<InCx> = Adapter::new("in-cx");
 
+    struct LateCx;
+
+    kernel::of_device_table!(
+        LATE_CX_TABLE,
+        (),
+        [(kernel::of::DeviceId::new(c"test,late-cx"), ())]
+    );
+
+    impl platform::Driver for LateCx {
+        type IdInfo = ();
+        type Data<'bound> = ();
+        const OF_ID_TABLE: Option<kernel::of::IdTable<()>> = Some(&LATE_CX_TABLE);
+
+        fn probe<'bound>(
+            _pdev: &'bound platform::Device<Core<'_>>,
+            _info: Option<&'bound ()>,
+        ) -> impl PinInit<(), Error> + 'bound {
+            Ok(())
+        }
+    }
+
+    static LATE_CX: Adapter<LateCx> = Adapter::new("late-cx");
+
     #[test]
     fn a_device_in_cx_powers_mx_then_cx() {
         let _rsc = fake_rsc();
@@ -81,6 +104,11 @@ mod tests {
             tree.strings("compatible", &["test,in-cx"]);
             tree.cells("power-domains", &[5, 3]);
             tree.end();
+            // Another, whose driver comes late.
+            tree.begin("late");
+            tree.strings("compatible", &["test,late-cx"]);
+            tree.cells("power-domains", &[5, 3]);
+            tree.end();
         });
         let bus: &'static Bus = Box::leak(Box::new(Bus::new()));
         bus.register(&IN_CX);
@@ -111,8 +139,43 @@ mod tests {
             "only active votes are sent; wake and sleep are cached"
         );
 
-        // Unbinding the device powers both off: in Linux before
-        // sync_state they stay voted at the highest corner.
+        // Sync states wait for the late initcalls, and then for the late
+        // consumer's driver.
+        let node = bus
+            .devices()
+            .into_iter()
+            .find(|(_, _, driver)| *driver == Some("qcom-rpmhpd"))
+            .and_then(|(_, node, _)| node)
+            .unwrap();
+        kernel::driver::sync_state::resume();
+        assert!(!kernel::driver::sync_state::is_synced(&node));
+        let before = sent().len();
+        bus.register(&LATE_CX);
+        assert!(bound("late-cx"));
+        assert!(kernel::driver::sync_state::is_synced(&node));
+
+        // Then each domain drops to what is voted: CX and MX, which its
+        // consumers keep on without a level, to the lowest level above
+        // retention (1); the domains nobody uses to 0.
+        let mut last = std::collections::BTreeMap::new();
+        for &(_, addr, data) in &sent()[before..] {
+            last.insert(addr, data);
+        }
+        assert_eq!(last.get(&0x30010), Some(&1), "{last:x?}");
+        assert_eq!(last.get(&0x30020), Some(&1), "{last:x?}");
+        for addr in [0x30000, 0x30050, 0x30060] {
+            assert_eq!(last.get(&addr), Some(&0), "{addr:x}: {last:x?}");
+        }
+
+        // Unbinding the devices now powers both off.
+        let before = sent().len();
         assert!(bus.unbind(c"consumer"));
+        assert!(bus.unbind(c"late"));
+        let mut last = std::collections::BTreeMap::new();
+        for &(_, addr, data) in &sent()[before..] {
+            last.insert(addr, data);
+        }
+        assert_eq!(last.get(&0x30020), Some(&0), "{last:x?}");
+        assert_eq!(last.get(&0x30010), Some(&0), "{last:x?}");
     }
 }
