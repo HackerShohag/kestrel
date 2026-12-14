@@ -308,8 +308,30 @@ impl<B: BusType> Bus<B> {
         }
     }
 
-    /// Bind drivers to devices until nothing more binds.
+    /// The device made of `node`, if it is on this bus: its name and
+    /// whether a driver is bound to it.
+    fn device_of(&self, node: &FwNode) -> Option<(CString, bool)> {
+        use crate::str::CStrExt;
+        let state = self.state.lock();
+        let mut made = state
+            .devices
+            .iter()
+            .filter(|entry| entry.node.as_ref() == Some(node));
+        let entry = made
+            .clone()
+            .find(|entry| entry.bound.is_some())
+            .or_else(|| made.next())?;
+        Some((
+            B::device(&entry.base).name().to_cstring().ok()?,
+            entry.bound.is_some(),
+        ))
+    }
+
+    /// Bind drivers to devices until nothing more binds; then the
+    /// suppliers whose consumers are now all bound get their
+    /// `sync_state`.
     pub(crate) fn probe_all(&'static self) {
+        let mut bound_any = false;
         loop {
             let mut progress = false;
             type Candidate<B> = (
@@ -412,8 +434,12 @@ impl<B: BusType> Bus<B> {
                 }
             }
             if !progress {
+                if bound_any {
+                    super::sync_state::check();
+                }
                 return;
             }
+            bound_any = true;
         }
     }
 }
@@ -421,17 +447,38 @@ impl<B: BusType> Bus<B> {
 /// A bus as the list of buses sees it.
 trait AnyBus: Sync {
     fn remove_children(&'static self, parent: &Arc<DeviceInner>);
+    fn device_of(&self, node: &FwNode) -> Option<(CString, bool)>;
 }
 
 impl<B: BusType> AnyBus for Bus<B> {
     fn remove_children(&'static self, parent: &Arc<DeviceInner>) {
         Bus::remove_children(self, parent)
     }
+
+    fn device_of(&self, node: &FwNode) -> Option<(CString, bool)> {
+        Bus::device_of(self, node)
+    }
 }
 
 /// Every bus that has had devices.
 static BUSES: crate::sync::SpinLock<Vec<&'static dyn AnyBus>> =
     crate::sync::SpinLock::__new(Vec::new());
+
+/// The device made of `node`, on whichever bus it is: its name and
+/// whether a driver is bound to it. A test may have made a bus of its own
+/// from the same tree, so a bound device made of the node wins over the
+/// others.
+pub(crate) fn device_of_node(node: &FwNode) -> Option<(CString, bool)> {
+    let buses = BUSES.lock().clone();
+    let mut found = None;
+    for (name, bound) in buses.iter().filter_map(|bus| bus.device_of(node)) {
+        if bound {
+            return Some((name, true));
+        }
+        found.get_or_insert((name, false));
+    }
+    found
+}
 
 /// Unbind and remove the devices `parent`'s driver made, on every bus.
 pub(crate) fn remove_children_everywhere(parent: &Arc<DeviceInner>) {

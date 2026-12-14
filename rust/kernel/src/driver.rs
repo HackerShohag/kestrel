@@ -27,6 +27,7 @@ use rust_alloc::sync::Arc;
 use crate::error::{Error, Result};
 
 pub mod bus;
+pub mod sync_state;
 
 /// The outcome of `probe`, which the binding future reports.
 pub type Outcome = Arc<SpinLock<Option<Result>>>;
