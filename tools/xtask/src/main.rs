@@ -693,6 +693,9 @@ fn find_ovmf() -> Result<(PathBuf, PathBuf)> {
         })
 }
 
+/// The virtio device both QEMU machines get.
+const VIRTIO_RNG: &str = "virtio-rng-pci,disable-legacy=on,iommu_platform=on";
+
 /// QEMU's `virt` machine with a version 3 interrupt controller, loading
 /// the kernel image itself. Semihosting is how the kernel ends the run.
 fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
@@ -702,8 +705,11 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
         // A PCI test device with a DMA engine, for the self-test. It cuts
         // DMA addresses to 28 bits unless told otherwise.
         .args(["-device", "edu,dma_mask=0xffffffff"])
-        // The smallest virtio device, for the virtio transport's tests.
-        .args(["-device", "virtio-rng-pci"])
+        // The smallest virtio device, for the virtio transport's tests:
+        // modern only, and behind the IOMMU (QEMU's virtio devices bypass
+        // it unless told otherwise, and would then take our IO addresses
+        // for physical ones).
+        .args(["-device", VIRTIO_RNG])
         .args(["-smp", &options.smp.to_string()])
         .args(["-m", &format!("{}M", options.memory_mib)])
         .arg("-kernel")
@@ -790,8 +796,11 @@ fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
         .args(["-drive", &format!("format=raw,file={}", esp.display())])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .args(["-device", "edu,dma_mask=0xffffffff"])
-        // The smallest virtio device, for the virtio transport's tests.
-        .args(["-device", "virtio-rng-pci"])
+        // The smallest virtio device, for the virtio transport's tests:
+        // modern only, and behind the IOMMU (QEMU's virtio devices bypass
+        // it unless told otherwise, and would then take our IO addresses
+        // for physical ones).
+        .args(["-device", VIRTIO_RNG])
         .args([
             "-serial",
             "stdio",
