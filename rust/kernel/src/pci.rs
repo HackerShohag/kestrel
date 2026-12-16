@@ -58,34 +58,50 @@ const COMMAND: u16 = 0x04;
 const COMMAND_MEMORY: u16 = 1 << 1;
 #[cfg(not(target_os = "none"))]
 const COMMAND_MASTER: u16 = 1 << 2;
-#[cfg(target_os = "none")]
 const STATUS: u16 = 0x06;
-#[cfg(target_os = "none")]
+/// The status bit that says there is a capability list.
 const STATUS_CAPABILITIES: u8 = 1 << 4;
-#[cfg(target_os = "none")]
+/// Where the capability list starts.
 const CAPABILITIES: u16 = 0x34;
 #[cfg(target_os = "none")]
 const CAPABILITY_MSI: u8 = 0x05;
 
-/// Whether the capability list (read a byte at a time with `read8`) has
-/// capability `id`. The walk stops after 48 entries, so a looping list
-/// ends it.
-#[cfg(target_os = "none")]
-fn has_capability(read8: impl Fn(u16) -> u8, id: u8) -> bool {
-    if read8(STATUS) & STATUS_CAPABILITIES == 0 {
-        return false;
-    }
-    let mut at = read8(CAPABILITIES) & !3;
+/// The capability `id` the list reaches from the pointer at `pointer`
+/// (read a byte at a time with `read8`), as Linux's
+/// `__pci_find_next_cap`. The walk stops after 48 entries, so a looping
+/// list ends it.
+fn next_capability(read8: impl Fn(u16) -> u8, pointer: u16, id: u8) -> Option<u8> {
+    let mut at = read8(pointer);
     for _ in 0..48 {
         if at < 0x40 {
-            return false;
+            return None;
         }
-        if read8(u16::from(at)) == id {
-            return true;
+        at &= !3;
+        let found = read8(u16::from(at));
+        if found == 0xff {
+            return None;
         }
-        at = read8(u16::from(at) + 1) & !3;
+        if found == id {
+            return Some(at);
+        }
+        at = read8(u16::from(at) + 1);
     }
-    false
+    None
+}
+
+/// The first capability `id` of the list, if the function has one
+/// (Linux's `pci_find_capability`).
+fn first_capability(read8: impl Fn(u16) -> u8, id: u8) -> Option<u8> {
+    if read8(STATUS) & STATUS_CAPABILITIES == 0 {
+        return None;
+    }
+    next_capability(read8, CAPABILITIES, id)
+}
+
+/// Whether the function has capability `id`.
+#[cfg(target_os = "none")]
+fn has_capability(read8: impl Fn(u16) -> u8, id: u8) -> bool {
+    first_capability(read8, id).is_some()
 }
 
 /// A BAR as the bus knows it.
@@ -248,6 +264,25 @@ impl Device<Bound> {
     /// The function's configuration space (its first 256 bytes).
     pub fn config_space(&self) -> ConfigSpace<'_> {
         ConfigSpace { pdev: self }
+    }
+
+    /// The offset of the function's first capability with identifier
+    /// `cap` (`PCI_CAP_ID_*`), if it has one (Linux's
+    /// `pci_find_capability`).
+    pub fn find_capability(&self, cap: u8) -> Option<u8> {
+        let config = self.config_space();
+        first_capability(|offset| config.read8(offset.into()), cap)
+    }
+
+    /// The offset of the next capability `cap` after the one at `pos`
+    /// (Linux's `pci_find_next_capability`).
+    pub fn find_next_capability(&self, pos: u8, cap: u8) -> Option<u8> {
+        let config = self.config_space();
+        next_capability(
+            |offset| config.read8(offset.into()),
+            u16::from(pos) + 1,
+            cap,
+        )
     }
 
     /// Allocate between `min_vecs` and `max_vecs` interrupt vectors of
@@ -980,6 +1015,12 @@ pub mod fake {
             (0..width).fold(0, |value, at| {
                 value | u32::from(config[offset + at]) << (8 * at)
             })
+        }
+
+        /// Write configuration space as the function's hardware would
+        /// have it, capabilities for instance.
+        pub fn set_config(&self, offset: usize, width: usize, value: u32) {
+            self.set(offset, width, value);
         }
 
         fn set(&self, offset: usize, width: usize, value: u32) {
