@@ -238,6 +238,14 @@ D: rust/kernel/src/virtio/ring.rs is translated in part (the split ring) from
 D: Linux 7.3.5's drivers/virtio/virtio_ring.c. Copyright 2007 Rusty Russell
 D: IBM Corporation.
 
+N: Anthony Liguori, Rusty Russell, Michael S. Tsirkin, Jason Wang and the other authors of Linux's virtio PCI driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/virtio/virtio_pci_common.c
+D: drivers/virtio/src/virtio_pci_common.rs, virtio_pci_modern.rs and
+D: virtio_pci_modern_dev.rs are translated from Linux 7.3.5's
+D: drivers/virtio/virtio_pci_common.c, virtio_pci_modern.c (in part) and
+D: virtio_pci_modern_dev.c. Copyright IBM Corp. 2007, Copyright Red Hat,
+D: Inc. 2014.
+
 N: The designs Kestrel follows
 D: Its architecture combines published work: Asterinas and its OSTD
 D: (framekernel, all unsafe code in one small crate), RedLeaf (language

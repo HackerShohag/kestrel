@@ -77,6 +77,7 @@ check:
 	cargo test -p kestrel-ufs
 	cargo test -p kestrel-qcom-thermal
 	cargo test -p kestrel-cpufreq
+	cargo test -p kestrel-virtio
 	cargo test -p xtask
 
 clean:

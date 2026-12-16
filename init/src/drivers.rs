@@ -78,6 +78,8 @@ pub fn start() {
     // platform bus behind its PHY), and the SCSI disks behind them.
     kernel::module::init(kestrel_qcom_phy::MODULES);
     kernel::module::init(kestrel_ufs::MODULES);
+    // Virtio devices on PCI (QEMU's), whose drivers are on the virtio bus.
+    kernel::module::init(kestrel_virtio::MODULES);
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
     open_partitions_for_writes();

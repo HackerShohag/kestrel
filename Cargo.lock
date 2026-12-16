@@ -155,6 +155,7 @@ dependencies = [
  "kestrel-sync",
  "kestrel-ufs",
  "kestrel-vfs",
+ "kestrel-virtio",
 ]
 
 [[package]]
@@ -361,6 +362,13 @@ name = "kestrel-vfs"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+]
+
+[[package]]
+name = "kestrel-virtio"
+version = "0.1.0"
+dependencies = [
+ "kestrel-rfl",
 ]
 
 [[package]]

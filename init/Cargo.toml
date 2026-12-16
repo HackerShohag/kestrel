@@ -45,6 +45,7 @@ kestrel-mfd.workspace = true
 kestrel-power-reset.workspace = true
 kestrel-input.workspace = true
 kestrel-gpio.workspace = true
+kestrel-virtio.workspace = true
 kestrel-fbcon.workspace = true
 kestrel-vfs.workspace = true
 kestrel-blk.workspace = true
