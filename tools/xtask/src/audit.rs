@@ -253,11 +253,21 @@ const COPYRIGHT_MARK: &str = "Copyright ";
 const HEADER_LINES: usize = 25;
 
 /// Whether `line` states a copyright: `Copyright (C) 2026 ...`, or the
-/// form some Linux files use, kept as they wrote it, `Copyright 2005 ...`.
+/// forms some Linux files use, kept as they wrote them, `Copyright 2005
+/// ...` and `Copyright IBM Corp. 2007`, a holder and then the year.
 fn is_copyright_line(line: &str) -> bool {
     line.split_once(COPYRIGHT_MARK).is_some_and(|(_, rest)| {
-        rest.starts_with('(') || rest.starts_with(|c: char| c.is_ascii_digit())
+        rest.starts_with('(')
+            || rest.starts_with(|c: char| c.is_ascii_digit())
+            || rest.split(|c: char| !c.is_ascii_alphanumeric()).any(is_year)
     })
+}
+
+/// Whether `word` is a year a copyright could be from.
+fn is_year(word: &str) -> bool {
+    word.len() == 4
+        && (word.starts_with("19") || word.starts_with("20"))
+        && word.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The first line a file of this kind must have: the license identifier
@@ -431,8 +441,11 @@ mod license_tests {
         ));
         assert!(is_copyright_line(" * Copyright (c) 2009 Nokia Corporation"));
         assert!(is_copyright_line("// Copyright 2005 Phil Blundell"));
+        assert!(is_copyright_line("// Copyright IBM Corp. 2007"));
+        assert!(is_copyright_line(" * Copyright Red Hat, Inc. 2014"));
         assert!(!is_copyright_line("// Copyright holders are named below."));
         assert!(!is_copyright_line("// No copyright here"));
+        assert!(!is_copyright_line("// Copyright holders of 12345 files"));
     }
 
     #[test]
