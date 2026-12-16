@@ -40,7 +40,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | Generic PHYs | `kernel::phy` (Kestrel's, shaped like Linux's generic PHY framework): providers by node, consumers by name, Linux's init and power counts | 5.9 | done, works on the phone |
 | Thermal, cpufreq, OPP | `kernel::thermal` (Kestrel's, shaped like Linux's thermal core: zones from `thermal-zones`, trips, `step_wise`, cooling maps), `kernel::cpufreq`, `kernel::opp`, `kernel::cpu`, `kernel::cpumask` (Linux's Rust APIs; governors including `schedutil`; OPP `required-opps` voted in power domains), `kernel::sysfs` | 5.10 | done, works on the phone |
 | `sync_state`, late cleanups | `kernel::driver::sync_state` (fw_devlink's `sync_state`, strict), and what Linux turns off late in boot: unused clocks (`clk_disable_unused`), power domains (`genpd_power_off_unused`, with `stay_on` until `sync_state`) and regulators (`regulator_late_cleanup`, 30 s on) | 5.11 | done, works on the phone (23 unused clocks off; the power domains wait for `sync_state`; no regulator is left unused) |
-| virtio | PCI transport, virtqueues | 5.12 | todo |
+| virtio | `kernel::virtio` (Kestrel's, shaped like Linux's C virtio API: the bus, drivers, feature negotiation, configuration reads) and `kernel::virtio::ring` (the split ring, translated from `virtio_ring.c`) | 5.12 | done, drives QEMU's virtio-rng in the self-test. Only virtio 1.0 devices behind the IOMMU; no packed rings or indirect descriptors |
 | Block (multi-queue) API of `kestrel-rfl` | For `rnull` and later NVMe | 5.13 | todo |
 | Network PHY API | For Linux's Rust PHY drivers | 5.14 | todo |
 | USB stack, gadget, Type-C | The phone's USB, which replaces the USB console in the core | after 5.16 | later |
@@ -102,7 +102,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 | PL031 RTC | `drivers/rtc/rtc-pl031.c` | B | `virt` | 5.3 | done (ST v2 variant left out) |
 | PL061 GPIO, power button | `drivers/gpio/gpio-pl061.c`, `drivers/input/keyboard/gpio_keys.c` | B | `virt` | 5.6 | done: `system_powerdown` reaches `/dev/input/eventN` in the self-test (no suspend or wake-up) |
 | CMOS RTC | `drivers/rtc/rtc-cmos.c`, `rtc-mc146818-lib.c` | B | `q35` | 5.3 | done (time, alarm a day ahead; no HPET, ACPI wake-up or FADT century yet) |
-| virtio PCI transport and rings | `drivers/virtio/virtio_pci_modern*.c`, `virtio_ring.c` | B | both | 5.12 | todo |
+| virtio PCI transport and rings | `drivers/virtio/virtio_pci_modern*.c`, `virtio_pci_common.c`, `virtio_ring.c` | B | both | 5.12 | done (`kestrel-virtio`): MSI-X on x86, the pin on AArch64; modern devices only |
 | virtio-blk | `drivers/block/virtio_blk.c` | B | both | 5.13 | todo |
 | virtio-net | `drivers/net/virtio_net.c` | B | both | 5.14 | todo |
 | NVMe, AHCI, xHCI, e1000e, Intel ice/ixgbe, mlx5, PCIe AER, ACPI | various | B | PC | after 5.16 | later |

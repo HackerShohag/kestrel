@@ -109,6 +109,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-16: milestone 5.12, virtio: the PCI transport and the split ring
+
+- `kernel::virtio`, the virtio bus, shaped like Linux's C API: transports register devices with their `ConfigOps`, drivers bind with an ID table and their feature bits, and binding negotiates features as Linux's `virtio_dev_probe` does. Configuration reads retry while the device changes its configuration, and configuration changes reach the driver while it is bound. Kestrel takes only virtio 1.0 devices that reach memory through the IOMMU (`VIRTIO_F_VERSION_1` and `VIRTIO_F_ACCESS_PLATFORM`), and the bus, not the driver, resets a device when its driver is unbound, before the driver's data is dropped.
+- `kernel::virtio::ring`, the split ring translated from Linux's `virtio_ring.c`: descriptor chains, event index suppression, callbacks on and off, unused buffers handed back after a reset; a device that names a descriptor no chain starts at breaks the queue. Buffers are ranges of the device's DMA allocations, checked to lie inside them.
+- `kestrel-virtio` (`drivers/virtio`), the modern PCI transport, translated from Linux's `virtio_pci_modern_dev.c`, `virtio_pci_common.c` and `virtio_pci_modern.c`: the structures found through vendor capabilities, MSI-X with a vector per queue or one shared, and the legacy pin with the interrupt status register. A device that does not reset within a second, or a capability list that loops, no longer hangs the kernel as it would Linux.
+- `kernel::pci` finds capabilities (`find_capability`, `find_next_capability`), and `kernel::dma` has Linux's `dma_wmb` and `dma_rmb`.
+- `cargo xtask` starts QEMU's virtio entropy device on both machines, modern only and behind the IOMMU; the self-test reads random bytes from it with a small driver of its own, through MSI-X on x86 and through the legacy pin on AArch64, and checks that unbinding resets the device.
+
 #### 2026-12-14: milestone 5.11, a shell on the phone (its first tier complete)
 
 - The USB console takes input: what is typed on the computer reaches the kernel's console, so BusyBox's shell runs on the phone with `usbcon rdinit=/bin/sh` (`Documentation/arch/arm64/oneplus-enchilada.md`, "A shell").
