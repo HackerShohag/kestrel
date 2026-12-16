@@ -19,6 +19,8 @@ pub enum ModuleDriver {
     I2c(&'static dyn crate::driver::bus::AnyDriver<i2c::I2c>),
     /// A PCI driver.
     Pci(&'static dyn crate::driver::bus::AnyDriver<pci::Pci>),
+    /// A virtio driver.
+    Virtio(&'static dyn crate::driver::bus::AnyDriver<crate::virtio::Virtio>),
 }
 
 /// A module.
@@ -50,11 +52,12 @@ impl ThisModule {
             ModuleDriver::Spmi(driver) => spmi::BUS.register(driver),
             ModuleDriver::I2c(driver) => i2c::BUS.register(driver),
             ModuleDriver::Pci(driver) => pci::BUS.register(driver),
+            ModuleDriver::Virtio(driver) => crate::virtio::BUS.register(driver),
         }
     }
 
-    /// Register the module's driver with `bus` (for tests). SPMI, I2C and PCI
-    /// drivers go to the kernel's buses of their kind, where controllers
+    /// Register the module's driver with `bus` (for tests). SPMI, I2C, PCI and
+    /// virtio drivers go to the kernel's buses of their kind, where controllers
     /// put their devices.
     pub fn init_on(&'static self, bus: &'static platform::Bus) {
         match self.driver {
@@ -62,6 +65,7 @@ impl ThisModule {
             ModuleDriver::Spmi(driver) => spmi::BUS.register(driver),
             ModuleDriver::I2c(driver) => i2c::BUS.register(driver),
             ModuleDriver::Pci(driver) => pci::BUS.register(driver),
+            ModuleDriver::Virtio(driver) => crate::virtio::BUS.register(driver),
         }
     }
 }

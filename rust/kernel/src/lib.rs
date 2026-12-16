@@ -88,6 +88,7 @@ pub mod thermal;
 pub mod time;
 pub mod transmute;
 pub mod types;
+pub mod virtio;
 
 pub use module::ThisModule;
 
