@@ -446,6 +446,10 @@ const TESTS: &[(&str, Test)] = &[
         ufs::the_phones_userdata_takes_writes_when_opened,
     ),
     (
+        "virtio: the entropy device gives random bytes, and is reset when unbound",
+        virtio::the_entropy_device_gives_random_bytes,
+    ),
+    (
         "busybox: a disk reads through /dev/sda",
         busybox::a_disk_reads_through_dev_sda,
     ),
@@ -521,6 +525,7 @@ mod timing;
 mod tty;
 mod ufs;
 mod user;
+mod virtio;
 
 fn boot_info() -> Result<(), String> {
     let info = boot::boot_info();
