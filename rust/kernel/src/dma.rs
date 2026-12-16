@@ -184,6 +184,26 @@ fn set_mask(dev: &device::Device<Core<'_>>, mask: DmaMask, coherent: bool) -> Re
     Ok(())
 }
 
+/// Order this CPU's writes to DMA memory before its later ones as devices
+/// see them (Linux's `dma_wmb`): a descriptor before the index that
+/// publishes it.
+pub fn dma_wmb() {
+    #[cfg(target_os = "none")]
+    kestrel_core::dma::write_barrier();
+    #[cfg(not(target_os = "none"))]
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Order this CPU's reads of DMA memory after its earlier ones as devices
+/// wrote them (Linux's `dma_rmb`): a descriptor after the index that says
+/// it is done.
+pub fn dma_rmb() {
+    #[cfg(target_os = "none")]
+    kestrel_core::dma::read_barrier();
+    #[cfg(not(target_os = "none"))]
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
 /// The DMA memory of a device that the CPU reaches too, holding a `T`
 /// (or, for `Coherent<[T]>`, a run of them).
 ///
