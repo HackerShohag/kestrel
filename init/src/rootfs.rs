@@ -282,6 +282,29 @@ pub fn add_block_device_node(name: &str, rdev: (u32, u32)) {
     add_node(name, FileType::BlockDevice, 0o660, rdev);
 }
 
+/// Bring the block devices in `/dev` in line with the disks, as Linux's
+/// devtmpfs does: a disk or partition that came gets its node, one that
+/// went loses it. `genhd` calls this after each change once the boot's
+/// disks are in.
+pub fn sync_block_devices() {
+    let changes = kestrel_linux::blockdev::sync_disks();
+    for (name, rdev) in &changes.removed {
+        let vfs = root();
+        let top = vfs.root();
+        let path = alloc::format!("/dev/{name}");
+        // Only the node made for it: one somebody put there since stays.
+        let ours = vfs
+            .stat(&top, &path, false)
+            .is_ok_and(|node| node.kind == FileType::BlockDevice && node.rdev == *rdev);
+        if ours && let Err(error) = vfs.unlink(&top, &path, false) {
+            kestrel_core::warn!("cannot remove {path}: {error:?}");
+        }
+    }
+    for (name, rdev) in &changes.added {
+        add_block_device_node(name, *rdev);
+    }
+}
+
 fn add_node(name: &str, kind: FileType, mode: u16, rdev: (u32, u32)) {
     let vfs = root();
     let top = vfs.root();

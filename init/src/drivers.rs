@@ -84,10 +84,10 @@ pub fn start() {
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
     open_partitions_for_writes();
-    // The disks found so far, as block devices under Linux's numbers.
-    for (name, rdev) in kestrel_linux::blockdev::sync_disks() {
-        crate::rootfs::add_block_device_node(&name, rdev);
-    }
+    // The disks found so far, as block devices under Linux's numbers;
+    // those that come later (rnull's) get theirs when they come.
+    crate::rootfs::sync_block_devices();
+    kestrel_blk::genhd::set_listener(crate::rootfs::sync_block_devices);
     kestrel_linux::rtcdev::init();
     kestrel_linux::evdev::init();
     for number in kestrel_linux::evdev::devices() {

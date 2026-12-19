@@ -56,11 +56,18 @@ pub fn register(rdev: (u32, u32), disk: Arc<Disk>) {
     );
 }
 
+/// What [`sync_disks`] changed: disks and partitions, by name and
+/// number, for their nodes in `/dev`.
+#[derive(Default, Debug)]
+pub struct Changes {
+    pub added: Vec<(String, (u32, u32))>,
+    pub removed: Vec<(String, (u32, u32))>,
+}
+
 /// Bring the registered disks in line with `kestrel_blk::genhd`: every
 /// disk and partition it lists gets Linux's number for it, and those it
-/// no longer lists are dropped. Returns the newly registered ones, name
-/// and number, for their nodes in `/dev`.
-pub fn sync_disks() -> Vec<(String, (u32, u32))> {
+/// no longer lists are dropped.
+pub fn sync_disks() -> Changes {
     let listed = genhd::disks();
     let mut registry = DISKS.lock();
     let gone: Vec<(u32, u32)> = registry
@@ -75,11 +82,16 @@ pub fn sync_disks() -> Vec<(String, (u32, u32))> {
         .map(|(&rdev, _)| rdev)
         .collect();
     let mut removed = Vec::new();
+    let mut changes = Changes::default();
     for rdev in gone {
         registry.numbers.release(rdev);
-        removed.extend(registry.disks.remove(&rdev));
+        if let Some(entry) = registry.disks.remove(&rdev) {
+            changes
+                .removed
+                .extend(entry.name.clone().map(|name| (name, rdev)));
+            removed.push(entry);
+        }
     }
-    let mut added = Vec::new();
     for entry in &listed {
         let known = registry
             .disks
@@ -112,12 +124,12 @@ pub fn sync_disks() -> Vec<(String, (u32, u32))> {
                 logical_block_size: entry.device.logical_block_size() as u32,
             },
         );
-        added.push((entry.name.clone(), rdev));
+        changes.added.push((entry.name.clone(), rdev));
     }
     drop(registry);
     // Disks dropped outside the lock.
     drop(removed);
-    added
+    changes
 }
 
 /// A minor under `BLOCK_EXT_MAJOR` (259) for a block device that numbers

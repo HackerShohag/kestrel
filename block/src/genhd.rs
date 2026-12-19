@@ -35,6 +35,25 @@ pub struct Entry {
 
 static DISKS: SpinLock<Vec<Entry>> = SpinLock::new(Vec::new());
 
+/// Who hears of disks that come and go, as Linux's uevents reach
+/// devtmpfs.
+static LISTENER: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+/// Have `listener` called after each disk is added or removed (with its
+/// partitions), without a lock of the list held, in the context that
+/// added or removed it. Disks listed before it is set are its own to
+/// find.
+pub fn set_listener(listener: fn()) {
+    *LISTENER.lock() = Some(listener);
+}
+
+fn changed() {
+    let listener = *LISTENER.lock();
+    if let Some(listener) = listener {
+        listener();
+    }
+}
+
 /// What [`add_disk`] listed; dropping it takes the disk and its
 /// partitions off the list.
 pub struct DiskHandle {
@@ -59,7 +78,11 @@ impl Drop for DiskHandle {
             gone
         };
         // Devices dropped outside the lock.
+        let any = !removed.is_empty();
         drop(removed);
+        if any {
+            changed();
+        }
     }
 }
 
@@ -113,6 +136,8 @@ pub fn add_disk(name: &str, device: Arc<dyn Device>) -> Result<(DiskHandle, Vec<
         parent: None,
     });
     disks.extend(entries);
+    drop(disks);
+    changed();
     Ok((DiskHandle { name: name.into() }, warnings))
 }
 
@@ -170,5 +195,30 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(find("gtest1").is_none());
         drop(handle);
+    }
+
+    #[test]
+    fn the_listener_hears_of_disks_that_come_and_go() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static HEARD: AtomicUsize = AtomicUsize::new(0);
+        // What the listener sees: the list as it is after the change.
+        static LISTED: AtomicUsize = AtomicUsize::new(0);
+        fn listener() {
+            HEARD.fetch_add(1, Ordering::SeqCst);
+            if find("ltest").is_some() {
+                LISTED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        set_listener(listener);
+        let before = (HEARD.load(Ordering::SeqCst), LISTED.load(Ordering::SeqCst));
+        let (handle, _) = add_disk("ltest", MemoryDisk::new(8)).unwrap();
+        assert!(HEARD.load(Ordering::SeqCst) > before.0);
+        assert!(
+            LISTED.load(Ordering::SeqCst) > before.1,
+            "called once listed"
+        );
+        let heard = HEARD.load(Ordering::SeqCst);
+        drop(handle);
+        assert!(HEARD.load(Ordering::SeqCst) > heard);
     }
 }
