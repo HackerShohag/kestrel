@@ -43,6 +43,7 @@ pub use macros;
 
 pub mod acpi;
 pub mod alloc;
+pub mod block;
 pub mod clk;
 pub mod cpu;
 pub mod cpufreq;
