@@ -39,7 +39,7 @@ use core::time::Duration;
 
 use kestrel_blk::cache::Cache;
 use kestrel_blk::{BLOCK_SIZE as PAGE, Disk};
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_vfs::inode::{
     ATTRIBUTE_FLAGS, FS_IMMUTABLE_FL, change_allowed, fixed_by, write_allowed,
 };
@@ -67,7 +67,7 @@ pub struct Ext2 {
     inode_size: usize,
     device: u64,
     read_only: bool,
-    state: SpinLock<State>,
+    state: Mutex<State>,
     /// The inodes there are handles to, so that one with no name left is
     /// freed only when the last handle goes.
     handles: SpinLock<BTreeMap<u32, Weak<Ext2Inode>>>,
@@ -135,7 +135,7 @@ pub fn mount(disk: Arc<Disk>) -> Result<Arc<dyn Inode>> {
         inode_size,
         device: DEVICES.fetch_add(1, Ordering::Relaxed),
         read_only,
-        state: SpinLock::new(State { sb, groups }),
+        state: Mutex::new(State { sb, groups }),
         handles: SpinLock::new(BTreeMap::new()),
         released: SpinLock::new(Vec::new()),
         this: this.clone(),

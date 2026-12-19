@@ -22,7 +22,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 
 use crate::errno::{Errno, Result};
 use crate::inode::{Change, DirEntry, FileType, Inode, Metadata};
@@ -79,7 +79,7 @@ pub const MOUNT_NO_SYMFOLLOW: u32 = 0x100;
 pub struct Vfs {
     root: Arc<Location>,
     /// Mount points by (device, inode), and the root mounted there.
-    mounts: SpinLock<Vec<Mount>>,
+    mounts: Mutex<Vec<Mount>>,
     /// Mounts `MNT_EXPIRE` marked, by the file system of their root, and
     /// not entered since.
     expiring: SpinLock<Vec<u64>>,
@@ -128,7 +128,7 @@ impl Vfs {
                 inode: root,
                 parent: None,
             }),
-            mounts: SpinLock::new(Vec::new()),
+            mounts: Mutex::new(Vec::new()),
             expiring: SpinLock::new(Vec::new()),
         }
     }
@@ -143,7 +143,7 @@ impl Vfs {
     pub fn copy(&self) -> Vfs {
         Vfs {
             root: self.root.clone(),
-            mounts: SpinLock::new(self.mounts.lock().clone()),
+            mounts: Mutex::new(self.mounts.lock().clone()),
             expiring: SpinLock::new(Vec::new()),
         }
     }
@@ -617,14 +617,15 @@ impl Vfs {
         if options.truncate && options.write && kind == FileType::Regular {
             location.inode.truncate(0)?;
         }
-        *OPEN_ON
-            .lock()
-            .entry(location.inode.metadata().device)
-            .or_default() += 1;
+        // Asked before the count is locked: a file system may sleep to
+        // answer.
+        let device = location.inode.metadata().device;
+        *OPEN_ON.lock().entry(device).or_default() += 1;
         Ok(OpenFile {
             location,
             options,
-            offset: SpinLock::new(0),
+            device,
+            offset: Mutex::new(0),
         })
     }
 
@@ -972,17 +973,20 @@ pub enum Whence {
 pub struct OpenFile {
     location: Arc<Location>,
     options: OpenOptions,
-    offset: SpinLock<u64>,
+    /// The file system of the file, counted in `OPEN_ON`. Kept, because
+    /// the last reference may go where nothing may sleep (a descriptor
+    /// table's lock), and asking the file system might.
+    device: u64,
+    offset: Mutex<u64>,
 }
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        let device = self.location.inode.metadata().device;
         let mut open = OPEN_ON.lock();
-        if let Some(count) = open.get_mut(&device) {
+        if let Some(count) = open.get_mut(&self.device) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                open.remove(&device);
+                open.remove(&self.device);
             }
         }
     }

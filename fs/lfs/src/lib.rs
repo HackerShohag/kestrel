@@ -50,7 +50,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use kestrel_blk::Disk;
 use kestrel_blk::cache::Cache;
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::Mutex;
 use kestrel_vfs::{Change, DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times};
 
 use format::{
@@ -195,7 +195,7 @@ fn fresh_key(sequence: u64) -> u64 {
 struct Shared {
     cache: Cache,
     device: u64,
-    state: SpinLock<State>,
+    state: Mutex<State>,
 }
 
 /// A mounted file system.
@@ -1411,7 +1411,7 @@ impl Lfs {
             shared: Arc::new(Shared {
                 cache,
                 device: DEVICES.fetch_add(1, Ordering::Relaxed),
-                state: SpinLock::new(state),
+                state: Mutex::new(state),
             }),
         })
     }

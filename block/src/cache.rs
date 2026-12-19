@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::Mutex;
 use kestrel_vfs::{Errno, Result};
 
 use crate::{BLOCK_SIZE, Disk};
@@ -48,7 +48,7 @@ pub struct Stats {
 
 pub struct Cache {
     disk: Arc<Disk>,
-    shards: Vec<SpinLock<Shard>>,
+    shards: Vec<Mutex<Shard>>,
     per_shard: usize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -64,9 +64,7 @@ impl Cache {
         Cache {
             disk,
             per_shard: capacity.div_ceil(shards).max(1),
-            shards: (0..shards)
-                .map(|_| SpinLock::new(Shard::default()))
-                .collect(),
+            shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -87,7 +85,7 @@ impl Cache {
         }
     }
 
-    fn shard(&self, block: u64) -> &SpinLock<Shard> {
+    fn shard(&self, block: u64) -> &Mutex<Shard> {
         &self.shards[(block % self.shards.len() as u64) as usize]
     }
 

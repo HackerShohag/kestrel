@@ -7,6 +7,7 @@
 
 use super::*;
 use kestrel_blk::{BLOCK_SIZE, Completion, Device, Operation, Request};
+use kestrel_core::sync::SpinLock;
 
 /// A disk in memory. Its image is what survives a power cut: what reached
 /// the device, not what the page cache above still holds.
