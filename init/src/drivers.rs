@@ -80,6 +80,7 @@ pub fn start() {
     kernel::module::init(kestrel_ufs::MODULES);
     // Virtio devices on PCI (QEMU's), whose drivers are on the virtio bus.
     kernel::module::init(kestrel_virtio::MODULES);
+    kernel::module::init(kestrel_block_drivers::MODULES);
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
     open_partitions_for_writes();

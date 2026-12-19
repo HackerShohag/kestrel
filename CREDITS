@@ -246,6 +246,12 @@ D: drivers/virtio/virtio_pci_common.c, virtio_pci_modern.c (in part) and
 D: virtio_pci_modern_dev.c. Copyright IBM Corp. 2007, Copyright Red Hat,
 D: Inc. 2014.
 
+N: Rusty Russell, IBM and the other authors of Linux's virtio block driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/block/virtio_blk.c
+D: drivers/block/src/virtio_blk.rs is translated in part (read, write and
+D: flush on multiple queues) from Linux 7.3.5's drivers/block/virtio_blk.c,
+D: which Rusty Russell wrote at IBM in 2007.
+
 N: The designs Kestrel follows
 D: Its architecture combines published work: Asterinas and its OSTD
 D: (framekernel, all unsafe code in one small crate), RedLeaf (language

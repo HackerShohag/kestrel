@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright 2007 Rusty Russell IBM Corporation
+
+// Translated in part from Linux 7.3.5's drivers/block/virtio_blk.c
+// (GPL-2.0-only), onto kestrel-rfl. Linux's file carries no copyright
+// line; Rusty Russell wrote it at IBM in 2007, and many have worked on it
+// since.
+
+//! Virtio block driver.
+//!
+//! Each virtqueue is a hardware queue of the disk (`vda`, `vdb` and so
+//! on). A request goes to the device as three or more buffers: the header
+//! (type, priority, sector), the data, and the status byte the device
+//! writes. Kestrel has no streaming DMA mappings, so every request gets a
+//! buffer of the device's DMA memory that holds all three, and the data
+//! is copied in (writes) or out (reads); its tag is the token the queue
+//! gives back when the device is done.
+//!
+//! Left out: discard, write zeroes and secure erase (Kestrel's block
+//! layer has no such requests), zoned devices, polled queues, the serial
+//! number (`VIRTIO_BLK_T_GET_ID`), resizing on a configuration change,
+//! the sysfs attributes and freezing.
+
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
+
+use kernel::block::mq::gen_disk::{GenDisk, GenDiskBuilder};
+use kernel::block::mq::{Operations, ReqOp, Request, TagSet};
+use kernel::device::Core;
+use kernel::dma::Coherent;
+use kernel::error::code::{EBUSY, EINVAL, EIO, ENOMEM, ENOSPC, EOPNOTSUPP};
+use kernel::prelude::*;
+use kernel::sync::aref::ARef;
+use kernel::sync::{Arc, ArcBorrow, SpinLock};
+use kernel::virtio::{self, Device, DeviceId, Driver, Sg, Virtqueue, VirtqueueInfo};
+
+const VIRTIO_BLK_F_SIZE_MAX: u32 = 1;
+const VIRTIO_BLK_F_SEG_MAX: u32 = 2;
+const VIRTIO_BLK_F_GEOMETRY: u32 = 4;
+const VIRTIO_BLK_F_RO: u32 = 5;
+const VIRTIO_BLK_F_BLK_SIZE: u32 = 6;
+const VIRTIO_BLK_F_FLUSH: u32 = 9;
+const VIRTIO_BLK_F_TOPOLOGY: u32 = 10;
+const VIRTIO_BLK_F_CONFIG_WCE: u32 = 11;
+const VIRTIO_BLK_F_MQ: u32 = 12;
+
+/// Offsets in `struct virtio_blk_config`.
+mod config {
+    pub const CAPACITY: usize = 0;
+    pub const SIZE_MAX: usize = 8;
+    pub const SEG_MAX: usize = 12;
+    pub const BLK_SIZE: usize = 20;
+    pub const PHYSICAL_BLOCK_EXP: usize = 24;
+    pub const WCE: usize = 32;
+    pub const NUM_QUEUES: usize = 34;
+}
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
+
+const VIRTIO_BLK_S_OK: u8 = 0;
+const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+
+/// The maximum number of sg elements that fit into a virtqueue.
+const VIRTIO_BLK_MAX_SG_ELEMS: u32 = 32768;
+
+/// `struct virtio_blk_outhdr`: type, priority and sector, little-endian.
+const OUT_HDR_LEN: usize = 16;
+
+/// The queue names Linux makes with `snprintf("req.%u")`; Kestrel's
+/// queue names are static, so there are this many queues at most.
+const VQ_NAMES: [&CStr; 16] = [
+    c"req.0", c"req.1", c"req.2", c"req.3", c"req.4", c"req.5", c"req.6", c"req.7", c"req.8",
+    c"req.9", c"req.10", c"req.11", c"req.12", c"req.13", c"req.14", c"req.15",
+];
+
+/// Disk indices in use (Linux's `vd_index_ida`).
+static VD_INDEX_IDA: SpinLock<BTreeSet<u32>> = SpinLock::__new(BTreeSet::new());
+
+/// A request the device has: its buffer, and the request to end.
+struct VirtblkReq {
+    rq: ARef<Request<VirtioBlk>>,
+    /// Header, data and status, in that order.
+    buffer: Coherent<[u8]>,
+}
+
+/// What a virtqueue's callback shares with the queue's users (Linux's
+/// `struct virtio_blk_vq` but for the queue, which the callback is given).
+struct VirtioBlkVqState {
+    /// Requests the device has, by tag. Its lock is Linux's `vq->lock`.
+    inflight: SpinLock<BTreeMap<usize, VirtblkReq>>,
+}
+
+struct VirtioBlkVq {
+    vq: Virtqueue,
+    state: Arc<VirtioBlkVqState>,
+}
+
+/// The queue data of the disk (Linux's `struct virtio_blk`, but for the
+/// disk, which the device's data holds).
+struct VirtioBlkQueues {
+    vdev: ARef<Device>,
+    vqs: Vec<VirtioBlkVq>,
+    /// Largest data segment (`max_segment_size`).
+    max_segment_size: u32,
+    /// Most data segments in a request (`max_segments`).
+    max_segments: u32,
+}
+
+/// The driver's data for a device.
+struct VirtioBlkData {
+    index: u32,
+    disk: SpinLock<Option<GenDisk<VirtioBlk>>>,
+}
+
+impl Drop for VirtioBlkData {
+    fn drop(&mut self) {
+        VD_INDEX_IDA.lock().remove(&self.index);
+    }
+}
+
+/// The driver.
+struct VirtioBlk;
+
+fn virtblk_result(status: u8) -> Result {
+    match status {
+        VIRTIO_BLK_S_OK => Ok(()),
+        VIRTIO_BLK_S_UNSUPP => Err(EOPNOTSUPP),
+        _ => Err(EIO),
+    }
+}
+
+/// Fill the out header and find where the data goes: returns the
+/// buffer's layout (data length) and whether the device reads the data.
+fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Result<bool> {
+    let (kind, sector, out) = match req.op() {
+        ReqOp::Read => (VIRTIO_BLK_T_IN, req.sector(), false),
+        ReqOp::Write => (VIRTIO_BLK_T_OUT, req.sector(), true),
+        ReqOp::Flush => (VIRTIO_BLK_T_FLUSH, 0, false),
+    };
+    let mut header = [0u8; OUT_HDR_LEN];
+    header[0..4].copy_from_slice(&kind.to_le_bytes());
+    // ioprio stays 0: Kestrel's requests have no priorities.
+    header[8..16].copy_from_slice(&sector.to_le_bytes());
+    buffer.write_bytes(0, &header)?;
+    if out {
+        let mut data = alloc::vec![0; req.bytes() as usize];
+        req.with_data(|bytes| data.copy_from_slice(bytes));
+        buffer.write_bytes(OUT_HDR_LEN, &data)?;
+    }
+    Ok(out)
+}
+
+/// The data of a request as segments of at most `max_segment_size`.
+fn virtblk_map_data(
+    queues: &VirtioBlkQueues,
+    buffer: &Coherent<[u8]>,
+    bytes: usize,
+) -> Result<Vec<Sg>> {
+    let mut sgs = Vec::new();
+    let mut at = 0;
+    while at < bytes {
+        let len = (bytes - at).min(queues.max_segment_size as usize);
+        sgs.push(Sg::new(buffer, OUT_HDR_LEN + at, len)?);
+        at += len;
+    }
+    if sgs.len() > queues.max_segments as usize {
+        // Linux's block layer splits requests to the limits; Kestrel's
+        // does not know them.
+        return Err(EIO);
+    }
+    Ok(sgs)
+}
+
+/// Put the request on `vq`: header out, data out or in, status in.
+fn virtblk_add_req(
+    vq: &Virtqueue,
+    vbr: &VirtblkReq,
+    data: Vec<Sg>,
+    out: bool,
+    tag: usize,
+) -> Result {
+    let bytes = vbr.rq.bytes() as usize;
+    let out_hdr = Sg::new(&vbr.buffer, 0, OUT_HDR_LEN)?;
+    let in_hdr = Sg::new(&vbr.buffer, OUT_HDR_LEN + bytes, 1)?;
+    let (mut outs, mut ins) = (alloc::vec![out_hdr], Vec::new());
+    if out {
+        outs.extend(data);
+    } else {
+        ins.extend(data);
+    }
+    ins.push(in_hdr);
+    vq.add_sgs(&outs, &ins, tag)
+}
+
+/// The device is done with `vbr`: copy what it read and end the request
+/// with its status.
+fn virtblk_request_done(vbr: VirtblkReq) {
+    let bytes = vbr.rq.bytes() as usize;
+    let mut status = [0xff];
+    let mut result = vbr
+        .buffer
+        .read_bytes(OUT_HDR_LEN + bytes, &mut status)
+        .and_then(|()| virtblk_result(status[0]));
+    if result.is_ok() && vbr.rq.op() == ReqOp::Read {
+        let mut data = alloc::vec![0; bytes];
+        result = vbr.buffer.read_bytes(OUT_HDR_LEN, &mut data);
+        vbr.rq.with_data(|into| into.copy_from_slice(&data));
+    }
+    let VirtblkReq { rq, buffer } = vbr;
+    // The device has let go of the buffer.
+    drop(buffer);
+    if Request::end(rq, result).is_err() {
+        pr_err!("virtio_blk: a request is still referenced at its end\n");
+    }
+}
+
+/// The callback of each queue (Linux's `virtblk_done`).
+fn virtblk_done(state: &VirtioBlkVqState, vq: &Virtqueue) {
+    let mut done = Vec::new();
+    {
+        let mut inflight = state.inflight.lock();
+        loop {
+            vq.disable_cb();
+            while let Some((token, _len)) = vq.get_buf() {
+                match inflight.remove(&token) {
+                    Some(vbr) => done.push(vbr),
+                    None => pr_err!("virtio_blk: the device used unknown token {}\n", token),
+                }
+            }
+            if vq.enable_cb() {
+                break;
+            }
+        }
+    }
+    // Ended outside the queue's lock: ending wakes the submitters.
+    for vbr in done {
+        virtblk_request_done(vbr);
+    }
+}
+
+#[vtable]
+impl Operations for VirtioBlk {
+    type QueueData = Arc<VirtioBlkQueues>;
+
+    fn queue_rq(
+        queues: ArcBorrow<'_, VirtioBlkQueues>,
+        rq: ARef<Request<Self>>,
+        is_last: bool,
+    ) -> Result {
+        let qid = rq.hw_queue() as usize;
+        let vq = queues.vqs.get(qid).ok_or(EIO)?;
+        let bytes = rq.bytes() as usize;
+        let buffer = queues
+            .vdev
+            .dma()
+            .zeroed_slice::<u8>(OUT_HDR_LEN + bytes + 1)
+            .map_err(|_| ENOMEM)?;
+        let out = virtblk_setup_cmd(&rq, &buffer)?;
+        let data = virtblk_map_data(&queues, &buffer, bytes)?;
+        let tag = rq.tag() as usize;
+        let vbr = VirtblkReq { rq, buffer };
+
+        let notify = {
+            let mut inflight = vq.state.inflight.lock();
+            if let Err(err) = virtblk_add_req(&vq.vq, &vbr, data, out, tag) {
+                vq.vq.kick();
+                // Full for now: the request comes again after others end.
+                return Err(if err == ENOSPC { EBUSY } else { err });
+            }
+            inflight.insert(tag, vbr);
+            is_last && vq.vq.kick_prepare()
+        };
+        if notify {
+            vq.vq.notify();
+        }
+        Ok(())
+    }
+
+    fn commit_rqs(queues: ArcBorrow<'_, VirtioBlkQueues>) {
+        for vq in &queues.vqs {
+            let kick = {
+                let _inflight = vq.state.inflight.lock();
+                vq.vq.kick_prepare()
+            };
+            if kick {
+                vq.vq.notify();
+            }
+        }
+    }
+
+    fn complete(rq: ARef<Request<Self>>) {
+        // Linux's `virtblk_request_done` reads the status from the
+        // request's private data; Kestrel's requests have none, so
+        // `virtblk_done` ends each request itself and never hands one
+        // back through `Request::complete`.
+        let _ = Request::end(rq, Err(EIO));
+    }
+}
+
+/// `virtio_cread_feature` for a 32-bit field.
+fn cread32_feature(vdev: &Device<Core<'_>>, fbit: u32, offset: usize) -> Option<u32> {
+    vdev.has_feature(fbit).then(|| vdev.cread32(offset))
+}
+
+/// Make the queues (Linux's `init_vq`).
+fn init_vq(vdev: &Device<Core<'_>>) -> Result<Vec<VirtioBlkVq>> {
+    let mut num_vqs = 1u32;
+    if vdev.has_feature(VIRTIO_BLK_F_MQ) {
+        num_vqs = u32::from(vdev.cread16(config::NUM_QUEUES));
+        if num_vqs == 0 {
+            dev_err!(vdev.as_ref(), "MQ advertised but zero queues reported\n");
+            return Err(EINVAL);
+        }
+    }
+    let num_vqs = num_vqs
+        .min(kernel::cpu::nr_cpu_ids())
+        .min(VQ_NAMES.len() as u32) as usize;
+    dev_info!(vdev.as_ref(), "{}/0/0 default/read/poll queues\n", num_vqs);
+
+    let states: Vec<Arc<VirtioBlkVqState>> = (0..num_vqs)
+        .map(|_| {
+            Arc::new(
+                VirtioBlkVqState {
+                    inflight: SpinLock::__new(BTreeMap::new()),
+                },
+                GFP_KERNEL,
+            )
+        })
+        .collect::<core::result::Result<_, _>>()?;
+    let infos: Vec<VirtqueueInfo> = states
+        .iter()
+        .enumerate()
+        .map(|(i, state)| {
+            let state = state.clone();
+            let callback: virtio::Callback =
+                alloc::sync::Arc::new(move |vq: &Virtqueue| virtblk_done(&state, vq));
+            VirtqueueInfo {
+                name: Some(VQ_NAMES[i]),
+                callback: Some(callback),
+            }
+        })
+        .collect();
+    let vqs = vdev.find_vqs(&infos)?;
+    vqs.into_iter()
+        .zip(states)
+        .map(|(vq, state)| {
+            Ok(VirtioBlkVq {
+                vq: vq.ok_or(EINVAL)?,
+                state,
+            })
+        })
+        .collect()
+}
+
+/// Legacy naming scheme used for virtio devices: `vda` to `vdz`, then
+/// `vdaa` and so on.
+fn virtblk_name_format(prefix: &str, mut index: u32) -> alloc::string::String {
+    let base = u32::from(b'z' - b'a' + 1);
+    let mut letters = Vec::new();
+    loop {
+        letters.push(b'a' + (index % base) as u8);
+        if index < base {
+            break;
+        }
+        index = index / base - 1;
+    }
+    letters.reverse();
+    let mut name = alloc::string::String::from(prefix);
+    name.extend(letters.into_iter().map(char::from));
+    name
+}
+
+/// Whether the device has a write-back cache.
+fn virtblk_get_cache_mode(vdev: &Device<Core<'_>>) -> bool {
+    if vdev.has_feature(VIRTIO_BLK_F_CONFIG_WCE) {
+        vdev.cread8(config::WCE) != 0
+    } else {
+        // If WCE is not configurable and flush is not available, assume
+        // no writeback cache is in use.
+        vdev.has_feature(VIRTIO_BLK_F_FLUSH)
+    }
+}
+
+/// The disk's limits (Linux's `virtblk_read_limits`).
+struct Limits {
+    max_segments: u32,
+    max_segment_size: u32,
+    logical_block_size: u32,
+    physical_block_size: u32,
+}
+
+fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
+    // We need at least one SG element, whatever they say.
+    let sg_elems = cread32_feature(vdev, VIRTIO_BLK_F_SEG_MAX, config::SEG_MAX)
+        .filter(|&elems| elems != 0)
+        .unwrap_or(1)
+        .min(VIRTIO_BLK_MAX_SG_ELEMS - 2);
+    let max_size = cread32_feature(vdev, VIRTIO_BLK_F_SIZE_MAX, config::SIZE_MAX)
+        .map_or(u32::MAX, |size| size.max(512));
+    let logical_block_size = cread32_feature(vdev, VIRTIO_BLK_F_BLK_SIZE, config::BLK_SIZE)
+        .unwrap_or(kernel::block::SECTOR_SIZE);
+    let mut physical_block_size = logical_block_size;
+    if vdev.has_feature(VIRTIO_BLK_F_TOPOLOGY) {
+        let exp = vdev.cread8(config::PHYSICAL_BLOCK_EXP);
+        if exp != 0 && exp < 16 {
+            physical_block_size = logical_block_size << exp;
+        }
+    }
+    Limits {
+        max_segments: sg_elems,
+        max_segment_size: max_size,
+        logical_block_size,
+        physical_block_size,
+    }
+}
+
+kernel::virtio_device_table!(
+    ID_TABLE,
+    <VirtioBlk as Driver>::IdInfo,
+    [(DeviceId::new(virtio::id::BLOCK), ())]
+);
+
+impl Driver for VirtioBlk {
+    type IdInfo = ();
+    type Data<'bound> = VirtioBlkData;
+    const ID_TABLE: virtio::IdTable<()> = &ID_TABLE;
+    const FEATURES: &'static [u32] = &[
+        VIRTIO_BLK_F_SEG_MAX,
+        VIRTIO_BLK_F_SIZE_MAX,
+        VIRTIO_BLK_F_GEOMETRY,
+        VIRTIO_BLK_F_RO,
+        VIRTIO_BLK_F_BLK_SIZE,
+        VIRTIO_BLK_F_FLUSH,
+        VIRTIO_BLK_F_TOPOLOGY,
+        VIRTIO_BLK_F_CONFIG_WCE,
+        VIRTIO_BLK_F_MQ,
+    ];
+
+    fn probe<'bound>(
+        vdev: &'bound Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<VirtioBlkData, Error> + 'bound {
+        kernel::init::pin_init_from_fn(move || virtblk_probe(vdev))
+    }
+
+    fn unbind(_vdev: &Device<Core<'_>>, this: Pin<&VirtioBlkData>) {
+        // del_gendisk: no new requests. The bus resets the device next,
+        // and the queues and the requests still in them go with the data.
+        drop(this.disk.lock().take());
+    }
+}
+
+fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
+    let index = {
+        let mut ida = VD_INDEX_IDA.lock();
+        let index = (0..).find(|index| !ida.contains(index)).ok_or(ENOSPC)?;
+        ida.insert(index);
+        index
+    };
+    // Given back by the data's drop from here on.
+    let data = VirtioBlkData {
+        index,
+        disk: SpinLock::__new(None),
+    };
+
+    let vqs = init_vq(vdev)?;
+    // Default queue sizing is to fill the ring, but without indirect
+    // descriptors a request takes two (or more) descriptors.
+    let queue_depth = (vqs[0].vq.num_free() / 2).max(1);
+    let tag_set = Arc::pin_init(TagSet::new(vqs.len() as u32, queue_depth, 1), GFP_KERNEL)?;
+    let lim = virtblk_read_limits(vdev);
+    let capacity = vdev.cread64(config::CAPACITY);
+    let name = virtblk_name_format("vd", index);
+    let queues = Arc::new(
+        VirtioBlkQueues {
+            vdev: ARef::from(&**vdev),
+            vqs,
+            max_segment_size: lim.max_segment_size,
+            max_segments: lim.max_segments,
+        },
+        GFP_KERNEL,
+    )?;
+    let nblocks = capacity.div_ceil(u64::from(lim.logical_block_size >> 9));
+    dev_notice!(
+        vdev.as_ref(),
+        "[{}] {} {}-byte logical blocks ({} MiB)\n",
+        name,
+        nblocks,
+        lim.logical_block_size,
+        (capacity << 9) >> 20
+    );
+
+    // The queues are used from here on, by the partition scan.
+    vdev.device_ready();
+    let disk = GenDiskBuilder::new()
+        .rotational(true)
+        .logical_block_size(lim.logical_block_size)?
+        .physical_block_size(lim.physical_block_size)?
+        .capacity_sectors(capacity)
+        .read_only(vdev.has_feature(VIRTIO_BLK_F_RO))
+        .write_cache(virtblk_get_cache_mode(vdev))
+        .build(fmt!("{}", name), tag_set, queues)?;
+    *data.disk.lock() = Some(disk);
+    Ok(data)
+}
+
+kernel::module_virtio_driver! {
+    type: VirtioBlk,
+    name: "virtio_blk",
+    authors: ["Rusty Russell"],
+    description: "Virtio block driver",
+    license: "GPL",
+}

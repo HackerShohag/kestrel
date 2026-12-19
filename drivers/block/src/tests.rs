@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Host tests of the block drivers: `virtio_blk` against a simulated
+//! virtio block device (`kernel::virtio::fake`) over a byte array, used
+//! through Kestrel's block layer.
+
+use std::sync::{Arc, Mutex, Once};
+
+use kernel::sync::SpinLock;
+use kernel::virtio::{self, fake};
+use kestrel_blk::{BLOCK_SIZE, Disk, genhd};
+
+/// The simulated devices and disk names are shared: one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn start() -> std::sync::MutexGuard<'static, ()> {
+    static START: Once = Once::new();
+    START.call_once(|| crate::virtio_blk::THIS_MODULE.init());
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the simulated disk saw and holds.
+struct Image {
+    bytes: Vec<u8>,
+    /// Requests by (queue, type, sector, data bytes).
+    requests: Vec<(u16, u32, u64, usize)>,
+    /// Status to answer with instead of success.
+    fail: Option<u8>,
+}
+
+const F_SIZE_MAX: u64 = 1 << 1;
+const F_SEG_MAX: u64 = 1 << 2;
+const F_RO: u64 = 1 << 5;
+const F_BLK_SIZE: u64 = 1 << 6;
+const F_FLUSH: u64 = 1 << 9;
+const F_MQ: u64 = 1 << 12;
+
+/// A `sectors`-sector device with `features`, `queues` queues of
+/// `queue_size` entries and at most `seg_max` data segments.
+fn device(
+    sectors: u64,
+    features: u64,
+    queues: u16,
+    seg_max: u32,
+) -> (Arc<fake::Fake>, Arc<SpinLock<Image>>) {
+    let image = Arc::new(SpinLock::__new(Image {
+        bytes: vec![0; sectors as usize * 512],
+        requests: Vec::new(),
+        fail: None,
+    }));
+    let mut config = vec![0u8; 64];
+    config[0..8].copy_from_slice(&sectors.to_le_bytes());
+    config[12..16].copy_from_slice(&seg_max.to_le_bytes());
+    // A segment is at most a page, where SIZE_MAX is offered.
+    config[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    config[20..24].copy_from_slice(&512u32.to_le_bytes());
+    config[34..36].copy_from_slice(&queues.to_le_bytes());
+    let served = image.clone();
+    let fake = fake::add(fake::Description {
+        device_type: virtio::id::BLOCK,
+        features,
+        config,
+        queue_size: 16,
+        serve: Box::new(move |queue, read, room| {
+            let kind = u32::from_le_bytes(read[0..4].try_into().unwrap());
+            let sector = u64::from_le_bytes(read[8..16].try_into().unwrap());
+            let mut image = served.lock();
+            let at = sector as usize * 512;
+            let (reply, len) = match kind {
+                0 => {
+                    let len = room - 1;
+                    (image.bytes[at..at + len].to_vec(), len)
+                }
+                1 => {
+                    let data = &read[16..];
+                    image.bytes[at..at + data.len()].copy_from_slice(data);
+                    (Vec::new(), data.len())
+                }
+                _ => (Vec::new(), 0),
+            };
+            image.requests.push((queue, kind, sector, len));
+            let mut reply = reply;
+            reply.push(image.fail.unwrap_or(0));
+            reply
+        }),
+    });
+    (fake, image)
+}
+
+fn disk(name: &str) -> Disk {
+    Disk::new(genhd::find(name).expect("listed").device)
+}
+
+#[test]
+fn a_virtio_disk_is_read_written_and_flushed() {
+    let _serial = start();
+    let (fake, image) = device(256, F_SEG_MAX | F_BLK_SIZE | F_FLUSH, 1, 8);
+    assert_eq!(
+        fake.status() & virtio::status::DRIVER_OK,
+        virtio::status::DRIVER_OK
+    );
+    let disk = disk("vda");
+    assert_eq!(disk.blocks(), 256 * 512 / BLOCK_SIZE as u64);
+    image.lock().requests.clear();
+
+    disk.write(3, vec![0xa5; 2 * BLOCK_SIZE]).unwrap();
+    let start = 3 * BLOCK_SIZE;
+    assert!(
+        image.lock().bytes[start..start + 2 * BLOCK_SIZE]
+            .iter()
+            .all(|&b| b == 0xa5)
+    );
+    image.lock().bytes[7 * BLOCK_SIZE..8 * BLOCK_SIZE].fill(0x3c);
+    assert_eq!(disk.read(7, 1).unwrap(), vec![0x3c; BLOCK_SIZE]);
+    disk.flush().unwrap();
+    assert_eq!(
+        image.lock().requests,
+        [
+            (0, 1, 24, 2 * BLOCK_SIZE),
+            (0, 0, 56, BLOCK_SIZE),
+            (0, 4, 0, 0)
+        ],
+        "a write, a read and a flush, at 512-byte sectors"
+    );
+
+    image.lock().fail = Some(1);
+    assert_eq!(
+        disk.read(0, 1),
+        Err(kestrel_vfs::Errno::EIO),
+        "VIRTIO_BLK_S_IOERR"
+    );
+    image.lock().fail = Some(2);
+    assert_eq!(
+        disk.read(0, 1),
+        Err(kestrel_vfs::Errno::EOPNOTSUPP),
+        "VIRTIO_BLK_S_UNSUPP"
+    );
+    image.lock().fail = None;
+
+    fake.remove();
+    assert!(
+        genhd::find("vda").is_none(),
+        "unlisted when the device goes"
+    );
+    assert!(fake.resets() > 0, "the device was reset");
+    assert_eq!(
+        fake.status(),
+        virtio::status::ACKNOWLEDGE,
+        "and has no driver"
+    );
+    assert_eq!(disk.read(0, 1), Err(kestrel_vfs::Errno::ENXIO));
+}
+
+#[test]
+fn requests_go_to_the_queue_of_their_cpu_and_large_ones_are_refused() {
+    let _serial = start();
+    let (fake, image) = device(64, F_SEG_MAX | F_MQ, 2, 1);
+    assert_eq!(
+        fake.queues(),
+        1,
+        "one queue per CPU at most: the host has one"
+    );
+    let name = genhd::disks()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.name.starts_with("vd") && entry.parent.is_none())
+        .unwrap()
+        .name;
+    let disk = disk(&name);
+    disk.read(1, 1).unwrap();
+    assert_eq!(image.lock().requests.last().unwrap().0, 0);
+    // Without SIZE_MAX a request is one segment, which fits seg_max = 1.
+    disk.read(0, 4).unwrap();
+    fake.remove();
+
+    let (fake, image) = device(64, F_SEG_MAX | F_SIZE_MAX, 1, 2);
+    let name = genhd::disks()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.name.starts_with("vd") && entry.parent.is_none())
+        .unwrap()
+        .name;
+    let disk = self::disk(&name);
+    image.lock().requests.clear();
+    disk.read(0, 2).unwrap();
+    assert_eq!(
+        disk.read(0, 3),
+        Err(kestrel_vfs::Errno::EIO),
+        "three pages are three segments, more than the device takes"
+    );
+    assert_eq!(image.lock().requests.len(), 1, "the device never saw it");
+    fake.remove();
+}
+
+#[test]
+fn a_read_only_device_makes_a_read_only_disk_and_flushes_only_reach_a_write_cache() {
+    let _serial = start();
+    let (fake, image) = device(64, F_RO, 1, 0);
+    let name = genhd::disks()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.name.starts_with("vd") && entry.parent.is_none())
+        .unwrap()
+        .name;
+    let disk = disk(&name);
+    assert!(disk.read_only());
+    assert_eq!(
+        disk.write(0, vec![1; BLOCK_SIZE]),
+        Err(kestrel_vfs::Errno::EROFS)
+    );
+    image.lock().requests.clear();
+    disk.flush().unwrap();
+    assert!(
+        image.lock().requests.is_empty(),
+        "no FLUSH feature, no flush request"
+    );
+    fake.remove();
+}
+
+#[test]
+fn disks_are_named_as_linux_names_them() {
+    let _serial = start();
+    let (first, _) = device(8, 0, 1, 0);
+    let (second, _) = device(8, 0, 1, 0);
+    let names: Vec<String> = genhd::disks()
+        .into_iter()
+        .filter(|entry| entry.name.starts_with("vd"))
+        .map(|entry| entry.name)
+        .collect();
+    assert!(
+        names.contains(&"vda".into()) && names.contains(&"vdb".into()),
+        "{names:?}"
+    );
+    first.remove();
+    let (third, _) = device(8, 0, 1, 0);
+    assert!(genhd::find("vda").is_some(), "a freed index is used again");
+    second.remove();
+    third.remove();
+}

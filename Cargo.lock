@@ -20,6 +20,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-block-drivers"
+version = "0.1.0"
+dependencies = [
+ "kestrel-blk",
+ "kestrel-rfl",
+ "kestrel-vfs",
+]
+
+[[package]]
 name = "kestrel-boot"
 version = "0.1.0"
 dependencies = [
@@ -125,6 +134,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-async",
  "kestrel-blk",
+ "kestrel-block-drivers",
  "kestrel-cap",
  "kestrel-core",
  "kestrel-cpufreq",
