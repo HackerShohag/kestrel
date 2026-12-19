@@ -55,6 +55,8 @@ use crate::init::PinInit;
 use crate::str::{CStr, CString};
 use crate::sync::aref::{ARef, AlwaysRefCounted};
 
+#[cfg(not(target_os = "none"))]
+pub mod fake;
 pub mod ring;
 
 pub use ring::{Callback, Sg, Virtqueue};
