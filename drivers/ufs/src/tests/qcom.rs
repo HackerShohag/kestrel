@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use std::boxed::Box;
 
 use kernel::device::Core;
 use kernel::device::property::FwNode;

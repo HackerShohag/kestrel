@@ -5,6 +5,7 @@
 //! Host tests of the Qualcomm SPMI PMIC driver on a controller whose
 //! slaves are memory.
 
+use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

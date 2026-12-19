@@ -6,6 +6,7 @@
 //! behind a simulated SPMI controller. The key's interrupt comes from a
 //! GIC here, so that the test can raise it.
 
+use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

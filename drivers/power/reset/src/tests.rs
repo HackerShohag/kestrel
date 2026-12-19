@@ -5,6 +5,7 @@
 //! Host tests of the PON driver and reboot modes, on a PMIC whose
 //! registers are memory behind a simulated SPMI controller.
 
+use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

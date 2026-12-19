@@ -5,6 +5,7 @@
 //! Host tests of `gpio-keys` on a simulated GPIO chip whose lines are
 //! levels the test sets, and whose interrupts it raises.
 
+use std::boxed::Box;
 use std::sync::Mutex;
 
 use alloc::sync::Arc;

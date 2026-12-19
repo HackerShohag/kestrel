@@ -6,6 +6,7 @@
 //! behind a simulated SPMI controller, which is also the interrupt
 //! controller the pins' interrupts go to.
 
+use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

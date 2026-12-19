@@ -14,7 +14,7 @@ use core::fmt;
 use core::ops::{BitAnd, BitOr, Deref, DerefMut, Not};
 use core::pin::Pin;
 
-use rust_alloc::boxed::Box;
+use rust_alloc::boxed::Box as HeapBox;
 use rust_alloc::vec::Vec;
 
 use crate::init::{Init, PinInit};
@@ -94,17 +94,21 @@ pub mod allocator {
 }
 
 /// A box on Kestrel's heap.
-pub struct KBox<T: ?Sized>(Box<T>);
+pub struct KBox<T: ?Sized>(HeapBox<T>);
 
 /// The same as [`KBox`] here.
 pub type VBox<T> = KBox<T>;
 /// The same as [`KBox`] here.
 pub type KVBox<T> = KBox<T>;
+/// Linux's `Box<T, A>`, a box from allocator `A`. Kestrel has one heap,
+/// so the box is a [`KBox`] and takes no allocator: `Box::new(value,
+/// GFP_KERNEL)` is `KBox::new`.
+pub type Box<T> = KBox<T>;
 
 impl<T> KBox<T> {
     /// Box `value`.
     pub fn new(value: T, _flags: Flags) -> Result<KBox<T>, AllocError> {
-        Ok(KBox(Box::new(value)))
+        Ok(KBox(HeapBox::new(value)))
     }
 
     /// Box and pin `value`.
@@ -163,12 +167,12 @@ impl<T> KBox<T> {
 
 impl<T: ?Sized> KBox<T> {
     /// The standard box inside, for code that needs one.
-    pub fn into_box(this: KBox<T>) -> Box<T> {
+    pub fn into_box(this: KBox<T>) -> HeapBox<T> {
         this.0
     }
 
     /// Wrap a standard box.
-    pub fn from_box(boxed: Box<T>) -> KBox<T> {
+    pub fn from_box(boxed: HeapBox<T>) -> KBox<T> {
         KBox(boxed)
     }
 }

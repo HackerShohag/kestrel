@@ -4138,6 +4138,7 @@ kernel::module_platform_driver! {
 
 #[cfg(test)]
 mod tests {
+    use std::boxed::Box;
     use std::collections::BTreeSet;
 
     use kernel::clk::provider::{lookup, of_clk_get};

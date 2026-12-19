@@ -10,7 +10,7 @@ pub use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
 pub use macros::{fmt, pin_data, pinned_drop, vtable};
 
-pub use crate::alloc::{KBox, KVBox, KVVec, KVec, VBox, VVec, flags::*};
+pub use crate::alloc::{Box, KBox, KVBox, KVVec, KVec, VBox, VVec, flags::*};
 pub use crate::error::{Error, Result, code::*};
 pub use crate::init::{InPlaceInit, Init, PinInit, PinnedDrop, Zeroable};
 pub use crate::str::{CStr, CStrExt as _, CString};

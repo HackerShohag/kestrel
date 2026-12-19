@@ -2,6 +2,7 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
+use std::boxed::Box;
 use std::sync::Arc;
 
 use kernel::device::Core;

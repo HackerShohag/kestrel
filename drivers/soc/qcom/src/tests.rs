@@ -5,6 +5,7 @@
 //! Host tests of the RSC and the RPMh client API against a simulated
 //! RSC.
 
+use std::boxed::Box;
 use std::sync::Mutex;
 
 use kernel::device::Core;

@@ -5,6 +5,7 @@
 //! Host tests of the GENI I2C driver against a simulated QUP whose engine
 //! runs the I2C firmware, with chips on its bus.
 
+use std::boxed::Box;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

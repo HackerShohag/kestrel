@@ -17,6 +17,7 @@ pub static MODULES: &[&kernel::ThisModule] = &[&rpmhpd::THIS_MODULE];
 
 #[cfg(test)]
 mod tests {
+    use std::boxed::Box;
     use std::sync::Arc;
 
     use kernel::device::Core;

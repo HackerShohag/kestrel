@@ -5,6 +5,7 @@
 //! Host tests of the SDM845 TLMM against a simulated register range.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::boxed::Box;
 
 use kernel::device::Core;
 use kernel::device::property::FwNode;

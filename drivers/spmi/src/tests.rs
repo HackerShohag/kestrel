@@ -6,6 +6,7 @@
 //! with one PMIC behind it.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::boxed::Box;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

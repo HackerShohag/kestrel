@@ -5,6 +5,7 @@
 //! Host tests of the GENI wrapper and its serial engine helpers against a
 //! simulated QUP.
 
+use std::boxed::Box;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
