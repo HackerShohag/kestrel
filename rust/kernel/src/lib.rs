@@ -45,6 +45,7 @@ pub mod acpi;
 pub mod alloc;
 pub mod block;
 pub mod clk;
+pub mod configfs;
 pub mod cpu;
 pub mod cpufreq;
 pub mod cpumask;

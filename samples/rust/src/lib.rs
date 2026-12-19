@@ -21,6 +21,8 @@ pub mod rust_driver_platform;
 pub mod rust_driver_i2c;
 #[rustfmt::skip]
 pub mod rust_i2c_client;
+#[rustfmt::skip]
+pub mod rust_configfs;
 
 #[cfg(test)]
 mod tests {
@@ -190,5 +192,108 @@ mod tests {
             "[info] rust_driver_i2c 0-0030: Unbind Rust I2C driver sample.",
         ];
         assert_eq!(log, expected);
+    }
+
+    /// What a read of the file gives.
+    fn read(file: &std::sync::Arc<dyn kestrel_vfs::Inode>) -> String {
+        let mut buffer = [0u8; 4096];
+        let len = file.read_at(0, &mut buffer).unwrap();
+        String::from_utf8(buffer[..len].to_vec()).unwrap()
+    }
+
+    /// The configfs sample's tree, as a shell sees it: `cat` its
+    /// attributes, `echo` into `bar`, `mkdir` a child and a grandchild
+    /// (but nothing below that), `rmdir` them; then the module ends and
+    /// its directory goes.
+    #[test]
+    fn linux_configfs_sample_makes_its_tree() {
+        use kestrel_vfs::{Errno, FileType};
+        let _log = LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::rust_configfs::THIS_MODULE.start().unwrap();
+        let root = kernel::configfs::root();
+        let subsystem = root.lookup("rust_configfs").unwrap();
+        let names: Vec<String> = (0..)
+            .map_while(|index| subsystem.read_dir(index).unwrap())
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, [".", "..", "message", "bar"]);
+
+        let message = subsystem.lookup("message").unwrap();
+        assert_eq!(read(&message), "Hello World\n");
+        assert_eq!(message.metadata().permissions, 0o444);
+        assert_eq!(message.write_at(0, b"x"), Err(Errno::EACCES));
+        let bar = subsystem.lookup("bar").unwrap();
+        assert_eq!(bar.metadata().permissions, 0o644);
+        assert_eq!(read(&bar), "");
+        bar.truncate(0).unwrap();
+        assert_eq!(bar.write_at(0, b"kestrel\n"), Ok(8));
+        assert_eq!(read(&bar), "kestrel\n");
+
+        // No files and no nodes of one's own.
+        assert_eq!(
+            subsystem
+                .create("file", FileType::Regular, 0o644, (0, 0))
+                .err(),
+            Some(Errno::EACCES)
+        );
+        let child = subsystem
+            .create("child", FileType::Directory, 0o755, (0, 0))
+            .unwrap();
+        assert_eq!(
+            subsystem
+                .create("child", FileType::Directory, 0o755, (0, 0))
+                .err(),
+            Some(Errno::EEXIST)
+        );
+        assert_eq!(read(&child.lookup("baz").unwrap()), "Hello Baz\n");
+        let grandchild = child
+            .create("grandchild", FileType::Directory, 0o755, (0, 0))
+            .unwrap();
+        assert_eq!(read(&grandchild.lookup("gc").unwrap()), "Hello GC\n");
+        assert_eq!(
+            grandchild
+                .create("deeper", FileType::Directory, 0o755, (0, 0))
+                .err(),
+            Some(Errno::EPERM)
+        );
+        assert_eq!(subsystem.unlink("child", true), Err(Errno::ENOTEMPTY));
+        assert_eq!(child.unlink("baz", false), Err(Errno::EPERM));
+        child.unlink("grandchild", true).unwrap();
+        subsystem.unlink("child", true).unwrap();
+        assert_eq!(subsystem.lookup("child").err(), Some(Errno::ENOENT));
+        // The kernel's to take away, not the user's.
+        assert_eq!(root.unlink("rust_configfs", true), Err(Errno::EPERM));
+        assert_eq!(
+            crate::rust_configfs::THIS_MODULE.start(),
+            Err(kernel::error::code::EBUSY)
+        );
+
+        crate::rust_configfs::THIS_MODULE.exit();
+        assert_eq!(root.lookup("rust_configfs").err(), Some(Errno::ENOENT));
+        // A directory still open after its subsystem ended makes nothing.
+        assert_eq!(
+            subsystem
+                .create("late", FileType::Directory, 0o755, (0, 0))
+                .err(),
+            Some(Errno::ENOENT)
+        );
+        let log: Vec<String> = kernel::print::take_log()
+            .into_iter()
+            .filter(|line| {
+                line.contains("Show") || line.contains("Store") || line.contains("configfs")
+            })
+            .collect();
+        assert_eq!(
+            log,
+            [
+                "[info] rust_configfs: Rust configfs sample (init)",
+                "[info] rust_configfs: Show message",
+                "[info] rust_configfs: Show bar",
+                "[info] rust_configfs: Store bar",
+                "[info] rust_configfs: Show bar",
+                "[info] rust_configfs: Show baz",
+                "[info] rust_configfs: Show grand child",
+            ]
+        );
     }
 }
