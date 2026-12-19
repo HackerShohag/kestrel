@@ -307,25 +307,31 @@ impl<T: ?Sized> Mutex<T> {
 /// or a variable.
 #[macro_export]
 macro_rules! new_mutex {
-    ($value:expr $(, $name:literal)? $(,)?) => {
+    ($value:expr $(, $name:literal)? $(,)?) => {{
+        // Made here, as Linux's macro takes it: a `?` inside returns from
+        // the function that writes the macro.
+        let value = $value;
         $crate::init::pin_init_from_fn(move || {
             ::core::result::Result::Ok::<_, ::core::convert::Infallible>(
-                $crate::sync::Mutex::__new($value),
+                $crate::sync::Mutex::__new(value),
             )
         })
-    };
+    }};
 }
 
 /// A [`SpinLock`] around a value.
 #[macro_export]
 macro_rules! new_spinlock {
-    ($value:expr $(, $name:literal)? $(,)?) => {
+    ($value:expr $(, $name:literal)? $(,)?) => {{
+        // Made here, as Linux's macro takes it: a `?` inside returns from
+        // the function that writes the macro.
+        let value = $value;
         $crate::init::pin_init_from_fn(move || {
             ::core::result::Result::Ok::<_, ::core::convert::Infallible>(
-                $crate::sync::SpinLock::__new($value),
+                $crate::sync::SpinLock::__new(value),
             )
         })
-    };
+    }};
 }
 
 /// A queue of tasks waiting for a condition, which whoever changes the

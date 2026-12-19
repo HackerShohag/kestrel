@@ -64,6 +64,7 @@ pub mod irq;
 pub mod module;
 pub mod of;
 pub mod opp;
+pub mod page;
 pub mod pci;
 pub mod phy;
 pub mod pinctrl;

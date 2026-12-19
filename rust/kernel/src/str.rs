@@ -98,6 +98,70 @@ impl crate::fmt::Display for CString {
     }
 }
 
+impl<'a> TryFrom<&'a CStr> for CString {
+    type Error = AllocError;
+
+    fn try_from(text: &'a CStr) -> core::result::Result<CString, AllocError> {
+        text.to_cstring()
+    }
+}
+
+/// Formats into a byte buffer, as Linux's `kernel::str::Formatter`: a
+/// write that does not fit fails with `fmt::Error`, and what fit stays.
+pub struct Formatter<'a> {
+    buffer: &'a mut [u8],
+    written: usize,
+}
+
+impl<'a> Formatter<'a> {
+    /// A formatter that writes into `buffer` from its start.
+    pub fn new(buffer: &'a mut [u8]) -> Formatter<'a> {
+        Formatter { buffer, written: 0 }
+    }
+
+    /// How many bytes were written.
+    pub fn bytes_written(&self) -> usize {
+        self.written
+    }
+}
+
+impl Write for Formatter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = self.buffer.len() - self.written;
+        let len = text.len().min(room);
+        self.buffer[self.written..self.written + len].copy_from_slice(&text.as_bytes()[..len]);
+        self.written += len;
+        if len < text.len() {
+            Err(fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Linux's `kstrtobool`: `y`, `t`, `1`, `e` (enabled) and `on` are true,
+/// `n`, `f`, `0`, `d` (disabled) and `off` false, in either case; only
+/// the first two bytes count. Anything else is `EINVAL`.
+pub fn kstrtobool(text: &CStr) -> Result<bool> {
+    kstrtobool_bytes(text.to_bytes())
+}
+
+/// [`kstrtobool`] of bytes (what a sysfs or configfs file was given).
+pub fn kstrtobool_bytes(bytes: &[u8]) -> Result<bool> {
+    let first = bytes.first().copied().unwrap_or(0);
+    let second = bytes.get(1).copied().unwrap_or(0);
+    match first.to_ascii_lowercase() {
+        b'e' | b'y' | b't' | b'1' => Ok(true),
+        b'd' | b'n' | b'f' | b'0' => Ok(false),
+        b'o' => match second.to_ascii_lowercase() {
+            b'n' => Ok(true),
+            b'f' => Ok(false),
+            _ => Err(EINVAL),
+        },
+        _ => Err(EINVAL),
+    }
+}
+
 /// Linux's `c_str!("text")`: a `&'static CStr`. New code writes
 /// `c"text"`.
 #[macro_export]
@@ -115,6 +179,45 @@ macro_rules! c_str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kstrtobool_reads_what_linux_reads() {
+        for yes in [&b"1"[..], b"y\n", b"Yes", b"true", b"on", b"ON", b"enable"] {
+            assert_eq!(kstrtobool_bytes(yes), Ok(true), "{yes:?}");
+        }
+        for no in [
+            &b"0"[..],
+            b"n",
+            b"No",
+            b"false",
+            b"off",
+            b"OFF\n",
+            b"disable",
+        ] {
+            assert_eq!(kstrtobool_bytes(no), Ok(false), "{no:?}");
+        }
+        for neither in [&b""[..], b"2", b"o", b"ox", b"\n", b"maybe"] {
+            assert_eq!(kstrtobool_bytes(neither), Err(EINVAL), "{neither:?}");
+        }
+        assert_eq!(kstrtobool(c"y"), Ok(true));
+    }
+
+    #[test]
+    fn a_formatter_fails_when_full_and_keeps_what_fit() {
+        let mut page = [0u8; 8];
+        let mut writer = Formatter::new(&mut page);
+        assert!(write!(writer, "{}\n", 4096).is_ok());
+        assert_eq!(writer.bytes_written(), 5);
+        assert!(writer.write_str("long").is_err());
+        assert_eq!(writer.bytes_written(), 8);
+        assert_eq!(&page, b"4096\nlon");
+    }
+
+    #[test]
+    fn a_cstring_from_a_cstr() {
+        let owned: CString = c"rnull".try_into().unwrap();
+        assert_eq!(owned.to_bytes(), b"rnull");
+    }
     use crate::fmt::Adapter;
 
     #[test]
