@@ -18,6 +18,11 @@ use kestrel_vfs::{FileType, Vfs, cpio, ramfs};
 
 static ROOT: Once<Vfs> = Once::new();
 static DATA: Once<Lfs> = Once::new();
+/// The file system `root=` names, once mounted.
+static ROOT_DISK: Once<Lfs> = Once::new();
+
+/// Page cache blocks for the root disk: 16 MiB.
+const ROOT_CACHE: usize = 4096;
 
 /// The RAM disk behind `/data`: 32 MiB. Memory is taken only as it is
 /// written.
@@ -47,6 +52,53 @@ pub fn mount() {
         ),
         Err(error) => warn!("root file system: the initramfs is damaged ({error:?})"),
     }
+}
+
+/// Mount the disk `root=` names (`/dev/vda`, or just `vda`) on `/root`
+/// and move `/dev`, `/proc`, `/sys` and `/data` there, as Linux's
+/// `prepare_namespace` does; returns `/root`, the directory to start
+/// init in as its root. The disk holds Kestrel's log-structured file
+/// system; `ro` on the command line mounts it read-only. Needs the
+/// drivers started.
+pub fn mount_root(
+    device: &str,
+    read_only: bool,
+) -> Result<Arc<kestrel_vfs::Location>, alloc::string::String> {
+    use alloc::format;
+    let name = device.strip_prefix("/dev/").unwrap_or(device);
+    let entry = kestrel_blk::genhd::find(name).ok_or_else(|| format!("no disk {name}"))?;
+    let disk = Arc::new(Disk::new(entry.device));
+    let fs = Lfs::mount(disk, ROOT_CACHE, cpu::present_count())
+        .map_err(|error| format!("{name} holds no file system Kestrel mounts ({error:?})"))?;
+    let vfs = root();
+    let top = vfs.root();
+    let fail = |what: &str, error: kestrel_vfs::Errno| format!("{what}: {error:?}");
+    if vfs.stat(&top, "/root", true).is_err() {
+        vfs.make_node(&top, "/root", FileType::Directory, 0o700, (0, 0))
+            .map_err(|error| fail("/root", error))?;
+    }
+    let disk_root = fs.root();
+    vfs.mount_with(&top, "/root", disk_root, read_only)
+        .map_err(|error| fail("mounting /root", error))?;
+    ROOT_DISK.call_once(|| fs);
+    for place in ["/dev", "/proc", "/sys", "/data"] {
+        let moved = format!("/root{place}");
+        if vfs.stat(&top, &moved, true).is_err() {
+            kestrel_core::warn!("root: {name} has no {place}; it stays out of sight");
+            continue;
+        }
+        let mounted = vfs
+            .resolve(&top, place, true)
+            .map_err(|error| fail(place, error))?;
+        vfs.mount(&top, &moved, mounted.inode().clone())
+            .map_err(|error| fail(&moved, error))?;
+    }
+    info!(
+        "root: {name}, log-structured file system{}",
+        if read_only { ", read-only" } else { "" }
+    );
+    vfs.resolve(&top, "/root", true)
+        .map_err(|error| fail("/root", error))
 }
 
 /// Make a RAM disk, put a new file system on it and mount it at `/data`.

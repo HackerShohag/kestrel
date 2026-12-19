@@ -1025,10 +1025,26 @@ impl Process {
     /// Load the program `program.path` (resolved from `cwd`) into a new
     /// process, ready to run. It has no parent: nobody waits for it.
     pub fn start(vfs: &'static Vfs, cwd: Arc<Location>, program: Program<'_>) -> Result<Process> {
+        Process::start_in(vfs, None, cwd, program)
+    }
+
+    /// [`start`](Process::start), with `root` as the process's root
+    /// directory, as if it had called `chroot` (where Linux's boot puts
+    /// the root file system it mounted on `/root`).
+    pub fn start_in(
+        vfs: &'static Vfs,
+        root: Option<Arc<Location>>,
+        cwd: Arc<Location>,
+        program: Program<'_>,
+    ) -> Result<Process> {
         let first_tree = crate::namespace::started_in(vfs);
+        let creds = Credentials {
+            root: root.clone().map(kestrel_vfs::Root),
+            ..kestrel_vfs::permission::ROOT
+        };
         let loaded = load(
             vfs,
-            &kestrel_vfs::permission::ROOT,
+            &creds,
             &cwd,
             program.path,
             program.arguments,
@@ -1054,6 +1070,7 @@ impl Process {
             actions,
             0o022,
         );
+        *group.root.lock() = root.map(kestrel_vfs::Root);
         publish(&shared, &group, program.path, program.arguments);
         Ok(Process {
             vfs,

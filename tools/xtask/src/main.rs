@@ -974,20 +974,50 @@ fn test(mut options: Options) -> Result<()> {
     // (`KESTREL-TYPE`, answered by `boot_once`).
     let cmdline = options.cmdline.take().unwrap_or_default();
     options.cmdline = Some(format!("{cmdline} typist").trim().to_string());
-    let options = &options;
-    let image = build(options)?;
+    let image = build(&options)?;
+    boot_until(&options, &image, PASS_MARKER)?;
+    println!("xtask: self-test passed");
+    // A second boot, as a machine whose root is on a disk boots: the
+    // virtio disk `qemu` gives the machine holds BusyBox and a script
+    // that runs as init.
+    if busybox::built(&workspace_root(), options.arch)?.is_none() {
+        println!(
+            "xtask: BusyBox is not built (`cargo xtask busybox`); the boot from the disk is skipped"
+        );
+        return Ok(());
+    }
+    options.cmdline = Some(
+        format!("{cmdline} root=/dev/vda init={}", disk::ROOT_TEST)
+            .trim()
+            .to_string(),
+    );
+    let image = build(&options)?;
+    let booted = boot_until(&options, &image, ROOT_MARKER);
+    // Leave the self-test's command line behind in the boot image.
+    options.cmdline = Some(format!("{cmdline} typist").trim().to_string());
+    build(&options)?;
+    booted?;
+    println!("xtask: BusyBox booted from the virtio disk");
+    Ok(())
+}
+
+/// What the script on the disk prints when it ran as init and every check
+/// held.
+const ROOT_MARKER: &str = "KESTREL-ROOT: PASS";
+
+/// Boot `image` and require that the kernel prints `marker` and stops
+/// with the success status; a firmware that stalls is given a few tries.
+fn boot_until(options: &Options, image: &Path, marker: &str) -> Result<()> {
     for attempt in 1..=FIRMWARE_ATTEMPTS {
-        match boot_once(options, &image)? {
+        match boot_once(options, image)? {
             Boot::FirmwareStalled => println!(
                 "\nxtask: the firmware did not start the loader within {} s (attempt {attempt} of {FIRMWARE_ATTEMPTS})",
                 FIRMWARE_TIMEOUT.as_secs()
             ),
             Boot::TimedOut => return Err(format!("timed out after {} s", TEST_TIMEOUT.as_secs())),
             Boot::Exited(status, output) => {
-                if !output.contains(PASS_MARKER) {
-                    return Err(format!(
-                        "the kernel did not print `{PASS_MARKER}` ({status})"
-                    ));
+                if !output.contains(marker) {
+                    return Err(format!("the kernel did not print `{marker}` ({status})"));
                 }
                 let success = options.arch.qemu_status(KERNEL_SUCCESS);
                 if status.code() != Some(success) {
@@ -995,7 +1025,6 @@ fn test(mut options: Options) -> Result<()> {
                         "qemu exited with {status}, expected status {success}"
                     ));
                 }
-                println!("xtask: self-test passed");
                 return Ok(());
             }
         }

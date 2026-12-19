@@ -88,10 +88,13 @@ fn main() {
     // from an initramfs. Not `init=`: Linux ignores that with an
     // initramfs, and boot loaders add it for their own system (the
     // OnePlus 6's adds `init=/init`). It runs on the
-    // console instead of the self-test.
-    let code = match option("rdinit=") {
-        Some(path) => run_init(path),
-        None => run_selftest(),
+    // console instead of the self-test. Without it, `root=DISK` makes the
+    // disk the root file system and runs `init=` from there (by default
+    // `/sbin/init`), as Linux does when the initramfs has no init.
+    let code = match (option("rdinit="), option("root=")) {
+        (Some(path), _) => run_init(path, None),
+        (None, Some(device)) => run_init(option("init=").unwrap_or("/sbin/init"), Some(device)),
+        (None, None) => run_selftest(),
     };
 
     // On a machine with nobody to report an exit status to, restarting
@@ -195,8 +198,9 @@ fn run_selftest() -> ExitCode {
 }
 
 /// Run the program `path` from the root file system on the console, and
-/// wait for it to end.
-fn run_init(path: &'static str) -> ExitCode {
+/// wait for it to end. With `root`, the root file system is that disk's
+/// (see [`rootfs::mount_root`]).
+fn run_init(path: &'static str, root: Option<&'static str>) -> ExitCode {
     use alloc::sync::Arc;
     use kestrel_linux::file::{Console, Files};
     use kestrel_linux::process::{Exit, Process, Program};
@@ -215,6 +219,14 @@ fn run_init(path: &'static str) -> ExitCode {
     // stand-in queue makes it move the running task around.
     kestrel_linux::console::start_input();
     let vfs = rootfs::root();
+    let root = match root.map(|device| rootfs::mount_root(device, flag("ro"))) {
+        None => None,
+        Some(Ok(root)) => Some(root),
+        Some(Err(why)) => {
+            kestrel_core::warn!("cannot mount the root file system: {why}");
+            return ExitCode::Failure;
+        }
+    };
     let mut files = Files::default();
     for _ in 0..3 {
         if files.add(Arc::new(Console), false).is_err() {
@@ -234,7 +246,8 @@ fn run_init(path: &'static str) -> ExitCode {
         files,
     };
     info!("running {path}");
-    let process = match Process::start(vfs, vfs.root(), program) {
+    let cwd = root.clone().unwrap_or_else(|| vfs.root());
+    let process = match Process::start_in(vfs, root, cwd, program) {
         Ok(process) => process,
         Err(error) => {
             kestrel_core::warn!("cannot run {path}: {error:?}");
@@ -269,6 +282,11 @@ pub(crate) fn option(name: &str) -> Option<&'static str> {
     boot::cmdline()
         .split_whitespace()
         .find_map(|word| word.strip_prefix(name))
+}
+
+/// Whether the command line has the word `name` on its own.
+fn flag(name: &str) -> bool {
+    boot::cmdline().split_whitespace().any(|word| word == name)
 }
 
 /// Bring the kernel down in the way `kind` names.
