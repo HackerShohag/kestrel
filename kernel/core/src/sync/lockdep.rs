@@ -331,10 +331,14 @@ mod checker {
         };
         let irq = IrqGuard::new();
         let cpu = cpu::local(&irq);
-        if could_block && cpu.lock_stack.held().1 > 0 {
+        let (spinning, held) = cpu.lock_stack.held();
+        if could_block && held > 0 {
+            // The innermost spin lock is the one to look for in the caller.
             violation(format_args!(
-                "the blocking lock created at {} is taken while a spin lock is held",
-                site_of(id)
+                "the blocking lock created at {} is taken while a spin lock is held \
+                 (the last one taken was created at {})",
+                site_of(id),
+                site_of(spinning[held - 1])
             ));
         }
         task::with_lock_stack(cpu, |stack| {
