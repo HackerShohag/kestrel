@@ -450,6 +450,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio::the_entropy_device_gives_random_bytes,
     ),
     (
+        "virtio-blk: BusyBox runs from a virtio disk",
+        virtio_blk::busybox_runs_from_a_virtio_disk,
+    ),
+    (
         "busybox: a disk reads through /dev/sda",
         busybox::a_disk_reads_through_dev_sda,
     ),
@@ -526,6 +530,7 @@ mod tty;
 mod ufs;
 mod user;
 mod virtio;
+mod virtio_blk;
 
 fn boot_info() -> Result<(), String> {
     let info = boot::boot_info();
