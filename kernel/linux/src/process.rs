@@ -8086,6 +8086,8 @@ impl Process {
                     Self::new_tmpfs(core::str::from_utf8(&options).unwrap_or(""))
                 }
                 b"proc" => crate::procfs::new(crate::namespace::initial_vfs()),
+                // One tree, wherever it is mounted, as on Linux.
+                b"configfs" => kernel::configfs::root(),
                 b"ext2" => {
                     let source = self.path(source)?;
                     self.mount_ext2(&source)?
@@ -8188,6 +8190,7 @@ impl Process {
                 let root = match kind {
                     mountapi::Kind::Tmpfs => Self::new_tmpfs(&context.options()),
                     mountapi::Kind::Proc => crate::procfs::new(crate::namespace::initial_vfs()),
+                    mountapi::Kind::Configfs => kernel::configfs::root(),
                     mountapi::Kind::Ext2 => {
                         let source = context.source().ok_or(Errno::EINVAL)?;
                         self.mount_ext2(&source)?

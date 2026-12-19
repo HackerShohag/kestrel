@@ -251,6 +251,16 @@ pub fn mount_system() {
             )?
             .write(list.as_bytes())?;
         }
+        // configfs, where user space makes kernel objects (rnull's
+        // disks), where Linux's distributions mount it.
+        vfs.make_node(
+            &top,
+            "/sys/kernel/config",
+            FileType::Directory,
+            0o755,
+            (0, 0),
+        )?;
+        vfs.mount(&top, "/sys/kernel/config", kernel::configfs::root())?;
         Ok(())
     })();
     match result {

@@ -35,6 +35,8 @@ pub enum Target {
 pub enum Kind {
     Tmpfs,
     Proc,
+    /// The kernel's one configfs tree.
+    Configfs,
     /// Mounted from the block device the `source` option names.
     Ext2,
 }
@@ -45,6 +47,7 @@ impl Kind {
         match name {
             b"tmpfs" | b"ramfs" => Ok(Kind::Tmpfs),
             b"proc" => Ok(Kind::Proc),
+            b"configfs" => Ok(Kind::Configfs),
             b"ext2" => Ok(Kind::Ext2),
             _ => Err(Errno::ENODEV),
         }

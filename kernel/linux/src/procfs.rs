@@ -234,6 +234,7 @@ fn fs_name(magic: u64) -> &'static str {
         0x8584_58f6 => "ramfs",
         0x0102_1994 => "tmpfs",
         0x4b4c_4653 => "kestrel-lfs",
+        kernel::configfs::CONFIGFS_MAGIC => "configfs",
         MAGIC => "proc",
         _ => "unknown",
     }
@@ -551,9 +552,9 @@ impl ProcInode {
                 );
             }
             "partitions" => out.push_str(&crate::blockdev::partitions()),
-            "filesystems" => {
-                out.push_str("nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\n\tkestrel-lfs\n\text2\n")
-            }
+            "filesystems" => out.push_str(
+                "nodev\tramfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tconfigfs\n\tkestrel-lfs\n\text2\n",
+            ),
             _ => {}
         }
     }
