@@ -259,7 +259,9 @@ fn is_copyright_line(line: &str) -> bool {
     line.split_once(COPYRIGHT_MARK).is_some_and(|(_, rest)| {
         rest.starts_with('(')
             || rest.starts_with(|c: char| c.is_ascii_digit())
-            || rest.split(|c: char| !c.is_ascii_alphanumeric()).any(is_year)
+            || rest
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(is_year)
     })
 }
 

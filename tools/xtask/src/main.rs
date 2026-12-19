@@ -24,6 +24,7 @@ mod board;
 mod busybox;
 mod config;
 mod cpio;
+mod disk;
 mod fat;
 mod gpt;
 mod image;
@@ -696,6 +697,10 @@ fn find_ovmf() -> Result<(PathBuf, PathBuf)> {
 /// The virtio device both QEMU machines get.
 const VIRTIO_RNG: &str = "virtio-rng-pci,disable-legacy=on,iommu_platform=on";
 
+/// The virtio disk both QEMU machines get, on the drive `vd0`: modern
+/// only and behind the IOMMU, as the entropy device.
+const VIRTIO_BLK: &str = "virtio-blk-pci,drive=vd0,disable-legacy=on,iommu_platform=on";
+
 /// QEMU's `virt` machine with a version 3 interrupt controller, loading
 /// the kernel image itself. Semihosting is how the kernel ends the run.
 fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
@@ -756,6 +761,17 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
         ])
         .args(["-device", "ufs,id=ufs,serial=kestrel"])
         .args(["-device", "ufs-lu,bus=ufs,drive=ufs-disk,lun=0"]);
+    // A virtio disk with BusyBox on Kestrel's own file system, also made
+    // afresh: it is written to, and may be the root file system.
+    let vd = workspace_root().join(format!("target/disk-{}.img", options.arch.dir()));
+    let busybox = busybox::built(&workspace_root(), options.arch)?;
+    disk::write(&vd, busybox.as_ref())?;
+    command
+        .args([
+            "-drive",
+            &format!("if=none,id=vd0,format=raw,file={}", vd.display()),
+        ])
+        .args(["-device", VIRTIO_BLK]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
         command.args(extra.split_whitespace());
     }

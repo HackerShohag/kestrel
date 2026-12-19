@@ -11,7 +11,11 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
-# For checking a board's device tree with the kernel's own parser. Only the
-# host-buildable part of the core is used.
+# For checking a board's device tree with the kernel's own parser, and for
+# making the QEMU machines' disk image with the kernel's own file system.
+# Only the host-buildable parts are used.
 [dependencies]
+kestrel-blk.workspace = true
 kestrel-core.workspace = true
+kestrel-lfs.workspace = true
+kestrel-vfs.workspace = true
