@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_core::task::{self, Task};
 use kestrel_core::time;
 use kestrel_vfs::{Errno, Result};
@@ -39,7 +39,9 @@ struct Waiter {
     key: SpinLock<Key>,
 }
 
-static WAITERS: SpinLock<BTreeMap<Key, VecDeque<Arc<Waiter>>>> = SpinLock::new(BTreeMap::new());
+/// A sleeping lock: a wait reads the word under it, and reading a
+/// process's memory takes its (sleeping) lock and may read a file.
+static WAITERS: Mutex<BTreeMap<Key, VecDeque<Arc<Waiter>>>> = Mutex::new(BTreeMap::new());
 
 fn key(group: &Group, address: u64) -> Key {
     // Private words by the memory they are in, which processes sharing

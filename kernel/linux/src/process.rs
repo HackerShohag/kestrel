@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use kestrel_core::arch::user::{ReturnReason, UserContext};
 use kestrel_core::mm::vm::{self, VmPerms, VmSpace};
-use kestrel_core::sync::{SpinLock, SpinLockGuard};
+use kestrel_core::sync::{Mutex, MutexGuard, SpinLock, SpinLockGuard};
 use kestrel_core::time;
 use kestrel_vfs::{Change, Credentials, Errno, FileType, Inode, Location, Result, Vfs, Whence};
 
@@ -357,7 +357,7 @@ pub struct Group {
     vfs: SpinLock<crate::namespace::VfsRef>,
     /// Its memory: its own, or (`CLONE_VM` without `CLONE_THREAD`, as
     /// `vfork` and `posix_spawn` do) its parent's, until it runs a program.
-    memory: SpinLock<Arc<SpinLock<Memory>>>,
+    memory: SpinLock<Arc<Mutex<Memory>>>,
     files: SpinLock<Files>,
     cwd: SpinLock<Arc<Location>>,
     /// Its root directory (`chroot`), `None` for the file system's.
@@ -431,7 +431,7 @@ impl Drop for Group {
 impl Group {
     fn new(
         vfs: crate::namespace::VfsRef,
-        memory: Arc<SpinLock<Memory>>,
+        memory: Arc<Mutex<Memory>>,
         files: Files,
         cwd: Arc<Location>,
         actions: [Action; signal::NSIG as usize],
@@ -455,7 +455,7 @@ impl Group {
     }
 
     /// The memory, for `futex`, whose keys are addresses in it.
-    pub fn memory(&self) -> Arc<SpinLock<Memory>> {
+    pub fn memory(&self) -> Arc<Mutex<Memory>> {
         self.memory.lock().clone()
     }
 }
@@ -483,9 +483,12 @@ impl family::Inspect for Group {
 
     fn files(&self) -> Vec<(usize, String)> {
         let files = self.files.lock().entries();
+        // Neither lock is held while the files are described: a file
+        // system may sleep to find a path.
+        let vfs = self.vfs.lock().clone();
         files
             .into_iter()
-            .map(|(fd, file)| (fd, file.describe(&self.vfs.lock().clone())))
+            .map(|(fd, file)| (fd, file.describe(&vfs)))
             .collect()
     }
 
@@ -582,7 +585,7 @@ pub struct Process {
     group: Arc<Group>,
     /// The group's memory, held here so that it is reached without the
     /// group's lock; `execve` replaces both.
-    memory: Arc<SpinLock<Memory>>,
+    memory: Arc<Mutex<Memory>>,
     /// The address space, to run in without the memory's lock.
     vm: VmSpace,
     context: UserContext,
@@ -1042,7 +1045,7 @@ impl Process {
         let thread = shared.new_thread(0);
         let vm = loaded.memory.vm.clone();
         let actions = [Action::default(); signal::NSIG as usize];
-        let memory = Arc::new(SpinLock::new(loaded.memory));
+        let memory = Arc::new(Mutex::new(loaded.memory));
         let group = Group::new(
             vfs.clone(),
             memory.clone(),
@@ -1069,7 +1072,7 @@ impl Process {
         })
     }
 
-    fn memory(&self) -> SpinLockGuard<'_, Memory> {
+    fn memory(&self) -> MutexGuard<'_, Memory> {
         self.memory.lock()
     }
 
@@ -1588,7 +1591,7 @@ impl Process {
             } else {
                 let copy = self.memory().duplicate()?;
                 let vm = copy.vm.clone();
-                (Arc::new(SpinLock::new(copy)), vm)
+                (Arc::new(Mutex::new(copy)), vm)
             };
             let files = self.files().clone();
             let actions = *self.group.actions.lock();
@@ -1967,7 +1970,7 @@ impl Process {
         self.release_robust_futexes();
         self.vm = loaded.memory.vm.clone();
         // Memory of its own, also when it shared its parent's.
-        let fresh = Arc::new(SpinLock::new(loaded.memory));
+        let fresh = Arc::new(Mutex::new(loaded.memory));
         *self.group.memory.lock() = fresh.clone();
         self.memory = fresh;
         // A vfork child's parent goes on.
@@ -2238,9 +2241,13 @@ impl Process {
                 if matches!(call, Call::Pread64 | Call::Pwrite64) && (a[3] as i64) < 0 {
                     return Err(Errno::EINVAL);
                 }
-                // RLIMIT_FSIZE, for writes to regular files.
-                if matches!(call, Call::Write | Call::Pwrite64)
-                    && let Ok(file) = self.files().get(a[0])
+                // RLIMIT_FSIZE, for writes to regular files. The table is
+                // let go before the file is asked where it writes: a guard
+                // in the condition would live through the whole `if`.
+                let written = matches!(call, Call::Write | Call::Pwrite64)
+                    .then(|| self.files().get(a[0]).ok())
+                    .flatten();
+                if let Some(file) = written
                     && let Some(position) = match call {
                         Call::Pwrite64 => Some(a[3]),
                         _ => write_position(&*file),
@@ -6391,7 +6398,8 @@ impl Process {
         let mount = if mount_fd as i32 == AT_FDCWD as i32 {
             self.cwd().inode().metadata().device
         } else {
-            self.files().get(mount_fd)?.metadata().device
+            let file = self.files().get(mount_fd)?;
+            file.metadata().device
         };
         let mut header = [0u8; 8];
         self.memory().read(handle, &mut header)?;
@@ -9905,7 +9913,7 @@ fn signal_for(reason: ReturnReason) -> u8 {
 
 /// A program's memory, locked for each copy alone, for requests that
 /// sleep between copies (`/dev/i2c-N`'s transfers).
-struct LockedMemory<'a>(&'a SpinLock<Memory>);
+struct LockedMemory<'a>(&'a Mutex<Memory>);
 
 impl crate::i2cdev::UserMemory for LockedMemory<'_> {
     fn read(&mut self, address: u64, buffer: &mut [u8]) -> Result<()> {

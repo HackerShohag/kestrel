@@ -103,16 +103,17 @@ impl Pages {
     /// The frame of page `index`, made (and filled) if it is not there.
     /// `None` when memory runs out.
     pub fn frame(&self, index: u64) -> Option<UFrame> {
-        let mut frames = self.frames.lock();
-        if let Some(frame) = frames.get(&index) {
+        if let Some(frame) = self.frames.lock().get(&index) {
             return Some(frame.clone());
         }
+        // Filled without the lock, which is a spin lock: reading the file
+        // may wait for a disk.
         let frame = UFrame::alloc_zeroed()?;
         if let Some(source) = &self.source {
             fill(source.as_ref(), index * PAGE, &frame);
         }
-        frames.insert(index, frame.clone());
-        Some(frame)
+        // Whoever filled the page first gives everyone its frame.
+        Some(self.frames.lock().entry(index).or_insert(frame).clone())
     }
 
     /// Whether page `index` has a frame (`mincore`).

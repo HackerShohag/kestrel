@@ -12,7 +12,7 @@
 
 use kestrel_vfs::{Errno, Result};
 
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 
 use crate::file::Files;
 use crate::kq::Op;
@@ -36,7 +36,7 @@ pub enum Mode {
 /// The memory and descriptors are the process's, each locked only for a
 /// step: never while the operation waits.
 pub fn execute(
-    memory: &SpinLock<Memory>,
+    memory: &Mutex<Memory>,
     files: &SpinLock<Files>,
     op: &Op,
     mode: Mode,
@@ -69,7 +69,7 @@ pub fn execute(
 }
 
 fn read(
-    memory: &SpinLock<Memory>,
+    memory: &Mutex<Memory>,
     files: &SpinLock<Files>,
     fd: u64,
     address: u64,
@@ -89,7 +89,7 @@ fn read(
 }
 
 fn write(
-    memory: &SpinLock<Memory>,
+    memory: &Mutex<Memory>,
     files: &SpinLock<Files>,
     fd: u64,
     address: u64,

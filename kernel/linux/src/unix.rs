@@ -22,7 +22,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_vfs::{Credentials, Errno, FileType, Location, Metadata, Result, Times, Vfs};
 
 use crate::family;
@@ -307,6 +307,9 @@ enum State {
 /// A Unix domain socket.
 pub struct UnixSocket {
     state: SpinLock<State>,
+    /// Held across `bind`, which makes a node in a file system that may
+    /// sleep, so `state` cannot be (Linux's `bindlock`).
+    bind_lock: Mutex<()>,
     /// A sequenced-packet socket's connections keep message boundaries.
     packets: bool,
     /// What a datagram socket is instead; `state` stays fresh.
@@ -577,6 +580,7 @@ impl UnixSocket {
                 name: None,
                 node: None,
             }),
+            bind_lock: Mutex::new(()),
             packets: style == Style::Packet,
             datagram: (style == Style::Datagram).then(Datagram::new),
         }
@@ -585,6 +589,7 @@ impl UnixSocket {
     fn with_state(state: State, style: Style, datagram: Option<Datagram>) -> UnixSocket {
         UnixSocket {
             state: SpinLock::new(state),
+            bind_lock: Mutex::new(()),
             packets: style == Style::Packet,
             datagram,
         }
@@ -638,10 +643,12 @@ impl UnixSocket {
         {
             return Err(Errno::EINVAL);
         }
-        let mut state = self.state.lock();
-        let State::Fresh { name: None, .. } = &*state else {
+        // Binds are serialised: only `bind` names a fresh socket, so what
+        // is checked here stays true until the name is set below.
+        let _binding = self.bind_lock.lock();
+        if !self.unnamed() {
             return Err(Errno::EINVAL);
-        };
+        }
         if name.first() == Some(&0) {
             // Streams and datagrams share the abstract names.
             if ABSTRACT
@@ -662,11 +669,7 @@ impl UnixSocket {
                 datagram.state.lock().name = Some(name);
                 return Ok(());
             }
-            *state = State::Fresh {
-                name: Some(name),
-                node: None,
-            };
-            return Ok(());
+            return self.name_fresh(name, None);
         }
         let path = core::str::from_utf8(&name).map_err(|_| Errno::EINVAL)?;
         vfs.make_node_as(creds, cwd, path, FileType::Socket, permissions, (0, 0))
@@ -688,9 +691,24 @@ impl UnixSocket {
             own.node = Some(node);
             return Ok(());
         }
+        self.name_fresh(name, Some(node))
+    }
+
+    /// Whether the socket is fresh and has no name yet, as `bind` needs.
+    fn unnamed(&self) -> bool {
+        matches!(&*self.state.lock(), State::Fresh { name: None, .. })
+    }
+
+    /// Give the fresh socket its name. `EINVAL` if it connected while
+    /// `bind` worked without the state lock.
+    fn name_fresh(&self, name: Name, node: Option<(u64, u64)>) -> Result<()> {
+        let mut state = self.state.lock();
+        if !matches!(&*state, State::Fresh { name: None, .. }) {
+            return Err(Errno::EINVAL);
+        }
         *state = State::Fresh {
             name: Some(name),
-            node: Some(node),
+            node,
         };
         Ok(())
     }

@@ -29,7 +29,7 @@ use core::time::Duration;
 
 use kestrel_core::mm::PAGE_SIZE;
 use kestrel_core::mm::vm::UFrame;
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_core::time;
 use kestrel_vfs::{Errno, FileType, Metadata, Result};
 
@@ -151,7 +151,7 @@ impl Kq {
     pub fn enter(
         &self,
         caller: u32,
-        memory: &SpinLock<Memory>,
+        memory: &Mutex<Memory>,
         files: &SpinLock<Files>,
         to_submit: u32,
         min_complete: u32,
@@ -172,7 +172,7 @@ impl Kq {
     fn run(
         &self,
         state: &mut State,
-        memory: &SpinLock<Memory>,
+        memory: &Mutex<Memory>,
         files: &SpinLock<Files>,
         to_submit: u32,
         min_complete: u32,
@@ -205,7 +205,7 @@ impl Kq {
     fn submit(
         &self,
         state: &mut State,
-        memory: &SpinLock<Memory>,
+        memory: &Mutex<Memory>,
         files: &SpinLock<Files>,
         count: u32,
     ) -> Result<u64> {
@@ -266,7 +266,7 @@ impl Kq {
     }
 
     /// Post what overflowed, end expired timeouts, retry what waits.
-    fn progress(&self, state: &mut State, memory: &SpinLock<Memory>, files: &SpinLock<Files>) {
+    fn progress(&self, state: &mut State, memory: &Mutex<Memory>, files: &SpinLock<Files>) {
         while self.outstanding(state) < self.layout.cq_entries {
             let Some(cqe) = state.overflow.pop_front() else {
                 break;
