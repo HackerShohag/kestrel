@@ -252,12 +252,15 @@ D: drivers/block/src/virtio_blk.rs is translated in part (read, write and
 D: flush on multiple queues) from Linux 7.3.5's drivers/block/virtio_blk.c,
 D: which Rusty Russell wrote at IBM in 2007.
 
-N: Andreas Hindborg and the other authors of Linux's Rust configfs sample
+N: Andreas Hindborg and the other authors of Linux's Rust null block driver and configfs sample
 E: a.hindborg@kernel.org
-W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/samples/rust
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/block/rnull
+D: drivers/block/src/rnull.rs and rnull/configfs.rs: Linux 7.3.5's
+D: drivers/block/rnull/rnull.rs and configfs.rs, unchanged, built on
+D: kestrel-rfl's block::mq and configfs, which follow the APIs of his
+D: rust/kernel/block/mq and rust/kernel/configfs.rs.
 D: samples/rust/src/rust_configfs.rs: Linux 7.3.5's samples/rust/rust_configfs.rs,
-D: unchanged, built as a test of kestrel-rfl's configfs, which follows the
-D: API of his rust/kernel/configfs.rs.
+D: unchanged, built as a test of kestrel-rfl's configfs.
 
 N: The designs Kestrel follows
 D: Its architecture combines published work: Asterinas and its OSTD

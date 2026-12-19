@@ -241,3 +241,88 @@ fn disks_are_named_as_linux_names_them() {
     second.remove();
     third.remove();
 }
+
+/// What a read of the configfs file gives.
+fn show(directory: &std::sync::Arc<dyn kestrel_vfs::Inode>, name: &str) -> String {
+    let mut buffer = [0u8; 4096];
+    let file = directory.lookup(name).expect("an attribute");
+    let len = file.read_at(0, &mut buffer).unwrap();
+    String::from_utf8(buffer[..len].to_vec()).unwrap()
+}
+
+/// Write `text` to the configfs file, as `echo` does.
+fn store(
+    directory: &std::sync::Arc<dyn kestrel_vfs::Inode>,
+    name: &str,
+    text: &str,
+) -> kestrel_vfs::Result<usize> {
+    let file = directory.lookup(name).expect("an attribute");
+    file.truncate(0)?;
+    file.write_at(0, text.as_bytes())
+}
+
+/// Linux's rnull, as its users drive it: `mkdir` a device under
+/// `/sys/kernel/config/rnull`, set its size, block size and interrupt
+/// mode, power it on, and a disk of that name appears that completes
+/// every request; settings refuse changes while it is on; powered off or
+/// removed, the disk goes.
+#[test]
+fn rnull_makes_disks_through_configfs() {
+    use kestrel_vfs::{Errno, FileType};
+    let _serial = start();
+    crate::rnull::THIS_MODULE.start().unwrap();
+    let rnull = kernel::configfs::root().lookup("rnull").unwrap();
+    assert_eq!(
+        show(&rnull, "features"),
+        "blocksize,size,rotational,irqmode\n"
+    );
+
+    for (name, irqmode) in [("nullb0", "0"), ("nullb1", "1")] {
+        let device = rnull
+            .create(name, FileType::Directory, 0o755, (0, 0))
+            .unwrap();
+        assert_eq!(show(&device, "power"), "0\n");
+        assert_eq!(show(&device, "blocksize"), "4096\n");
+        assert_eq!(show(&device, "size"), "4096\n");
+        store(&device, "size", "16\n").unwrap();
+        assert_eq!(store(&device, "blocksize", "1000\n"), Err(Errno::EINVAL));
+        store(&device, "blocksize", "512\n").unwrap();
+        assert_eq!(store(&device, "irqmode", "2\n"), Err(Errno::EINVAL));
+        store(&device, "irqmode", irqmode).unwrap();
+        assert_eq!(store(&device, "power", "maybe"), Err(Errno::EINVAL));
+        store(&device, "power", "1\n").unwrap();
+        assert_eq!(show(&device, "power"), "1\n");
+        assert_eq!(store(&device, "size", "32\n"), Err(Errno::EBUSY));
+        assert_eq!(show(&device, "irqmode"), format!("{irqmode}\n"));
+
+        let entry = genhd::find(name).expect("powered on, the disk is listed");
+        assert_eq!(entry.device.logical_block_size(), 512);
+        let disk = Disk::new(entry.device);
+        assert_eq!(disk.blocks(), (16 << 20) / BLOCK_SIZE as u64);
+        disk.write(5, vec![0x5a; BLOCK_SIZE]).unwrap();
+        assert_eq!(disk.read(5, 2).unwrap().len(), 2 * BLOCK_SIZE);
+        disk.flush().unwrap();
+    }
+
+    let nullb0 = rnull.lookup("nullb0").unwrap();
+    store(&nullb0, "power", "off").unwrap();
+    assert!(genhd::find("nullb0").is_none(), "powered off, it goes");
+    store(&nullb0, "size", "8").unwrap();
+    store(&nullb0, "power", "on").unwrap();
+    assert_eq!(
+        Disk::new(genhd::find("nullb0").unwrap().device).blocks(),
+        (8 << 20) / BLOCK_SIZE as u64
+    );
+    // Taking the device away takes the disk with it (once nothing holds
+    // its directory, as an open descriptor would).
+    drop(nullb0);
+    rnull.unlink("nullb0", true).unwrap();
+    assert!(genhd::find("nullb0").is_none());
+    assert!(genhd::find("nullb1").is_some());
+    crate::rnull::THIS_MODULE.exit();
+    assert!(
+        genhd::find("nullb1").is_none(),
+        "the module ends, its disks go"
+    );
+    assert!(kernel::configfs::root().lookup("rnull").is_err());
+}

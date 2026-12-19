@@ -221,3 +221,35 @@ pub fn a_disk_reads_through_dev_sda() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// Linux's rnull, as its users drive it: a disk made through configfs
+/// gets its node in `/dev` when powered on, takes writes and reads, and
+/// goes when powered off; the device's directory is then removed.
+const RNULL_SCRIPT: &str = "cd /sys/kernel/config/rnull && cat features && mkdir nullb0 && cd nullb0 && \
+                            echo 16 > size && echo 512 > blocksize && echo 1 > irqmode && \
+                            echo 1 > power && cat power; \
+                            grep -q ' nullb0$' /proc/partitions && echo listed; \
+                            blockdev --getss /dev/nullb0; blockdev --getsize64 /dev/nullb0; \
+                            dd if=/dev/zero of=/dev/nullb0 bs=4096 count=4 2>/dev/null && echo written; \
+                            dd if=/dev/nullb0 of=/dev/null bs=4096 count=4 2>/dev/null && echo read; \
+                            (echo 2 > irqmode) 2>/dev/null || echo busy; echo 0 > power; \
+                            [ -e /dev/nullb0 ] || echo gone; cd .. && rmdir nullb0 && echo removed; \
+                            grep -c nullb0 /proc/partitions; exit 6";
+const RNULL_EXPECTED: &str = "blocksize,size,rotational,irqmode\n1\nlisted\n512\n16777216\n\
+                              written\nread\nbusy\ngone\nremoved\n0\n";
+
+/// BusyBox makes, uses and removes a disk of Linux's rnull.
+pub fn rnull_makes_a_disk_through_configfs() -> Result<(), String> {
+    if !present() {
+        return Ok(());
+    }
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", RNULL_SCRIPT.as_bytes()];
+    let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    if exit != Exit::Code(6) || text != RNULL_EXPECTED {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    Ok(())
+}

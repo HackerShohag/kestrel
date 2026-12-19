@@ -454,6 +454,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::busybox_runs_from_a_virtio_disk,
     ),
     (
+        "rnull: BusyBox makes a disk through configfs",
+        busybox::rnull_makes_a_disk_through_configfs,
+    ),
+    (
         "busybox: a disk reads through /dev/sda",
         busybox::a_disk_reads_through_dev_sda,
     ),
