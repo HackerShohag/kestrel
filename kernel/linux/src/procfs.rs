@@ -183,10 +183,17 @@ fn stat_line(shared: &Shared, id: u32, state: char) -> String {
     let ticks = |time: core::time::Duration| time.as_millis() / 10;
     let (own, children) = (shared.times(), shared.children_times());
     let nice = shared.nice.load(core::sync::atomic::Ordering::Relaxed);
+    // The foreground group of its controlling terminal (the console is
+    // the only one taken with `TIOCSCTTY`), -1 without one.
+    let console = crate::console::console();
+    let foreground = match console.session() {
+        Some(session) if session == shared.session() => console.foreground().map_or(-1, i64::from),
+        _ => -1,
+    };
     let mut out = String::new();
     let _ = write!(
         out,
-        "{id} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {nice} {} 0 0 {size} 0",
+        "{id} ({}) {state} {} {} {} 0 {foreground} 0 0 0 0 0 {} {} {} {} {} {nice} {} 0 0 {size} 0",
         comm(shared),
         shared.parent_pid(),
         shared.group(),

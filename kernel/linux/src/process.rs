@@ -9528,6 +9528,7 @@ impl Process {
         const TCSETSF: u64 = 0x5404;
         const TIOCGPGRP: u64 = 0x540F;
         const TIOCSPGRP: u64 = 0x5410;
+        const TIOCSCTTY: u64 = 0x540E;
         const TIOCGWINSZ: u64 = 0x5413;
         // `struct termios2`: `struct termios`, then the input and output
         // speeds in baud. Recent C libraries use these for `tcgetattr`.
@@ -9665,6 +9666,19 @@ impl Process {
                     self.local_id(terminal.foreground().unwrap_or_else(|| self.shared.group()));
                 self.memory().write(argument, &group.to_le_bytes())?;
                 Ok(0)
+            }
+            // Only a session leader takes a controlling terminal; one that
+            // another session holds only with an argument of 1 and root's
+            // rights (CAP_SYS_ADMIN on Linux).
+            TIOCSCTTY => {
+                let session = self.shared.session();
+                if session != self.shared.pid {
+                    return Err(Errno::EPERM);
+                }
+                let steal = argument == 1 && self.shared.ids().euid == 0;
+                terminal
+                    .set_controlling(session, self.shared.group(), steal)
+                    .map(|()| 0)
             }
             TIOCGWINSZ => {
                 let size = [24u16, 80, 0, 0];

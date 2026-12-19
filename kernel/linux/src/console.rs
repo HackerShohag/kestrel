@@ -34,6 +34,9 @@ pub struct Terminal {
     readable: WaitQueue,
     /// The foreground process group: where typed signals go. 0 is none.
     foreground: AtomicU32,
+    /// The session this is the controlling terminal of (`TIOCSCTTY`).
+    /// 0 is none.
+    session: AtomicU32,
     /// `None` for the console, which echoes to the kernel's console.
     device: Option<alloc::sync::Arc<dyn TerminalDevice>>,
 }
@@ -46,6 +49,7 @@ pub fn console() -> &'static Terminal {
         discipline: SpinLock::new(LineDiscipline::default()),
         readable: WaitQueue::new(),
         foreground: AtomicU32::new(0),
+        session: AtomicU32::new(0),
         device: None,
     })
 }
@@ -79,6 +83,7 @@ impl Terminal {
             discipline: SpinLock::new(discipline),
             readable: WaitQueue::new(),
             foreground: AtomicU32::new(0),
+            session: AtomicU32::new(0),
             device: Some(device),
         }
     }
@@ -143,6 +148,34 @@ impl Terminal {
 
     pub fn set_foreground(&self, group: u32) {
         self.foreground.store(group, Ordering::Release);
+    }
+
+    /// The session this is the controlling terminal of, if any.
+    pub fn session(&self) -> Option<u32> {
+        match self.session.load(Ordering::Acquire) {
+            0 => None,
+            session => Some(session),
+        }
+    }
+
+    /// `TIOCSCTTY`: make this the controlling terminal of `session`, whose
+    /// leader `group` becomes the foreground. A terminal that another
+    /// session still holds is taken only with `steal` (`EPERM` without).
+    pub fn set_controlling(&self, session: u32, group: u32, steal: bool) -> Result<()> {
+        let holder = self.session.load(Ordering::Acquire);
+        if holder == session {
+            return Ok(());
+        }
+        let held = holder != 0
+            && family::processes()
+                .iter()
+                .any(|process| !process.is_zombie() && process.session() == holder);
+        if held && !steal {
+            return Err(Errno::EPERM);
+        }
+        self.session.store(session, Ordering::Release);
+        self.set_foreground(group);
+        Ok(())
     }
 
     /// Whether a read would return at once.
