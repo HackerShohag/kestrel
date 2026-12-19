@@ -15,7 +15,8 @@ pub use crate::error::{Error, Result, code::*};
 pub use crate::init::{InPlaceInit, Init, PinInit, PinnedDrop, Zeroable};
 pub use crate::str::{CStr, CStrExt as _, CString};
 pub use crate::{
-    ThisModule, build_assert, build_error, init, kvec, pin_init, try_init, try_pin_init,
+    InPlaceModule, Module, ThisModule, build_assert, build_error, init, kvec, module, pin_init,
+    try_init, try_pin_init,
 };
 pub use crate::{dev_alert, dev_crit, dev_dbg, dev_emerg, dev_err, dev_info, dev_notice, dev_warn};
 pub use crate::{

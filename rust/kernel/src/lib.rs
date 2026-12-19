@@ -92,7 +92,7 @@ pub mod transmute;
 pub mod types;
 pub mod virtio;
 
-pub use module::ThisModule;
+pub use module::{InPlaceModule, Module, ThisModule};
 
 /// What Linux's `build_assert!` checks while compiling; here it is
 /// checked when the code runs, and a failure is a panic.
