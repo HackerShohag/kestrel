@@ -42,7 +42,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | `sync_state`, late cleanups | `kernel::driver::sync_state` (fw_devlink's `sync_state`, strict), and what Linux turns off late in boot: unused clocks (`clk_disable_unused`), power domains (`genpd_power_off_unused`, with `stay_on` until `sync_state`) and regulators (`regulator_late_cleanup`, 30 s on) | 5.11 | done, works on the phone (23 unused clocks off; the power domains wait for `sync_state`; no regulator is left unused) |
 | virtio | `kernel::virtio` (Kestrel's, shaped like Linux's C virtio API: the bus, drivers, feature negotiation, configuration reads) and `kernel::virtio::ring` (the split ring, translated from `virtio_ring.c`) | 5.12 | done, drives QEMU's virtio-rng in the self-test. Only virtio 1.0 devices behind the IOMMU; no packed rings or indirect descriptors |
 | Block (multi-queue) API of `kestrel-rfl` | For `rnull` and later NVMe: `kernel::block::mq` (Linux's Rust API on `kestrel-blk`), with `kernel::configfs` and `module!` for `rnull` | 5.13 | done: virtio-blk and Linux's `rnull` run on it |
-| Network PHY API | For Linux's Rust PHY drivers | 5.14 | todo |
+| Network PHY API | For Linux's Rust PHY drivers: `kernel::net::phy` on a translation of phylib's generic code, Kestrel's MDIO bus side | 5.14 | done, in host tests and the self-test (no machine of ours has an MDIO bus). Left out: EEE, BASE-T1, master/slave, cable tests, paged access, PHY interrupts, SFP |
 | USB stack, gadget, Type-C | The phone's USB, which replaces the USB console in the core | after 5.16 | later |
 | DRM/KMS | Display, and the GPU drivers (Nova, Tyr) | after 5.16 | later |
 
@@ -104,7 +104,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 | CMOS RTC | `drivers/rtc/rtc-cmos.c`, `rtc-mc146818-lib.c` | B | `q35` | 5.3 | done (time, alarm a day ahead; no HPET, ACPI wake-up or FADT century yet) |
 | virtio PCI transport and rings | `drivers/virtio/virtio_pci_modern*.c`, `virtio_pci_common.c`, `virtio_ring.c` | B | both | 5.12 | done (`kestrel-virtio`): MSI-X on x86, the pin on AArch64; modern devices only |
 | virtio-blk | `drivers/block/virtio_blk.c` | B | both | 5.13 | done (`kestrel-block-drivers`): read, write, flush, a queue per CPU; BusyBox boots from it with `root=/dev/vda`. No discard, write zeroes, zoned devices or resizing |
-| virtio-net | `drivers/net/virtio_net.c` | B | both | 5.14 | todo |
+| virtio-net | `drivers/net/virtio_net.c` | B | both | 5.14 | done (`kestrel-net-drivers`): one queue pair with NAPI, carrier from the status field; BusyBox `wget` fetches and posts 1 MiB through QEMU's user network. No mergeable buffers, offloads, control queue, multiqueue or MTU feature |
 | NVMe, AHCI, xHCI, e1000e, Intel ice/ixgbe, mlx5, PCIe AER, ACPI | various | B | PC | after 5.16 | later |
 | Serial console (16550, PL011), framebuffer console | Own, in the core and `drivers/fbcon` | own | both | 1.3, P.4 | done |
 
@@ -119,7 +119,7 @@ Every Rust driver in Linux 7.3.5 and when it can come over.
 | PCI driver sample | `samples/rust/rust_driver_pci.rs` | QEMU's `pci-testdev` | proves the PCI API | PCI bus (done, 5.9), `kernel::io::register!` and `kernel::num::Bounded` for its register definitions | todo |
 | cpufreq-dt | `drivers/cpufreq/rcpufreq_dt.rs` | boards with OPP tables | API check (the phone uses cpufreq-hw) | cpufreq, OPP, clocks, regulators | done (5.10): builds without its three `unsafe` blocks, host test |
 | Null block | `drivers/block/rnull/` | none | block API, benchmarks | block multi-queue API, configfs | done (5.13): Linux's files, unchanged, in `kestrel-block-drivers`; disks made through `/sys/kernel/config/rnull` |
-| ASIX AX88796B PHY, QT2025 PHY | `drivers/net/phy/ax88796b_rust.rs`, `qt2025.rs` | Ethernet PHYs | PHY API | phylib, firmware loading | todo (5.14) |
+| ASIX AX88796B PHY, QT2025 PHY | `drivers/net/phy/ax88796b_rust.rs`, `qt2025.rs` | Ethernet PHYs | PHY API | phylib, firmware loading | done (5.14): Linux's files, unchanged, in `kestrel-net-drivers`; host tests on simulated PHYs and one in the self-test |
 | DRM panic QR code | `drivers/gpu/drm/drm_panic_qr.rs` | none | panic screen | DRM panic | later |
 | TH1520 PWM | `drivers/pwm/pwm_th1520.rs` | T-Head TH1520 | none of our machines | PWM API | later |
 | Binder | `drivers/android/binder/` | none | Android programs | Binder's kernel services | later |
