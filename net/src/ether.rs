@@ -21,7 +21,9 @@ pub const ETHERTYPE_IPV6: u16 = 0x86dd;
 
 /// Destination, source and type.
 pub const HEADER: usize = 14;
-/// The shortest frame, without its check sequence: shorter ones are padded.
+/// The shortest frame on the wire, without its check sequence. As in
+/// Linux, the stack does not pad to it: the device does, or its driver
+/// where the device does not (Linux's `eth_skb_pad`).
 pub const MIN_FRAME: usize = 60;
 /// The payload a standard frame carries.
 pub const MTU: usize = 1500;
@@ -64,14 +66,13 @@ impl<'a> Frame<'a> {
 }
 
 /// A frame from `source` to `destination` carrying `payload` of type
-/// `ethertype`, padded to the shortest frame.
+/// `ethertype`, as long as that ([`MIN_FRAME`] says who pads).
 pub fn encode(destination: Mac, source: Mac, ethertype: u16, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity((HEADER + payload.len()).max(MIN_FRAME));
+    let mut frame = Vec::with_capacity(HEADER + payload.len());
     frame.extend_from_slice(&destination);
     frame.extend_from_slice(&source);
     frame.extend_from_slice(&ethertype.to_be_bytes());
     frame.extend_from_slice(payload);
-    frame.resize(frame.len().max(MIN_FRAME), 0);
     frame
 }
 
@@ -128,15 +129,14 @@ mod tests {
     const B: Mac = [0x52, 0x55, 10, 0, 2, 2];
 
     #[test]
-    fn a_frame_round_trips_and_short_ones_are_padded() {
+    fn a_frame_round_trips_and_short_ones_are_not_padded() {
         let frame = encode(B, A, ETHERTYPE_IPV4, &[1, 2, 3]);
-        assert_eq!(frame.len(), MIN_FRAME);
+        assert_eq!(frame.len(), HEADER + 3);
         let decoded = Frame::decode(&frame).unwrap();
         assert_eq!(decoded.destination, B);
         assert_eq!(decoded.source, A);
         assert_eq!(decoded.ethertype, ETHERTYPE_IPV4);
         assert_eq!(&decoded.payload[..3], &[1, 2, 3]);
-        assert!(decoded.payload[3..].iter().all(|&byte| byte == 0));
 
         let long = encode(B, A, ETHERTYPE_IPV6, &[7; 1500]);
         assert_eq!(long.len(), HEADER + 1500);
