@@ -31,7 +31,7 @@ impl Device for MemoryDisk {
             Operation::Write => {
                 image[start..start + request.data.len()].copy_from_slice(&request.data)
             }
-            Operation::Flush => {}
+            Operation::Flush | Operation::Discard { .. } | Operation::WriteZeroes { .. } => {}
         }
         drop(image);
         done.complete(Ok(request.data));

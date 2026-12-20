@@ -718,6 +718,12 @@ impl kestrel_blk::Device for Disk {
             Operation::Read => self.transfer(false, lba, &mut request.data),
             Operation::Write => self.transfer(true, lba, &mut request.data),
             Operation::Flush => self.synchronize_cache(),
+            // Never asked: the disk says it has neither (it would be a
+            // write the phone's disk must not get outside userdata, and
+            // UNMAP and WRITE SAME are not translated).
+            Operation::Discard { .. } | Operation::WriteZeroes { .. } => {
+                return done.complete(Err(kestrel_vfs::Errno::EOPNOTSUPP));
+            }
         };
         done.complete(result.map(|()| request.data).map_err(to_errno));
     }

@@ -284,6 +284,11 @@ impl<T: Operations + 'static> kestrel_blk::Device for Queue<T> {
                 return;
             }
             Operation::Flush => ReqOp::Flush,
+            // Never asked: the disk says it has neither.
+            Operation::Discard { .. } | Operation::WriteZeroes { .. } => {
+                done.complete(Err(kestrel_vfs::Errno::EOPNOTSUPP));
+                return;
+            }
         };
         let hw_queue = queue % self.tagset.hw_queues();
         let tags = self.tagset.tags(hw_queue).clone();

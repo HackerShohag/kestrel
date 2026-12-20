@@ -63,7 +63,8 @@ impl Device for Memory {
                 request.data.copy_from_slice(&image[at..at + len]);
             }
             Operation::Write => image[at..at + request.data.len()].copy_from_slice(&request.data),
-            Operation::Flush => {}
+            // It has neither discard nor write-zeroes, so gets none.
+            Operation::Flush | Operation::Discard { .. } | Operation::WriteZeroes { .. } => {}
         }
         done.complete(Ok(request.data));
     }

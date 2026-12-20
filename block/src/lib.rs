@@ -45,6 +45,13 @@ pub const BLOCK_SIZE: usize = 4096;
 /// splits each bio on its own, so a long request is cut here first.
 pub const BIO_MAX_BLOCKS: usize = 256;
 
+/// Linux's sector, the unit of discard and write-zeroes ranges whatever
+/// the device's own block.
+pub const SECTOR_SIZE: u64 = 512;
+
+/// The most bytes one bio covers (`BIO_MAX_SIZE`).
+const BIO_MAX_SIZE: u64 = u32::MAX as u64;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Operation {
     /// Fill the buffer from the device.
@@ -53,6 +60,41 @@ pub enum Operation {
     Write,
     /// Make every completed write durable.
     Flush,
+    /// Let the device forget `sectors` sectors from `sector` on: what they
+    /// read afterwards is up to it (`REQ_OP_DISCARD`). The request's
+    /// block and buffer are not used.
+    Discard { sector: u64, sectors: u32 },
+    /// Make `sectors` sectors from `sector` on read as zeros, without
+    /// sending them; with `unmap` the device may let go of their space
+    /// as well (`REQ_OP_WRITE_ZEROES`, `REQ_NOUNMAP` when not).
+    WriteZeroes {
+        sector: u64,
+        sectors: u32,
+        unmap: bool,
+    },
+}
+
+impl Operation {
+    /// The sectors a discard or write-zeroes request covers.
+    pub fn range(&self) -> Option<(u64, u32)> {
+        match *self {
+            Operation::Discard { sector, sectors }
+            | Operation::WriteZeroes {
+                sector, sectors, ..
+            } => Some((sector, sectors)),
+            _ => None,
+        }
+    }
+}
+
+/// How [`Disk::issue_zeroout`] may zero (Linux's `BLKDEV_ZERO_*`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ZeroFlags {
+    /// Keep the space allocated (`BLKDEV_ZERO_NOUNMAP`).
+    pub nounmap: bool,
+    /// Only with the device's write-zeroes, never by writing zeros
+    /// (`BLKDEV_ZERO_NOFALLBACK`).
+    pub nofallback: bool,
 }
 
 /// One request: `data.len() / BLOCK_SIZE` blocks from `block` on.
@@ -208,6 +250,30 @@ pub trait Device: Send + Sync {
         usize::MAX
     }
 
+    /// The most sectors one discard may cover (`max_discard_sectors`); 0
+    /// if the device does not discard, and is never asked to.
+    fn max_discard_sectors(&self) -> u32 {
+        0
+    }
+
+    /// The unit the device discards in, in bytes (`discard_granularity`).
+    fn discard_granularity(&self) -> u32 {
+        self.logical_block_size() as u32
+    }
+
+    /// The most sectors one write-zeroes may cover
+    /// (`max_write_zeroes_sectors`); 0 if the device has none, and is
+    /// never asked.
+    fn max_write_zeroes_sectors(&self) -> u32 {
+        0
+    }
+
+    /// Where the device starts on the disk underneath, in sectors: a
+    /// partition's start (`bd_start_sect`), which discards align to.
+    fn start_sector(&self) -> u64 {
+        0
+    }
+
     /// Start `request` on queue `queue` (below [`queues`](Device::queues))
     /// and complete `done` when it has finished, perhaps before returning.
     /// The block layer has checked the request against the device's size.
@@ -272,6 +338,9 @@ impl Disk {
     /// them ([`Device::writable`]); a flush of a read-only device has
     /// nothing to do.
     pub fn submit(&self, request: Request) -> Result<Completion> {
+        if let Some((sector, sectors)) = request.operation.range() {
+            return self.submit_range(request.operation, sector, sectors);
+        }
         if request.operation == Operation::Flush {
             if self.device.read_only() {
                 let done = Completion::new();
@@ -302,6 +371,183 @@ impl Disk {
         let done = Completion::new();
         self.device.submit(queue, request, done.clone());
         Ok(done)
+    }
+
+    /// Start a discard or write-zeroes request of `sectors` sectors from
+    /// `sector` on, as one: inside the disk, where the device takes
+    /// writes, and only of a kind the device has.
+    fn submit_range(&self, operation: Operation, sector: u64, sectors: u32) -> Result<Completion> {
+        let most = match operation {
+            Operation::Discard { .. } => self.device.max_discard_sectors(),
+            _ => self.device.max_write_zeroes_sectors(),
+        };
+        if most == 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let end = sector.checked_add(u64::from(sectors)).ok_or(Errno::EIO)?;
+        if sectors == 0 || sectors > most || end > self.sectors() {
+            return Err(Errno::EIO);
+        }
+        let per_block = BLOCK_SIZE as u64 / SECTOR_SIZE;
+        let first = sector / per_block;
+        if !self.device.writable(first, end.div_ceil(per_block) - first) {
+            return Err(Errno::EROFS);
+        }
+        let queue = this_cpu() % self.submitted.len();
+        self.submitted[queue].fetch_add(1, Ordering::Relaxed);
+        let done = Completion::new();
+        self.device.submit(
+            queue,
+            Request {
+                operation,
+                block: 0,
+                data: Vec::new(),
+            },
+            done.clone(),
+        );
+        Ok(done)
+    }
+
+    /// Its size in sectors.
+    pub fn sectors(&self) -> u64 {
+        self.blocks * (BLOCK_SIZE as u64 / SECTOR_SIZE)
+    }
+
+    /// The device's logical block size.
+    pub fn logical_block_size(&self) -> usize {
+        self.device.logical_block_size()
+    }
+
+    /// The most sectors one discard covers; 0 if the device does not
+    /// discard (`bdev_max_discard_sectors`).
+    pub fn max_discard_sectors(&self) -> u32 {
+        self.device.max_discard_sectors()
+    }
+
+    /// The most sectors one write-zeroes covers
+    /// (`bdev_write_zeroes_sectors`).
+    pub fn max_write_zeroes_sectors(&self) -> u32 {
+        self.device.max_write_zeroes_sectors()
+    }
+
+    /// Discard `sectors` sectors from `sector` on (Linux's
+    /// `blkdev_issue_discard`), in the pieces Linux sends: bios that
+    /// end on the discard granularity (`bio_discard_limit`), each split
+    /// to what the device takes (`bio_split_discard`). A device that
+    /// turns out not to discard is no error, as in Linux.
+    pub fn issue_discard(&self, sector: u64, sectors: u64) -> Result<()> {
+        let granularity = (u64::from(self.device.discard_granularity()) / SECTOR_SIZE).max(1);
+        let start = self.device.start_sector();
+        // `bio_allowed_max_sectors`, less what is not whole granules.
+        let logical = self.device.logical_block_size().max(1) as u64;
+        let allowed = BIO_MAX_SIZE / logical * logical / SECTOR_SIZE;
+        let mut most = u64::from(self.device.max_discard_sectors()).min(allowed);
+        most -= most % granularity;
+        let mut pending = Vec::new();
+        let (mut sector, mut left) = (sector, sectors);
+        while left > 0 {
+            let absolute = start + sector;
+            let aligned = absolute.div_ceil(granularity) * granularity;
+            let limit = if aligned != absolute {
+                aligned - absolute
+            } else {
+                BIO_MAX_SIZE / (granularity * SECTOR_SIZE) * granularity
+            };
+            let bio = left.min(limit);
+            let (mut at, mut rest) = (sector, bio);
+            while rest > 0 {
+                let mut piece = rest;
+                if most != 0 && piece > most {
+                    piece = most;
+                    // Where the next piece would start misaligned, stop
+                    // this one at the granule before.
+                    let over = (start + at + piece) % granularity;
+                    if piece > over {
+                        piece -= over;
+                    }
+                }
+                let operation = Operation::Discard {
+                    sector: at,
+                    sectors: piece as u32,
+                };
+                pending.push(self.submit_range(operation, at, piece as u32));
+                at += piece;
+                rest -= piece;
+            }
+            sector += bio;
+            left -= bio;
+        }
+        wait_all(pending, Some(Errno::EOPNOTSUPP))
+    }
+
+    /// Make `sectors` sectors from `sector` on read as zeros (Linux's
+    /// `blkdev_issue_zeroout`): with the device's write-zeroes if it has
+    /// them, otherwise by writing zeros unless `flags` forbids it
+    /// (`EOPNOTSUPP` then).
+    pub fn issue_zeroout(&self, sector: u64, sectors: u64, flags: ZeroFlags) -> Result<()> {
+        let logical = self.device.logical_block_size().max(1) as u64 / SECTOR_SIZE;
+        if (sector | sectors) & (logical.max(1) - 1) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if self.read_only() {
+            return Err(Errno::EPERM);
+        }
+        // `bio_write_zeroes_limit`: whole logical blocks.
+        let limit = u64::from(self.device.max_write_zeroes_sectors())
+            .min((BIO_MAX_SIZE / SECTOR_SIZE) & !(logical.max(1) - 1));
+        if limit != 0 {
+            let mut pending = Vec::new();
+            let (mut at, mut left) = (sector, sectors);
+            while left > 0 {
+                let piece = left.min(limit);
+                let operation = Operation::WriteZeroes {
+                    sector: at,
+                    sectors: piece as u32,
+                    unmap: !flags.nounmap,
+                };
+                pending.push(self.submit_range(operation, at, piece as u32));
+                at += piece;
+                left -= piece;
+            }
+            match wait_all(pending, None) {
+                // A device that turns out not to have them is written
+                // zeros after all, as in Linux.
+                Err(Errno::EOPNOTSUPP) => {}
+                other => return other,
+            }
+        }
+        if flags.nofallback {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.write_zeros(sector * SECTOR_SIZE, sectors * SECTOR_SIZE)
+    }
+
+    /// Write zeros over `len` bytes from `start` on: whole blocks as they
+    /// are, the blocks only partly covered read first.
+    fn write_zeros(&self, start: u64, len: u64) -> Result<()> {
+        let block = BLOCK_SIZE as u64;
+        let end = start.checked_add(len).ok_or(Errno::EINVAL)?;
+        if end > self.blocks * block {
+            return Err(Errno::EIO);
+        }
+        let mut at = start;
+        while at < end {
+            let first = at / block;
+            let offset = (at - first * block) as usize;
+            if offset == 0 && end - at >= block {
+                // Whole blocks, a bio's worth at a time.
+                let count = ((end - at) / block).min(BIO_MAX_BLOCKS as u64);
+                self.write(first, alloc::vec![0; count as usize * BLOCK_SIZE])?;
+                at += count * block;
+            } else {
+                let len = (end - at).min(block - offset as u64) as usize;
+                let mut data = self.read(first, 1)?;
+                data[offset..offset + len].fill(0);
+                self.write(first, data)?;
+                at += len as u64;
+            }
+        }
+        Ok(())
     }
 
     /// Submit `request` as pieces, in order, on `queue`: bios of
@@ -389,6 +635,22 @@ impl Disk {
     }
 }
 
+/// Wait for every request in `pending`, in order: the first error, with
+/// `ignored` counting as none.
+fn wait_all(pending: Vec<Result<Completion>>, ignored: Option<Errno>) -> Result<()> {
+    let mut result = Ok(());
+    for submitted in pending {
+        let outcome = submitted.and_then(|done| done.wait().map(|_| ()));
+        if let Err(error) = outcome
+            && Some(error) != ignored
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
+    }
+    result
+}
+
 /// A device in ordinary memory, for host tests. Its contents can be
 /// copied out as they would survive a power cut: what was written, not
 /// what a cache above it still holds.
@@ -404,6 +666,11 @@ pub mod memory {
         /// Blocks `start..end` that a read-only disk still takes writes to.
         pub window: SpinLock<Option<(u64, u64)>>,
         pub sector: usize,
+        /// Its discard limit, discard granularity and write-zeroes
+        /// limit; none by default.
+        pub limits: SpinLock<(u32, u32, u32)>,
+        /// The discard and write-zeroes requests it got.
+        pub ranges: SpinLock<Vec<Operation>>,
     }
 
     impl MemoryDisk {
@@ -419,6 +686,8 @@ pub mod memory {
                 read_only: core::sync::atomic::AtomicBool::new(false),
                 window: SpinLock::new(None),
                 sector: BLOCK_SIZE,
+                limits: SpinLock::new((0, 0, 0)),
+                ranges: SpinLock::new(Vec::new()),
             })
         }
 
@@ -452,8 +721,32 @@ pub mod memory {
             self.sector
         }
 
+        fn max_discard_sectors(&self) -> u32 {
+            self.limits.lock().0
+        }
+
+        fn discard_granularity(&self) -> u32 {
+            match self.limits.lock().1 {
+                0 => self.sector as u32,
+                granularity => granularity,
+            }
+        }
+
+        fn max_write_zeroes_sectors(&self) -> u32 {
+            self.limits.lock().2
+        }
+
         fn submit(&self, _queue: usize, mut request: Request, done: Completion) {
             let start = request.block as usize * BLOCK_SIZE;
+            if let Some((sector, sectors)) = request.operation.range() {
+                // Both read as zeros afterwards here.
+                self.ranges.lock().push(request.operation);
+                let from = sector as usize * SECTOR_SIZE as usize;
+                let len = sectors as usize * SECTOR_SIZE as usize;
+                self.blocks.lock()[from..from + len].fill(0);
+                done.complete(Ok(Vec::new()));
+                return;
+            }
             let mut blocks = self.blocks.lock();
             match request.operation {
                 Operation::Read => {
@@ -464,7 +757,7 @@ pub mod memory {
                     self.writes.fetch_add(1, Ordering::Relaxed);
                     blocks[start..start + request.data.len()].copy_from_slice(&request.data);
                 }
-                Operation::Flush => {}
+                Operation::Flush | Operation::Discard { .. } | Operation::WriteZeroes { .. } => {}
             }
             drop(blocks);
             done.complete(Ok(request.data));
@@ -668,5 +961,132 @@ mod tests {
             .unwrap();
         device.finish(&[0, 1, 2], Some(1));
         assert_eq!(read.wait(), Err(Errno::EIO));
+    }
+
+    /// A disk of 64 blocks in 512-byte sectors, each byte `0xaa`.
+    fn sectored(limits: (u32, u32, u32)) -> Arc<MemoryDisk> {
+        let device = MemoryDisk::from_image(alloc::vec![0xaa; 64 * BLOCK_SIZE]);
+        let mut device = Arc::into_inner(device).unwrap();
+        device.sector = 512;
+        *device.limits.lock() = limits;
+        Arc::new(device)
+    }
+
+    /// The sectors of `image` that are zero, as ranges.
+    fn zeroed(image: &[u8]) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (index, sector) in image.chunks(512).enumerate() {
+            if sector.iter().all(|&byte| byte == 0) {
+                match ranges.last_mut() {
+                    Some((start, len)) if *start + *len == index as u64 => *len += 1,
+                    _ => ranges.push((index as u64, 1)),
+                }
+            }
+        }
+        ranges
+    }
+
+    fn discard(sector: u64, sectors: u32) -> Operation {
+        Operation::Discard { sector, sectors }
+    }
+
+    #[test]
+    fn discards_go_in_linux_s_pieces() {
+        // At most 100 sectors, in granules of 8.
+        let device = sectored((100, 4096, 0));
+        let disk = Disk::new(device.clone());
+        disk.issue_discard(3, 300).unwrap();
+        // The first bio ends on a granule; the next is split at 96, the
+        // most in whole granules.
+        assert_eq!(
+            *device.ranges.lock(),
+            [
+                discard(3, 5),
+                discard(8, 96),
+                discard(104, 96),
+                discard(200, 96),
+                discard(296, 7)
+            ]
+        );
+        assert_eq!(zeroed(&device.image()), [(3, 300)]);
+        // Past the end, or on a device that does not discard: refused,
+        // and no error for the latter, as in Linux.
+        assert_eq!(disk.issue_discard(500, 20), Err(Errno::EIO));
+        let plain = sectored((0, 0, 0));
+        Disk::new(plain.clone()).issue_discard(0, 8).unwrap();
+        assert!(plain.ranges.lock().is_empty());
+        assert!(zeroed(&plain.image()).is_empty());
+    }
+
+    #[test]
+    fn discards_align_to_where_a_partition_starts() {
+        let device = sectored((100, 4096, 0));
+        let partition = crate::partitions::Partition {
+            number: 1,
+            start: 16,
+            len: 256,
+            type_guid: [0; 16],
+            uuid: [0; 16],
+            attributes: 0,
+            name: String::new(),
+        };
+        let part = crate::partitions::PartitionDevice::new(device.clone(), partition).unwrap();
+        assert_eq!(part.start_sector(), 16);
+        Disk::new(Arc::new(part)).issue_discard(5, 20).unwrap();
+        // Partition sector 5 is disk sector 21: to 24 first.
+        assert_eq!(*device.ranges.lock(), [discard(21, 3), discard(24, 17)]);
+    }
+
+    #[test]
+    fn zeroing_uses_write_zeroes_or_writes_zeros() {
+        let device = sectored((0, 0, 50));
+        let disk = Disk::new(device.clone());
+        disk.issue_zeroout(
+            16,
+            120,
+            ZeroFlags {
+                nounmap: true,
+                nofallback: false,
+            },
+        )
+        .unwrap();
+        let zeroes = |sector, sectors| Operation::WriteZeroes {
+            sector,
+            sectors,
+            unmap: false,
+        };
+        assert_eq!(
+            *device.ranges.lock(),
+            [zeroes(16, 50), zeroes(66, 50), zeroes(116, 20)]
+        );
+        assert_eq!(device.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(zeroed(&device.image()), [(16, 120)]);
+
+        // Without write-zeroes: zeros are written, the blocks only partly
+        // covered read first.
+        let device = sectored((0, 0, 0));
+        let disk = Disk::new(device.clone());
+        disk.issue_zeroout(3, 30, ZeroFlags::default()).unwrap();
+        assert!(device.ranges.lock().is_empty());
+        assert_eq!(zeroed(&device.image()), [(3, 30)]);
+        assert_eq!(
+            disk.issue_zeroout(
+                40,
+                8,
+                ZeroFlags {
+                    nounmap: false,
+                    nofallback: true
+                }
+            ),
+            Err(Errno::EOPNOTSUPP)
+        );
+        // Whole logical blocks only.
+        let mut big = Arc::into_inner(sectored((0, 0, 50))).unwrap();
+        big.sector = 4096;
+        let disk = Disk::new(Arc::new(big));
+        assert_eq!(
+            disk.issue_zeroout(4, 8, ZeroFlags::default()),
+            Err(Errno::EINVAL)
+        );
     }
 }

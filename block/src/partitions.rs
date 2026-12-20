@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::{BLOCK_SIZE, Completion, Device, Disk, Request};
+use crate::{BLOCK_SIZE, Completion, Device, Disk, Operation, Request};
 use kestrel_vfs::{Errno, Result};
 
 /// One entry of a partition table. Start and length are in the disk's
@@ -194,10 +194,33 @@ impl Device for PartitionDevice {
         self.disk.max_blocks()
     }
 
+    fn max_discard_sectors(&self) -> u32 {
+        self.disk.max_discard_sectors()
+    }
+
+    fn discard_granularity(&self) -> u32 {
+        self.disk.discard_granularity()
+    }
+
+    fn max_write_zeroes_sectors(&self) -> u32 {
+        self.disk.max_write_zeroes_sectors()
+    }
+
+    fn start_sector(&self) -> u64 {
+        self.disk.start_sector() + self.start * (BLOCK_SIZE as u64 / crate::SECTOR_SIZE)
+    }
+
     fn submit(&self, queue: usize, mut request: Request, done: Completion) {
         // The partition's `Disk` checked the request against its length,
         // and `new` checked the partition against its disk.
         request.block += self.start;
+        let offset = self.start * (BLOCK_SIZE as u64 / crate::SECTOR_SIZE);
+        match &mut request.operation {
+            Operation::Discard { sector, .. } | Operation::WriteZeroes { sector, .. } => {
+                *sector += offset;
+            }
+            _ => {}
+        }
         self.disk.submit(queue, request, done);
     }
 }

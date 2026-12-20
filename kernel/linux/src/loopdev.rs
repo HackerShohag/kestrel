@@ -821,6 +821,10 @@ impl kestrel_blk::Device for LoopDisk {
                 result
             }
             kestrel_blk::Operation::Flush => Ok(()),
+            // Never asked: it says it has neither.
+            kestrel_blk::Operation::Discard { .. } | kestrel_blk::Operation::WriteZeroes { .. } => {
+                Err(Errno::EOPNOTSUPP)
+            }
         };
         done.complete(result.map(|()| request.data));
     }

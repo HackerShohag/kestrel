@@ -3,7 +3,9 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! A disk in memory: one frame from the frame pool per block, taken when
-//! the block is first written. Blocks never written read as zeros.
+//! the block is first written. Blocks never written read as zeros, and
+//! so do discarded ones, whose frames go back (as Linux's `brd` discards:
+//! whole pages only).
 //!
 //! It has one queue per CPU. A request is carried out on the CPU that made
 //! it and finishes before `submit` returns. The frames are untyped user
@@ -62,6 +64,14 @@ impl Device for RamDisk {
         cpu::present_count().max(1)
     }
 
+    fn max_discard_sectors(&self) -> u32 {
+        u32::MAX
+    }
+
+    fn discard_granularity(&self) -> u32 {
+        BLOCK_SIZE as u32
+    }
+
     fn submit(&self, _queue: usize, mut request: Request, done: Completion) {
         let first = request.block as usize;
         let result = match request.operation {
@@ -77,6 +87,18 @@ impl Device for RamDisk {
                 .try_for_each(|(index, data)| self.write_block(first + index, data)),
             // Memory is as durable as it gets.
             Operation::Flush => Ok(()),
+            Operation::Discard { sector, sectors } => {
+                // `brd_do_discard`: the blocks wholly inside.
+                let per_block = (BLOCK_SIZE as u64) / crate::SECTOR_SIZE;
+                let first = sector.div_ceil(per_block);
+                let end = (sector + u64::from(sectors)) / per_block;
+                for block in first..end.min(self.blocks.len() as u64) {
+                    drop(self.blocks[block as usize].lock().take());
+                }
+                Ok(())
+            }
+            // Never asked: it has none.
+            Operation::WriteZeroes { .. } => Err(Errno::EOPNOTSUPP),
         };
         done.complete(result.map(|()| request.data));
     }
