@@ -31,9 +31,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use rust_alloc::boxed::Box as HeapBox;
 use rust_alloc::string::String;
-use rust_alloc::sync::Arc;
-#[cfg(target_os = "none")]
-use rust_alloc::sync::Weak;
+use rust_alloc::sync::{Arc, Weak};
 use rust_alloc::vec::Vec;
 
 use crate::error::{EEXIST, Result};
@@ -238,9 +236,8 @@ struct NapiInner {
 /// A NAPI context (Linux's `struct napi_struct`): see the module's
 /// documentation. Dropping it ends its task (`netif_napi_del`).
 pub struct Napi {
-    /// In the kernel only held: its task polls through a weak reference,
-    /// so that dropping the context ends the task.
-    #[cfg_attr(target_os = "none", allow(dead_code))]
+    /// Its task polls through a weak reference, so that dropping the
+    /// context ends the task.
     inner: Arc<NapiInner>,
     wake: Arc<Wake>,
 }
@@ -274,18 +271,50 @@ impl Napi {
     /// Have the poll function run (`napi_schedule`). Callable from an
     /// interrupt callback.
     pub fn schedule(&self) {
-        self.wake.scheduled.store(true, Ordering::Release);
-        #[cfg(target_os = "none")]
-        self.wake.queue.wake_all();
-        // On the host there are no tasks: poll here, unless this is the
-        // poll function itself rescheduling.
-        #[cfg(not(target_os = "none"))]
-        if !self.wake.running.swap(true, Ordering::AcqRel) {
-            while self.wake.scheduled.swap(false, Ordering::AcqRel) {
-                while (self.inner.poll)(self.inner.weight) >= self.inner.weight {}
-            }
-            self.wake.running.store(false, Ordering::Release);
+        schedule(&self.inner, &self.wake);
+    }
+
+    /// A handle that schedules this context while it exists, for
+    /// callbacks made before it (a queue's interrupt callback).
+    pub fn scheduler(&self) -> NapiScheduler {
+        NapiScheduler {
+            inner: Arc::downgrade(&self.inner),
+            wake: Arc::downgrade(&self.wake),
         }
+    }
+}
+
+/// See [`Napi::scheduler`].
+#[derive(Clone)]
+pub struct NapiScheduler {
+    inner: Weak<NapiInner>,
+    wake: Weak<Wake>,
+}
+
+impl NapiScheduler {
+    /// As [`Napi::schedule`]; nothing once the context is gone.
+    pub fn schedule(&self) {
+        if let (Some(inner), Some(wake)) = (self.inner.upgrade(), self.wake.upgrade()) {
+            schedule(&inner, &wake);
+        }
+    }
+}
+
+fn schedule(inner: &NapiInner, wake: &Wake) {
+    wake.scheduled.store(true, Ordering::Release);
+    #[cfg(target_os = "none")]
+    {
+        let _ = inner;
+        wake.queue.wake_all();
+    }
+    // On the host there are no tasks: poll here, unless this is the poll
+    // function itself rescheduling.
+    #[cfg(not(target_os = "none"))]
+    if !wake.running.swap(true, Ordering::AcqRel) {
+        while wake.scheduled.swap(false, Ordering::AcqRel) {
+            while (inner.poll)(inner.weight) >= inner.weight {}
+        }
+        wake.running.store(false, Ordering::Release);
     }
 }
 
