@@ -120,6 +120,58 @@ pub fn mount_root(
         .map_err(|error| fail("/root", error))
 }
 
+/// The largest firmware file the loader reads.
+const FIRMWARE_MAX: usize = 64 << 20;
+
+/// Read the firmware `name` for `kernel::firmware`, from the places
+/// Linux looks (`fw_path`): `firmware_class.path=` first, then
+/// `/lib/firmware/updates/<release>`, `/lib/firmware/updates`,
+/// `/lib/firmware/<release>` and `/lib/firmware`, on the disk the root
+/// is on if there is one.
+pub fn read_firmware(name: &str) -> Option<alloc::vec::Vec<u8>> {
+    use alloc::format;
+    let release = kestrel_linux::abi::RELEASE;
+    let on_disk = if ROOT_DISK.get().is_some() {
+        "/root"
+    } else {
+        ""
+    };
+    let mut directories = alloc::vec::Vec::new();
+    if let Some(path) = crate::option("firmware_class.path=") {
+        directories.push(format!("{on_disk}{path}"));
+    }
+    for directory in [
+        format!("/lib/firmware/updates/{release}"),
+        "/lib/firmware/updates".into(),
+        format!("/lib/firmware/{release}"),
+        "/lib/firmware".into(),
+    ] {
+        directories.push(format!("{on_disk}{directory}"));
+    }
+    let vfs = root();
+    let options = kestrel_vfs::vfs::OpenOptions {
+        read: true,
+        ..Default::default()
+    };
+    for directory in directories {
+        let Ok(file) = vfs.open(&vfs.root(), &format!("{directory}/{name}"), options) else {
+            continue;
+        };
+        let mut data = alloc::vec::Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => return Some(data),
+                Ok(read) if data.len() + read <= FIRMWARE_MAX => {
+                    data.extend_from_slice(&chunk[..read])
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
 /// Make a RAM disk, put a new file system on it and mount it at `/data`.
 pub fn mount_data() {
     let vfs = root();

@@ -462,6 +462,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_net::wget_reaches_the_host,
     ),
     (
+        "phy: Linux's Asix driver links a PHY up, and firmware loads",
+        phy::an_asix_phy_links_up_and_firmware_loads,
+    ),
+    (
         "rnull: BusyBox makes a disk through configfs",
         busybox::rnull_makes_a_disk_through_configfs,
     ),
@@ -527,6 +531,7 @@ mod keys;
 mod linux;
 mod memory;
 mod pci;
+mod phy;
 mod qup;
 mod rcu;
 mod rfl;

@@ -13,6 +13,8 @@ use kestrel_core::boot;
 /// the scheduler and the executors: drivers sleep, and interrupt
 /// handlers run on the executors.
 pub fn start() {
+    // Firmware that drivers ask for is read from the root file system.
+    kernel::firmware::set_loader(crate::rootfs::read_firmware);
     // The CPUs' devices, with their nodes for drivers that look at them
     // (cpufreq).
     kernel::cpu::register(boot::device_tree());
