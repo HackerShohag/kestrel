@@ -394,38 +394,43 @@ impl<Ctx: DeviceContext> Device<Ctx> {
         self.inner().ops.bus_name()
     }
 
-    /// Read `buf.len()` bytes (at most 8) of the device-specific
-    /// configuration at `offset` as one consistent value, rereading while
-    /// the device changes it (`__virtio_cread_many` with one element).
-    fn cread(&self, offset: usize, buf: &mut [u8]) {
+    /// Read `count` fields of `bytes` bytes each at `offset` as one
+    /// consistent copy, rereading while the device changes them
+    /// (`__virtio_cread_many`).
+    fn cread_many(&self, offset: usize, buf: &mut [u8], bytes: usize) {
         let ops = &self.inner().ops;
+        let mut generation = ops.generation();
         loop {
-            let generation = ops.generation();
-            ops.get(offset, buf);
-            if generation == ops.generation() {
+            let old = generation;
+            for (at, field) in buf.chunks_mut(bytes).enumerate() {
+                ops.get(offset + at * bytes, field);
+            }
+            generation = ops.generation();
+            if generation == old {
                 return;
             }
         }
     }
 
-    /// Read a byte of the device-specific configuration.
+    /// Read a byte of the device-specific configuration. A field of up to
+    /// four bytes is one access, consistent by itself: no generation.
     pub fn cread8(&self, offset: usize) -> u8 {
         let mut buf = [0; 1];
-        self.cread(offset, &mut buf);
+        self.inner().ops.get(offset, &mut buf);
         buf[0]
     }
 
     /// Read a little-endian 16-bit field of it.
     pub fn cread16(&self, offset: usize) -> u16 {
         let mut buf = [0; 2];
-        self.cread(offset, &mut buf);
+        self.inner().ops.get(offset, &mut buf);
         u16::from_le_bytes(buf)
     }
 
     /// Read a little-endian 32-bit field of it.
     pub fn cread32(&self, offset: usize) -> u32 {
         let mut buf = [0; 4];
-        self.cread(offset, &mut buf);
+        self.inner().ops.get(offset, &mut buf);
         u32::from_le_bytes(buf)
     }
 
@@ -433,25 +438,14 @@ impl<Ctx: DeviceContext> Device<Ctx> {
     /// generation keeps consistent.
     pub fn cread64(&self, offset: usize) -> u64 {
         let mut buf = [0; 8];
-        self.cread(offset, &mut buf);
+        self.cread_many(offset, &mut buf, 8);
         u64::from_le_bytes(buf)
     }
 
     /// Read `buf.len()` bytes of it, a byte at a time, as one consistent
     /// copy (`virtio_cread_bytes`).
     pub fn cread_bytes(&self, offset: usize, buf: &mut [u8]) {
-        let ops = &self.inner().ops;
-        loop {
-            let generation = ops.generation();
-            for (at, byte) in buf.iter_mut().enumerate() {
-                let mut one = [0; 1];
-                ops.get(offset + at, &mut one);
-                *byte = one[0];
-            }
-            if generation == ops.generation() {
-                return;
-            }
-        }
+        self.cread_many(offset, buf, 1);
     }
 
     /// Write a byte of the device-specific configuration.

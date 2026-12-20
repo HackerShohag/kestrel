@@ -105,6 +105,7 @@ impl ConfigOps for FakeTransport {
     }
 
     fn generation(&self) -> u32 {
+        GENERATION_READS.fetch_add(1, Ordering::AcqRel);
         self.generation.load(Ordering::Acquire)
     }
 
@@ -287,6 +288,10 @@ static PROBES: AtomicU32 = AtomicU32::new(0);
 static SEEN_FEATURES: AtomicU64 = AtomicU64::new(0);
 static SEEN_CONFIG: AtomicU64 = AtomicU64::new(0);
 static SEEN_BYTES: AtomicU32 = AtomicU32::new(0);
+/// How often the fake's generation was read, and how often during the
+/// probe's configuration reads.
+static GENERATION_READS: AtomicU32 = AtomicU32::new(0);
+static SEEN_GENERATION_READS: AtomicU32 = AtomicU32::new(0);
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 static UNBINDS: AtomicU32 = AtomicU32::new(0);
 static CALLBACKS: AtomicU32 = AtomicU32::new(0);
@@ -334,10 +339,18 @@ impl Driver for TestDriver {
                 "features accepted, the driver not ready yet"
             );
             SEEN_FEATURES.store(dev.features(), Ordering::Release);
+            let generations = GENERATION_READS.load(Ordering::Acquire);
             SEEN_CONFIG.store(dev.cread64(0), Ordering::Release);
             dev.cwrite8(9, 0x5a);
             let mut bytes = [0; 2];
             dev.cread_bytes(8, &mut bytes);
+            assert_eq!(dev.cread32(8), 0x5a00);
+            assert_eq!(dev.cread16(8), 0x5a00);
+            assert_eq!(dev.cread8(9), 0x5a);
+            SEEN_GENERATION_READS.store(
+                GENERATION_READS.load(Ordering::Acquire) - generations,
+                Ordering::Release,
+            );
             SEEN_BYTES.store(u32::from(u16::from_le_bytes(bytes)), Ordering::Release);
             let callback: ring::Callback = Arc::new(|_: &Virtqueue| {
                 CALLBACKS.fetch_add(1, Ordering::AcqRel);
@@ -479,6 +492,10 @@ fn a_driver_negotiates_uses_a_queue_and_is_unbound() {
     // The torn first read was read again.
     assert_eq!(SEEN_CONFIG.load(Ordering::Acquire), CONFIG_VALUE);
     assert_eq!(SEEN_BYTES.load(Ordering::Acquire), 0x5a00);
+    // As Linux reads the generation: once before a multi-access read and
+    // once after each pass (three for the torn 64-bit read, two for the
+    // bytes), and not at all around a field of up to four bytes.
+    assert_eq!(SEEN_GENERATION_READS.load(Ordering::Acquire), 5);
     assert_eq!(
         transport.get_status(),
         status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
