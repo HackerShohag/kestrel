@@ -90,8 +90,17 @@ fn main() {
     // OnePlus 6's adds `init=/init`). It runs on the
     // console instead of the self-test. Without it, `root=DISK` makes the
     // disk the root file system and runs `init=` from there (by default
-    // `/sbin/init`), as Linux does when the initramfs has no init.
-    let code = match (option("rdinit="), option("root=")) {
+    // `/sbin/init`), as Linux does when the initramfs has no init. Only a
+    // disk named by name counts (`rootfs::root_disk`): a boot loader's
+    // `root=PARTUUID=...` is for its own system.
+    let root = option("root=").and_then(|value| {
+        let disk = rootfs::root_disk(value);
+        if disk.is_none() {
+            info!("root={value} ignored: Kestrel boots from a disk named by name (root=/dev/vda)");
+        }
+        disk
+    });
+    let code = match (option("rdinit="), root) {
         (Some(path), _) => run_init(path, None),
         (None, Some(device)) => run_init(option("init=").unwrap_or("/sbin/init"), Some(device)),
         (None, None) => run_selftest(),

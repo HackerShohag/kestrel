@@ -454,6 +454,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::busybox_runs_from_a_virtio_disk,
     ),
     (
+        "init: root= takes a disk's name, not a boot loader's PARTUUID=",
+        virtio_blk::root_names_only_a_disk,
+    ),
+    (
         "rnull: BusyBox makes a disk through configfs",
         busybox::rnull_makes_a_disk_through_configfs,
     ),

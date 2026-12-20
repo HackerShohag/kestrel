@@ -54,6 +54,25 @@ pub fn mount() {
     }
 }
 
+/// The disk name in `root=`'s `value`, if it is one Kestrel boots from:
+/// `/dev/vda` or `vda`. Linux's other forms (`PARTUUID=`, `PARTLABEL=`,
+/// `UUID=`, `LABEL=`, a device number such as `fe00` or `8:1`) give
+/// `None`, and the option is ignored: boot loaders add them for their own
+/// system (the OnePlus 6's adds `root=PARTUUID=...` for Android), which
+/// Kestrel does not boot, as it ignores their `init=`.
+pub fn root_disk(value: &str) -> Option<&str> {
+    let name = value.strip_prefix("/dev/").unwrap_or(value);
+    let named = !name.is_empty()
+        && !name.contains(['=', ':', '/'])
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    // A bare hexadecimal number is a device number to Linux.
+    let number = value == name && name.chars().all(|c| c.is_ascii_hexdigit());
+    (named && !number).then_some(name)
+}
+
 /// Mount the disk `root=` names (`/dev/vda`, or just `vda`) on `/root`
 /// and move `/dev`, `/proc`, `/sys` and `/data` there, as Linux's
 /// `prepare_namespace` does; returns `/root`, the directory to start

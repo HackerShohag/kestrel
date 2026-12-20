@@ -81,3 +81,33 @@ pub fn busybox_runs_from_a_virtio_disk() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// `root=` takes a disk's name; the forms a boot loader writes for its own
+/// system (the OnePlus 6's `root=PARTUUID=...`) are ignored, so that the
+/// kernel goes on to its own self-test there.
+pub fn root_names_only_a_disk() -> Result<(), String> {
+    let cases = [
+        ("/dev/vda", Some("vda")),
+        ("vda", Some("vda")),
+        ("/dev/sda17", Some("sda17")),
+        ("/dev/mmcblk0p1", Some("mmcblk0p1")),
+        ("PARTUUID=e7505641-4ac1-cf0a-53c2-f640f90fdd04", None),
+        ("PARTLABEL=system_b", None),
+        ("UUID=1234-ABCD", None),
+        ("LABEL=root", None),
+        ("fe00", None),
+        ("8:1", None),
+        ("/dev/disk/by-uuid/x", None),
+        ("", None),
+        ("/dev/", None),
+    ];
+    for (value, expected) in cases {
+        let found = rootfs::root_disk(value);
+        if found != expected {
+            return Err(alloc::format!(
+                "root={value}: {found:?}, expected {expected:?}"
+            ));
+        }
+    }
+    Ok(())
+}
