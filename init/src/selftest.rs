@@ -458,6 +458,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::root_names_only_a_disk,
     ),
     (
+        "virtio-net: BusyBox's wget reaches the host",
+        virtio_net::wget_reaches_the_host,
+    ),
+    (
         "rnull: BusyBox makes a disk through configfs",
         busybox::rnull_makes_a_disk_through_configfs,
     ),
@@ -539,6 +543,7 @@ mod ufs;
 mod user;
 mod virtio;
 mod virtio_blk;
+mod virtio_net;
 
 fn boot_info() -> Result<(), String> {
     let info = boot::boot_info();

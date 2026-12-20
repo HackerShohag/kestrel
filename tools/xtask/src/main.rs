@@ -27,6 +27,7 @@ mod cpio;
 mod disk;
 mod fat;
 mod gpt;
+mod http;
 mod image;
 mod kconfig;
 mod linux;
@@ -701,6 +702,16 @@ const VIRTIO_RNG: &str = "virtio-rng-pci,disable-legacy=on,iommu_platform=on";
 /// only and behind the IOMMU, as the entropy device.
 const VIRTIO_BLK: &str = "virtio-blk-pci,drive=vd0,disable-legacy=on,iommu_platform=on";
 
+/// The network card both QEMU machines get, on QEMU's user network
+/// (`net0`, a NAT in which the host is 10.0.2.2): modern only and behind
+/// the IOMMU, without the firmware's boot ROM (UEFI would otherwise load
+/// iPXE for it).
+const VIRTIO_NET: &str = "virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on,romfile=";
+
+/// The self-test's static address on the user network, as Linux's `ip=`
+/// gives it.
+const IP_CONFIG: &str = "ip=10.0.2.15::10.0.2.2:255.255.255.0:kestrel:eth0:off";
+
 /// QEMU's `virt` machine with a version 3 interrupt controller, loading
 /// the kernel image itself. Semihosting is how the kernel ends the run.
 fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
@@ -725,8 +736,6 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
             "-serial",
             "stdio",
             "-display",
-            "none",
-            "-net",
             "none",
             "-no-reboot",
             "-semihosting",
@@ -771,7 +780,9 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
             "-drive",
             &format!("if=none,id=vd0,format=raw,file={}", vd.display()),
         ])
-        .args(["-device", VIRTIO_BLK]);
+        .args(["-device", VIRTIO_BLK])
+        .args(["-netdev", "user,id=net0"])
+        .args(["-device", VIRTIO_NET]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
         command.args(extra.split_whitespace());
     }
@@ -817,15 +828,7 @@ fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
         // it unless told otherwise, and would then take our IO addresses
         // for physical ones).
         .args(["-device", VIRTIO_RNG])
-        .args([
-            "-serial",
-            "stdio",
-            "-display",
-            "none",
-            "-net",
-            "none",
-            "-no-reboot",
-        ]);
+        .args(["-serial", "stdio", "-display", "none", "-no-reboot"]);
     if options.kvm {
         command.arg("-enable-kvm");
     }
@@ -973,7 +976,14 @@ fn test(mut options: Options) -> Result<()> {
     // Tells the self-test that somebody types what it asks for
     // (`KESTREL-TYPE`, answered by `boot_once`).
     let cmdline = options.cmdline.take().unwrap_or_default();
-    options.cmdline = Some(format!("{cmdline} typist").trim().to_string());
+    // The address the network card gets, and the server its BusyBox
+    // `wget` fetches from and sends to.
+    let port = http::serve().map_err(|e| format!("cannot start the HTTP server: {e}"))?;
+    options.cmdline = Some(
+        format!("{cmdline} typist {IP_CONFIG} selftest.http=10.0.2.2:{port}")
+            .trim()
+            .to_string(),
+    );
     let image = build(&options)?;
     boot_until(&options, &image, PASS_MARKER)?;
     println!("xtask: self-test passed");
@@ -994,7 +1004,7 @@ fn test(mut options: Options) -> Result<()> {
     let image = build(&options)?;
     let booted = boot_until(&options, &image, ROOT_MARKER);
     // Leave the self-test's command line behind in the boot image.
-    options.cmdline = Some(format!("{cmdline} typist").trim().to_string());
+    options.cmdline = Some(format!("{cmdline} typist {IP_CONFIG}").trim().to_string());
     build(&options)?;
     booted?;
     println!("xtask: BusyBox booted from the virtio disk");
