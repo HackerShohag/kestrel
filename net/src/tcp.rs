@@ -158,8 +158,8 @@ impl Tcb {
             ack: if flags & ACK != 0 { self.rcv_nxt } else { 0 },
             flags,
             window: self.window(),
-            mss: None,
             payload,
+            ..Segment::default()
         }
     }
 

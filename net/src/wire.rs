@@ -219,8 +219,20 @@ pub struct Segment {
     pub window: u16,
     /// The maximum segment size option, on a SYN.
     pub mss: Option<u16>,
+    /// The window scale option (RFC 7323), on a SYN: the sender's shift.
+    pub window_scale: Option<u8>,
+    /// SACK-permitted (RFC 2018), on a SYN.
+    pub sack_permitted: bool,
+    /// SACK blocks (RFC 2018): `[left, right)` edges of data received
+    /// beyond `ack`. At most [`MAX_SACK_BLOCKS`] go out.
+    pub sack: Vec<(u32, u32)>,
     pub payload: Vec<u8>,
 }
+
+/// The SACK blocks that fit in the options space beside nothing else.
+pub const MAX_SACK_BLOCKS: usize = 4;
+/// The largest window shift RFC 7323 allows.
+pub const MAX_WINDOW_SCALE: u8 = 14;
 
 impl Segment {
     pub fn has(&self, flag: u8) -> bool {
@@ -237,9 +249,36 @@ impl Segment {
         self.len() == 0
     }
 
+    /// The options, padded to whole words, each on a word boundary
+    /// behind no-ops as Linux lays them out.
+    fn options(&self) -> Vec<u8> {
+        let mut options = Vec::new();
+        if let Some(mss) = self.mss {
+            options.extend_from_slice(&[2, 4]);
+            options.extend_from_slice(&mss.to_be_bytes());
+        }
+        if self.sack_permitted {
+            options.extend_from_slice(&[1, 1, 4, 2]);
+        }
+        if let Some(shift) = self.window_scale {
+            options.extend_from_slice(&[1, 3, 3, shift]);
+        }
+        let blocks = &self.sack[..self.sack.len().min(MAX_SACK_BLOCKS)];
+        if !blocks.is_empty() {
+            options.extend_from_slice(&[1, 1, 5, 2 + 8 * blocks.len() as u8]);
+            for &(left, right) in blocks {
+                options.extend_from_slice(&left.to_be_bytes());
+                options.extend_from_slice(&right.to_be_bytes());
+            }
+        }
+        // A SYN carries no SACK blocks, so any of these fit in 40 bytes.
+        debug_assert!(options.len() <= 40 && options.len() % 4 == 0);
+        options
+    }
+
     pub fn encode(&self, source: Address, destination: Address) -> Vec<u8> {
-        let options = if self.mss.is_some() { 4 } else { 0 };
-        let header_len = 20 + options;
+        let options = self.options();
+        let header_len = 20 + options.len();
         let mut segment = Vec::with_capacity(header_len + self.payload.len());
         segment.extend_from_slice(&self.source_port.to_be_bytes());
         segment.extend_from_slice(&self.destination_port.to_be_bytes());
@@ -249,10 +288,7 @@ impl Segment {
         segment.push(self.flags);
         segment.extend_from_slice(&self.window.to_be_bytes());
         segment.extend_from_slice(&[0, 0, 0, 0]);
-        if let Some(mss) = self.mss {
-            segment.extend_from_slice(&[2, 4]);
-            segment.extend_from_slice(&mss.to_be_bytes());
-        }
+        segment.extend_from_slice(&options);
         segment.extend_from_slice(&self.payload);
         let sum = checksum_with(source, destination, PROTOCOL_TCP, &segment);
         segment[16..18].copy_from_slice(&sum.to_be_bytes());
@@ -274,7 +310,10 @@ impl Segment {
         let word =
             |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("in the header"));
         let half = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
-        let mut mss = None;
+        let flags = bytes[13] & 0x3f;
+        let syn = flags & SYN != 0;
+        let (mut mss, mut window_scale, mut sack_permitted) = (None, None, false);
+        let mut sack = Vec::new();
         let mut at = 20;
         while at < header_len {
             match bytes[at] {
@@ -285,8 +324,19 @@ impl Segment {
                     if len < 2 || at + len > header_len {
                         return None;
                     }
-                    if kind == 2 && len == 4 {
-                        mss = Some(half(at + 2));
+                    // What only a SYN may carry is ignored on any other
+                    // segment, as RFC 7323 and RFC 2018 ask.
+                    match (kind, len) {
+                        (2, 4) if syn => mss = Some(half(at + 2)),
+                        // A shift above 14 is taken as 14 (RFC 7323 2.3).
+                        (3, 3) if syn => window_scale = Some(bytes[at + 2].min(MAX_WINDOW_SCALE)),
+                        (4, 2) if syn => sack_permitted = true,
+                        (5, _) if !syn && (len - 2) % 8 == 0 => {
+                            for block in (at + 2..at + len).step_by(8) {
+                                sack.push((word(block), word(block + 4)));
+                            }
+                        }
+                        _ => {}
                     }
                     at += len;
                 }
@@ -297,9 +347,12 @@ impl Segment {
             destination_port: half(2),
             seq: word(4),
             ack: word(8),
-            flags: bytes[13] & 0x3f,
+            flags,
             window: half(14),
             mss,
+            window_scale,
+            sack_permitted,
+            sack,
             payload: bytes[header_len..].to_vec(),
         })
     }
@@ -381,6 +434,9 @@ mod tests {
             flags: SYN | ACK,
             window: 65535,
             mss: Some(1460),
+            window_scale: Some(7),
+            sack_permitted: true,
+            sack: Vec::new(),
             payload: b"hello".to_vec(),
         };
         let packet = Packet {
@@ -416,6 +472,70 @@ mod tests {
         assert_eq!(Datagram::decode(&bytes, A, B), Some(datagram));
         // Swapped addresses sum the same; a different one does not.
         assert_eq!(Datagram::decode(&bytes, A, mapped([10, 0, 0, 1])), None);
+    }
+
+    /// Recompute the TCP checksum of a segment changed by hand.
+    fn resum(segment: &mut [u8]) {
+        segment[16..18].copy_from_slice(&[0, 0]);
+        let sum = checksum_with(A, B, PROTOCOL_TCP, segment);
+        segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    #[test]
+    fn tcp_options_round_trip() {
+        let ack = Segment {
+            source_port: 80,
+            destination_port: 40000,
+            seq: 1,
+            ack: 1000,
+            flags: ACK,
+            window: 512,
+            sack: alloc::vec![(3000, 4000), (0xffff_fff0, 16), (5000, 6000), (7000, 8000)],
+            ..Segment::default()
+        };
+        let bytes = ack.encode(A, B);
+        // Four blocks: two no-ops, kind, length and 32 bytes.
+        assert_eq!(bytes.len(), 20 + 36);
+        assert_eq!(Segment::decode(&bytes, A, B), Some(ack.clone()));
+        // A fifth block does not fit and is left out.
+        let mut five = ack.clone();
+        five.sack.push((9000, 9500));
+        assert_eq!(Segment::decode(&five.encode(A, B), A, B), Some(ack.clone()));
+        // What a SYN carries means nothing on another segment.
+        let mut not_syn = ack.clone();
+        not_syn.sack.clear();
+        not_syn.mss = Some(1000);
+        not_syn.window_scale = Some(3);
+        not_syn.sack_permitted = true;
+        let decoded = Segment::decode(&not_syn.encode(A, B), A, B).unwrap();
+        assert_eq!(
+            (decoded.mss, decoded.window_scale, decoded.sack_permitted),
+            (None, None, false)
+        );
+        // A shift above 14 is 14.
+        let syn = Segment {
+            flags: SYN,
+            window_scale: Some(15),
+            ..Segment::default()
+        };
+        let decoded = Segment::decode(&syn.encode(A, B), A, B).unwrap();
+        assert_eq!(decoded.window_scale, Some(MAX_WINDOW_SCALE));
+        // A SACK option that is not whole blocks is ignored; one that runs
+        // past the header drops the segment.
+        let one = Segment {
+            sack: alloc::vec![(3000, 4000)],
+            ..ack.clone()
+        };
+        let mut odd = one.encode(A, B);
+        // No-op, no-op, SACK of length 6, then four no-ops.
+        odd[23] = 6;
+        odd[28..32].copy_from_slice(&[1; 4]);
+        resum(&mut odd);
+        assert_eq!(Segment::decode(&odd, A, B).unwrap().sack, Vec::new());
+        let mut long = ack.encode(A, B);
+        long[23] = 2 + 40;
+        resum(&mut long);
+        assert_eq!(Segment::decode(&long, A, B), None);
     }
 
     #[test]
