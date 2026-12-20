@@ -40,6 +40,11 @@ use kestrel_vfs::{Errno, Result};
 /// that the page cache holds whole blocks.
 pub const BLOCK_SIZE: usize = 4096;
 
+/// The most blocks a request is made of before it is split to the
+/// device's limit: Linux builds a bio of at most `BIO_MAX_VECS` pages and
+/// splits each bio on its own, so a long request is cut here first.
+pub const BIO_MAX_BLOCKS: usize = 256;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Operation {
     /// Fill the buffer from the device.
@@ -62,6 +67,52 @@ struct Done {
     result: SpinLock<Option<Result<Vec<u8>>>>,
     #[cfg(target_os = "none")]
     waiters: kestrel_sync::WaitQueue,
+    /// Set for a piece of a request the block layer split: where its
+    /// result goes instead.
+    piece: Option<(Arc<Split>, usize)>,
+}
+
+/// A request cut to what the device takes in one ([`Device::max_blocks`]),
+/// as Linux splits a bio to its queue's limits: the pieces' results, and
+/// the completion of the whole, which ends when its last piece does.
+struct Split {
+    whole: Completion,
+    pieces: SpinLock<Pieces>,
+}
+
+struct Pieces {
+    /// Each piece's result, once it has one.
+    results: Vec<Option<Result<Vec<u8>>>>,
+    left: usize,
+}
+
+impl Split {
+    fn piece_done(&self, index: usize, result: Result<Vec<u8>>) {
+        let results = {
+            let mut pieces = self.pieces.lock();
+            let Some(slot @ None) = pieces.results.get_mut(index) else {
+                return;
+            };
+            *slot = Some(result);
+            pieces.left -= 1;
+            if pieces.left > 0 {
+                return;
+            }
+            core::mem::take(&mut pieces.results)
+        };
+        // The whole fails with the first piece that failed.
+        let mut data = Vec::new();
+        for result in results.into_iter().flatten() {
+            match result {
+                Ok(piece) => data.extend_from_slice(&piece),
+                Err(error) => {
+                    self.whole.complete(Err(error));
+                    return;
+                }
+            }
+        }
+        self.whole.complete(Ok(data));
+    }
 }
 
 /// How a request ends: its buffer back, or an error. The driver completes
@@ -71,16 +122,25 @@ pub struct Completion(Arc<Done>);
 
 impl Completion {
     fn new() -> Completion {
+        Completion::with(None)
+    }
+
+    fn with(piece: Option<(Arc<Split>, usize)>) -> Completion {
         Completion(Arc::new(Done {
             result: SpinLock::new(None),
             #[cfg(target_os = "none")]
             waiters: kestrel_sync::WaitQueue::new(),
+            piece,
         }))
     }
 
     /// The driver's part: the request is finished. Only the first call
     /// counts.
     pub fn complete(&self, result: Result<Vec<u8>>) {
+        if let Some((split, index)) = &self.0.piece {
+            split.piece_done(*index, result);
+            return;
+        }
         {
             let mut slot = self.0.result.lock();
             if slot.is_none() {
@@ -141,6 +201,13 @@ pub trait Device: Send + Sync {
         BLOCK_SIZE
     }
 
+    /// The most blocks one request may hold (what Linux derives from a
+    /// queue's limits). The block layer splits longer ones into pieces
+    /// that end together, so the driver never sees them.
+    fn max_blocks(&self) -> usize {
+        usize::MAX
+    }
+
     /// Start `request` on queue `queue` (below [`queues`](Device::queues))
     /// and complete `done` when it has finished, perhaps before returning.
     /// The block layer has checked the request against the device's size.
@@ -198,7 +265,8 @@ impl Disk {
             .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
-    /// Start a request on this CPU's queue. Requests outside the device or
+    /// Start a request on this CPU's queue, in pieces if it is longer than
+    /// the device takes ([`Device::max_blocks`]). Requests outside the device or
     /// with a buffer that is not whole blocks are refused here, before the
     /// driver sees them, and so are writes where the device does not take
     /// them ([`Device::writable`]); a flush of a read-only device has
@@ -226,10 +294,58 @@ impl Disk {
             }
         }
         let queue = this_cpu() % self.submitted.len();
+        let most = self.device.max_blocks().max(1).saturating_mul(BLOCK_SIZE);
+        if request.data.len() > most.min(BIO_MAX_BLOCKS * BLOCK_SIZE) {
+            return Ok(self.split(queue, request, most));
+        }
         self.submitted[queue].fetch_add(1, Ordering::Relaxed);
         let done = Completion::new();
         self.device.submit(queue, request, done.clone());
         Ok(done)
+    }
+
+    /// Submit `request` as pieces, in order, on `queue`: bios of
+    /// [`BIO_MAX_BLOCKS`], each cut to pieces of at most `most` bytes, the
+    /// front first, as Linux sends a split bio.
+    fn split(&self, queue: usize, request: Request, most: usize) -> Completion {
+        let Request {
+            operation,
+            block,
+            data,
+        } = request;
+        let lengths: Vec<usize> = data
+            .chunks(BIO_MAX_BLOCKS * BLOCK_SIZE)
+            .flat_map(|bio| bio.chunks(most).map(<[u8]>::len))
+            .collect();
+        let whole = Completion::new();
+        let split = Arc::new(Split {
+            whole: whole.clone(),
+            pieces: SpinLock::new(Pieces {
+                results: lengths.iter().map(|_| None).collect(),
+                left: lengths.len(),
+            }),
+        });
+        let mut at = 0;
+        for (index, &len) in lengths.iter().enumerate() {
+            // What a read fills needs no copy of the zeroes it starts as.
+            let piece = match operation {
+                Operation::Read => alloc::vec![0; len],
+                _ => data[at..at + len].to_vec(),
+            };
+            self.submitted[queue].fetch_add(1, Ordering::Relaxed);
+            let done = Completion::with(Some((split.clone(), index)));
+            self.device.submit(
+                queue,
+                Request {
+                    operation,
+                    block: block + (at / BLOCK_SIZE) as u64,
+                    data: piece,
+                },
+                done,
+            );
+            at += len;
+        }
+        whole
     }
 
     /// Read `count` blocks from `block` on.
@@ -377,5 +493,180 @@ mod tests {
         assert_eq!(disk.write(0, Vec::new()), Err(Errno::EINVAL));
         disk.flush().unwrap();
         assert_eq!(disk.submitted(0), 3);
+    }
+
+    /// A disk that takes at most `most` blocks a request, notes what it is
+    /// given, and holds the requests until the test ends them.
+    struct Limited {
+        disk: Arc<MemoryDisk>,
+        most: usize,
+        held: SpinLock<Vec<Option<(Request, Completion)>>>,
+    }
+
+    impl Limited {
+        fn new(blocks: u64, most: usize) -> Arc<Limited> {
+            Arc::new(Limited {
+                disk: MemoryDisk::new(blocks),
+                most,
+                held: SpinLock::new(Vec::new()),
+            })
+        }
+
+        /// What it was given: operation, first block and blocks.
+        fn seen(&self) -> Vec<(Operation, u64, usize)> {
+            let held = self.held.lock();
+            held.iter()
+                .flatten()
+                .map(|(r, _)| (r.operation, r.block, r.data.len() / BLOCK_SIZE))
+                .collect()
+        }
+
+        /// End held requests in the order of `order` (indexes among those
+        /// given so far), the one at `fail` with `EIO`.
+        fn finish(&self, order: &[usize], fail: Option<usize>) {
+            for &index in order {
+                let (request, done) = self.held.lock()[index].take().unwrap();
+                if Some(index) == fail {
+                    done.complete(Err(Errno::EIO));
+                } else {
+                    self.disk.submit(0, request, done);
+                }
+            }
+        }
+    }
+
+    impl Device for Limited {
+        fn blocks(&self) -> u64 {
+            self.disk.blocks()
+        }
+
+        fn max_blocks(&self) -> usize {
+            self.most
+        }
+
+        fn submit(&self, _queue: usize, request: Request, done: Completion) {
+            assert!(request.data.len() <= self.most.saturating_mul(BLOCK_SIZE));
+            self.held.lock().push(Some((request, done)));
+        }
+    }
+
+    fn pattern(blocks: usize) -> Vec<u8> {
+        (0..blocks * BLOCK_SIZE)
+            .map(|i| (i / BLOCK_SIZE * 7 + i % 251) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn requests_longer_than_the_device_takes_are_split() {
+        let device = Limited::new(16, 3);
+        let disk = Disk::new(device.clone());
+        let write = disk
+            .submit(Request {
+                operation: Operation::Write,
+                block: 4,
+                data: pattern(8),
+            })
+            .unwrap();
+        assert_eq!(
+            device.seen(),
+            [
+                (Operation::Write, 4, 3),
+                (Operation::Write, 7, 3),
+                (Operation::Write, 10, 2)
+            ]
+        );
+        assert!(!write.is_done());
+        device.finish(&[0, 1, 2], None);
+        write.wait().unwrap();
+        assert_eq!(
+            device.disk.image()[4 * BLOCK_SIZE..12 * BLOCK_SIZE],
+            pattern(8)
+        );
+
+        // The pieces of a read may end in any order; the data comes back
+        // in the order of the disk, once the last has ended.
+        let read = disk
+            .submit(Request {
+                operation: Operation::Read,
+                block: 4,
+                data: alloc::vec![0; 8 * BLOCK_SIZE],
+            })
+            .unwrap();
+        assert_eq!(device.seen().len(), 3);
+        device.finish(&[5, 3], None);
+        assert!(!read.is_done());
+        device.finish(&[4], None);
+        assert_eq!(read.wait().unwrap(), pattern(8));
+        // What fits goes as it is; a flush has no blocks to split.
+        assert_eq!(disk.submitted(0), 6);
+        let small = disk
+            .submit(Request {
+                operation: Operation::Read,
+                block: 0,
+                data: alloc::vec![0; 3 * BLOCK_SIZE],
+            })
+            .unwrap();
+        let flush = disk
+            .submit(Request {
+                operation: Operation::Flush,
+                block: 0,
+                data: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            device.seen(),
+            [(Operation::Read, 0, 3), (Operation::Flush, 0, 0)]
+        );
+        device.finish(&[6, 7], None);
+        small.wait().unwrap();
+        flush.wait().unwrap();
+    }
+
+    #[test]
+    fn long_requests_are_cut_into_bios_first() {
+        // Linux's split of a 600-page direct read with 254 segments: two
+        // bios of 256 pages and one of 88, each cut to 254.
+        let device = Limited::new(600, 254);
+        let disk = Disk::new(device.clone());
+        let read = disk
+            .submit(Request {
+                operation: Operation::Read,
+                block: 0,
+                data: alloc::vec![0; 600 * BLOCK_SIZE],
+            })
+            .unwrap();
+        let blocks: Vec<usize> = device.seen().iter().map(|&(_, _, n)| n).collect();
+        assert_eq!(blocks, [254, 2, 254, 2, 88]);
+        device.finish(&[0, 1, 2, 3, 4], None);
+        read.wait().unwrap();
+        // Without a limit of its own, a device gets bios.
+        let device = Limited::new(600, usize::MAX);
+        let disk = Disk::new(device.clone());
+        let read = disk
+            .submit(Request {
+                operation: Operation::Read,
+                block: 0,
+                data: alloc::vec![0; 300 * BLOCK_SIZE],
+            })
+            .unwrap();
+        let blocks: Vec<usize> = device.seen().iter().map(|&(_, _, n)| n).collect();
+        assert_eq!(blocks, [256, 44]);
+        device.finish(&[0, 1], None);
+        read.wait().unwrap();
+    }
+
+    #[test]
+    fn a_piece_that_fails_fails_the_whole() {
+        let device = Limited::new(16, 2);
+        let disk = Disk::new(device.clone());
+        let read = disk
+            .submit(Request {
+                operation: Operation::Read,
+                block: 0,
+                data: alloc::vec![0; 5 * BLOCK_SIZE],
+            })
+            .unwrap();
+        device.finish(&[0, 1, 2], Some(1));
+        assert_eq!(read.wait(), Err(Errno::EIO));
     }
 }

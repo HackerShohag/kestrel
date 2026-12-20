@@ -190,6 +190,10 @@ impl Device for PartitionDevice {
         self.disk.logical_block_size()
     }
 
+    fn max_blocks(&self) -> usize {
+        self.disk.max_blocks()
+    }
+
     fn submit(&self, queue: usize, mut request: Request, done: Completion) {
         // The partition's `Disk` checked the request against its length,
         // and `new` checked the partition against its disk.
