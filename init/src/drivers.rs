@@ -81,6 +81,7 @@ pub fn start() {
     // Virtio devices on PCI (QEMU's), whose drivers are on the virtio bus.
     kernel::module::init(kestrel_virtio::MODULES);
     kernel::module::init(kestrel_block_drivers::MODULES);
+    kernel::module::init(kestrel_net_drivers::MODULES);
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
     open_partitions_for_writes();
@@ -88,6 +89,7 @@ pub fn start() {
     // those that come later (rnull's) get theirs when they come.
     crate::rootfs::sync_block_devices();
     kestrel_blk::genhd::set_listener(crate::rootfs::sync_block_devices);
+    ip_config();
     kestrel_linux::rtcdev::init();
     kestrel_linux::evdev::init();
     for number in kestrel_linux::evdev::devices() {
@@ -118,6 +120,46 @@ pub fn start() {
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
     }
     late_cleanup();
+}
+
+/// Linux's `ip=` (`net/ipv4/ipconfig.c`), once the network drivers have
+/// their devices: a static address, the default route and the host's
+/// name. Addresses from DHCP, BOOTP or RARP are not supported yet.
+fn ip_config() {
+    use kestrel_net::ipconfig::{self, Config};
+    let Some(value) = crate::option("ip=") else {
+        return;
+    };
+    let config = match ipconfig::parse(value) {
+        Config::Off => return,
+        Config::Dynamic(protocol) => {
+            kestrel_core::warn!("IP-Config: {protocol} is not supported; ip= ignored");
+            return;
+        }
+        Config::Static(config) => config,
+    };
+    let dotted = |a: [u8; 4]| alloc::format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    match ipconfig::apply(kestrel_linux::socket::stack(), &config) {
+        Ok(interface) => {
+            let own = interface.address().expect("just set");
+            kestrel_core::info!(
+                "IP-Config: {}: address {}/{}, gateway {}",
+                interface.name(),
+                dotted(own.address),
+                own.prefix,
+                config.gateway.map_or("none".into(), dotted)
+            );
+            if config.hostname.is_some() || config.domain.is_some() {
+                kestrel_linux::namespace::Set::initial()
+                    .uts
+                    .set_names(|names| {
+                        names.host = config.hostname.clone().or(names.host.take());
+                        names.domain = config.domain.clone().or(names.domain.take());
+                    });
+            }
+        }
+        Err(error) => kestrel_core::warn!("IP-Config: {error:?}; ip= ignored"),
+    }
 }
 
 /// What Linux does in its late initcalls, once the drivers built in have

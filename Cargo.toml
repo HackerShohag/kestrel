@@ -92,6 +92,7 @@ kestrel-mfd = { path = "drivers/mfd" }
 kestrel-power-reset = { path = "drivers/power/reset" }
 kestrel-input = { path = "drivers/input" }
 kestrel-block-drivers = { path = "drivers/block" }
+kestrel-net-drivers = { path = "drivers/net" }
 kestrel-virtio = { path = "drivers/virtio" }
 kestrel-gpio = { path = "drivers/gpio" }
 kestrel-fbdev = { path = "drivers/video/fbdev" }

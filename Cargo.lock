@@ -149,6 +149,8 @@ dependencies = [
  "kestrel-linux",
  "kestrel-mem",
  "kestrel-mfd",
+ "kestrel-net",
+ "kestrel-net-drivers",
  "kestrel-power-reset",
  "kestrel-qcom-clk",
  "kestrel-qcom-phy",
