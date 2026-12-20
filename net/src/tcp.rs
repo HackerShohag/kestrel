@@ -5,15 +5,25 @@
 //! A TCP connection (RFC 9293) as a state machine: segments and calls go
 //! in, segments come out. It holds no lock and reads no clock (`now` is
 //! passed in), so the stack decides where it runs, and tests can run two
-//! of them against each other over a link that loses segments.
+//! of them against each other over a link that loses and reorders
+//! segments.
 //!
-//! What it does: the three-way handshake, a sliding window both ways,
-//! retransmission on a timer with exponential backoff (go-back-N), slow
-//! start and congestion avoidance, probes into a closed window, orderly
-//! close with `FIN` and `TIME_WAIT`, resets. What it leaves out for now:
-//! window scaling, selective acknowledgements, fast retransmit, keeping
-//! segments that arrive out of order (they are dropped and come again),
-//! and measuring the round-trip time (the timeout starts at one second).
+//! What it does: the three-way handshake; a sliding window both ways,
+//! scaled (RFC 7323) when both ends offer it; the round-trip time measured
+//! as RFC 6298 asks, with Karn's rule, and a retransmission timeout from
+//! it no shorter than Linux's 200 ms, backing off exponentially; slow
+//! start and congestion avoidance (RFC 5681); fast retransmit and NewReno
+//! recovery (RFC 6582); selective acknowledgements (RFC 2018) both ways,
+//! with recovery guided by them as RFC 6675 has it; segments that arrive
+//! out of order are kept; acknowledgements are delayed (40 ms, or every
+//! second full segment, quick ones at first, as Linux does); Nagle's
+//! algorithm, `TCP_CORK` and `MSG_MORE`; the receiver's silly window
+//! avoidance (RFC 1122); probes into a closed window; keepalive probes;
+//! orderly close with `FIN` and `TIME_WAIT`; resets.
+//!
+//! Left out: timestamps (RFC 7323's PAWS and RTTM), D-SACK, the rescue
+//! retransmission of RFC 6675, RACK, ECN, and growing the buffers by
+//! themselves (Linux's autotuning).
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -21,18 +31,84 @@ use core::time::Duration;
 
 use kestrel_vfs::{Errno, Result};
 
-use crate::wire::{ACK, FIN, PSH, RST, SYN, Segment};
+use crate::wire::{ACK, FIN, MAX_SACK_BLOCKS, PSH, RST, SYN, Segment};
 
-/// Send and receive buffers.
-pub const BUFFER: usize = 64 * 1024;
+/// The send and receive buffers a socket starts with.
+pub const DEFAULT_BUFFER: usize = 256 * 1024;
+/// The largest buffer `SO_SNDBUF` and `SO_RCVBUF` give (Kestrel's
+/// `rmem_max` and `wmem_max`, doubled as Linux reports them).
+pub const MAX_BUFFER: usize = 4 * 1024 * 1024;
+/// The smallest buffers Linux gives (`SOCK_MIN_RCVBUF`, `SOCK_MIN_SNDBUF`).
+pub const MIN_RCVBUF: usize = 2304;
+pub const MIN_SNDBUF: usize = 2 * MIN_RCVBUF;
+/// The window shift offered: enough for [`MAX_BUFFER`], 7 as on Linux.
+const WINDOW_SHIFT: u8 = 7;
 const INITIAL_RTO: Duration = Duration::from_secs(1);
-const MAX_RTO: Duration = Duration::from_secs(60);
-const MAX_RETRIES: u32 = 8;
-/// `TIME_WAIT` lasts twice this. Short, since the stack only has loopback
-/// so far, where nothing lingers in the network.
-const MSL: Duration = Duration::from_millis(500);
+/// Linux's `TCP_RTO_MIN` and `TCP_RTO_MAX`.
+const MIN_RTO: Duration = Duration::from_millis(200);
+const MAX_RTO: Duration = Duration::from_secs(120);
+/// Retransmissions before giving up: Linux's `tcp_retries2` for data and
+/// `tcp_syn_retries` for the handshake.
+const MAX_RETRIES: u32 = 15;
+const SYN_RETRIES: u32 = 6;
+/// Duplicate acknowledgements that start fast retransmit.
+const DUP_THRESHOLD: u32 = 3;
+/// Linux's `TCP_DELACK_MIN`.
+const DELAYED_ACK: Duration = Duration::from_millis(40);
+/// Acknowledgements sent at once when data starts to flow (Linux's
+/// `TCP_MAX_QUICKACKS`).
+const QUICK_ACKS: u32 = 16;
+/// How long `TIME_WAIT` lasts unless the stack says otherwise: twice a
+/// maximum segment lifetime of 30 s, Linux's `TCP_TIMEWAIT_LEN`.
+pub const TIME_WAIT: Duration = Duration::from_secs(60);
 /// The segment size assumed when the peer does not say.
 pub const DEFAULT_MSS: usize = 536;
+/// The bounds of `TCP_MAXSEG` (Linux's `TCP_MIN_MSS` and
+/// `MAX_TCP_WINDOW`).
+pub const MIN_MSS: usize = 88;
+pub const MAX_MSS: usize = 32767;
+
+/// What a socket's options make of its connections.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Options {
+    /// `TCP_NODELAY`: no Nagle.
+    pub nodelay: bool,
+    /// `TCP_CORK`: only full segments go until it is taken off.
+    pub cork: bool,
+    /// `SO_KEEPALIVE`, and `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`.
+    pub keepalive: bool,
+    pub keep_idle: Duration,
+    pub keep_interval: Duration,
+    pub keep_count: u32,
+    /// `SO_RCVBUF` and `SO_SNDBUF`, as `getsockopt` reports them.
+    pub rcv_buf: usize,
+    pub snd_buf: usize,
+    /// `TCP_MAXSEG`: the most the connection's segments carry.
+    pub max_seg: Option<usize>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            nodelay: false,
+            cork: false,
+            keepalive: false,
+            keep_idle: Duration::from_secs(7200),
+            keep_interval: Duration::from_secs(75),
+            keep_count: 9,
+            rcv_buf: DEFAULT_BUFFER,
+            snd_buf: DEFAULT_BUFFER,
+            max_seg: None,
+        }
+    }
+}
+
+/// The buffer `SO_RCVBUF` or `SO_SNDBUF` with `value` gives, as Linux
+/// gives it: doubled, within bounds.
+pub fn buffer_size(value: i32, minimum: usize) -> usize {
+    let value = usize::try_from(value.max(0)).unwrap_or(0);
+    (value.min(MAX_BUFFER / 2) * 2).max(minimum)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -57,57 +133,154 @@ fn at_or_before(a: u32, b: u32) -> bool {
     a == b || before(a, b)
 }
 
+/// The later of two sequence numbers.
+fn latest(a: u32, b: u32) -> u32 {
+    if before(a, b) { b } else { a }
+}
+
 pub struct Tcb {
     pub state: State,
     pub local_port: u16,
     pub remote_port: u16,
+    options: Options,
     iss: u32,
     snd_una: u32,
     snd_nxt: u32,
+    /// The highest sequence number sent: `snd_nxt` goes back to `snd_una`
+    /// after a timeout, while acknowledgements may still come up to here.
+    snd_max: u32,
     snd_wnd: u32,
+    /// The segment and acknowledgement that last set `snd_wnd` (RFC 9293's
+    /// SND.WL1 and SND.WL2).
+    snd_wl1: u32,
+    snd_wl2: u32,
+    /// The peer's window shift, and ours; 0 unless both ends offered one.
+    snd_shift: u8,
+    rcv_shift: u8,
+    /// Both ends offered selective acknowledgements.
+    sack_ok: bool,
     rcv_nxt: u32,
+    /// The right edge of the window last advertised, which never moves
+    /// left.
+    rcv_adv: u32,
+    /// The largest segment received so far (Linux's `rcv_mss`).
+    rcv_mss: usize,
     mss: usize,
     /// Bytes from `snd_una` on: sent and not acknowledged, then unsent.
     send: VecDeque<u8>,
     recv: VecDeque<u8>,
+    /// Data beyond `rcv_nxt`: blocks in sequence order, apart, inside the
+    /// window.
+    out_of_order: Vec<(u32, Vec<u8>)>,
+    /// The sequence number of a `FIN` that came beyond `rcv_nxt`.
+    out_of_order_fin: Option<u32>,
+    /// Where the latest out-of-order segment went: its block is the first
+    /// SACK block.
+    latest_block: Option<u32>,
+    /// What the peer said it holds beyond `snd_una`: blocks in order,
+    /// apart.
+    scoreboard: Vec<(u32, u32)>,
     /// The application has shut down sending.
     fin_queued: bool,
     /// The sequence number our `FIN` takes, once it has one.
     fin_seq: Option<u32>,
     fin_received: bool,
+    srtt: Option<Duration>,
+    rttvar: Duration,
     rto: Duration,
+    /// The end of the segment being timed, and when it went.
+    timing: Option<(u32, Duration)>,
     rto_at: Option<Duration>,
     retries: u32,
+    time_wait: Duration,
     time_wait_until: Option<Duration>,
     cwnd: usize,
     ssthresh: usize,
+    dupacks: u32,
+    /// In fast recovery until this is acknowledged (RFC 6582's `recover`).
+    recovery: Option<u32>,
+    /// Fast recovery starts only when acknowledgements pass this.
+    recover: u32,
+    /// The highest sequence number retransmitted in this recovery (RFC
+    /// 6675's HighRxt).
+    high_rxt: u32,
+    /// Data received and not yet acknowledged, and when the delayed
+    /// acknowledgement goes.
+    unacked: usize,
+    ack_at: Option<Duration>,
+    quick_acks: u32,
+    last_data: Option<Duration>,
+    /// When anything last came from the peer, and keepalive probes sent
+    /// since.
+    last_heard: Duration,
+    probes: u32,
+    /// Segments sent again, and retransmission timeouts.
+    retransmitted: u64,
+    timeouts: u64,
     /// Why the connection ended, if it did not end well.
     pub error: Option<Errno>,
 }
 
 impl Tcb {
-    fn new(local_port: u16, remote_port: u16, iss: u32, mss: usize) -> Tcb {
+    fn new(
+        local_port: u16,
+        remote_port: u16,
+        iss: u32,
+        mss: usize,
+        options: &Options,
+        now: Duration,
+    ) -> Tcb {
+        let mss = options.max_seg.map_or(mss, |max| mss.min(max)).max(64);
         Tcb {
             state: State::Closed,
             local_port,
             remote_port,
+            options: *options,
             iss,
             snd_una: iss,
             snd_nxt: iss.wrapping_add(1),
+            snd_max: iss.wrapping_add(1),
             snd_wnd: 0,
+            snd_wl1: 0,
+            snd_wl2: iss,
+            snd_shift: 0,
+            rcv_shift: 0,
+            sack_ok: false,
             rcv_nxt: 0,
+            rcv_adv: 0,
+            rcv_mss: mss.min(DEFAULT_MSS),
             mss,
             send: VecDeque::new(),
             recv: VecDeque::new(),
+            out_of_order: Vec::new(),
+            out_of_order_fin: None,
+            latest_block: None,
+            scoreboard: Vec::new(),
             fin_queued: false,
             fin_seq: None,
             fin_received: false,
+            srtt: None,
+            rttvar: Duration::ZERO,
             rto: INITIAL_RTO,
+            timing: Some((iss.wrapping_add(1), now)),
             rto_at: None,
             retries: 0,
+            time_wait: TIME_WAIT,
             time_wait_until: None,
             cwnd: 10 * mss,
             ssthresh: usize::MAX,
+            dupacks: 0,
+            recovery: None,
+            recover: iss,
+            high_rxt: iss,
+            unacked: 0,
+            ack_at: None,
+            quick_acks: QUICK_ACKS,
+            last_data: None,
+            last_heard: now,
+            probes: 0,
+            retransmitted: 0,
+            timeouts: 0,
             error: None,
         }
     }
@@ -118,12 +291,13 @@ impl Tcb {
         remote_port: u16,
         iss: u32,
         mss: usize,
+        options: &Options,
         now: Duration,
     ) -> (Tcb, Segment) {
-        let mut tcb = Tcb::new(local_port, remote_port, iss, mss);
+        let mut tcb = Tcb::new(local_port, remote_port, iss, mss, options, now);
         tcb.state = State::SynSent;
         tcb.rto_at = Some(now + tcb.rto);
-        let syn = tcb.syn();
+        let syn = tcb.syn(true, true);
         (tcb, syn)
     }
 
@@ -133,49 +307,141 @@ impl Tcb {
         syn: &Segment,
         iss: u32,
         mss: usize,
+        options: &Options,
         now: Duration,
     ) -> (Tcb, Segment) {
-        let mut tcb = Tcb::new(local_port, syn.source_port, iss, mss);
+        let mut tcb = Tcb::new(local_port, syn.source_port, iss, mss, options, now);
         tcb.state = State::SynReceived;
         tcb.rcv_nxt = syn.seq.wrapping_add(1);
-        tcb.snd_wnd = u32::from(syn.window);
-        tcb.mss = mss.min(usize::from(syn.mss.unwrap_or(DEFAULT_MSS as u16)).max(64));
-        tcb.cwnd = 10 * tcb.mss;
+        tcb.peer_options(syn);
         tcb.rto_at = Some(now + tcb.rto);
-        let syn_ack = tcb.syn();
+        let syn_ack = tcb.syn(syn.window_scale.is_some(), syn.sack_permitted);
         (tcb, syn_ack)
     }
 
-    fn window(&self) -> u16 {
-        (BUFFER - self.recv.len()).min(usize::from(u16::MAX)) as u16
+    /// What the peer's `SYN` or `SYN`-`ACK` says: its window, segment size,
+    /// window shift and whether it takes SACK.
+    fn peer_options(&mut self, syn: &Segment) {
+        self.snd_wnd = u32::from(syn.window);
+        self.snd_wl1 = syn.seq;
+        self.snd_wl2 = syn.ack;
+        if let Some(mss) = syn.mss {
+            self.mss = self.mss.min(usize::from(mss).max(64));
+        } else {
+            self.mss = self.mss.min(DEFAULT_MSS);
+        }
+        self.rcv_mss = self.mss.min(DEFAULT_MSS);
+        self.cwnd = 10 * self.mss;
+        if let Some(shift) = syn.window_scale {
+            self.snd_shift = shift;
+            self.rcv_shift = WINDOW_SHIFT;
+        }
+        self.sack_ok = syn.sack_permitted;
     }
 
-    fn segment(&self, seq: u32, flags: u8, payload: Vec<u8>) -> Segment {
-        Segment {
-            source_port: self.local_port,
-            destination_port: self.remote_port,
-            seq,
-            ack: if flags & ACK != 0 { self.rcv_nxt } else { 0 },
-            flags,
-            window: self.window(),
-            payload,
-            ..Segment::default()
+    /// What the receive buffer has room for.
+    fn free(&self) -> usize {
+        self.options.rcv_buf.saturating_sub(self.recv.len())
+    }
+
+    /// The window still open at the last advertisement.
+    fn advertised(&self) -> usize {
+        if before(self.rcv_nxt, self.rcv_adv) {
+            self.rcv_adv.wrapping_sub(self.rcv_nxt) as usize
+        } else {
+            0
         }
     }
 
-    fn syn(&self) -> Segment {
+    /// The window to advertise now, as the field carries it, and where its
+    /// right edge is. The edge never moves left (RFC 9293), and moves
+    /// right only by a segment or half the buffer at a time, so that the
+    /// peer does not send in dribs (RFC 1122's receiver SWS avoidance).
+    fn window(&self) -> (u16, u32) {
+        let open = self.advertised();
+        let free = self.free();
+        let step = (self.options.rcv_buf / 2).min(self.rcv_mss).max(1);
+        let mut window = if free < open || free - open < step {
+            open
+        } else {
+            free
+        };
+        window = window.min(usize::from(u16::MAX) << self.rcv_shift);
+        let mut field = window >> self.rcv_shift;
+        if field << self.rcv_shift < open {
+            field += 1;
+        }
+        let field = field.min(usize::from(u16::MAX));
+        let edge = self.rcv_nxt.wrapping_add((field << self.rcv_shift) as u32);
+        (field as u16, latest(edge, self.rcv_adv))
+    }
+
+    /// A segment of this connection; one that acknowledges carries the
+    /// window and SACK blocks, and takes the place of any acknowledgement
+    /// that was waiting.
+    fn segment(&mut self, seq: u32, flags: u8, payload: Vec<u8>) -> Segment {
+        let (window, edge) = self.window();
+        let mut segment = Segment {
+            source_port: self.local_port,
+            destination_port: self.remote_port,
+            seq,
+            flags,
+            window,
+            payload,
+            ..Segment::default()
+        };
+        if flags & ACK != 0 {
+            segment.ack = self.rcv_nxt;
+            segment.sack = self.sack_blocks();
+            self.rcv_adv = edge;
+            self.unacked = 0;
+            self.ack_at = None;
+        }
+        segment
+    }
+
+    /// Our `SYN` or `SYN`-`ACK`, offering a window shift and SACK when
+    /// asked to. Its window is not scaled.
+    fn syn(&mut self, scale: bool, sack: bool) -> Segment {
         let flags = if self.state == State::SynReceived {
             SYN | ACK
         } else {
             SYN
         };
         let mut syn = self.segment(self.iss, flags, Vec::new());
+        let window = self.free().min(usize::from(u16::MAX));
+        syn.window = window as u16;
+        self.rcv_adv = self.rcv_nxt.wrapping_add(window as u32);
         syn.mss = Some(self.mss.min(usize::from(u16::MAX)) as u16);
+        syn.window_scale = scale.then_some(WINDOW_SHIFT);
+        syn.sack_permitted = sack;
         syn
     }
 
-    fn ack(&self) -> Segment {
+    fn ack(&mut self) -> Segment {
         self.segment(self.snd_nxt, ACK, Vec::new())
+    }
+
+    /// The SACK blocks to send: the block of the latest out-of-order
+    /// segment first, then the others in order (RFC 2018).
+    fn sack_blocks(&self) -> Vec<(u32, u32)> {
+        if !self.sack_ok || self.out_of_order.is_empty() {
+            return Vec::new();
+        }
+        let blocks = self
+            .out_of_order
+            .iter()
+            .map(|(start, data)| (*start, start.wrapping_add(data.len() as u32)));
+        let latest = self.latest_block.and_then(|seq| {
+            blocks
+                .clone()
+                .find(|&(start, end)| at_or_before(start, seq) && before(seq, end))
+        });
+        latest
+            .into_iter()
+            .chain(blocks.filter(|&block| Some(block) != latest))
+            .take(MAX_SACK_BLOCKS)
+            .collect()
     }
 
     /// The `RST` that answers `segment` where there is no connection for it.
@@ -202,7 +468,10 @@ impl Tcb {
         self.state = State::Closed;
         self.error = Some(error);
         self.send.clear();
+        self.out_of_order.clear();
+        self.scoreboard.clear();
         self.rto_at = None;
+        self.ack_at = None;
         self.time_wait_until = None;
     }
 
@@ -221,19 +490,130 @@ impl Tcb {
     /// it), so a connection lingering in `TIME_WAIT` holds no buffers.
     pub fn release(&mut self) {
         self.recv = VecDeque::new();
+        self.out_of_order = Vec::new();
         self.send.shrink_to_fit();
+    }
+
+    /// How long `TIME_WAIT` lasts; the stack shortens it on loopback,
+    /// where nothing lingers in the network.
+    pub fn set_time_wait(&mut self, time_wait: Duration) {
+        self.time_wait = time_wait;
     }
 
     fn enter_time_wait(&mut self, now: Duration) {
         self.send = VecDeque::new();
         self.state = State::TimeWait;
         self.rto_at = None;
-        self.time_wait_until = Some(now + 2 * MSL);
+        self.time_wait_until = Some(now + self.time_wait);
     }
 
-    /// The window and congestion window allow this much in flight.
-    fn sendable(&self) -> usize {
-        (self.snd_wnd as usize).min(self.cwnd)
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    /// The segment size in use (`TCP_MAXSEG` reads it).
+    pub fn mss(&self) -> usize {
+        self.mss
+    }
+
+    /// Change the options of a connection. Taking off Nagle or the cork
+    /// sends what they held back, as on Linux.
+    pub fn set_options(&mut self, options: Options, now: Duration) -> Vec<Segment> {
+        let pushed =
+            (options.nodelay && !self.options.nodelay) || (self.options.cork && !options.cork);
+        if options.keepalive && !self.options.keepalive {
+            self.probes = 0;
+        }
+        self.options = options;
+        if pushed { self.output(now) } else { Vec::new() }
+    }
+
+    /// Bytes sent and not acknowledged, `FIN` aside.
+    fn data_in_flight(&self) -> usize {
+        (self.snd_nxt.wrapping_sub(self.snd_una) as usize)
+            .saturating_sub(usize::from(self.fin_sent()))
+    }
+
+    /// The bytes the peer holds in `[from, to)` by its SACK blocks.
+    fn sacked(&self, from: u32, to: u32) -> usize {
+        self.scoreboard
+            .iter()
+            .map(|&(start, end)| {
+                let start = latest(start, from);
+                let end = if before(end, to) { end } else { to };
+                if before(start, end) {
+                    end.wrapping_sub(start) as usize
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    /// Below this, a byte the peer does not hold is lost: more than
+    /// `DUP_THRESHOLD - 1` segments' worth arrived beyond it (RFC 6675's
+    /// IsLost).
+    fn lost_below(&self) -> u32 {
+        let mut above = 0;
+        for &(start, end) in self.scoreboard.iter().rev() {
+            above += end.wrapping_sub(start) as usize;
+            if above > (DUP_THRESHOLD as usize - 1) * self.mss {
+                return start;
+            }
+        }
+        self.snd_una
+    }
+
+    /// RFC 6675's pipe: bytes thought to be in the network. Those the peer
+    /// does not hold and that are not lost, and those retransmitted.
+    fn pipe(&self) -> usize {
+        let lost = self.lost_below();
+        let unsacked = |from: u32, to: u32| {
+            if before(from, to) {
+                to.wrapping_sub(from) as usize - self.sacked(from, to)
+            } else {
+                0
+            }
+        };
+        unsacked(lost, self.snd_max) + unsacked(self.snd_una, self.high_rxt)
+    }
+
+    /// The next lost piece to retransmit in recovery with SACK (RFC 6675's
+    /// NextSeg, first rule): from `high_rxt` on, below what is lost, not
+    /// held by the peer.
+    fn next_hole(&self) -> Option<(u32, usize)> {
+        let lost = self.lost_below();
+        let mut at = latest(self.high_rxt, self.snd_una);
+        for &(start, end) in &self.scoreboard {
+            if !before(at, lost) {
+                return None;
+            }
+            if before(at, start) {
+                let until = if before(start, lost) { start } else { lost };
+                return Some((at, (until.wrapping_sub(at) as usize).min(self.mss)));
+            }
+            at = latest(at, end);
+        }
+        None
+    }
+
+    /// The segment that sends again what lies at `seq`, at most `len`
+    /// bytes of it, with our `FIN` if it reaches it.
+    fn resend(&mut self, seq: u32, len: usize) -> Option<Segment> {
+        let offset = seq.wrapping_sub(self.snd_una) as usize;
+        let fin_out = self.fin_seq.filter(|&fin| before(fin, self.snd_max));
+        self.retransmitted += 1;
+        if offset < self.send.len() {
+            let len = len.min(self.send.len() - offset);
+            let payload: Vec<u8> = self.send.range(offset..offset + len).copied().collect();
+            let end = seq.wrapping_add(len as u32);
+            let fin = if fin_out == Some(end) { FIN } else { 0 };
+            Some(self.segment(seq, ACK | PSH | fin, payload))
+        } else if fin_out == Some(seq) {
+            Some(self.segment(seq, ACK | FIN, Vec::new()))
+        } else {
+            None
+        }
     }
 
     /// Send what the windows allow, and our `FIN` once all data is out.
@@ -256,56 +636,128 @@ impl Tcb {
         if !sending {
             return out;
         }
+        let sack_recovery = self.recovery.is_some() && self.sack_ok;
         loop {
-            let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
-            let data_sent = in_flight - usize::from(self.fin_sent());
-            let unsent = self.send.len() - data_sent.min(self.send.len());
-            if unsent > 0 {
-                let window = self.sendable();
-                if window <= in_flight {
-                    break;
-                }
-                let len = self.mss.min(window - in_flight).min(unsent);
-                if hold && len == unsent && len < self.mss {
-                    break;
-                }
-                let payload: Vec<u8> = self
-                    .send
-                    .range(data_sent..data_sent + len)
-                    .copied()
-                    .collect();
-                out.push(self.segment(self.snd_nxt, ACK | PSH, payload));
-                self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
-                continue;
-            }
-            if self.fin_queued && !self.fin_sent() && !self.fin_acked() {
-                let first = self.fin_seq.is_none();
-                self.fin_seq = Some(self.snd_nxt);
-                out.push(self.segment(self.snd_nxt, FIN | ACK, Vec::new()));
-                self.snd_nxt = self.snd_nxt.wrapping_add(1);
-                if first {
-                    self.state = match self.state {
-                        State::Established => State::FinWait1,
-                        State::CloseWait => State::LastAck,
-                        state => state,
-                    };
+            let in_flight = if sack_recovery {
+                self.pipe()
+            } else {
+                self.snd_nxt.wrapping_sub(self.snd_una) as usize
+            };
+            let room = self.cwnd.saturating_sub(in_flight);
+            if sack_recovery && room >= self.mss {
+                if let Some((seq, len)) = self.next_hole() {
+                    out.extend(self.resend(seq, len));
+                    self.high_rxt = seq.wrapping_add(len as u32);
+                    continue;
                 }
             }
-            break;
+            let data_sent = self.data_in_flight();
+            let unsent = self.send.len().saturating_sub(data_sent);
+            if unsent == 0 {
+                break;
+            }
+            let window_end = self.snd_una.wrapping_add(self.snd_wnd);
+            let window = if before(self.snd_nxt, window_end) {
+                window_end.wrapping_sub(self.snd_nxt) as usize
+            } else {
+                0
+            };
+            let len = self.mss.min(window).min(room).min(unsent);
+            if len == 0 {
+                break;
+            }
+            // A short last piece waits: for more data (`MSG_MORE`, the
+            // cork), or under Nagle for what is in flight to be
+            // acknowledged. Closing sends it.
+            let short = len < self.mss && len == unsent && !self.fin_queued;
+            let nagle = !self.options.nodelay && self.snd_nxt != self.snd_una;
+            if short && (hold || self.options.cork || nagle) {
+                break;
+            }
+            let payload: Vec<u8> = self
+                .send
+                .range(data_sent..data_sent + len)
+                .copied()
+                .collect();
+            let seq = self.snd_nxt;
+            out.push(self.segment(seq, ACK | PSH, payload));
+            self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
+            // Below `snd_max` it went before: after a timeout, going back.
+            if before(seq, self.snd_max) {
+                self.retransmitted += 1;
+            }
+            if before(self.snd_max, self.snd_nxt) {
+                // New data: time it if nothing else is timed.
+                self.snd_max = self.snd_nxt;
+                if self.timing.is_none() {
+                    self.timing = Some((self.snd_nxt, now));
+                }
+            }
+        }
+        let unsent = self.send.len().saturating_sub(self.data_in_flight());
+        if unsent == 0 && self.fin_queued && !self.fin_sent() && !self.fin_acked() {
+            let first = self.fin_seq.is_none();
+            let seq = self.snd_nxt;
+            self.fin_seq = Some(seq);
+            out.push(self.segment(seq, FIN | ACK, Vec::new()));
+            self.snd_nxt = self.snd_nxt.wrapping_add(1);
+            self.snd_max = latest(self.snd_max, self.snd_nxt);
+            if first {
+                self.state = match self.state {
+                    State::Established => State::FinWait1,
+                    State::CloseWait => State::LastAck,
+                    state => state,
+                };
+            }
         }
         // Something waits for an acknowledgement, or for a closed window to
-        // open: the timer runs.
-        let data_sent = (self.snd_nxt.wrapping_sub(self.snd_una) as usize)
-            .saturating_sub(usize::from(self.fin_sent()));
-        let waiting = self.snd_una != self.snd_nxt || self.send.len() > data_sent;
+        // open: the timer runs. (Data held back by Nagle or a cork waits for
+        // an acknowledgement or the application, not for time.)
+        let unsent = self.send.len() > self.data_in_flight();
+        let waiting = self.snd_una != self.snd_max || (unsent && self.snd_wnd == 0);
         if waiting && self.rto_at.is_none() {
             self.rto_at = Some(now + self.rto);
         }
         out
     }
 
-    /// Everything up to `ack` arrived.
-    fn acknowledge(&mut self, ack: u32, now: Duration) {
+    /// RFC 6298: fold a round-trip sample into the estimate, and the
+    /// timeout from it, no shorter than Linux's floor.
+    fn sample_rtt(&mut self, rtt: Duration) {
+        match self.srtt {
+            None => {
+                self.srtt = Some(rtt);
+                self.rttvar = rtt / 2;
+            }
+            Some(srtt) => {
+                let error = if srtt > rtt { srtt - rtt } else { rtt - srtt };
+                self.rttvar = (self.rttvar * 3 + error) / 4;
+                self.srtt = Some((srtt * 7 + rtt) / 8);
+            }
+        }
+        self.rto = self.computed_rto();
+    }
+
+    fn computed_rto(&self) -> Duration {
+        match self.srtt {
+            Some(srtt) => (srtt + (self.rttvar * 4).max(MIN_RTO)).min(MAX_RTO),
+            None => INITIAL_RTO,
+        }
+    }
+
+    /// Segments sent again, and how many times the retransmission timer
+    /// ran out (Linux's `tcpi_total_retrans` and `tcpi_retransmits`).
+    pub fn retransmissions(&self) -> (u64, u64) {
+        (self.retransmitted, self.timeouts)
+    }
+
+    /// The smoothed round-trip time and its variation, once measured.
+    pub fn rtt(&self) -> Option<(Duration, Duration)> {
+        self.srtt.map(|srtt| (srtt, self.rttvar))
+    }
+
+    /// Everything up to `ack` arrived: what to send again for it.
+    fn acknowledge(&mut self, ack: u32, now: Duration) -> Vec<Segment> {
         let mut bytes = ack.wrapping_sub(self.snd_una) as usize;
         if self.snd_una == self.iss {
             bytes -= 1;
@@ -316,13 +768,275 @@ impl Tcb {
         let bytes = bytes.min(self.send.len());
         self.send.drain(..bytes);
         self.snd_una = ack;
+        if before(self.snd_nxt, ack) {
+            self.snd_nxt = ack;
+        }
+        if let Some((end, sent)) = self.timing
+            && at_or_before(end, ack)
+        {
+            self.timing = None;
+            self.sample_rtt(now.saturating_sub(sent));
+        }
         self.retries = 0;
-        self.rto = INITIAL_RTO;
-        self.rto_at = (self.snd_una != self.snd_nxt).then(|| now + self.rto);
-        if self.cwnd < self.ssthresh {
-            self.cwnd += bytes.min(self.mss);
+        self.rto = self.computed_rto();
+        self.rto_at = (self.snd_una != self.snd_max).then(|| now + self.rto);
+        self.scoreboard.retain_mut(|(start, end)| {
+            *start = latest(*start, ack);
+            before(ack, *end)
+        });
+        let mut out = Vec::new();
+        match self.recovery {
+            Some(recover) if at_or_before(recover, ack) => {
+                // A full acknowledgement ends recovery (RFC 6582 3.2 3).
+                self.recovery = None;
+                self.dupacks = 0;
+                let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
+                self.cwnd = self.ssthresh.min(in_flight.max(self.mss) + self.mss);
+            }
+            Some(_) if !self.sack_ok => {
+                // A partial one: the next hole goes again at once, and the
+                // window deflates by what was acknowledged (RFC 6582 3.2 4).
+                out.extend(self.resend(self.snd_una, self.mss));
+                self.cwnd = self.cwnd.saturating_sub(bytes);
+                if bytes >= self.mss {
+                    self.cwnd += self.mss;
+                }
+            }
+            Some(_) => {}
+            None => {
+                self.dupacks = 0;
+                if self.cwnd < self.ssthresh {
+                    self.cwnd += bytes.min(self.mss);
+                } else {
+                    self.cwnd += (self.mss * self.mss / self.cwnd).max(1);
+                }
+            }
+        }
+        out
+    }
+
+    /// Take the peer's SACK blocks into the scoreboard; blocks outside
+    /// what is in flight are ignored.
+    fn take_sack(&mut self, blocks: &[(u32, u32)]) {
+        for &(start, end) in blocks {
+            if !before(start, end)
+                || !before(self.snd_una, end)
+                || before(self.snd_max, end)
+                || before(self.snd_max, start)
+            {
+                continue;
+            }
+            let mut start = latest(start, self.snd_una);
+            let mut end = end;
+            self.scoreboard.retain(|&(s, e)| {
+                let apart = before(e, start) || before(end, s);
+                if !apart {
+                    if before(s, start) {
+                        start = s;
+                    }
+                    end = latest(end, e);
+                }
+                apart
+            });
+            let at = self
+                .scoreboard
+                .iter()
+                .position(|&(s, _)| before(start, s))
+                .unwrap_or(self.scoreboard.len());
+            self.scoreboard.insert(at, (start, end));
+        }
+    }
+
+    /// A duplicate acknowledgement, or SACK news: perhaps the start of
+    /// fast retransmit.
+    fn duplicate_ack(&mut self) -> Vec<Segment> {
+        self.dupacks += 1;
+        let mut out = Vec::new();
+        match self.recovery {
+            Some(_) => {
+                if !self.sack_ok {
+                    // Each segment that left the network makes room for one
+                    // more (RFC 6582 3.2 3).
+                    self.cwnd += self.mss;
+                }
+            }
+            None => {
+                let lost = self.sack_ok && self.lost_below() != self.snd_una;
+                if (self.dupacks >= DUP_THRESHOLD || lost)
+                    && before(self.recover, self.snd_una.wrapping_add(1))
+                {
+                    // Fast retransmit (RFC 5681 3.2, RFC 6675 5).
+                    let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
+                    self.ssthresh = (in_flight / 2).max(2 * self.mss);
+                    self.recovery = Some(self.snd_max);
+                    self.recover = self.snd_max;
+                    self.timing = None;
+                    self.high_rxt = self.snd_una;
+                    if self.sack_ok {
+                        self.cwnd = self.ssthresh;
+                    } else {
+                        self.cwnd = self.ssthresh + DUP_THRESHOLD as usize * self.mss;
+                        out.extend(self.resend(self.snd_una, self.mss));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep out-of-order data, inside the window and apart from what is
+    /// already kept.
+    fn keep(&mut self, seq: u32, data: &[u8]) {
+        let rel = |seq: u32, base: u32| seq.wrapping_sub(base) as usize;
+        let base = self.rcv_nxt;
+        let start = rel(seq, base);
+        let end = start + data.len();
+        let mut pieces = Vec::new();
+        let mut at = start;
+        for (block, kept) in &self.out_of_order {
+            let (block_start, block_end) = (rel(*block, base), rel(*block, base) + kept.len());
+            if block_end <= at {
+                continue;
+            }
+            if block_start >= end {
+                break;
+            }
+            if block_start > at {
+                pieces.push((at, block_start));
+            }
+            at = at.max(block_end);
+        }
+        if at < end {
+            pieces.push((at, end));
+        }
+        for (from, to) in pieces {
+            let seq = base.wrapping_add(from as u32);
+            let piece = data[from - start..to - start].to_vec();
+            let at = self
+                .out_of_order
+                .iter()
+                .position(|(block, _)| rel(*block, base) > from)
+                .unwrap_or(self.out_of_order.len());
+            self.out_of_order.insert(at, (seq, piece));
+        }
+        // Blocks that now touch become one.
+        let mut merged: Vec<(u32, Vec<u8>)> = Vec::with_capacity(self.out_of_order.len());
+        for (block, kept) in core::mem::take(&mut self.out_of_order) {
+            match merged.last_mut() {
+                Some((last, data)) if last.wrapping_add(data.len() as u32) == block => {
+                    data.extend_from_slice(&kept)
+                }
+                _ => merged.push((block, kept)),
+            }
+        }
+        self.out_of_order = merged;
+        self.latest_block = Some(seq);
+    }
+
+    /// Data now in order joins the buffer, and kept blocks it reaches
+    /// follow it.
+    fn take_in_order(&mut self, data: &[u8]) {
+        self.recv.extend(data);
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
+        while let Some((block, _)) = self.out_of_order.first() {
+            if before(self.rcv_nxt, *block) {
+                break;
+            }
+            let (block, kept) = self.out_of_order.remove(0);
+            let skip = self.rcv_nxt.wrapping_sub(block) as usize;
+            if skip < kept.len() {
+                self.recv.extend(&kept[skip..]);
+                self.rcv_nxt = self.rcv_nxt.wrapping_add((kept.len() - skip) as u32);
+            }
+        }
+    }
+
+    /// The peer's `FIN` is next in order.
+    fn take_fin(&mut self, now: Duration) {
+        if self.fin_received {
+            return;
+        }
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.fin_received = true;
+        self.out_of_order_fin = None;
+        match self.state {
+            State::Established => self.state = State::CloseWait,
+            State::FinWait1 => self.state = State::Closing,
+            State::FinWait2 => self.enter_time_wait(now),
+            _ => {}
+        }
+    }
+
+    /// The data and `FIN` of a segment: whether to acknowledge at once.
+    fn receive(&mut self, segment: &Segment, now: Duration) -> bool {
+        let fin = segment.has(FIN);
+        let payload = &segment.payload[..];
+        if payload.is_empty() && !fin {
+            // A keepalive probe sits just before the window: answer it.
+            return segment.seq == self.rcv_nxt.wrapping_sub(1);
+        }
+        let open = matches!(
+            self.state,
+            State::Established | State::FinWait1 | State::FinWait2
+        );
+        if !open {
+            // The peer has closed: anything more is a copy of the past.
+            return true;
+        }
+        let edge = self
+            .rcv_nxt
+            .wrapping_add(self.free().max(self.advertised()) as u32);
+        let end = segment.seq.wrapping_add(payload.len() as u32);
+        if at_or_before(segment.seq, self.rcv_nxt) {
+            let skip = (self.rcv_nxt.wrapping_sub(segment.seq) as usize).min(payload.len());
+            let room = edge.wrapping_sub(self.rcv_nxt) as usize;
+            let new = &payload[skip..];
+            let take = new.len().min(room);
+            let filled = !self.out_of_order.is_empty();
+            if take > 0 {
+                if self
+                    .last_data
+                    .is_none_or(|last| now.saturating_sub(last) > self.rto)
+                {
+                    // Data after a quiet spell: acknowledge quickly again.
+                    self.quick_acks = QUICK_ACKS;
+                }
+                self.last_data = Some(now);
+                self.rcv_mss = self.rcv_mss.max(take);
+                self.take_in_order(&new[..take]);
+            }
+            let mut now_ack = take < new.len() || take == 0 || filled;
+            if fin && take == new.len() {
+                self.take_fin(now);
+                now_ack = true;
+            }
+            if self.out_of_order_fin == Some(self.rcv_nxt) {
+                self.take_fin(now);
+                now_ack = true;
+            }
+            if now_ack {
+                return true;
+            }
+            self.unacked += take;
+            if self.quick_acks > 0 {
+                self.quick_acks -= 1;
+                return true;
+            }
+            if self.unacked >= 2 * self.rcv_mss {
+                return true;
+            }
+            self.ack_at.get_or_insert(now + DELAYED_ACK);
+            false
         } else {
-            self.cwnd += (self.mss * self.mss / self.cwnd).max(1);
+            // Out of order: keep what fits, and say what we hold at once.
+            if before(segment.seq, edge) {
+                let fits = (edge.wrapping_sub(segment.seq) as usize).min(payload.len());
+                self.keep(segment.seq, &payload[..fits]);
+                if fin && fits == payload.len() {
+                    self.out_of_order_fin = Some(end);
+                }
+            }
+            true
         }
     }
 
@@ -346,15 +1060,20 @@ impl Tcb {
                 }
                 if segment.has(SYN) && segment.has(ACK) {
                     self.rcv_nxt = segment.seq.wrapping_add(1);
+                    self.rcv_adv = self.rcv_nxt.wrapping_add(self.advertised_in_syn());
                     self.snd_una = segment.ack;
-                    self.snd_wnd = u32::from(segment.window);
-                    if let Some(mss) = segment.mss {
-                        self.mss = self.mss.min(usize::from(mss).max(64));
-                        self.cwnd = 10 * self.mss;
+                    self.peer_options(segment);
+                    if let Some((end, sent)) = self.timing.take()
+                        && end == segment.ack
+                        && self.retries == 0
+                    {
+                        self.sample_rtt(now.saturating_sub(sent));
                     }
+                    self.rto = self.computed_rto();
                     self.state = State::Established;
                     self.rto_at = None;
                     self.retries = 0;
+                    self.last_heard = now;
                     out.push(self.ack());
                     out.extend(self.output(now));
                 }
@@ -365,7 +1084,7 @@ impl Tcb {
         if segment.has(RST) {
             // Only a reset inside the window counts; anything else could be
             // forged or stale.
-            let window = u32::from(self.window()).max(1);
+            let window = (self.advertised() as u32).max(1);
             if segment.seq.wrapping_sub(self.rcv_nxt) < window {
                 let error = if self.state == State::SynReceived {
                     Errno::ECONNREFUSED
@@ -386,7 +1105,8 @@ impl Tcb {
         if segment.has(SYN) {
             if self.state == State::SynReceived && segment.seq.wrapping_add(1) == self.rcv_nxt {
                 // Our SYN-ACK was lost: say it again.
-                out.push(self.syn());
+                self.timing = None;
+                out.push(self.syn(self.rcv_shift != 0, self.sack_ok));
             } else {
                 out.push(self.ack());
             }
@@ -395,17 +1115,50 @@ impl Tcb {
         if !segment.has(ACK) {
             return out;
         }
-        if before(self.snd_una, segment.ack) && at_or_before(segment.ack, self.snd_nxt) {
-            self.acknowledge(segment.ack, now);
-        } else if segment.ack == self.snd_una && segment.window == 0 {
-            // The peer answers our probes of its closed window: it is
-            // alive, so probing goes on for as long as it takes.
-            self.retries = 0;
-        } else if before(self.snd_nxt, segment.ack) {
+        self.last_heard = now;
+        self.probes = 0;
+        let ack = segment.ack;
+        if before(self.snd_max, ack) {
+            // It acknowledges what was never sent.
             out.push(self.ack());
             return out;
         }
-        self.snd_wnd = u32::from(segment.window);
+        let window = u32::from(segment.window) << self.snd_shift;
+        let duplicate = ack == self.snd_una
+            && segment.payload.is_empty()
+            && !segment.has(FIN)
+            && window == self.snd_wnd
+            && self.snd_una != self.snd_max
+            && self.state != State::SynReceived;
+        let sacked_before = self.sacked(self.snd_una, self.snd_max);
+        if self.sack_ok && !segment.sack.is_empty() {
+            self.take_sack(&segment.sack);
+        }
+        let sack_news = self.sacked(self.snd_una, self.snd_max) > sacked_before;
+        if before(self.snd_una, ack) {
+            out.extend(self.acknowledge(ack, now));
+        } else if ack == self.snd_una && self.snd_una == self.snd_max {
+            // The peer answers our probes of its closed window: it is
+            // alive, so probing goes on for as long as it takes.
+            self.retries = 0;
+        }
+        if at_or_before(self.snd_una, ack)
+            && (before(self.snd_wl1, segment.seq)
+                || (self.snd_wl1 == segment.seq && at_or_before(self.snd_wl2, ack)))
+        {
+            if self.snd_wnd == 0 && window != 0 && self.snd_una == self.snd_max {
+                // The window opened: probing is over, and its backoff with it.
+                self.retries = 0;
+                self.rto = self.computed_rto();
+                self.rto_at = None;
+            }
+            self.snd_wnd = window;
+            self.snd_wl1 = segment.seq;
+            self.snd_wl2 = ack;
+        }
+        if duplicate || (sack_news && ack == self.snd_una) {
+            out.extend(self.duplicate_ack());
+        }
         if self.state == State::SynReceived && self.snd_una != self.iss {
             self.state = State::Established;
         }
@@ -420,43 +1173,17 @@ impl Tcb {
                 _ => {}
             }
         }
-        let mut answer = false;
-        if !segment.payload.is_empty() {
-            if matches!(
-                self.state,
-                State::Established | State::FinWait1 | State::FinWait2
-            ) && at_or_before(segment.seq, self.rcv_nxt)
-            {
-                let skip = self.rcv_nxt.wrapping_sub(segment.seq) as usize;
-                if skip < segment.payload.len() {
-                    let take = (BUFFER - self.recv.len()).min(segment.payload.len() - skip);
-                    self.recv.extend(&segment.payload[skip..skip + take]);
-                    self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
-                }
-            }
-            // In order, duplicate or out of order: say where we are.
-            answer = true;
-        }
-        if segment.has(FIN) {
-            let fin = segment.seq.wrapping_add(segment.payload.len() as u32);
-            if fin == self.rcv_nxt && !self.fin_received {
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                self.fin_received = true;
-                match self.state {
-                    State::Established => self.state = State::CloseWait,
-                    State::FinWait1 => self.state = State::Closing,
-                    State::FinWait2 => self.enter_time_wait(now),
-                    _ => {}
-                }
-            }
-            answer = true;
-        }
-        let data = self.output(now);
-        if data.is_empty() && answer {
+        let answer = self.receive(segment, now);
+        out.extend(self.output(now));
+        if answer && !out.iter().any(|segment| segment.has(ACK)) {
             out.push(self.ack());
         }
-        out.extend(data);
         out
+    }
+
+    /// The window our `SYN` offered.
+    fn advertised_in_syn(&self) -> u32 {
+        self.free().min(usize::from(u16::MAX)) as u32
     }
 
     /// The application writes: how much was taken, and what to send. With
@@ -476,7 +1203,11 @@ impl Tcb {
             State::Established | State::CloseWait if !self.fin_queued => {}
             _ => return Err(Errno::EPIPE),
         }
-        let take = (BUFFER - self.send.len()).min(data.len());
+        let take = self
+            .options
+            .snd_buf
+            .saturating_sub(self.send.len())
+            .min(data.len());
         if take == 0 && !data.is_empty() {
             return Err(Errno::EAGAIN);
         }
@@ -485,18 +1216,27 @@ impl Tcb {
     }
 
     /// The application reads: how much, and a window update to send if
-    /// the window has opened far enough to matter. `EAGAIN` while more may
-    /// come; 0 once the peer has closed.
-    pub fn recv(&mut self, buffer: &mut [u8]) -> Result<(usize, Vec<Segment>)> {
+    /// the window has opened far enough to matter. With `peek`
+    /// (`MSG_PEEK`), the data stays. `EAGAIN` while more may come; 0 once
+    /// the peer has closed.
+    pub fn recv(&mut self, buffer: &mut [u8], peek: bool) -> Result<(usize, Vec<Segment>)> {
         if !self.recv.is_empty() {
-            let before = self.window();
             let len = buffer.len().min(self.recv.len());
-            for (slot, byte) in buffer.iter_mut().zip(self.recv.drain(..len)) {
-                *slot = byte;
+            for (slot, byte) in buffer.iter_mut().zip(self.recv.range(..len)) {
+                *slot = *byte;
             }
-            let opened =
-                usize::from(before) < BUFFER / 2 && usize::from(self.window()) >= BUFFER / 2;
-            let update = opened
+            if peek {
+                return Ok((len, Vec::new()));
+            }
+            self.recv.drain(..len);
+            // Linux's rule (tcp_cleanup_rbuf): tell the peer when the
+            // window has at least doubled from half the buffer or less.
+            let open = self.advertised();
+            let (field, _) = self.window();
+            let window = usize::from(field) << self.rcv_shift;
+            let update = 2 * open <= self.options.rcv_buf
+                && window >= 2 * open
+                && window > open
                 && matches!(
                     self.state,
                     State::Established | State::FinWait1 | State::FinWait2
@@ -541,7 +1281,8 @@ impl Tcb {
     /// Drop the connection at once: a `RST` for the peer.
     pub fn abort(&mut self) -> Vec<Segment> {
         let synchronized = !matches!(self.state, State::Closed | State::SynSent | State::TimeWait);
-        let reset = self.segment(self.snd_nxt, RST, Vec::new());
+        let seq = self.snd_nxt;
+        let reset = self.segment(seq, RST, Vec::new());
         self.reset(Errno::ECONNRESET);
         self.error = None;
         if synchronized {
@@ -551,53 +1292,113 @@ impl Tcb {
         }
     }
 
-    /// When [`timer`](Tcb::timer) wants to run next.
-    pub fn deadline(&self) -> Option<Duration> {
-        match (self.rto_at, self.time_wait_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+    /// When the next keepalive probe is due: with keepalive on, nothing
+    /// in flight and nothing to send.
+    fn keepalive_at(&self) -> Option<Duration> {
+        let idle = self.options.keepalive
+            && matches!(self.state, State::Established | State::CloseWait)
+            && self.snd_una == self.snd_max
+            && self.send.is_empty();
+        idle.then(|| {
+            self.last_heard + self.options.keep_idle + self.options.keep_interval * self.probes
+        })
     }
 
-    /// Time passed: retransmit, probe, or end `TIME_WAIT`.
+    /// When [`timer`](Tcb::timer) wants to run next.
+    pub fn deadline(&self) -> Option<Duration> {
+        [
+            self.rto_at,
+            self.time_wait_until,
+            self.ack_at,
+            self.keepalive_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Time passed: retransmit, probe, acknowledge, or end `TIME_WAIT`.
     pub fn timer(&mut self, now: Duration) -> Vec<Segment> {
         if self.time_wait_until.is_some_and(|until| now >= until) {
             self.state = State::Closed;
             self.time_wait_until = None;
             return Vec::new();
         }
+        let mut out = Vec::new();
+        if self.ack_at.is_some_and(|at| now >= at) {
+            out.push(self.ack());
+        }
+        if self.keepalive_at().is_some_and(|at| now >= at) {
+            if self.probes >= self.options.keep_count {
+                let seq = self.snd_nxt;
+                let reset = self.segment(seq, RST, Vec::new());
+                self.reset(Errno::ETIMEDOUT);
+                return alloc::vec![reset];
+            }
+            // An acknowledgement of nothing new, from just before the
+            // window: the peer has to answer it.
+            self.probes += 1;
+            let seq = self.snd_una.wrapping_sub(1);
+            out.push(self.segment(seq, ACK, Vec::new()));
+        }
         let Some(at) = self.rto_at else {
-            return Vec::new();
+            return out;
         };
         if now < at {
-            return Vec::new();
+            return out;
         }
         self.retries += 1;
-        if self.retries > MAX_RETRIES {
-            let reset = self.segment(self.snd_nxt, RST, Vec::new());
+        let handshake = matches!(self.state, State::SynSent | State::SynReceived);
+        if !handshake && self.snd_una == self.snd_max && self.snd_wnd == 0 {
+            // The persist timer: probe the closed window as Linux does,
+            // with a segment from just before it that takes no sequence
+            // number, so that nothing the window has no room for is sent.
+            // Probing goes on while the peer answers (each answer sets
+            // `retries` back), backing off as retransmission does.
+            if self.retries > MAX_RETRIES {
+                let seq = self.snd_nxt;
+                let reset = self.segment(seq, RST, Vec::new());
+                self.reset(Errno::ETIMEDOUT);
+                return alloc::vec![reset];
+            }
+            self.rto = (self.rto * 2).min(MAX_RTO);
+            self.rto_at = Some(now + self.rto);
+            let seq = self.snd_una.wrapping_sub(1);
+            out.push(self.segment(seq, ACK, Vec::new()));
+            return out;
+        }
+        let limit = if handshake { SYN_RETRIES } else { MAX_RETRIES };
+        if self.retries > limit {
+            let seq = self.snd_nxt;
+            let reset = self.segment(seq, RST, Vec::new());
             self.reset(Errno::ETIMEDOUT);
             return alloc::vec![reset];
         }
+        self.timeouts += 1;
         self.rto = (self.rto * 2).min(MAX_RTO);
         self.rto_at = Some(now + self.rto);
-        let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        // Karn: nothing sent again is timed. Recovery starts over from a
+        // window of one segment, and SACK news is forgotten, since the
+        // peer may have dropped what it held (RFC 2018 8).
+        self.timing = None;
+        let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
         self.ssthresh = (in_flight / 2).max(2 * self.mss);
         self.cwnd = self.mss;
+        self.recovery = None;
+        self.recover = self.snd_max;
+        self.dupacks = 0;
+        self.scoreboard.clear();
+        self.high_rxt = self.snd_una;
         match self.state {
-            State::SynSent | State::SynReceived => alloc::vec![self.syn()],
+            State::SynSent => out.push(self.syn(true, true)),
+            State::SynReceived => out.push(self.syn(self.rcv_shift != 0, self.sack_ok)),
             _ => {
                 // Go back to the first unacknowledged byte.
                 self.snd_nxt = self.snd_una;
-                let mut out = self.output(now);
-                if out.is_empty() && self.snd_wnd == 0 && !self.send.is_empty() {
-                    // A closed window: probe it with one byte.
-                    let byte = alloc::vec![self.send[0]];
-                    out.push(self.segment(self.snd_una, ACK | PSH, byte));
-                    self.snd_nxt = self.snd_una.wrapping_add(1);
-                }
-                out
+                out.extend(self.output(now));
             }
         }
+        out
     }
 
     pub fn readable(&self) -> bool {
@@ -609,7 +1410,9 @@ impl Tcb {
 
     pub fn writable(&self) -> bool {
         let open = matches!(self.state, State::Established | State::CloseWait) && !self.fin_queued;
-        (open && self.send.len() < BUFFER) || self.error.is_some() || self.state == State::Closed
+        (open && self.send.len() < self.options.snd_buf)
+            || self.error.is_some()
+            || self.state == State::Closed
     }
 
     /// Nothing more will happen on this connection: it can go.
@@ -624,7 +1427,10 @@ mod tests {
     use alloc::vec::Vec;
 
     /// Two connections and the link between them. Every `loss`-th segment
-    /// is lost (0: none).
+    /// is lost (0: none), and A's data segments starting at the sequence
+    /// numbers in `drop` are lost once. Each way takes `delay`. With
+    /// `reorder`, segments sent together arrive in pairs swapped; with
+    /// `strip_sack`, the link takes out SACK, as from a peer without it.
     struct Link {
         a: Tcb,
         b: Tcb,
@@ -632,6 +1438,10 @@ mod tests {
         loss: usize,
         sent: usize,
         lost: usize,
+        drop: Vec<u32>,
+        delay: Duration,
+        reorder: bool,
+        strip_sack: bool,
     }
 
     impl Link {
@@ -661,40 +1471,87 @@ mod tests {
                     }
                     continue;
                 }
-                for segment in core::mem::take(&mut to_b) {
-                    if self.deliver() {
-                        to_a.extend(self.b.input(&segment, self.now));
-                    }
+                self.now += self.delay;
+                for segment in self.carry(core::mem::take(&mut to_b), true) {
+                    to_a.extend(self.b.input(&segment, self.now));
                 }
-                for segment in core::mem::take(&mut to_a) {
-                    if self.deliver() {
-                        to_b.extend(self.a.input(&segment, self.now));
-                    }
+                for segment in self.carry(core::mem::take(&mut to_a), false) {
+                    to_b.extend(self.a.input(&segment, self.now));
                 }
             }
             panic!("the link never went quiet");
         }
 
-        fn deliver(&mut self) -> bool {
-            self.sent += 1;
-            let lose = self.loss != 0 && self.sent.is_multiple_of(self.loss);
-            self.lost += usize::from(lose);
-            !lose
+        /// What of `segments` arrives, in the order it arrives.
+        fn carry(&mut self, segments: Vec<Segment>, from_a: bool) -> Vec<Segment> {
+            let mut arrive = Vec::new();
+            for mut segment in segments {
+                self.sent += 1;
+                let mut lose = self.loss != 0 && self.sent.is_multiple_of(self.loss);
+                if from_a && !segment.payload.is_empty() {
+                    if let Some(at) = self.drop.iter().position(|&seq| seq == segment.seq) {
+                        self.drop.remove(at);
+                        lose = true;
+                    }
+                }
+                self.lost += usize::from(lose);
+                if self.strip_sack {
+                    segment.sack_permitted = false;
+                    segment.sack.clear();
+                }
+                if !lose {
+                    arrive.push(segment);
+                }
+            }
+            if self.reorder {
+                for pair in arrive.chunks_mut(2) {
+                    pair.reverse();
+                }
+            }
+            arrive
+        }
+    }
+
+    fn link(a: Tcb, b: Tcb, now: Duration) -> Link {
+        Link {
+            a,
+            b,
+            now,
+            loss: 0,
+            sent: 0,
+            lost: 0,
+            drop: Vec::new(),
+            delay: Duration::ZERO,
+            reorder: false,
+            strip_sack: false,
         }
     }
 
     fn connected(loss: usize) -> Link {
+        connected_with(loss, &Options::default(), &Options::default(), |_| {})
+    }
+
+    /// A connection between A and B with these options, the link set up by
+    /// `setup` before the handshake.
+    fn connected_with(
+        loss: usize,
+        a_options: &Options,
+        b_options: &Options,
+        setup: impl FnOnce(&mut Link),
+    ) -> Link {
         let now = Duration::ZERO;
-        let (a, syn) = Tcb::connect(40000, 80, 1000, 1460, now);
-        let (b, syn_ack) = Tcb::accept(80, &syn, 0xffff_ff00, 1460, now);
-        let mut link = Link {
-            a,
-            b,
-            now,
-            loss,
-            sent: 0,
-            lost: 0,
-        };
+        let (a, mut syn) = Tcb::connect(40000, 80, 1000, 1460, a_options, now);
+        let (placeholder, _) = Tcb::connect(1, 1, 0, 1460, b_options, now);
+        let mut link = link(a, placeholder, now);
+        link.loss = loss;
+        setup(&mut link);
+        if link.strip_sack {
+            syn.sack_permitted = false;
+        }
+        let (b, syn_ack) = Tcb::accept(80, &syn, 0xffff_ff00, 1460, b_options, now);
+        link.b = b;
+        link.a.set_time_wait(Duration::from_secs(1));
+        link.b.set_time_wait(Duration::from_secs(1));
         link.run(Vec::new(), alloc::vec![syn_ack]);
         assert_eq!(link.a.state, State::Established);
         link
@@ -730,7 +1587,7 @@ mod tests {
             }
             let receiver = if a_to_b { &mut link.b } else { &mut link.a };
             let mut updates = Vec::new();
-            while let Ok((len, update)) = receiver.recv(&mut buffer) {
+            while let Ok((len, update)) = receiver.recv(&mut buffer, false) {
                 if len == 0 {
                     break;
                 }
@@ -763,16 +1620,10 @@ mod tests {
     fn lost_segments_come_again() {
         // Every seventh segment is lost, handshake included.
         let now = Duration::ZERO;
-        let (a, syn) = Tcb::connect(40000, 80, 77, 1000, now);
-        let (b, syn_ack) = Tcb::accept(80, &syn, 5, 1000, now);
-        let mut link = Link {
-            a,
-            b,
-            now,
-            loss: 7,
-            sent: 0,
-            lost: 0,
-        };
+        let (a, syn) = Tcb::connect(40000, 80, 77, 1000, &Options::default(), now);
+        let (b, syn_ack) = Tcb::accept(80, &syn, 5, 1000, &Options::default(), now);
+        let mut link = link(a, b, now);
+        link.loss = 7;
         link.run(Vec::new(), alloc::vec![syn_ack]);
         let data = pattern(200_000);
         assert!(transfer(&mut link, &data, true) == data);
@@ -792,10 +1643,10 @@ mod tests {
         );
         // The peer sees the end, then can still send.
         let mut buffer = [0u8; 8];
-        assert_eq!(link.b.recv(&mut buffer).unwrap().0, 0);
+        assert_eq!(link.b.recv(&mut buffer, false).unwrap().0, 0);
         let (_, out) = link.b.send(b"last", false, link.now).unwrap();
         link.run(Vec::new(), out);
-        assert_eq!(link.a.recv(&mut buffer).unwrap().0, 4);
+        assert_eq!(link.a.recv(&mut buffer, false).unwrap().0, 4);
         let fin = link.b.shutdown(link.now);
         assert_eq!(link.b.state, State::LastAck);
         link.run(Vec::new(), fin);
@@ -807,7 +1658,7 @@ mod tests {
     #[test]
     fn resets_and_refusals() {
         let now = Duration::ZERO;
-        let (mut a, syn) = Tcb::connect(40000, 81, 1, 1460, now);
+        let (mut a, syn) = Tcb::connect(40000, 81, 1, 1460, &Options::default(), now);
         // Nobody listens: the stack answers with this.
         let reset = Tcb::reset_for(&syn).unwrap();
         assert!(reset.has(RST) && reset.ack == 2);
@@ -822,7 +1673,10 @@ mod tests {
         link.run(Vec::new(), reset);
         assert_eq!(link.a.error, Some(Errno::ECONNRESET));
         let mut buffer = [0u8; 4];
-        assert_eq!(link.a.recv(&mut buffer).err(), Some(Errno::ECONNRESET));
+        assert_eq!(
+            link.a.recv(&mut buffer, false).err(),
+            Some(Errno::ECONNRESET)
+        );
         // A reset outside the window is ignored.
         let mut link = connected(0);
         let mut stray = Tcb::reset_for(&link.a.ack()).unwrap();
@@ -851,19 +1705,19 @@ mod tests {
         let mut link = connected(0);
         // B does not read: A can fill B's window and its own buffer, then
         // has to wait.
-        let data = pattern(3 * BUFFER);
+        let data = pattern(3 * DEFAULT_BUFFER);
         let mut offset = 0;
         while let Ok((taken, out)) = link.a.send(&data[offset..], false, link.now) {
             offset += taken;
             link.run(out, Vec::new());
         }
-        assert!(offset > BUFFER && offset < data.len());
+        assert!(offset > DEFAULT_BUFFER && offset < data.len());
         assert!(!link.a.writable());
         // Reading makes room, the window opens, and the rest flows.
         let mut received = Vec::new();
         let mut buffer = alloc::vec![0u8; 8192];
         for _ in 0..10_000 {
-            while let Ok((len, update)) = link.b.recv(&mut buffer) {
+            while let Ok((len, update)) = link.b.recv(&mut buffer, false) {
                 if len == 0 {
                     break;
                 }
@@ -881,5 +1735,450 @@ mod tests {
             }
         }
         assert!(received == data);
+    }
+
+    #[test]
+    fn windows_scale_when_both_ends_offer_it() {
+        let big = Options {
+            rcv_buf: 1 << 20,
+            snd_buf: 1 << 20,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &big, &big, |_| {});
+        assert_eq!(
+            (link.a.snd_shift, link.a.rcv_shift),
+            (WINDOW_SHIFT, WINDOW_SHIFT)
+        );
+        // B's buffer is open, more than 16 bits say.
+        let data = pattern(3 << 20);
+        let mut offset = 0;
+        let mut most = 0;
+        while offset < data.len() {
+            let (taken, out) = link.a.send(&data[offset..], false, link.now).unwrap();
+            offset += taken;
+            link.run(out, Vec::new());
+            let mut buffer = alloc::vec![0u8; 1 << 20];
+            let mut updates = Vec::new();
+            while let Ok((len, update)) = link.b.recv(&mut buffer, false) {
+                if len == 0 {
+                    break;
+                }
+                updates.extend(update);
+            }
+            link.run(Vec::new(), updates);
+            most = most.max(link.a.snd_wnd);
+        }
+        assert!(most > 900 * 1024, "{most}");
+
+        // A peer that offers no shift gets none, and none is used.
+        let (a, mut syn) = Tcb::connect(40000, 80, 1, 1460, &big, Duration::ZERO);
+        syn.window_scale = None;
+        let (b, syn_ack) = Tcb::accept(80, &syn, 9, 1460, &big, Duration::ZERO);
+        assert_eq!(
+            (syn_ack.window_scale, b.rcv_shift, b.snd_shift),
+            (None, 0, 0)
+        );
+        let mut plain = super::tests::link(a, b, Duration::ZERO);
+        plain.run(Vec::new(), alloc::vec![syn_ack]);
+        assert_eq!((plain.a.rcv_shift, plain.a.snd_shift), (0, 0));
+        assert_eq!(plain.a.snd_wnd, 65535);
+    }
+
+    #[test]
+    fn the_round_trip_time_sets_the_timeout() {
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.delay = Duration::from_millis(50);
+        });
+        // The handshake was timed (here the SYN reached B at once, so its
+        // round trip is the SYN-ACK's way back).
+        let (srtt, _) = link.a.rtt().unwrap();
+        assert_eq!(srtt, Duration::from_millis(50));
+        let data = pattern(200_000);
+        assert!(transfer(&mut link, &data, true) == data);
+        let (srtt, rttvar) = link.a.rtt().unwrap();
+        // A round trip is one delay on this link, more when the
+        // acknowledgement was delayed.
+        assert!(
+            srtt >= Duration::from_millis(50) && srtt <= Duration::from_millis(90),
+            "{srtt:?}"
+        );
+        assert_eq!(link.a.rto, srtt + (rttvar * 4).max(MIN_RTO));
+        // On a link with no delay, the timeout is Linux's floor, a little
+        // more for the acknowledgements that were delayed.
+        let mut fast = connected(0);
+        let data = pattern(50_000);
+        assert!(transfer(&mut fast, &data, true) == data);
+        let rto = fast.a.rto;
+        assert!(rto >= MIN_RTO && rto < MIN_RTO + 2 * DELAYED_ACK, "{rto:?}");
+        assert_eq!(fast.a.retransmissions(), (0, 0));
+    }
+
+    /// Lose A's segments at these offsets into the data once, and send
+    /// it all: the sender's retransmissions and timeouts.
+    fn recover_from(offsets: &[usize], strip_sack: bool) -> (u64, u64) {
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.strip_sack = strip_sack;
+        });
+        assert_eq!(link.a.sack_ok, !strip_sack);
+        let base = link.a.snd_nxt;
+        link.drop = offsets
+            .iter()
+            .map(|&offset| base.wrapping_add(offset as u32 * 1460))
+            .collect();
+        let data = pattern(300 * 1460);
+        assert!(transfer(&mut link, &data, true) == data);
+        assert!(link.drop.is_empty());
+        link.a.retransmissions()
+    }
+
+    #[test]
+    fn one_loss_is_repaired_without_waiting_for_the_timer() {
+        // Fast retransmit, with or without SACK: one segment goes again.
+        assert_eq!(recover_from(&[40], false), (1, 0));
+        assert_eq!(recover_from(&[40], true), (1, 0));
+    }
+
+    #[test]
+    fn several_losses_in_a_window_are_repaired_in_one_recovery() {
+        // With SACK, every hole is known and goes again; NewReno finds
+        // them one round trip at a time. Neither waits for the timer.
+        let (sent, timeouts) = recover_from(&[20, 24, 27], false);
+        assert_eq!((sent, timeouts), (3, 0));
+        let (sent, timeouts) = recover_from(&[20, 24, 27], true);
+        assert_eq!((sent, timeouts), (3, 0));
+    }
+
+    #[test]
+    fn reordering_is_put_right_without_retransmission() {
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.reorder = true;
+        });
+        let data = pattern(500_000);
+        assert!(transfer(&mut link, &data, true) == data);
+        assert!(transfer(&mut link, &data[..100_000], false) == data[..100_000]);
+        assert_eq!(link.a.retransmissions(), (0, 0));
+        assert_eq!(link.b.retransmissions(), (0, 0));
+    }
+
+    #[test]
+    fn segments_out_of_order_are_kept_and_acknowledged_selectively() {
+        let mut link = connected(0);
+        let now = link.now;
+        link.b.quick_acks = 0;
+        let start = link.b.rcv_nxt;
+        let piece = |seq: u32, len: usize| Segment {
+            source_port: 40000,
+            destination_port: 80,
+            seq,
+            ack: link.a.rcv_nxt,
+            flags: ACK,
+            window: 1000,
+            payload: pattern(len),
+            ..Segment::default()
+        };
+        // 100..200 and 300..400 arrive before 0..100: both are kept, and
+        // every one is acknowledged at once with what B holds, the latest
+        // block first.
+        let out = link.b.input(&piece(start.wrapping_add(100), 100), now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].ack, out[0].sack.clone()),
+            (start, alloc::vec![(start + 100, start + 200)])
+        );
+        let out = link.b.input(&piece(start.wrapping_add(300), 100), now);
+        assert_eq!(
+            out[0].sack,
+            alloc::vec![(start + 300, start + 400), (start + 100, start + 200)]
+        );
+        // A piece across a kept block adds only what is new.
+        let out = link.b.input(&piece(start.wrapping_add(150), 200), now);
+        assert_eq!(out[0].sack, alloc::vec![(start + 100, start + 400)]);
+        // The hole fills: everything is in order, and acknowledged at once.
+        let out = link.b.input(&piece(start, 100), now);
+        assert_eq!((out[0].ack, out[0].sack.len()), (start + 400, 0));
+        let mut buffer = [0u8; 1024];
+        let (len, _) = link.b.recv(&mut buffer, false).unwrap();
+        assert_eq!(len, 400);
+        // What came first stays: of the piece across, only 200..300 is new.
+        assert_eq!(&buffer[..100], &pattern(100)[..]);
+        assert_eq!(&buffer[100..200], &pattern(100)[..]);
+        assert_eq!(&buffer[200..300], &pattern(200)[50..150]);
+        assert_eq!(&buffer[300..400], &pattern(100)[..]);
+        // A FIN out of order is held until the data before it arrives.
+        let mut last = piece(start.wrapping_add(500), 10);
+        last.flags |= FIN;
+        link.b.input(&last, now);
+        assert_eq!(link.b.state, State::Established);
+        link.b.input(&piece(start.wrapping_add(400), 100), now);
+        assert_eq!(
+            (link.b.state, link.b.rcv_nxt),
+            (State::CloseWait, start + 511)
+        );
+    }
+
+    #[test]
+    fn acknowledgements_are_delayed_once_data_flows() {
+        let mut link = connected(0);
+        let now = link.now;
+        let start = link.b.rcv_nxt;
+        let piece = |seq: u32, len: usize| Segment {
+            source_port: 40000,
+            destination_port: 80,
+            seq,
+            ack: link.a.rcv_nxt,
+            flags: ACK | PSH,
+            window: 1000,
+            payload: alloc::vec![7; len],
+            ..Segment::default()
+        };
+        // The first segments are acknowledged at once.
+        let mut seq = start;
+        for _ in 0..QUICK_ACKS {
+            assert_eq!(link.b.input(&piece(seq, 10), now).len(), 1);
+            seq = seq.wrapping_add(10);
+        }
+        // Then a small one waits 40 ms...
+        assert!(link.b.input(&piece(seq, 10), now).is_empty());
+        seq = seq.wrapping_add(10);
+        assert_eq!(link.b.deadline(), Some(now + DELAYED_ACK));
+        let out = link.b.timer(now + DELAYED_ACK);
+        assert_eq!((out.len(), out[0].ack), (1, seq));
+        assert_eq!(link.b.deadline(), None);
+        // ...and two full ones are acknowledged together, at once.
+        let full = link.b.rcv_mss;
+        assert!(link.b.input(&piece(seq, full), now).is_empty());
+        seq = seq.wrapping_add(full as u32);
+        let out = link.b.input(&piece(seq, full), now);
+        assert_eq!(out.len(), 1);
+        // Data going the other way carries the acknowledgement.
+        seq = seq.wrapping_add(full as u32);
+        assert!(link.b.input(&piece(seq, 10), now).is_empty());
+        let (_, out) = link.b.send(b"reply", false, now).unwrap();
+        assert_eq!((out.len(), out[0].ack), (1, seq.wrapping_add(10)));
+        assert_eq!(
+            link.b.deadline().filter(|&at| at <= now + DELAYED_ACK),
+            None
+        );
+        // After a quiet spell, quick acknowledgements again.
+        let later = now + Duration::from_secs(5);
+        seq = seq.wrapping_add(10);
+        assert_eq!(link.b.input(&piece(seq, 10), later).len(), 1);
+    }
+
+    #[test]
+    fn nagle_and_the_cork_hold_back_small_segments() {
+        let mut link = connected(0);
+        let now = link.now;
+        // The first small write goes; the next waits for its
+        // acknowledgement, and goes with it.
+        let (_, first) = link.a.send(b"a", false, now).unwrap();
+        assert_eq!(first.len(), 1);
+        let (_, second) = link.a.send(b"b", false, now).unwrap();
+        assert!(second.is_empty());
+        let acks = link.b.input(&first[0], now);
+        let out = link.a.input(&acks[0], now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, b"b");
+        link.run(out, Vec::new());
+        // Without Nagle, both go at once.
+        let mut options = link.a.options();
+        options.nodelay = true;
+        assert!(link.a.set_options(options, now).is_empty());
+        let (_, first) = link.a.send(b"c", false, now).unwrap();
+        let (_, second) = link.a.send(b"d", false, now).unwrap();
+        assert_eq!((first.len(), second.len()), (1, 1));
+        link.run([first, second].concat(), Vec::new());
+        // A cork holds even the first, until it comes off.
+        options.cork = true;
+        link.a.set_options(options, now);
+        let (_, held) = link.a.send(b"efg", false, now).unwrap();
+        assert!(held.is_empty());
+        assert_eq!(link.a.deadline(), None);
+        // A full segment is not held.
+        let (_, full) = link.a.send(&pattern(1460), false, now).unwrap();
+        assert_eq!(full.len(), 1);
+        link.run(full, Vec::new());
+        options.cork = false;
+        let out = link.a.set_options(options, now);
+        assert_eq!(out.len(), 1);
+        link.run(out, Vec::new());
+        let mut buffer = [0u8; 4096];
+        let (len, _) = link.b.recv(&mut buffer, false).unwrap();
+        assert_eq!(len, 4 + 1460 + 3);
+    }
+
+    #[test]
+    fn keepalive_probes_find_a_dead_peer() {
+        let options = Options {
+            keepalive: true,
+            keep_idle: Duration::from_secs(10),
+            keep_interval: Duration::from_secs(2),
+            keep_count: 3,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &options, &Options::default(), |_| {});
+        let start = link.now;
+        assert_eq!(link.a.deadline(), Some(start + Duration::from_secs(10)));
+        // A live peer answers each probe, and the connection stays.
+        let probe = link.a.timer(start + Duration::from_secs(10));
+        assert_eq!(probe.len(), 1);
+        assert_eq!(probe[0].seq, link.a.snd_una.wrapping_sub(1));
+        let answer = link.b.input(&probe[0], start + Duration::from_secs(10));
+        assert_eq!(answer.len(), 1);
+        link.a.input(&answer[0], start + Duration::from_secs(10));
+        assert_eq!(link.a.deadline(), Some(start + Duration::from_secs(20)));
+        // A dead one does not: three probes two seconds apart, then the end.
+        let mut now = start + Duration::from_secs(20);
+        let mut probes = 0;
+        while link.a.error.is_none() {
+            let out = link.a.timer(now);
+            probes += usize::from(out.iter().all(|segment| segment.has(ACK)));
+            now = link.a.deadline().unwrap_or(now);
+        }
+        assert_eq!((probes, link.a.error), (3, Some(Errno::ETIMEDOUT)));
+        assert_eq!(now, start + Duration::from_secs(26));
+    }
+
+    #[test]
+    fn peeking_leaves_the_data() {
+        let mut link = connected(0);
+        let (_, out) = link.a.send(b"look", false, link.now).unwrap();
+        link.run(out, Vec::new());
+        let mut buffer = [0u8; 8];
+        assert_eq!(link.b.recv(&mut buffer, true).unwrap().0, 4);
+        assert_eq!(link.b.recv(&mut buffer[..2], true).unwrap().0, 2);
+        assert_eq!(link.b.recv(&mut buffer, false).unwrap().0, 4);
+        assert_eq!(&buffer[..4], b"look");
+        assert_eq!(link.b.recv(&mut buffer, true).err(), Some(Errno::EAGAIN));
+    }
+
+    #[test]
+    fn a_small_read_from_a_full_buffer_opens_no_window() {
+        let small = Options {
+            rcv_buf: 16 * 1024,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &Options::default(), &small, |_| {});
+        let data = pattern(64 * 1024);
+        let mut offset = 0;
+        while let Ok((taken, out)) = link.a.send(&data[offset..], false, link.now) {
+            offset += taken;
+            link.run(out, Vec::new());
+            if out_is_stuck(&link) {
+                break;
+            }
+        }
+        // Full, or a little over: a scaled window is rounded up rather than
+        // shrunk, as Linux rounds it.
+        let held = link.b.recv.len();
+        assert!((16 * 1024..16 * 1024 + 1600).contains(&held), "{held}");
+        // Room for less than a segment: not worth an update...
+        let mut buffer = alloc::vec![0u8; held - 16 * 1024 + 1000];
+        let (len, update) = link.b.recv(&mut buffer, false).unwrap();
+        assert_eq!((len, update.len()), (buffer.len(), 0));
+        assert_eq!(link.b.free(), 1000);
+        // ...nor worth offering when B answers A's probe.
+        let probe = link.a.timer(link.a.deadline().unwrap());
+        let answer = link.b.input(&probe[0], link.now);
+        assert_eq!(answer[0].window, 0);
+        // Half the buffer read: now the window is worth telling.
+        let mut buffer = alloc::vec![0u8; 8 * 1024];
+        let (_, update) = link.b.recv(&mut buffer, false).unwrap();
+        assert_eq!(update.len(), 1);
+        assert!(usize::from(update[0].window) << link.b.rcv_shift >= 6 * 1024);
+    }
+
+    /// A has data it cannot send: B's window is closed.
+    fn out_is_stuck(link: &Link) -> bool {
+        link.a.snd_wnd == 0
+    }
+
+    #[test]
+    fn a_window_that_opens_after_long_probing_is_used_at_once() {
+        let small = Options {
+            rcv_buf: 16 * 1024,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &Options::default(), &small, |_| {});
+        let data = pattern(64 * 1024);
+        let mut offset = 0;
+        while !out_is_stuck(&link) {
+            let (taken, out) = link.a.send(&data[offset..], false, link.now).unwrap();
+            offset += taken;
+            link.run(out, Vec::new());
+        }
+        // B reads nothing for two minutes: A probes, backing off.
+        let quiet = link.now + Duration::from_secs(120);
+        while let Some(at) = link.a.deadline().filter(|&at| at < quiet) {
+            link.now = at;
+            let probe = link.a.timer(at);
+            let answers: Vec<Segment> = probe.iter().flat_map(|p| link.b.input(p, at)).collect();
+            for answer in answers {
+                link.a.input(&answer, at);
+            }
+        }
+        assert!(link.a.rto >= Duration::from_secs(30));
+        assert_eq!(link.a.error, None);
+        // B reads; A's next segment is lost. It goes again after one
+        // ordinary timeout, not after the probes' backoff.
+        link.now = quiet;
+        let mut received = Vec::new();
+        let mut buffer = alloc::vec![0u8; 64 * 1024];
+        let (len, update) = link.b.recv(&mut buffer, false).unwrap();
+        received.extend_from_slice(&buffer[..len]);
+        link.drop.push(link.a.snd_nxt);
+        let out: Vec<Segment> = update
+            .iter()
+            .flat_map(|u| link.a.input(u, link.now))
+            .collect();
+        assert!(!out.is_empty());
+        assert!(link.a.rto_at.unwrap() <= quiet + Duration::from_secs(1));
+        let before = link.a.retransmissions();
+        link.run(out, Vec::new());
+        assert!(link.drop.is_empty());
+    }
+
+    #[test]
+    fn an_older_segment_does_not_change_the_window() {
+        let mut link = connected(0);
+        let now = link.now;
+        let (_, out) = link.b.send(&pattern(2 * 1460), false, now).unwrap();
+        assert_eq!(out.len(), 2);
+        let (mut first, mut second) = (out[0].clone(), out[1].clone());
+        first.window = 100;
+        second.window = 200;
+        // The later segment comes first; the earlier one's window is old.
+        link.a.input(&second, now);
+        link.a.input(&first, now);
+        assert_eq!(link.a.snd_wnd, 200 << link.a.snd_shift);
+    }
+
+    #[test]
+    fn nothing_sent_again_is_timed_and_a_timeout_forgets_sack() {
+        let mut link = connected(0);
+        let handshake = link.a.rtt();
+        let now = link.now;
+        let (_, out) = link.a.send(&pattern(3 * 1460), false, now).unwrap();
+        assert_eq!(out.len(), 3);
+        // B holds the last two; the first is lost.
+        let acks: Vec<Segment> = out[1..].iter().flat_map(|s| link.b.input(s, now)).collect();
+        for ack in &acks {
+            link.a.input(ack, now);
+        }
+        assert_eq!(link.a.scoreboard.len(), 1);
+        // The timer runs out; the scoreboard goes, and the first segment
+        // goes again.
+        let at = link.a.deadline().unwrap();
+        let again = link.a.timer(at);
+        assert!(link.a.scoreboard.is_empty());
+        assert_eq!(again[0].seq, out[0].seq);
+        // Its acknowledgement, much later, says nothing of the round trip.
+        let late = at + Duration::from_secs(5);
+        let acks: Vec<Segment> = again.iter().flat_map(|s| link.b.input(s, late)).collect();
+        for ack in &acks {
+            link.a.input(ack, late);
+        }
+        assert_eq!(link.a.snd_una, link.a.snd_max);
+        assert_eq!(link.a.rtt(), handshake);
     }
 }

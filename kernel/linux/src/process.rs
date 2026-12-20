@@ -5687,7 +5687,7 @@ impl Process {
             // SO_ERROR
             (SOL_SOCKET, 4) => int(&mut answer, error.unwrap_or(0)),
             // SO_SNDBUF, SO_RCVBUF
-            (SOL_SOCKET, 7 | 8) => int(&mut answer, kestrel_net::tcp::BUFFER as i32),
+            (SOL_SOCKET, 7 | 8) => int(&mut answer, kestrel_net::tcp::DEFAULT_BUFFER as i32),
             // SO_PEERCRED: who is at the other end of a Unix connection.
             (SOL_SOCKET, 17) => {
                 let (pid, uid, gid) = peer.unwrap_or((0, u32::MAX, u32::MAX));

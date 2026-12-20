@@ -97,6 +97,17 @@ pub fn is_local(address: Address) -> bool {
     }
 }
 
+/// How long a connection with `peer` lingers in `TIME_WAIT`: a second on
+/// loopback, where nothing lingers in the network to be mistaken for the
+/// next connection's, and Linux's minute elsewhere.
+fn time_wait(peer: Address) -> Duration {
+    if is_local(peer) {
+        Duration::from_secs(1)
+    } else {
+        tcp::TIME_WAIT
+    }
+}
+
 /// Whether `address` is `::` or `0.0.0.0`.
 pub fn is_any(address: Address) -> bool {
     address == ANY || address == ANY4
@@ -428,8 +439,15 @@ impl Stack {
                 return Vec::new();
             }
             let mss = self.mss_for(ip.source);
-            let (tcb, syn_ack) =
-                Tcb::accept(segment.destination_port, &segment, self.id(), mss, now);
+            let (mut tcb, syn_ack) = Tcb::accept(
+                segment.destination_port,
+                &segment,
+                self.id(),
+                mss,
+                &tcp::Options::default(),
+                now,
+            );
+            tcb.set_time_wait(time_wait(ip.source));
             let connection = Arc::new(Connection {
                 quad,
                 tcb: SpinLock::new(tcb),
@@ -929,7 +947,15 @@ impl Socket {
         let quad = (local_address, local_port, peer.address, peer.port);
         let now = self.stack.now();
         let mss = self.stack.mss_for(peer.address);
-        let (tcb, syn) = Tcb::connect(local_port, peer.port, self.stack.id(), mss, now);
+        let (mut tcb, syn) = Tcb::connect(
+            local_port,
+            peer.port,
+            self.stack.id(),
+            mss,
+            &tcp::Options::default(),
+            now,
+        );
+        tcb.set_time_wait(time_wait(peer.address));
         let connection = Arc::new(Connection {
             quad,
             tcb: SpinLock::new(tcb),
@@ -996,7 +1022,7 @@ impl Socket {
             return self.recv_from(buffer).map(|(len, _)| len);
         }
         let connection = self.connection()?;
-        let (len, out) = connection.tcb.lock().recv(buffer)?;
+        let (len, out) = connection.tcb.lock().recv(buffer, false)?;
         self.stack
             .transmit(self.stack.encode_tcp(&connection.quad, out));
         Ok(len)
