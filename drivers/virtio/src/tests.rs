@@ -68,6 +68,9 @@ struct State {
     dfselect: u32,
     gfselect: u32,
     driver_features: u64,
+    /// The feature words the driver read (bit per word) and wrote.
+    words_read: u32,
+    words_written: u32,
     msix_config: u16,
     generation: u8,
     select: u16,
@@ -261,12 +264,21 @@ impl Fake {
         };
         match (offset, width, write) {
             (0x00, 4, Some(_)) => state.dfselect = value as u32,
-            (0x04, 4, None) => return half(self.offered, state.dfselect),
+            (0x04, 4, None) => {
+                state.words_read |= 1 << state.dfselect.min(31);
+                return half(self.offered, state.dfselect);
+            }
             (0x08, 4, Some(_)) => state.gfselect = value as u32,
             (0x0c, 4, Some(_)) => {
-                let shift = 32 * state.gfselect;
-                state.driver_features = state.driver_features & !(0xffff_ffff << shift)
-                    | (value & 0xffff_ffff) << shift;
+                state.words_written |= 1 << state.gfselect.min(31);
+                if state.gfselect < 2 {
+                    let shift = 32 * state.gfselect;
+                    state.driver_features = state.driver_features & !(0xffff_ffff << shift)
+                        | (value & 0xffff_ffff) << shift;
+                } else {
+                    // The device offers nothing up there.
+                    assert_eq!(value, 0, "feature word {}", state.gfselect);
+                }
             }
             (0x0c, 4, None) => return half(state.driver_features, state.gfselect),
             (0x10, 2, Some(_)) => state.msix_config = self.valid(value as u16),
@@ -562,6 +574,8 @@ fn a_device_with_a_vector_per_queue() {
     assert_eq!(features, accepted);
     fake.state(|state| {
         assert_eq!(state.driver_features, accepted);
+        // All of Linux's 128 feature bits, as four words.
+        assert_eq!((state.words_read, state.words_written), (0b1111, 0b1111));
         assert_eq!(
             state.status,
             status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK

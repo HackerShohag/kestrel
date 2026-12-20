@@ -46,6 +46,10 @@ const VIRTIO_PCI_CAP_OFFSET: u8 = 8;
 const VIRTIO_PCI_CAP_LENGTH: u8 = 12;
 const VIRTIO_PCI_NOTIFY_CAP_MULT: u8 = 16;
 
+/// The 32-bit feature words Linux reads and writes
+/// (`VIRTIO_FEATURES_BITS / 32`: 128 feature bits).
+const FEATURE_WORDS: u32 = 4;
+
 /// Fields of `struct virtio_pci_common_cfg`.
 const VIRTIO_PCI_COMMON_DFSELECT: usize = 0x00;
 const VIRTIO_PCI_COMMON_DF: usize = 0x04;
@@ -333,24 +337,34 @@ impl ModernDevice {
         })
     }
 
-    /// The features the device offers (`vp_modern_get_features`).
+    /// The features the device offers (`vp_modern_get_extended_features`).
+    /// Linux reads all [`FEATURE_WORDS`] words; no feature above bit 63
+    /// is known yet, so those are read and dropped.
     pub fn get_features(&self) -> u64 {
         let _select = self.select.lock();
-        let half = |select: u32| {
+        let mut features = 0;
+        for select in 0..FEATURE_WORDS {
             self.common.write32(VIRTIO_PCI_COMMON_DFSELECT, select);
-            u64::from(self.common.read32(VIRTIO_PCI_COMMON_DF).unwrap_or(0))
-        };
-        half(0) | half(1) << 32
+            let word = u64::from(self.common.read32(VIRTIO_PCI_COMMON_DF).unwrap_or(0));
+            if select < 2 {
+                features |= word << (32 * select);
+            }
+        }
+        features
     }
 
     /// Tell the device the features the driver takes
-    /// (`vp_modern_set_features`).
+    /// (`vp_modern_set_extended_features`), every word of them.
     pub fn set_features(&self, features: u64) {
         let _select = self.select.lock();
-        for select in 0..2 {
+        for select in 0..FEATURE_WORDS {
+            let word = if select < 2 {
+                (features >> (32 * select)) as u32
+            } else {
+                0
+            };
             self.common.write32(VIRTIO_PCI_COMMON_GFSELECT, select);
-            self.common
-                .write32(VIRTIO_PCI_COMMON_GF, (features >> (32 * select)) as u32);
+            self.common.write32(VIRTIO_PCI_COMMON_GF, word);
         }
     }
 
