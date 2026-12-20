@@ -19,6 +19,7 @@ doctest = false
 [dependencies]
 kestrel-blk.workspace = true
 kestrel-core.workspace = true
+kestrel-net.workspace = true
 kestrel-vfs.workspace = true
 macros = { package = "kestrel-rfl-macros", path = "../macros" }
 

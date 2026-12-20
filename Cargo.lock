@@ -290,6 +290,7 @@ dependencies = [
  "kestrel-async",
  "kestrel-blk",
  "kestrel-core",
+ "kestrel-net",
  "kestrel-rfl-macros",
  "kestrel-sched",
  "kestrel-sync",

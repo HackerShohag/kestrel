@@ -16,7 +16,7 @@
 //! registration beside it.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use kestrel_core::sync::SpinLock;
@@ -57,9 +57,37 @@ impl Registration {
     /// `netif_receive_skb`). Call it from a task, with no lock held that
     /// sending takes: the stack may answer through the link at once.
     pub fn receive(&self, frame: &[u8]) {
-        let place = self.entry.place.lock().clone();
-        if let Some((stack, interface)) = place {
-            stack.receive_frame(&interface, frame);
+        receive(&self.entry, frame);
+    }
+
+    /// A handle that receives for the device while it is registered. It
+    /// holds the device weakly, so a link may keep one without keeping
+    /// itself alive.
+    pub fn receiver(&self) -> Receiver {
+        Receiver {
+            entry: Arc::downgrade(&self.entry),
+        }
+    }
+}
+
+fn receive(entry: &Entry, frame: &[u8]) {
+    let place = entry.place.lock().clone();
+    if let Some((stack, interface)) = place {
+        stack.receive_frame(&interface, frame);
+    }
+}
+
+/// See [`Registration::receiver`].
+#[derive(Clone)]
+pub struct Receiver {
+    entry: Weak<Entry>,
+}
+
+impl Receiver {
+    /// As [`Registration::receive`]; nothing once the device is gone.
+    pub fn receive(&self, frame: &[u8]) {
+        if let Some(entry) = self.entry.upgrade() {
+            receive(&entry, frame);
         }
     }
 }
@@ -188,19 +216,23 @@ mod tests {
         assert_eq!(first.interface().unwrap().mac(), [2, 0, 0, 0, 0, 1]);
         let late = register("wlan%d", Arc::new(Quiet([2, 0, 0, 0, 0, 3]))).unwrap();
         assert_eq!(late.interface().unwrap().name(), "wlan0");
+        let eth0 = first.interface().unwrap();
         let received = || {
-            first
-                .interface()
-                .unwrap()
-                .stats
+            eth0.stats
                 .rx_packets
                 .load(core::sync::atomic::Ordering::Relaxed)
         };
         first.receive(&[0; 60]);
         assert_eq!(received(), 1);
+        let receiver = first.receiver();
+        receiver.receive(&[0; 60]);
+        assert_eq!(received(), 2);
 
-        // Going, a device leaves the stack, and its name is free again.
+        // Going, a device leaves the stack, and its name is free again;
+        // its receiver does nothing then.
         drop(first);
+        receiver.receive(&[0; 60]);
+        assert_eq!(received(), 2);
         assert_eq!(home.interfaces().len(), 2);
         assert_eq!(names(), ["eth1", "wlan0"]);
         let again = register("eth%d", Arc::new(Quiet([2, 0, 0, 0, 0, 4]))).unwrap();

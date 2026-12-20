@@ -63,6 +63,7 @@ pub mod input;
 pub mod io;
 pub mod irq;
 pub mod module;
+pub mod net;
 pub mod of;
 pub mod opp;
 pub mod page;
