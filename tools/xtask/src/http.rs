@@ -36,7 +36,13 @@ pub fn big() -> Vec<u8> {
 /// Serve on a free port of 127.0.0.1, on threads of their own, until the
 /// program ends. The port.
 pub fn serve() -> std::io::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    serve_on(0)
+}
+
+/// Serve on `port` of 127.0.0.1 (0: a free one), as [`serve`] does: for a
+/// guest whose command line is fixed when it is built, and so its port.
+pub fn serve_on(port: u16) -> std::io::Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
     let port = listener.local_addr()?.port();
     thread::spawn(move || {
         let big = std::sync::Arc::new(big());

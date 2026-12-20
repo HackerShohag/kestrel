@@ -24,6 +24,7 @@ mod board;
 mod busybox;
 mod config;
 mod cpio;
+mod difftrace;
 mod disk;
 mod fat;
 mod gpt;
@@ -148,6 +149,9 @@ struct Options {
     initrd: Option<PathBuf>,
     /// Put the LTP tests and their runner into the initramfs.
     ltp: bool,
+    /// The virtio disk's image, instead of one made afresh with BusyBox on
+    /// Kestrel's file system.
+    virtio_disk: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -165,7 +169,8 @@ fn main() -> ExitCode {
         parse_options(args)
     };
     let result = options.and_then(|mut options| match command.as_str() {
-        "build" | "run" | "test" | "crash" | "bootimg" | "busybox" | "ltp" | "ltp-build" => {
+        "build" | "run" | "test" | "crash" | "bootimg" | "busybox" | "ltp" | "ltp-build"
+        | "difftrace" => {
             configure(&root, &mut options)?;
             match command.as_str() {
                 "build" => build(&options).map(|_| ()),
@@ -175,6 +180,7 @@ fn main() -> ExitCode {
                     options.require_emulated("ltp")?;
                     ltp::run(&root, &mut options)
                 }
+                "difftrace" => difftrace::run(&root, &mut options),
                 "run" => run(&options),
                 "test" => test(options),
                 "crash" => crash(options),
@@ -256,6 +262,9 @@ Building and running (they read .config):
   ltp             - Build the Linux Test Project's system call tests (C, kept
                     in target/) if needed, run them on the kernel in QEMU and
                     report the pass rate (ltp-build: build only)
+  difftrace       - Boot Linux {linux_version} (built from target/linux/) and Kestrel in
+                    QEMU with the same workload, trace what their virtio drivers
+                    do to the devices and compare (target/difftrace/ARCH/)
   linux-source    - Download and unpack Linux {linux_version}, the release drivers
                     are translated from (C, kept in target/linux/)
 
@@ -296,6 +305,7 @@ impl Default for Options {
             cmdline: None,
             initrd: None,
             ltp: false,
+            virtio_disk: None,
         }
     }
 }
@@ -772,9 +782,15 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
         .args(["-device", "ufs-lu,bus=ufs,drive=ufs-disk,lun=0"]);
     // A virtio disk with BusyBox on Kestrel's own file system, also made
     // afresh: it is written to, and may be the root file system.
-    let vd = workspace_root().join(format!("target/disk-{}.img", options.arch.dir()));
-    let busybox = busybox::built(&workspace_root(), options.arch)?;
-    disk::write(&vd, busybox.as_ref())?;
+    let vd = match &options.virtio_disk {
+        Some(image) => image.clone(),
+        None => {
+            let vd = workspace_root().join(format!("target/disk-{}.img", options.arch.dir()));
+            let busybox = busybox::built(&workspace_root(), options.arch)?;
+            disk::write(&vd, busybox.as_ref())?;
+            vd
+        }
+    };
     command
         .args([
             "-drive",

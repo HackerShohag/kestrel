@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::Result;
+use crate::{Arch, Result};
 
 /// The latest stable release on 2026-11-21.
 pub const VERSION: &str = "7.3.5";
@@ -84,4 +84,194 @@ pub fn source(root: &Path) -> Result<()> {
         .arg(&base))?;
     println!("xtask: Linux {VERSION} is in {}", source.display());
     Ok(())
+}
+
+/// What Linux needs to run on the trace machine (`cargo xtask
+/// difftrace`), on top of `tinyconfig`: the virtio drivers Kestrel's are
+/// compared with and the PCI transport under them, the machine's IOMMU,
+/// a serial console, an initramfs, and the network for `ip=`. No
+/// partition parsers: Kestrel's block layer reads no table on a virtio
+/// disk either, and their reads would only be noise before the workload.
+const TRACE_CONFIG: &str = "\
+CONFIG_64BIT=y
+CONFIG_SMP=y
+CONFIG_NR_CPUS=64
+CONFIG_PRINTK=y
+CONFIG_PRINTK_TIME=y
+CONFIG_BUG=y
+CONFIG_TTY=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_DEVTMPFS=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_TMPFS=y
+CONFIG_MULTIUSER=y
+CONFIG_FUTEX=y
+CONFIG_EPOLL=y
+CONFIG_SHMEM=y
+CONFIG_POSIX_TIMERS=y
+CONFIG_PCI=y
+CONFIG_PCI_MSI=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_BLOCK=y
+CONFIG_BLK_DEV=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_NET=y
+CONFIG_INET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_NETDEVICES=y
+CONFIG_NET_CORE=y
+CONFIG_VIRTIO_NET=y
+CONFIG_IP_PNP=y
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+CONFIG_IOMMU_SUPPORT=y
+CONFIG_IOMMU_DEFAULT_DMA_STRICT=y
+";
+
+/// The options `TRACE_CONFIG` turns off, which `tinyconfig` or a default
+/// would otherwise leave on.
+const TRACE_CONFIG_OFF: &[&str] = &[
+    "VIRTIO_PCI_LEGACY",
+    "MSDOS_PARTITION",
+    "EFI_PARTITION",
+    "IPV6",
+    "ETHERNET",
+];
+
+/// The parts of the trace machine that differ by architecture. x86 boots
+/// from an ESP through the firmware, as Kestrel's loader does, so the
+/// command line and the initramfs are built in (the firmware's boot entry
+/// passes none); arm64 is loaded by QEMU and takes them from it.
+fn trace_config_for(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => {
+            "\
+CONFIG_X86_X2APIC=y
+CONFIG_ACPI=y
+CONFIG_PCI_MMCONFIG=y
+CONFIG_INTEL_IOMMU=y
+CONFIG_INTEL_IOMMU_DEFAULT_ON=y
+CONFIG_IRQ_REMAP=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_EFI=y
+CONFIG_EFI_STUB=y
+CONFIG_CMDLINE_BOOL=y
+"
+        }
+        Arch::Aarch64 => {
+            "\
+CONFIG_PCI_HOST_GENERIC=y
+CONFIG_ARM_SMMU_V3=y
+CONFIG_ARM_GIC_V3=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_ARM_PSCI_FW=y
+"
+        }
+    }
+}
+
+/// `make`'s `ARCH` for `arch`, its cross compiler, and the image it builds.
+fn kbuild(
+    arch: Arch,
+) -> (
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+) {
+    match arch {
+        Arch::X86_64 => ("x86_64", None, "bzImage", "arch/x86/boot/bzImage"),
+        Arch::Aarch64 => (
+            "arm64",
+            Some("aarch64-linux-gnu-"),
+            "Image",
+            "arch/arm64/boot/Image",
+        ),
+    }
+}
+
+/// Build Linux for the trace machine of `arch` in `target/linux/build-<arch>`
+/// (out of the source tree) and return its image. `builtin` is the command
+/// line and the initramfs to build in, for x86. Configured again only when
+/// what it is configured from changes.
+pub fn build_for_trace(root: &Path, arch: Arch, builtin: Option<(&str, &Path)>) -> Result<PathBuf> {
+    source(root)?;
+    let source = dir(root);
+    let out = root
+        .join("target/linux")
+        .join(format!("build-{}", arch.dir()));
+    fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let (make_arch, cross, target, image) = kbuild(arch);
+    let make = || {
+        let mut command = Command::new("make");
+        command
+            .current_dir(&source)
+            .arg(format!("O={}", out.display()))
+            .arg(format!("ARCH={make_arch}"));
+        if let Some(cross) = cross {
+            command.arg(format!("CROSS_COMPILE={cross}"));
+        }
+        command
+    };
+    let mut fragment = String::from(TRACE_CONFIG);
+    fragment.push_str(trace_config_for(arch));
+    for option in TRACE_CONFIG_OFF {
+        fragment.push_str(&format!("# CONFIG_{option} is not set\n"));
+    }
+    if let Some((cmdline, initramfs)) = builtin {
+        fragment.push_str(&format!("CONFIG_CMDLINE=\"{cmdline}\"\n"));
+        fragment.push_str(&format!(
+            "CONFIG_INITRAMFS_SOURCE=\"{}\"\n",
+            initramfs.display()
+        ));
+    }
+    let fragment_path = out.join("kestrel-trace.config");
+    let configured = fs::read_to_string(&fragment_path).ok() == Some(fragment.clone())
+        && out.join(".config").exists();
+    if !configured {
+        println!(
+            "xtask: configuring Linux {VERSION} for the {} trace machine",
+            arch.dir()
+        );
+        fs::write(&fragment_path, &fragment).map_err(|e| e.to_string())?;
+        run(make().arg("tinyconfig").stdout(std::process::Stdio::null()))?;
+        run(Command::new(source.join("scripts/kconfig/merge_config.sh"))
+            .current_dir(&source)
+            .env("ARCH", make_arch)
+            .args(["-m", "-O"])
+            .arg(&out)
+            .arg(out.join(".config"))
+            .arg(&fragment_path)
+            .stdout(std::process::Stdio::null()))?;
+        run(make()
+            .arg("olddefconfig")
+            .stdout(std::process::Stdio::null()))?;
+        // merge_config only warns about an option that did not stick.
+        let config = fs::read_to_string(out.join(".config")).map_err(|e| e.to_string())?;
+        let missing: Vec<&str> = fragment
+            .lines()
+            .filter(|line| line.starts_with("CONFIG_") && !line.starts_with("CONFIG_CMDLINE"))
+            .filter(|line| !config.lines().any(|have| have == *line))
+            .collect();
+        if !missing.is_empty() {
+            let _ = fs::remove_file(&fragment_path);
+            return Err(format!("Linux did not take: {}", missing.join(", ")));
+        }
+    }
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    println!(
+        "xtask: building Linux {VERSION} ({target}) for the {} trace machine",
+        arch.dir()
+    );
+    run(make().arg(format!("-j{jobs}")).arg("-s").arg(target))?;
+    Ok(out.join(image))
 }
