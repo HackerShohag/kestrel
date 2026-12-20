@@ -91,9 +91,9 @@ fn shift_time(at: Duration, nanos: i64) -> Duration {
 /// System V shared memory attached: where, how long, which segment, of
 /// which IPC namespace.
 type Attachment = (u64, u64, i32, Arc<crate::ipc::Space>);
-/// A semaphore change to take back at exit: the namespace, then the set,
-/// the semaphore and the change.
-type Adjustment = (Arc<crate::ipc::Space>, (i32, u16, i32));
+/// A semaphore set that may hold `SEM_UNDO` sums to take back at exit:
+/// the namespace, the set and the process (the set keeps the sums).
+type Adjustment = (Arc<crate::ipc::Space>, i32, u32);
 
 /// What the socket options of an Internet socket depend on.
 #[derive(Clone, Copy)]
@@ -478,8 +478,8 @@ impl Drop for Group {
         for (_, _, id, space) in self.shm.get_mut().iter() {
             space.detach(*id, 0, now);
         }
-        for (space, adjustment) in self.sem_undo.get_mut().iter() {
-            space.undo(&[*adjustment]);
+        for (space, id, pid) in self.sem_undo.get_mut().iter() {
+            space.undo(*id, *pid);
         }
     }
 }
@@ -8597,19 +8597,26 @@ impl Process {
                 flags: i16::from_le_bytes([op[4], op[5]]),
             })
             .collect();
-        let undo = self.ipc().semop(
+        let space = self.ipc();
+        let pid = self.shared.pid;
+        space.semop(
             id,
             &ops,
             deadline,
             &self.shared.ids(),
-            self.shared.pid,
+            pid,
             wall_clock().as_secs(),
         )?;
-        let space = self.ipc();
-        self.group.sem_undo.lock().extend(
-            undo.into_iter()
-                .map(|adjustment| (space.clone(), adjustment)),
-        );
+        // The set keeps the sums; the process notes where to look at exit.
+        if ops.iter().any(|op| op.flags & crate::ipc::SEM_UNDO != 0) {
+            let mut sets = self.group.sem_undo.lock();
+            if !sets
+                .iter()
+                .any(|(other, set, _)| Arc::ptr_eq(other, &space) && *set == id)
+            {
+                sets.push((space, id, pid));
+            }
+        }
         Ok(0)
     }
 

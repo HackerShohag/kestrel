@@ -251,6 +251,10 @@ const TESTS: &[(&str, Test)] = &[
     ("fs: files work in the kernel", fs::files_work_in_the_kernel),
     ("linux: a static program runs", linux::a_static_program_runs),
     (
+        "linux: SEM_UNDO takes back one sum per semaphore",
+        ipc::undo_takes_back_one_sum,
+    ),
+    (
         "linux: exits and faults come back",
         linux::exits_and_faults_come_back,
     ),
@@ -527,6 +531,7 @@ mod futures;
 mod i2c;
 mod input;
 mod interfaces;
+mod ipc;
 mod keys;
 mod linux;
 mod memory;

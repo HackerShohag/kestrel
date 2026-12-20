@@ -220,7 +220,14 @@ struct SemSet {
     /// `GETZCNT`), by semaphore.
     waiting_more: Vec<u32>,
     waiting_zero: Vec<u32>,
+    /// What `SEM_UNDO` takes back when a process ends (Linux's `semadj`),
+    /// by process and then semaphore: one sum each, so the end changes
+    /// every value once, however many operations made the sum.
+    undo: BTreeMap<u32, Vec<i32>>,
 }
+
+/// The range of a semaphore's `SEM_UNDO` sum (Linux's `SEMAEM`).
+const SEMADJ: core::ops::RangeInclusive<i32> = -SEMVMX - 1..=SEMVMX;
 
 static SEM_CHANGED: WaitQueue = WaitQueue::new();
 
@@ -687,14 +694,16 @@ impl Space {
                 removed: false,
                 waiting_more: alloc::vec![0; count],
                 waiting_zero: alloc::vec![0; count],
+                undo: BTreeMap::new(),
             },
         );
         Ok(id)
     }
 
-    /// `semop` and `semtimedop`: all of `ops` at once, or wait until they can
-    /// be (unless one has `IPC_NOWAIT`: `EAGAIN`). Returns the adjustments
-    /// `SEM_UNDO` asks to take back when the process ends.
+    /// `semop` and `semtimedop` by process `pid`: all of `ops` at once, or
+    /// wait until they can be (unless one has `IPC_NOWAIT`: `EAGAIN`).
+    /// Those with `SEM_UNDO` add to what [`undo`](Self::undo) takes back
+    /// when the process ends; a sum outside Linux's range is `ERANGE`.
     pub fn semop(
         &self,
         id: i32,
@@ -703,7 +712,7 @@ impl Space {
         ids: &Ids,
         pid: u32,
         now: u64,
-    ) -> Result<Vec<(i32, u16, i32)>> {
+    ) -> Result<()> {
         if ops.is_empty() {
             return Err(Errno::EINVAL);
         }
@@ -772,6 +781,32 @@ impl Space {
                     }
                 }
             }
+            let undoing = ops
+                .iter()
+                .filter(|op| op.flags & SEM_UNDO != 0 && op.op != 0);
+            let mut adjust = None;
+            for op in undoing {
+                let sums = adjust.get_or_insert_with(|| {
+                    set.undo
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| alloc::vec![0; set.semaphores.len()])
+                });
+                let sum = &mut sums[usize::from(op.number)];
+                *sum -= i32::from(op.op);
+                if !SEMADJ.contains(sum) {
+                    return Some(Err(Errno::ERANGE));
+                }
+            }
+            match adjust {
+                Some(sums) if sums.iter().all(|&sum| sum == 0) => {
+                    set.undo.remove(&pid);
+                }
+                Some(sums) => {
+                    set.undo.insert(pid, sums);
+                }
+                None => {}
+            }
             for op in ops {
                 set.semaphores[usize::from(op.number)].pid = pid;
             }
@@ -793,27 +828,25 @@ impl Space {
         }
         result?;
         SEM_CHANGED.wake_all();
-        Ok(ops
-            .iter()
-            .filter(|op| op.flags & SEM_UNDO != 0 && op.op != 0)
-            .map(|op| (id, op.number, -i32::from(op.op)))
-            .collect())
+        Ok(())
     }
 
-    /// A process ended: take back its `SEM_UNDO` adjustments, as far as the
-    /// values allow.
-    pub fn undo(&self, adjustments: &[(i32, u16, i32)]) {
-        if adjustments.is_empty() {
-            return;
-        }
+    /// Process `pid` ended: take back what its `SEM_UNDO` operations on set
+    /// `id` changed, each value at once and as far as it allows (Linux's
+    /// `exit_sem`). Nothing if the set is gone or the sums are zero.
+    pub fn undo(&self, id: i32, pid: u32) {
         {
             let mut sets = self.sems.lock();
-            for &(id, number, change) in adjustments {
-                if let Some(semaphore) = sets
-                    .get_mut(&id)
-                    .and_then(|set| set.semaphores.get_mut(usize::from(number)))
-                {
-                    semaphore.value = (semaphore.value + change).clamp(0, SEMVMX);
+            let Some(set) = sets.get_mut(&id) else {
+                return;
+            };
+            let Some(sums) = set.undo.remove(&pid) else {
+                return;
+            };
+            for (semaphore, sum) in set.semaphores.iter_mut().zip(sums) {
+                if sum != 0 {
+                    semaphore.value = (semaphore.value + sum).clamp(0, SEMVMX);
+                    semaphore.pid = pid;
                 }
             }
         }
@@ -899,6 +932,11 @@ impl Space {
                         return Err(Errno::ERANGE);
                     }
                     set.semaphores[number] = Semaphore { value, pid };
+                    // A value set outright owes nothing to anyone's undo.
+                    for sums in set.undo.values_mut() {
+                        sums[number] = 0;
+                    }
+                    set.undo.retain(|_, sums| sums.iter().any(|&sum| sum != 0));
                     set.change_time = now;
                     SemAnswer::Number(0)
                 }
@@ -912,6 +950,7 @@ impl Space {
                     for (semaphore, value) in set.semaphores.iter_mut().zip(values) {
                         *semaphore = Semaphore { value, pid };
                     }
+                    set.undo.clear();
                     set.change_time = now;
                     SemAnswer::Number(0)
                 }
