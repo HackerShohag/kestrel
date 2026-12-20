@@ -9441,21 +9441,32 @@ impl Process {
         }
     }
 
-    /// `ioctl` on a socket: the interfaces (`lo`, see [`netdev`]) and the
-    /// urgent-data mark.
+    /// `ioctl` on a socket: the interfaces and routes (see [`netdev`]) and
+    /// the urgent-data mark.
     fn socket_ioctl(&mut self, file: &Arc<dyn File>, request: u32, argument: u64) -> Result<u64> {
         const SIOCATMARK: u32 = 0x8905;
+        let privileged = self.shared.ids().euid == 0;
         if netdev::is_interface_request(request) {
             let mut ifreq = [0u8; netdev::IFREQ_SIZE];
             self.memory().read(argument, &mut ifreq)?;
             let stack = self.shared.namespaces().net.stack();
-            netdev::answer(
-                request,
-                &mut ifreq,
-                self.shared.ids().euid == 0,
-                stack.is_up(),
-                |up| stack.set_up(up),
-            )?;
+            let named = core::str::from_utf8(netdev::name_of(&ifreq)).unwrap_or("");
+            let ethernet = (request != netdev::SIOCGIFNAME && named != "lo")
+                .then(|| stack.interface(named))
+                .flatten();
+            if let Some(interface) = ethernet {
+                netdev::answer_ethernet(request, &mut ifreq, privileged, &stack, &interface)?;
+            } else if request == netdev::SIOCGIFNAME {
+                let index = i32::from_le_bytes(ifreq[16..20].try_into().expect("4 bytes"));
+                let name = netdev::name_by_index(&stack, index).ok_or(Errno::ENODEV)?;
+                let len = name.len().min(15);
+                ifreq[..16].fill(0);
+                ifreq[..len].copy_from_slice(&name.as_bytes()[..len]);
+            } else {
+                netdev::answer(request, &mut ifreq, privileged, stack.is_up(), |up| {
+                    stack.set_up(up)
+                })?;
+            }
             self.memory().write(argument, &ifreq)?;
             return Ok(0);
         }
@@ -9478,14 +9489,39 @@ impl Process {
                 self.memory().read(argument, &mut header)?;
                 let room = i32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
                 let buffer = u64::from_le_bytes(header[8..].try_into().expect("8 bytes"));
+                let entries = netdev::configuration(&self.shared.namespaces().net.stack());
                 let len = if buffer == 0 {
-                    netdev::CONFIGURATION_SIZE
+                    entries.len()
                 } else {
-                    let (entry, len) = netdev::configuration(room.max(0) as usize);
-                    self.memory().write(buffer, &entry[..len])?;
+                    // Whole entries that fit, as Linux gives them.
+                    let fit = (room.max(0) as usize / netdev::IFREQ_SIZE) * netdev::IFREQ_SIZE;
+                    let len = fit.min(entries.len());
+                    self.memory().write(buffer, &entries[..len])?;
                     len
                 };
                 self.memory().write(argument, &(len as i32).to_le_bytes())?;
+                Ok(0)
+            }
+            netdev::SIOCADDRT | netdev::SIOCDELRT => {
+                if !privileged {
+                    return Err(Errno::EPERM);
+                }
+                let mut entry = [0u8; netdev::RTENTRY_SIZE];
+                self.memory().read(argument, &mut entry)?;
+                let route = netdev::route_request(&entry)?;
+                let device = if route.device == 0 {
+                    None
+                } else {
+                    let name = self.memory().read_string(route.device, 16)?;
+                    Some(String::from_utf8(name).map_err(|_| Errno::ENODEV)?)
+                };
+                let stack = self.shared.namespaces().net.stack();
+                netdev::change_route(
+                    &stack,
+                    request == netdev::SIOCADDRT,
+                    &route,
+                    device.as_deref(),
+                )?;
                 Ok(0)
             }
             _ => Err(Errno::ENOTTY),

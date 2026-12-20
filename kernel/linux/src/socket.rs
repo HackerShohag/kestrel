@@ -82,8 +82,13 @@ fn make_stack() -> Arc<Stack> {
 }
 
 /// The network stack of the first network namespace, made on first use.
+/// The network devices drivers register join it.
 pub fn stack() -> &'static Arc<Stack> {
-    STACK.call_once(make_stack)
+    STACK.call_once(|| {
+        let stack = make_stack();
+        kestrel_net::device::set_home(stack.clone());
+        stack
+    })
 }
 
 /// A stack for a new network namespace: its loopback starts down.

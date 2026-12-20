@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 kestrel-core.workspace = true
+kestrel-net.workspace = true
 kestrel-vfs.workspace = true
 
 # Running programs needs the machine; the formats are plain logic, which
@@ -24,6 +25,5 @@ kestrel-vfs.workspace = true
 kernel.workspace = true
 kestrel-blk.workspace = true
 kestrel-ext2.workspace = true
-kestrel-net.workspace = true
 kestrel-sched.workspace = true
 kestrel-sync.workspace = true

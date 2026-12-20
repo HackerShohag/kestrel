@@ -124,12 +124,17 @@ pub fn sys_number(directory: &str, name: &str) -> Option<u64> {
 /// `/proc/sysvipc`: the System V objects, a table each.
 const SYSV_IPC: [&str; 3] = ["msg", "sem", "shm"];
 
+/// `/proc/net`: the reader's network namespace's tables (see `netdev`).
+const NET: [&str; 3] = ["arp", "dev", "route"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Node {
     Root,
     Sys,
     SysvIpc,
     SysvIpcFile(usize),
+    Net,
+    NetFile(usize),
     SysDirectory(usize),
     SysFile(usize),
     SelfLink,
@@ -301,11 +306,15 @@ impl ProcInode {
 
     fn kind(&self) -> FileType {
         match self.node {
-            Node::Root | Node::Process(_) | Node::Sys | Node::SysDirectory(_) | Node::SysvIpc => {
-                FileType::Directory
-            }
+            Node::Root
+            | Node::Process(_)
+            | Node::Sys
+            | Node::SysDirectory(_)
+            | Node::SysvIpc
+            | Node::Net => FileType::Directory,
             Node::SysFile(_)
             | Node::SysvIpcFile(_)
+            | Node::NetFile(_)
             | Node::ThreadStat(..)
             | Node::ThreadComm(..) => FileType::Regular,
             Node::Thread(..) => FileType::Directory,
@@ -323,6 +332,8 @@ impl ProcInode {
             Node::Sys => 20,
             Node::SysvIpc => 16,
             Node::SysvIpcFile(index) => 17 + index as u64,
+            Node::Net => 12,
+            Node::NetFile(index) => 13 + index as u64,
             Node::SysDirectory(index) => 21 + index as u64,
             Node::SysFile(index) => 32 + index as u64,
             Node::Global(index) => 3 + index as u64,
@@ -346,6 +357,17 @@ impl ProcInode {
                 Some(value) => out.push_str(value),
                 None => out.push_str(SYS[index].2),
             },
+            Node::NetFile(index) => {
+                let stack = family::current().map_or_else(
+                    || crate::socket::stack().clone(),
+                    |me| me.namespaces().net.stack(),
+                );
+                out = match NET[index] {
+                    "arp" => crate::netdev::arp_table(&stack),
+                    "dev" => crate::netdev::device_table(&stack),
+                    _ => crate::netdev::route_table(&stack),
+                }
+            }
             Node::SysvIpcFile(index) => {
                 out = match SYSV_IPC[index] {
                     "msg" => current_ipc().msg_table(),
@@ -762,6 +784,9 @@ impl Inode for ProcInode {
                 if name == "sysvipc" {
                     return Ok(self.at(Node::SysvIpc));
                 }
+                if name == "net" {
+                    return Ok(self.at(Node::Net));
+                }
                 if let Some(index) = GLOBALS.iter().position(|&global| global == name) {
                     return Ok(self.at(Node::Global(index)));
                 }
@@ -788,6 +813,13 @@ impl Inode for ProcInode {
                 }) =>
             {
                 Ok(self.at(Node::SysDirectory(index)))
+            }
+            Node::Net => {
+                let index = NET
+                    .iter()
+                    .position(|&file| file == name)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(self.at(Node::NetFile(index)))
             }
             Node::SysvIpc => {
                 let index = SYSV_IPC
@@ -874,6 +906,11 @@ impl Inode for ProcInode {
                     entries.push((String::from(*name), 17 + index as u64, FileType::Regular));
                 }
             }
+            Node::Net => {
+                for (index, name) in NET.iter().enumerate() {
+                    entries.push((String::from(*name), 13 + index as u64, FileType::Regular));
+                }
+            }
             Node::SysDirectory(directory) => {
                 for (index, path) in SYS_DIRECTORIES.iter().enumerate() {
                     if let Some(name) = path
@@ -893,6 +930,7 @@ impl Inode for ProcInode {
                 entries.push((String::from("self"), 2, FileType::Symlink));
                 entries.push((String::from("sys"), 20, FileType::Directory));
                 entries.push((String::from("sysvipc"), 16, FileType::Directory));
+                entries.push((String::from("net"), 12, FileType::Directory));
                 for (offset, name) in GLOBALS.iter().enumerate() {
                     entries.push((String::from(*name), 3 + offset as u64, FileType::Regular));
                 }
