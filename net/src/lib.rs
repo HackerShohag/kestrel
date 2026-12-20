@@ -9,7 +9,8 @@
 //!   and ARP.
 //! - [`tcp`]: a TCP connection as a state machine.
 //! - [`raw`]: ICMP echo, raw sockets and ping sockets.
-//! - [`iface`]: interfaces on drivers' links, routes and ARP.
+//! - [`iface`]: interfaces on drivers' links, routes and ARP;
+//!   [`device`]: the devices drivers register.
 //! - [`Stack`]: loopback, the interfaces, the connection tables and
 //!   ports; [`Socket`]: what a program holds.
 //!
@@ -34,6 +35,7 @@
 
 extern crate alloc;
 
+pub mod device;
 pub mod ether;
 pub mod iface;
 pub mod raw;
