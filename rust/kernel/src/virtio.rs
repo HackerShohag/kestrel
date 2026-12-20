@@ -50,7 +50,7 @@ use crate::device::{self, Bound, Core, DeviceContext, DeviceInner, Family, Norma
 use crate::dma::DmaDevice;
 use crate::driver::bus::{AnyDriver, BusType};
 use crate::driver::{Binding, report};
-use crate::error::{EINVAL, ENODEV, Error, Result};
+use crate::error::{EBUSY, EINVAL, ENODEV, ENOENT, Error, Result};
 use crate::init::PinInit;
 use crate::str::{CStr, CString};
 use crate::sync::aref::{ARef, AlwaysRefCounted};
@@ -234,6 +234,18 @@ pub trait ConfigOps: Send + Sync + 'static {
     fn synchronize_cbs(&self);
     /// The name of the device underneath (`0000:00:03.0`).
     fn bus_name(&self) -> &CStr;
+    /// Take queue `vq` alone from the device (`disable_vq_and_reset`):
+    /// once this returns, the device uses none of its buffers and its
+    /// callback no longer runs. `ENOENT` where the transport cannot.
+    fn disable_vq_and_reset(&self, _vq: &Virtqueue) -> Result {
+        Err(ENOENT)
+    }
+    /// Give queue `vq` back to the device after
+    /// [`disable_vq_and_reset`](ConfigOps::disable_vq_and_reset)
+    /// (`enable_vq_after_reset`).
+    fn enable_vq_after_reset(&self, _vq: &Virtqueue) -> Result {
+        Err(ENOENT)
+    }
 }
 
 /// Configuration change reporting (Linux's `config_lock` and the flags it
@@ -390,6 +402,30 @@ impl<Ctx: DeviceContext> Device<Ctx> {
     /// allocated from it.
     pub fn dma(&self) -> &DmaDevice {
         &self.inner().dma
+    }
+
+    /// Reset queue `vq` of this device alone, and start it over empty
+    /// (Linux's `virtqueue_reset`): every chain the driver had not taken
+    /// back goes to `recycle`, by its token. The driver must not use the
+    /// queue meanwhile.
+    ///
+    /// `ENOENT` unless `VIRTIO_F_RING_RESET` was negotiated and the
+    /// transport can; `EBUSY` if the device did not let the queue go or
+    /// take it back, or the driver added a chain meanwhile, after which
+    /// the queue may not work.
+    pub fn virtqueue_reset(&self, vq: &Virtqueue, mut recycle: impl FnMut(usize)) -> Result {
+        if !self.has_feature(feature::RING_RESET) {
+            return Err(ENOENT);
+        }
+        let ops = &self.inner().ops;
+        ops.disable_vq_and_reset(vq)?;
+        while let Some(token) = vq.detach_unused_buf() {
+            recycle(token);
+        }
+        // A chain added meanwhile leaves the ring as it was: the queue
+        // stays off rather than give the device stale indexes.
+        vq.reset()?;
+        ops.enable_vq_after_reset(vq).map_err(|_| EBUSY)
     }
 
     /// The largest buffer one descriptor can point to

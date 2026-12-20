@@ -20,12 +20,13 @@ use super::{
 use crate::device::Core;
 use crate::dma::DmaDevice;
 use crate::dma::fake::{device_read, device_write};
-use crate::error::{EINVAL, EIO, ENODEV, ENOSPC, Error, Result};
+use crate::error::{EINVAL, EIO, ENODEV, ENOENT, ENOSPC, Error, Result};
 use crate::init::PinInit;
 use crate::irq::IrqReturn;
 use crate::pci;
 use crate::str::CStr;
 use crate::sync::SpinLock;
+use crate::sync::aref::ARef;
 
 /// The tests share the counters below and the simulated PCI functions:
 /// one at a time.
@@ -57,6 +58,8 @@ struct FakeTransport {
     /// then sees a torn value.
     change_during_read: AtomicBool,
     resets: AtomicU32,
+    /// Queues reset one by one.
+    queue_resets: AtomicU32,
     deleted: AtomicU32,
     notified: Arc<AtomicU32>,
     dma: SpinLock<Option<DmaDevice>>,
@@ -77,6 +80,7 @@ impl FakeTransport {
             generation: AtomicU32::new(0),
             change_during_read: AtomicBool::new(true),
             resets: AtomicU32::new(0),
+            queue_resets: AtomicU32::new(0),
             deleted: AtomicU32::new(0),
             notified: Arc::new(AtomicU32::new(0)),
             dma: SpinLock::__new(None),
@@ -136,7 +140,10 @@ impl ConfigOps for FakeTransport {
     }
 
     fn finalize_features(&self, features: &mut u64) -> Result {
+        let offered = *features;
         ring::vring_transport_features(features);
+        // The transport resets queues, as PCI's does.
+        *features |= offered & bit(feature::RING_RESET);
         self.accepted.store(*features, Ordering::Release);
         Ok(())
     }
@@ -186,6 +193,15 @@ impl ConfigOps for FakeTransport {
 
     fn bus_name(&self) -> &CStr {
         c"0000:00:10.0"
+    }
+
+    fn disable_vq_and_reset(&self, _vq: &Virtqueue) -> Result {
+        self.queue_resets.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn enable_vq_after_reset(&self, _vq: &Virtqueue) -> Result {
+        Ok(())
     }
 }
 
@@ -364,6 +380,7 @@ impl Driver for TestDriver {
                 CALLBACKS.fetch_add(1, Ordering::AcqRel);
             });
             let vq = dev.find_single_vq(c"requests", Some(callback))?;
+            *BOUND.lock() = Some((ARef::from(&**dev), vq.clone()));
             PROBES.fetch_add(1, Ordering::AcqRel);
             Ok(TestData { _vq: vq, dev })
         })
@@ -380,6 +397,9 @@ impl Driver for TestDriver {
 }
 
 static TEST_DRIVER: Adapter<TestDriver> = Adapter::new("virtio-test");
+
+/// The device the test driver last bound to, and its queue.
+static BOUND: SpinLock<Option<(ARef<Device>, Virtqueue)>> = SpinLock::__new(None);
 
 /// The fake transports by PCI slot, with the virtio bus each puts its
 /// device on; the transport driver takes them out as it binds.
@@ -748,4 +768,41 @@ fn indirect_descriptors_and_the_packed_ring_are_taken() {
             | bit(feature::RING_PACKED)
     );
     assert!(transport.queues.lock()[0].is_packed());
+}
+
+#[test]
+fn a_packed_queue_is_reset_and_starts_over() {
+    let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (transport, _, _) = setup(
+        0x17,
+        offered() | bit(feature::RING_PACKED) | bit(feature::RING_RESET),
+        false,
+    );
+    let (dev, vq) = BOUND.lock().take().expect("the driver bound");
+    assert!(vq.is_packed());
+    let buffer = dev.dma().zeroed_slice::<u8>(64).unwrap();
+    let sg = |offset| Sg::new(&buffer, offset, 8).unwrap();
+    // Chains in descriptors 0 to 3, the device never told.
+    vq.add_sgs(&[sg(0)], &[], 1).unwrap();
+    vq.add_sgs(&[sg(8), sg(16)], &[sg(24)], 2).unwrap();
+    let flags = |i: u64| read16(vq.desc_addr() + 16 * i + 14);
+    assert_ne!(flags(3), 0);
+    let mut recycled = Vec::new();
+    dev.virtqueue_reset(&vq, |token| recycled.push(token))
+        .unwrap();
+    recycled.sort();
+    assert_eq!(recycled, [1, 2]);
+    assert_eq!(transport.queue_resets.load(Ordering::Acquire), 1);
+    assert_eq!(vq.num_free(), vq.vring_size());
+    // Every descriptor is the device's to ignore again.
+    assert!((0..8).all(|i| flags(i) == 0));
+    // The next chain goes in descriptor 0, available in the first lap.
+    vq.add_sgs(&[sg(0)], &[], 3).unwrap();
+    assert_eq!(flags(0), 1 << 7, "available, not used");
+
+    // Without the feature negotiated nothing is done.
+    let (plain, _, _) = setup(0x18, offered() | bit(feature::RING_PACKED), false);
+    let (dev, vq) = BOUND.lock().take().expect("the driver bound");
+    assert_eq!(dev.virtqueue_reset(&vq, |_| {}), Err(ENOENT));
+    assert_eq!(plain.queue_resets.load(Ordering::Acquire), 0);
 }

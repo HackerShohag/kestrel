@@ -51,7 +51,7 @@ use rust_alloc::vec::Vec;
 
 use super::feature;
 use crate::dma::{Coherent, DmaAddress, DmaDevice};
-use crate::error::{EINVAL, EIO, ENOSPC, Result};
+use crate::error::{EBUSY, EINVAL, EIO, ENOSPC, Result};
 use crate::irq::IrqReturn;
 use crate::str::CStr;
 
@@ -409,23 +409,7 @@ pub fn vring_create_virtqueue(
             rings,
         }),
     }));
-    // No callback? Tell the other side not to bother us.
-    if vq.0.callback.is_none() {
-        let mut state = vq.0.state.lock();
-        match (&mut state.rings, format) {
-            (Rings::Split(split), Format::Split(layout)) => {
-                split.avail_flags_shadow |= VRING_AVAIL_F_NO_INTERRUPT;
-                if !event {
-                    vq.write16(layout.avail_flags(), split.avail_flags_shadow);
-                }
-            }
-            (Rings::Packed(packed), Format::Packed(layout)) => {
-                packed.event_flags_shadow = VRING_PACKED_EVENT_FLAG_DISABLE;
-                vq.write16(layout.driver + 2, packed.event_flags_shadow);
-            }
-            _ => unreachable!("the state matches the format"),
-        }
-    }
+    vq.vring_init(&mut vq.0.state.lock().rings);
     Ok(vq)
 }
 
@@ -462,6 +446,86 @@ fn write_desc<T: ?Sized>(table: &Coherent<T>, index: usize, addr: u64, len: u32,
 }
 
 impl Virtqueue {
+    /// Set the driver's side of the rings as they start (Linux's
+    /// `virtqueue_vring_init_split` and `virtqueue_vring_init_packed`).
+    fn vring_init(&self, rings: &mut Rings) {
+        let callback = self.0.callback.is_some();
+        match (rings, self.0.format) {
+            (Rings::Split(split), Format::Split(layout)) => {
+                split.avail_flags_shadow = 0;
+                split.avail_idx_shadow = 0;
+                // No callback? Tell the other side not to bother us.
+                if !callback {
+                    split.avail_flags_shadow |= VRING_AVAIL_F_NO_INTERRUPT;
+                    if !self.0.event {
+                        self.write16(layout.avail_flags(), split.avail_flags_shadow);
+                    }
+                }
+            }
+            (Rings::Packed(packed), Format::Packed(layout)) => {
+                packed.next_avail_idx = 0;
+                packed.avail_wrap_counter = true;
+                packed.event_flags_shadow = 0;
+                packed.avail_used_flags = VRING_PACKED_DESC_F_AVAIL;
+                if !callback {
+                    packed.event_flags_shadow = VRING_PACKED_EVENT_FLAG_DISABLE;
+                    self.write16(layout.driver + 2, packed.event_flags_shadow);
+                }
+            }
+            _ => unreachable!("the state matches the format"),
+        }
+    }
+
+    /// Start the queue over, empty, once the transport has reset it and
+    /// every chain is detached (Linux's `virtqueue_reset_split` and
+    /// `virtqueue_reset_packed`). `EBUSY` if a chain is still on it: the
+    /// driver added one meanwhile, and the queue is left as it is.
+    pub(crate) fn reset(&self) -> Result {
+        let mut state = self.0.state.lock();
+        if state.tokens.iter().any(Option::is_some) {
+            return Err(EBUSY);
+        }
+        match self.0.format {
+            Format::Split(layout) => {
+                // The indexes, flags and event indexes on both sides; the
+                // rings' entries are not looked at past the indexes.
+                for offset in [
+                    layout.avail_flags(),
+                    layout.avail_idx(),
+                    layout.used_event(),
+                    layout.used_flags(),
+                    layout.used_idx(),
+                    layout.avail_event(),
+                ] {
+                    self.write16(offset, 0);
+                }
+            }
+            // Every descriptor's flags too, which say whose it is (see
+            // `is_used_desc_packed`): the whole ring.
+            Format::Packed(layout) => self
+                .0
+                .ring
+                .write_bytes(0, &vec![0; layout.size])
+                .expect("inside the ring"),
+        }
+        // Linux's `virtqueue_init`.
+        state.num_free = self.num();
+        state.last_used_idx = if self.is_packed() {
+            1 << VRING_PACKED_EVENT_F_WRAP_CTR
+        } else {
+            0
+        };
+        state.num_added = 0;
+        self.0.event_triggered.store(false, Ordering::Relaxed);
+        self.vring_init(&mut state.rings);
+        Ok(())
+    }
+
+    /// Whether `other` is a handle to the same queue.
+    pub fn same(&self, other: &Virtqueue) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn write16(&self, offset: usize, value: u16) {
         self.0
             .ring
