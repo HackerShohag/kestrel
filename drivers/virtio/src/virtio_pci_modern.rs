@@ -13,15 +13,17 @@
 //! [`ConfigOps`] of a [`VpDevice`].
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel::error::{EBUSY, EINVAL, ENOENT, ENOSPC, Result};
 use kernel::str::CStr;
+use kernel::sync::SpinLock;
 use kernel::virtio::ring::{self, Callback, Virtqueue};
 use kernel::virtio::{ConfigOps, VirtqueueInfo, feature};
 
 use crate::virtio_pci_common::{VP_MSIX_CONFIG_VECTOR, VP_MSIX_VQ_VECTOR, Vectors, VpDevice};
-use crate::virtio_pci_modern_dev::VIRTIO_MSI_NO_VECTOR;
+use crate::virtio_pci_modern_dev::{Notifier, VIRTIO_MSI_NO_VECTOR};
 
 /// The ring's alignment: a cache line (`SMP_CACHE_BYTES`).
 const SMP_CACHE_BYTES: usize = 64;
@@ -53,7 +55,10 @@ impl VpDevice {
         if num == 0 || mdev.get_queue_enable(index) {
             return Err(ENOENT);
         }
-        let notifier = mdev.map_vq_notify(&self.dev, index)?;
+        // The doorbell is looked up once the queue is active, as Linux
+        // does; nothing rings it before the queue is handed out.
+        let doorbell = Arc::new(SpinLock::__new(None::<Notifier>));
+        let ring_it = doorbell.clone();
         let vq = ring::vring_create_virtqueue(
             index,
             u32::from(num),
@@ -61,7 +66,12 @@ impl VpDevice {
             &self.dma,
             features,
             true,
-            Box::new(move |vq: &Virtqueue| notifier.notify(vq.index())),
+            Box::new(move |vq: &Virtqueue| {
+                ring_it
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|notifier| notifier.notify(vq.index()))
+            }),
             callback,
             name,
         )?;
@@ -73,6 +83,7 @@ impl VpDevice {
             // Not enough resources for the vector.
             return Err(EBUSY);
         }
+        *doorbell.lock() = Some(mdev.map_vq_notify(&self.dev, index)?);
         Ok(vq)
     }
 
