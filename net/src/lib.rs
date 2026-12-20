@@ -40,6 +40,7 @@ pub mod ether;
 pub mod iface;
 pub mod ipconfig;
 pub mod raw;
+pub mod reassembly;
 pub mod tcp;
 pub mod wire;
 
@@ -200,6 +201,8 @@ pub struct Stack {
     /// TCP ports in use: bound, listening, or the local port of an outgoing
     /// connection.
     tcp_ports: SpinLock<BTreeSet<u16>>,
+    /// IPv4 packets that arrived in pieces, being put together.
+    reassembly: SpinLock<reassembly::Reassembly>,
     next_port: AtomicU32,
     next_id: AtomicU32,
     hooks: Hooks,
@@ -221,6 +224,7 @@ impl Stack {
             interfaces: SpinLock::new(Vec::new()),
             routes: SpinLock::new(Vec::new()),
             tcp_ports: SpinLock::new(BTreeSet::new()),
+            reassembly: SpinLock::new(reassembly::Reassembly::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
             next_id: AtomicU32::new(0x1234_5678),
             hooks,
@@ -319,7 +323,7 @@ impl Stack {
     /// A packet for this host arrived: what it sends back.
     fn receive(&self, packet: &[u8]) -> Vec<Vec<u8>> {
         let Some(ip) = Packet::decode(packet) else {
-            return Vec::new();
+            return self.reassemble(packet);
         };
         if !self.takes_destination(ip.destination) {
             return Vec::new();
@@ -335,6 +339,52 @@ impl Stack {
             PROTOCOL_ICMPV6 if !ip.is_v4() => self.icmp_input(&ip),
             _ => Vec::new(),
         }
+    }
+
+    /// A piece of an IPv4 packet for this host arrived: once the packet
+    /// is whole, it is received as if it had come so.
+    fn reassemble(&self, packet: &[u8]) -> Vec<Vec<u8>> {
+        let Some(fragment) = wire::Fragment::decode(packet) else {
+            return Vec::new();
+        };
+        if !self.takes_destination(mapped(fragment.key.1)) {
+            return Vec::new();
+        }
+        let now = self.now();
+        let whole = self.reassembly.lock().insert(fragment, now);
+        match whole {
+            Some(whole) => self.receive(&whole),
+            None => {
+                // The piece may have started a packet, and its timer.
+                (self.hooks.timer_armed)();
+                Vec::new()
+            }
+        }
+    }
+
+    /// ICMP "fragment reassembly time exceeded" (type 11, code 1) to the
+    /// sender of each packet whose pieces ran out of time, quoting its
+    /// first piece's header and first 8 bytes.
+    fn reassembly_timeouts(&self, now: Duration) -> Vec<Vec<u8>> {
+        let quoted = self.reassembly.lock().expire(now);
+        quoted
+            .into_iter()
+            .map(|quote| {
+                let source = mapped(quote[16..20].try_into().expect("an IPv4 header"));
+                let destination = mapped(quote[12..16].try_into().expect("an IPv4 header"));
+                let mut message = alloc::vec![11, 1, 0, 0, 0, 0, 0, 0];
+                message.extend_from_slice(&quote);
+                let sum = wire::checksum(&[&message]);
+                message[2..4].copy_from_slice(&sum.to_be_bytes());
+                Packet {
+                    source,
+                    destination,
+                    protocol: PROTOCOL_ICMP,
+                    payload: message,
+                }
+                .encode(self.id() as u16)
+            })
+            .collect()
     }
 
     fn tcp_input(&self, ip: &Packet) -> Vec<Vec<u8>> {
@@ -478,8 +528,10 @@ impl Stack {
                 }
             }
         }
+        packets.extend(self.reassembly_timeouts(now));
         self.transmit(packets);
-        if let Some(due) = self.run_arp_timers() {
+        let reassembly = self.reassembly.lock().deadline();
+        for due in [self.run_arp_timers(), reassembly].into_iter().flatten() {
             next = Some(next.map_or(due, |next| next.min(due)));
         }
         next

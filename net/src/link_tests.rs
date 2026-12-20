@@ -236,6 +236,55 @@ fn a_large_datagram_goes_in_fragments() {
         assert!(frame.len() <= ether::HEADER + ether::MTU);
         assert_eq!(Frame::decode(frame).unwrap().ethertype, ETHERTYPE_IPV4);
     }
+    // The other host puts it together, whatever order the pieces take.
+    let receiver = Socket::new(b.stack.clone(), Family::V4, Kind::Datagram);
+    receiver.bind(at(B, 9)).unwrap();
+    let data: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+    sender.send_to(&data, Some(at(B, 9)), false).unwrap();
+    let mut frames = core::mem::take(&mut *a.port.sent.lock());
+    frames.reverse();
+    for frame in &frames {
+        b.stack.receive_frame(&b.interface, frame);
+    }
+    let mut buffer = [0u8; 8192];
+    let (n, from) = receiver.recv_from(&mut buffer).unwrap();
+    assert_eq!((&buffer[..n], from.address), (&data[..], mapped(A)));
+    assert_eq!(receiver.recv_from(&mut buffer), Err(Errno::EAGAIN));
+}
+
+#[test]
+fn pieces_that_never_complete_time_out_with_an_icmp_error() {
+    let (a, b) = pair();
+    let sender = Socket::new(a.stack.clone(), Family::V4, Kind::Datagram);
+    sender.send_to(&[1], Some(at(B, 9)), false).unwrap();
+    pump(&a, &b);
+    let receiver = Socket::new(b.stack.clone(), Family::V4, Kind::Datagram);
+    receiver.bind(at(B, 9)).unwrap();
+    sender.send_to(&[7; 4000], Some(at(B, 9)), false).unwrap();
+    let frames = core::mem::take(&mut *a.port.sent.lock());
+    // The middle piece is lost.
+    b.stack.receive_frame(&b.interface, &frames[0]);
+    b.stack.receive_frame(&b.interface, &frames[2]);
+    let mut buffer = [0u8; 8192];
+    assert_eq!(receiver.recv_from(&mut buffer), Err(Errno::EAGAIN));
+    let due = b.stack.run_timers().unwrap();
+    assert_eq!(due, now() + reassembly::TIMEOUT);
+    advance(reassembly::TIMEOUT);
+    b.stack.run_timers();
+    let sent = core::mem::take(&mut *b.port.sent.lock());
+    assert_eq!(sent.len(), 1);
+    let ip = Packet::decode(Frame::decode(&sent[0]).unwrap().payload).unwrap();
+    assert_eq!((ip.protocol, ip.destination), (PROTOCOL_ICMP, mapped(A)));
+    // Time exceeded, in reassembly; the first piece's header and the UDP
+    // header after it.
+    assert_eq!(&ip.payload[..2], &[11, 1]);
+    assert_eq!(wire::checksum(&[&ip.payload]), 0);
+    assert_eq!(ip.payload.len(), 8 + 20 + 8);
+    assert_eq!(&ip.payload[8 + 12..8 + 16], &A);
+    assert_eq!(&ip.payload[8 + 20 + 2..8 + 20 + 4], &9u16.to_be_bytes());
+    // The lost piece coming late makes nothing.
+    b.stack.receive_frame(&b.interface, &frames[1]);
+    assert_eq!(receiver.recv_from(&mut buffer), Err(Errno::EAGAIN));
 }
 
 #[test]

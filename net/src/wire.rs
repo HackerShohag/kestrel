@@ -163,16 +163,24 @@ impl Packet {
             .map_or(0, |byte| usize::from(byte & 0x0f) * 4)
     }
 
-    fn decode_v4(packet: &[u8]) -> Option<Packet> {
+    /// The header length and the total length of the IPv4 packet at the
+    /// start of `packet`, if its header is sound.
+    fn v4_lengths(packet: &[u8]) -> Option<(usize, usize)> {
         let header_len = Packet::v4_header_len(packet);
-        if header_len < 20 || packet.len() < header_len {
+        if header_len < 20 || packet.len() < header_len || packet[0] >> 4 != 4 {
             return None;
         }
         let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
         if total < header_len || total > packet.len() || checksum(&[&packet[..header_len]]) != 0 {
             return None;
         }
-        // Fragments (more-fragments set, or an offset) are not reassembled.
+        Some((header_len, total))
+    }
+
+    fn decode_v4(packet: &[u8]) -> Option<Packet> {
+        let (header_len, total) = Packet::v4_lengths(packet)?;
+        // A fragment (more-fragments set, or an offset) goes through
+        // reassembly first.
         let fragment = u16::from_be_bytes([packet[6], packet[7]]);
         if fragment & 0x3fff != 0 {
             return None;
@@ -204,6 +212,44 @@ impl Packet {
             destination,
             protocol: packet[6],
             payload: packet[40..40 + len].to_vec(),
+        })
+    }
+}
+
+/// A piece of a fragmented IPv4 packet (RFC 791).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Fragment {
+    /// Source, destination, protocol and identification: the packet it
+    /// is a piece of.
+    pub key: ([u8; 4], [u8; 4], u8, u16),
+    /// Where its payload goes in the packet's payload, in bytes.
+    pub offset: usize,
+    /// More fragments follow it.
+    pub more: bool,
+    /// Its IP header, options and all.
+    pub header: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
+impl Fragment {
+    /// The fragment, if `packet` is a sound IPv4 packet that is one.
+    pub fn decode(packet: &[u8]) -> Option<Fragment> {
+        let (header_len, total) = Packet::v4_lengths(packet)?;
+        let field = u16::from_be_bytes([packet[6], packet[7]]);
+        if field & 0x3fff == 0 {
+            return None;
+        }
+        Some(Fragment {
+            key: (
+                packet[12..16].try_into().ok()?,
+                packet[16..20].try_into().ok()?,
+                packet[9],
+                u16::from_be_bytes([packet[4], packet[5]]),
+            ),
+            offset: usize::from(field & 0x1fff) * 8,
+            more: field & 0x2000 != 0,
+            header: packet[..header_len].to_vec(),
+            payload: packet[header_len..total].to_vec(),
         })
     }
 }
