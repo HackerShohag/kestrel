@@ -400,6 +400,11 @@ pub fn guest_frames_before_tcp(frames: &[&[u8]]) -> Vec<String> {
                     hex(&masked)
                 ));
             }
+            // The firmware's network drivers send multicast listener
+            // reports and neighbour solicitations before a kernel runs,
+            // as many as time allows; neither kernel speaks IPv6 on the
+            // card here (Linux's trace build has none).
+            0x86dd => {}
             other => lines.push(format!("ethertype {other:#06x} {} bytes", frame.len())),
         }
     }

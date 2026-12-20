@@ -148,7 +148,9 @@ fn guest_frames_mask_what_each_stack_picks_and_stop_at_tcp() {
     let later = ipv4(1, 1, &[0, 0, 0, 0]);
     let mut from_host = ping_a.clone();
     from_host[6..12].fill(0x99);
-    let a = guest_frames_before_tcp(&[&from_host, &ping_a, &tcp, &later]);
+    let mut ipv6 = ping_a.clone();
+    ipv6[12..14].copy_from_slice(&[0x86, 0xdd]);
+    let a = guest_frames_before_tcp(&[&from_host, &ipv6, &ping_a, &tcp, &later]);
     let b = guest_frames_before_tcp(&[&ping_b, &tcp]);
     assert_eq!(a.len(), 1);
     assert_eq!(a, b);
