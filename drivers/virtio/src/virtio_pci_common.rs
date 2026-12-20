@@ -64,6 +64,19 @@ struct ConfigSlot {
     missed: bool,
 }
 
+/// What the transport keeps of a queue (Linux's
+/// `struct virtio_pci_vq_info`).
+pub(crate) struct VqInfo {
+    pub(crate) vq: Virtqueue,
+    /// Its MSI-X vector, or `VIRTIO_MSI_NO_VECTOR`.
+    pub(crate) msix_vector: u16,
+    /// It has a callback, for the handlers to run.
+    pub(crate) callback: bool,
+    /// It was taken from the device alone and not given back yet
+    /// (Linux's `vq->reset`).
+    pub(crate) reset: bool,
+}
+
 /// A bound virtio PCI function (Linux's `struct virtio_pci_device`).
 pub struct VpDevice {
     pub(crate) mdev: ModernDevice,
@@ -75,6 +88,9 @@ pub struct VpDevice {
     /// the lock while it runs a queue's callback, so taking it waits for
     /// running handlers.
     pub(crate) vqs: SpinLock<Vec<Option<Virtqueue>>>,
+    /// Every queue the driver has, by index (Linux's `vp_dev->vqs`).
+    /// Taken before [`vqs`](Self::vqs) where both are.
+    pub(crate) info: SpinLock<Vec<Option<VqInfo>>>,
     config: SpinLock<ConfigSlot>,
 }
 
@@ -248,6 +264,7 @@ impl pci::Driver for VirtioPciDriver {
                 dma: DmaDevice::new(dev)?,
                 vectors,
                 vqs: SpinLock::__new(Vec::new()),
+                info: SpinLock::__new(Vec::new()),
                 config: SpinLock::__new(ConfigSlot {
                     notifier: None,
                     missed: false,

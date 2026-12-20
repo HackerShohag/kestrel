@@ -23,6 +23,7 @@ use kernel::io::fake::Region;
 use kernel::irq;
 use kernel::pci;
 use kernel::sync::SpinLock;
+use kernel::sync::aref::ARef;
 use kernel::virtio::{
     self, Device, DeviceId, Driver, Sg, Virtqueue, VirtqueueInfo, feature, status,
 };
@@ -77,6 +78,8 @@ struct State {
     queues: Vec<Queue>,
     isr: u8,
     resets: u32,
+    /// Queues reset one by one, by index.
+    queue_resets: Vec<u16>,
     /// Notifications before the driver said it was ready.
     early: u32,
     /// Bytes the device wrote into buffers, a running count it fills
@@ -104,6 +107,8 @@ struct Layout {
     /// Write the vendor capabilities (no capabilities: a legacy device).
     capabilities: bool,
     notify_multiplier: u32,
+    /// The common configuration's length in its capability.
+    common_len: u32,
 }
 
 impl Layout {
@@ -116,6 +121,7 @@ impl Layout {
             queues: &[8, 4],
             capabilities: true,
             notify_multiplier: NOTIFY_MULTIPLIER,
+            common_len: 0x1000,
         }
     }
 }
@@ -151,7 +157,7 @@ impl Fake {
             function.set_config(0x06, 2, 0x10);
             function.set_config(0x34, 1, 0x40);
             let caps: [(usize, u32, usize, u32); 4] = [
-                (0x40, 1, COMMON, 0x1000),
+                (0x40, 1, COMMON, layout.common_len),
                 (0x50, 3, ISR, 0x1000),
                 (0x60, 4, DEVICE, 0x1000),
                 (0x70, 2, NOTIFY, 0x1000),
@@ -191,7 +197,8 @@ impl Fake {
                 | bit(feature::VERSION_1)
                 | bit(feature::ACCESS_PLATFORM)
                 | bit(feature::RING_F_EVENT_IDX)
-                | bit(feature::RING_F_INDIRECT_DESC),
+                | bit(feature::RING_F_INDIRECT_DESC)
+                | bit(feature::RING_RESET),
             state: SpinLock::__new(State {
                 msix_config: NO_VECTOR,
                 queues,
@@ -320,6 +327,19 @@ impl Fake {
             (0x1c, 2, Some(_)) => state.queues[select].enable = value as u16,
             (0x1c, 2, None) => return u64::from(state.queues[select].enable),
             (0x1e, 2, None) => return select as u64,
+            (0x3a, 2, _) if select >= state.queues.len() => return 0,
+            (0x3a, 2, Some(1)) => {
+                // As QEMU's: the queue is off and as it came, at once.
+                let max = state.queues[select].max;
+                state.queues[select] = Queue {
+                    max,
+                    size: max,
+                    vector: NO_VECTOR,
+                    ..Queue::default()
+                };
+                state.queue_resets.push(select as u16);
+            }
+            (0x3a, 2, None) => return 0,
             (0x20..=0x37, 4, Some(_)) => {
                 let queue = &mut state.queues[select];
                 let field = match (offset - 0x20) / 8 {
@@ -379,6 +399,11 @@ impl Fake {
                 last_avail = last_avail.wrapping_add(1);
             }
             state.queues[usize::from(index)].last_avail = last_avail;
+            // As QEMU does with event indexes: notify me of what comes
+            // next.
+            if state.driver_features & bit(feature::RING_F_EVENT_IDX) != 0 {
+                write16(queue.used + 4 + 8 * num, last_avail);
+            }
             state.isr |= 1;
             queue.vector
         };
@@ -427,6 +452,8 @@ static SEEN: SpinLock<Option<(u64, u64, DeviceId)>> = SpinLock::__new(None);
 /// The test driver's queues (one with a callback, one without) and a buffer.
 type Held = (Virtqueue, Virtqueue, Coherent<[u8]>);
 static HELD: SpinLock<Option<Held>> = SpinLock::__new(None);
+/// The device the test driver is bound to.
+static BOUND: SpinLock<Option<ARef<Device>>> = SpinLock::__new(None);
 
 struct TestDriver;
 
@@ -472,6 +499,7 @@ impl Driver for TestDriver {
             let quiet = vqs.next().flatten().unwrap();
             let buffer = dev.dma().zeroed_slice::<u8>(64)?;
             *HELD.lock() = Some((requests, quiet, buffer));
+            *BOUND.lock() = Some(ARef::from(dev));
             PROBES.fetch_add(1, Ordering::AcqRel);
             Ok(())
         })
@@ -479,6 +507,7 @@ impl Driver for TestDriver {
 
     fn unbind(_dev: &Device<Core<'_>>, _this: core::pin::Pin<&()>) {
         HELD.lock().take();
+        BOUND.lock().take();
     }
 
     fn config_changed(_dev: &Device) {
@@ -571,7 +600,8 @@ fn a_device_with_a_vector_per_queue() {
         | bit(feature::VERSION_1)
         | bit(feature::ACCESS_PLATFORM)
         | bit(feature::RING_F_INDIRECT_DESC)
-        | bit(feature::RING_F_EVENT_IDX);
+        | bit(feature::RING_F_EVENT_IDX)
+        | bit(feature::RING_RESET);
     assert_eq!(features, accepted);
     fake.state(|state| {
         assert_eq!(state.driver_features, accepted);
@@ -742,5 +772,87 @@ fn a_looping_capability_list_ends_the_walk() {
     fake.function.set_config(0x60 + 1, 1, 0x40);
     pci::BUS.populate();
     assert_eq!(driver_of(&fake), None);
+    retire(&fake);
+}
+
+#[test]
+fn a_queue_is_reset_alone_and_works_again() {
+    let _serial = start();
+    let callbacks = CALLBACKS.load(Ordering::Acquire);
+    let fake = bind(Layout::new(0x11));
+    assert_eq!(bound_virtio(), 1);
+    let dev = BOUND.lock().clone().expect("the driver holds its device");
+    held(|requests, quiet, buffer| {
+        // The ring moves on, so that starting over shows.
+        for token in 1..3 {
+            request(requests, buffer, token);
+            assert_eq!(requests.get_buf(), Some((token, 16)));
+        }
+        // One buffer the device never sees: not kicked.
+        requests
+            .add_sgs(&[], &[Sg::new(buffer, 0, 16).unwrap()], 3)
+            .unwrap();
+        let mut recycled = Vec::new();
+        dev.virtqueue_reset(requests, |token| recycled.push(token))
+            .unwrap();
+        assert_eq!(recycled, [3], "the driver gets its buffer back");
+        assert_eq!(requests.num_free(), requests.vring_size());
+        fake.state(|state| {
+            assert_eq!(state.queue_resets, [0], "queue 0 alone");
+            assert_eq!(state.resets, 1, "the device is not reset");
+            let queue = state.queues[0];
+            assert_eq!((queue.vector, queue.enable, queue.size), (1, 1, 8));
+            assert_eq!(queue.desc, requests.desc_addr());
+        });
+        // The queue starts over, the device with it, and interrupts on
+        // its vector again.
+        for token in 10..13 {
+            request(requests, buffer, token);
+            assert_eq!(requests.get_buf(), Some((token, 16)));
+            assert_eq!(requests.get_buf(), None, "the device used only that");
+            assert!(!requests.is_broken());
+        }
+        assert_eq!(CALLBACKS.load(Ordering::Acquire), callbacks + 5);
+        // A queue without a callback, and so without a vector.
+        dev.virtqueue_reset(quiet, |_| {}).unwrap();
+        fake.state(|state| {
+            assert_eq!(state.queue_resets, [0, 1]);
+            assert_eq!(
+                (state.queues[1].vector, state.queues[1].enable),
+                (NO_VECTOR, 1)
+            );
+        });
+    });
+    drop(dev);
+    retire(&fake);
+    let (requests, _, _) = {
+        // The queues outlive the binding in a careless driver: resetting
+        // one then is refused, not done.
+        let fake = bind(Layout::new(0x12));
+        let held = HELD.lock().take().unwrap();
+        let dev = BOUND.lock().clone().unwrap();
+        retire(&fake);
+        assert!(dev.virtqueue_reset(&held.0, |_| {}).is_err());
+        assert!(fake.state(|state| state.queue_resets.is_empty()));
+        held
+    };
+    drop(requests);
+}
+
+#[test]
+fn queue_reset_needs_its_register() {
+    let _serial = start();
+    let probes = PROBES.load(Ordering::Acquire);
+    let mut layout = Layout::new(0x13);
+    // Up to `queue_notify_data`, without `queue_reset`.
+    layout.common_len = 0x3a;
+    let fake = bind(layout);
+    assert_eq!(
+        PROBES.load(Ordering::Acquire),
+        probes,
+        "the driver did not bind"
+    );
+    assert_eq!(bound_virtio(), 0);
+    fake.state(|state| assert_eq!(state.driver_features, 0, "no features were written"));
     retire(&fake);
 }

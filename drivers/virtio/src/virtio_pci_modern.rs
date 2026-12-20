@@ -22,17 +22,28 @@ use kernel::sync::SpinLock;
 use kernel::virtio::ring::{self, Callback, Virtqueue};
 use kernel::virtio::{ConfigOps, VirtqueueInfo, feature};
 
-use crate::virtio_pci_common::{VP_MSIX_CONFIG_VECTOR, VP_MSIX_VQ_VECTOR, Vectors, VpDevice};
+use crate::virtio_pci_common::{
+    VP_MSIX_CONFIG_VECTOR, VP_MSIX_VQ_VECTOR, Vectors, VpDevice, VqInfo,
+};
 use crate::virtio_pci_modern_dev::{Notifier, VIRTIO_MSI_NO_VECTOR};
 
 /// The ring's alignment: a cache line (`SMP_CACHE_BYTES`).
 const SMP_CACHE_BYTES: usize = 64;
+
+/// The end of `queue_reset` in `struct virtio_pci_modern_common_cfg`,
+/// which a device offering `VIRTIO_F_RING_RESET` must have.
+const QUEUE_RESET_END: usize = 0x3c;
 
 /// How long a device may take to reset, in milliseconds. Linux waits for
 /// ever; a device that never resets is left broken instead.
 const RESET_TIMEOUT_MS: u32 = 1000;
 
 impl VpDevice {
+    /// Whether `vq` is one of the queues the driver has now.
+    fn has_queue(&self, vq: &Virtqueue) -> bool {
+        matches!(self.info.lock().get(usize::from(vq.index())), Some(Some(info)) if info.vq.same(vq))
+    }
+
     fn msix_enabled(&self) -> bool {
         matches!(self.vectors, Vectors::Each | Vectors::Shared)
     }
@@ -75,6 +86,15 @@ impl VpDevice {
             callback,
             name,
         )?;
+        self.active_vq(&vq, msix_vec)?;
+        *doorbell.lock() = Some(mdev.map_vq_notify(&self.dev, index)?);
+        Ok(vq)
+    }
+
+    /// Tell the device where queue `vq` is and which vector it
+    /// interrupts on (Linux's `vp_active_vq`).
+    fn active_vq(&self, vq: &Virtqueue, msix_vec: u16) -> Result {
+        let (mdev, index) = (&self.mdev, vq.index());
         mdev.set_queue_size(index, vq.vring_size() as u16);
         mdev.queue_address(index, vq.desc_addr(), vq.avail_addr(), vq.used_addr());
         if msix_vec != VIRTIO_MSI_NO_VECTOR
@@ -83,8 +103,7 @@ impl VpDevice {
             // Not enough resources for the vector.
             return Err(EBUSY);
         }
-        *doorbell.lock() = Some(mdev.map_vq_notify(&self.dev, index)?);
-        Ok(vq)
+        Ok(())
     }
 
     /// Let queue `index` go (Linux's `del_vq`).
@@ -101,7 +120,7 @@ impl VpDevice {
         &self,
         features: u64,
         vqs_info: &[VirtqueueInfo],
-        made: &mut Vec<(u16, Virtqueue, bool)>,
+        made: &mut Vec<VqInfo>,
     ) -> Result<Vec<Option<Virtqueue>>> {
         if self.msix_enabled()
             && self.mdev.config_vector(VP_MSIX_CONFIG_VECTOR) == VIRTIO_MSI_NO_VECTOR
@@ -124,7 +143,12 @@ impl VpDevice {
                 (true, Vectors::None) => return Err(ENOSPC),
             };
             let vq = self.setup_vq(queue_idx, features, info.callback.clone(), name, msix_vec)?;
-            made.push((queue_idx, vq.clone(), info.callback.is_some()));
+            made.push(VqInfo {
+                vq: vq.clone(),
+                msix_vector: msix_vec,
+                callback: info.callback.is_some(),
+                reset: false,
+            });
             vqs.push(Some(vq));
             queue_idx = queue_idx.checked_add(1).ok_or(EINVAL)?;
         }
@@ -133,9 +157,9 @@ impl VpDevice {
 
     /// Delete the queues in `made` and stop routing interrupts (Linux's
     /// `vp_del_vqs`).
-    fn del_vqs_of(&self, made: &[(u16, Virtqueue, bool)]) {
-        for (index, _, _) in made {
-            self.del_vq(*index);
+    fn del_vqs_of(&self, made: &[VqInfo]) {
+        for info in made {
+            self.del_vq(info.vq.index());
         }
         if self.msix_enabled() {
             // Disable the vector used for configuration.
@@ -228,9 +252,7 @@ impl ConfigOps for VpDevice {
         while self.mdev.get_status() != 0 {
             if waited == RESET_TIMEOUT_MS {
                 kernel::dev_err!(&*self.dev, "virtio_pci: device does not reset\n");
-                for vq in self.vqs.lock().iter().flatten() {
-                    vq.break_queue();
-                }
+                self.break_vqs();
                 break;
             }
             kernel::time::delay::msleep(1);
@@ -244,16 +266,30 @@ impl ConfigOps for VpDevice {
         self.mdev.get_features()
     }
 
-    /// Linux's `vp_finalize_features`. The transport features PCI adds
-    /// back (SR-IOV, queue reset, the administration queue) are ones
-    /// Kestrel does not support.
+    /// Linux's `vp_finalize_features`. Of the transport features PCI
+    /// adds back, Kestrel takes queue reset; SR-IOV and the
+    /// administration queue it does not support.
     fn finalize_features(&self, features: &mut u64) -> Result {
+        let offered = *features;
         // Give the ring a chance to accept features.
         ring::vring_transport_features(features);
+        // Give virtio_pci a chance to accept features
+        // (`vp_transport_features`).
+        *features |= offered & 1 << feature::RING_RESET;
         if *features & 1 << feature::VERSION_1 == 0 {
             kernel::dev_err!(
                 &*self.dev,
                 "virtio: device uses modern interface but does not have VIRTIO_F_VERSION_1\n"
+            );
+            return Err(EINVAL);
+        }
+        // Linux's `vp_check_common_size`: the register the feature needs
+        // has to be there.
+        if *features & 1 << feature::RING_RESET != 0 && self.mdev.common_len() < QUEUE_RESET_END {
+            kernel::dev_err!(
+                &*self.dev,
+                "virtio: common cfg size({}) does not match the feature VIRTIO_F_RING_RESET\n",
+                self.mdev.common_len()
             );
             return Err(EINVAL);
         }
@@ -275,39 +311,47 @@ impl ConfigOps for VpDevice {
                 return Err(error);
             }
         };
+        let indexes: Vec<u16> = made.iter().map(|info| info.vq.index()).collect();
         {
             // The handlers see the queues with callbacks.
+            let mut all = self.info.lock();
             let mut table = self.vqs.lock();
-            for (index, vq, _) in made.iter().filter(|(_, _, callback)| *callback) {
-                let index = usize::from(*index);
-                if table.len() <= index {
-                    table.resize(index + 1, None);
+            for info in made {
+                let index = usize::from(info.vq.index());
+                if info.callback {
+                    if table.len() <= index {
+                        table.resize(index + 1, None);
+                    }
+                    table[index] = Some(info.vq.clone());
                 }
-                table[index] = Some(vq.clone());
+                if all.len() <= index {
+                    all.resize_with(index + 1, || None);
+                }
+                all[index] = Some(info);
             }
         }
         // Select and activate all queues. Has to be done last: once this
         // is done, there is no way back except a reset.
-        for (index, _, _) in &made {
-            self.mdev.set_queue_enable(*index, true);
+        for index in indexes {
+            self.mdev.set_queue_enable(index, true);
         }
         Ok(vqs)
     }
 
     /// Linux's `vp_del_vqs`; the device is reset already.
     fn del_vqs(&self) {
-        // Only queues with a callback have a vector to take back.
-        let made: Vec<(u16, Virtqueue, bool)> = core::mem::take(&mut *self.vqs.lock())
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, vq)| Some((index as u16, vq?, true)))
-            .collect();
+        let made: Vec<VqInfo> = {
+            let mut all = self.info.lock();
+            self.vqs.lock().clear();
+            core::mem::take(&mut *all).into_iter().flatten().collect()
+        };
         self.del_vqs_of(&made);
     }
 
+    /// Every queue, with a callback or not (`virtio_break_device`).
     fn break_vqs(&self) {
-        for vq in self.vqs.lock().iter().flatten() {
-            vq.break_queue();
+        for info in self.info.lock().iter().flatten() {
+            info.vq.break_queue();
         }
     }
 
@@ -318,5 +362,69 @@ impl ConfigOps for VpDevice {
 
     fn bus_name(&self) -> &CStr {
         &self.name
+    }
+
+    /// Linux's `vp_modern_disable_vq_and_reset`. `ENOENT` for a queue
+    /// that is not this device's now.
+    fn disable_vq_and_reset(&self, vq: &Virtqueue) -> Result {
+        let index = vq.index();
+        if !self.has_queue(vq) {
+            return Err(ENOENT);
+        }
+        if !self.mdev.set_queue_reset(index) {
+            kernel::dev_err!(&*self.dev, "virtio_pci: queue {} does not reset\n", index);
+            return Err(EBUSY);
+        }
+        {
+            // Delete the queue from the interrupt handler.
+            let mut all = self.info.lock();
+            if let Some(slot) = self.vqs.lock().get_mut(usize::from(index)) {
+                *slot = None;
+            }
+            if let Some(Some(info)) = all.get_mut(usize::from(index)) {
+                info.reset = true;
+            }
+        }
+        // Wait for handlers running its callback to end.
+        self.synchronize_vectors();
+        Ok(())
+    }
+
+    /// Linux's `vp_modern_enable_vq_after_reset`.
+    fn enable_vq_after_reset(&self, vq: &Virtqueue) -> Result {
+        let index = vq.index();
+        let (msix_vector, callback) = {
+            let all = self.info.lock();
+            match all.get(usize::from(index)) {
+                Some(Some(info)) if info.vq.same(vq) && info.reset => {
+                    (info.msix_vector, info.callback)
+                }
+                _ => return Err(EBUSY),
+            }
+        };
+        if self.mdev.get_queue_reset(index) || self.mdev.get_queue_enable(index) {
+            return Err(EBUSY);
+        }
+        self.active_vq(vq, msix_vector)?;
+        {
+            let mut all = self.info.lock();
+            let Some(Some(info)) = all
+                .get_mut(usize::from(index))
+                .filter(|info| info.as_ref().is_some_and(|info| info.vq.same(vq)))
+            else {
+                // The queues were deleted meanwhile.
+                return Err(EBUSY);
+            };
+            info.reset = false;
+            if callback {
+                let mut table = self.vqs.lock();
+                if table.len() <= usize::from(index) {
+                    table.resize(usize::from(index) + 1, None);
+                }
+                table[usize::from(index)] = Some(vq.clone());
+            }
+        }
+        self.mdev.set_queue_enable(index, true);
+        Ok(())
     }
 }

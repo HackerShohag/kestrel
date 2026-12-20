@@ -67,6 +67,11 @@ const VIRTIO_PCI_COMMON_Q_NOFF: usize = 0x1e;
 const VIRTIO_PCI_COMMON_Q_DESCLO: usize = 0x20;
 const VIRTIO_PCI_COMMON_Q_AVAILLO: usize = 0x28;
 const VIRTIO_PCI_COMMON_Q_USEDLO: usize = 0x30;
+/// `queue_reset` of `struct virtio_pci_modern_common_cfg`.
+const VIRTIO_PCI_COMMON_Q_RESET: usize = 0x3a;
+/// How long a queue may take to reset, in milliseconds. Linux waits for
+/// ever.
+const QUEUE_RESET_TIMEOUT_MS: u32 = 1000;
 /// The size of `struct virtio_pci_common_cfg`.
 const COMMON_CFG_LEN: u32 = 0x38;
 /// The end of `struct virtio_pci_modern_common_cfg` (up to
@@ -431,6 +436,49 @@ impl ModernDevice {
         self.common.write16(VIRTIO_PCI_COMMON_Q_SELECT, index);
         self.common
             .write16(VIRTIO_PCI_COMMON_Q_ENABLE, u16::from(enable));
+    }
+
+    /// How much of the common configuration the device has
+    /// (`common_len`).
+    pub fn common_len(&self) -> usize {
+        self.common.len
+    }
+
+    /// Reset queue `index` alone and wait until it is off
+    /// (`vp_modern_set_queue_reset`). `false` if the device did not
+    /// within [`QUEUE_RESET_TIMEOUT_MS`].
+    pub fn set_queue_reset(&self, index: u16) -> bool {
+        let busy = |first: bool| {
+            let _select = self.select.lock();
+            self.common.write16(VIRTIO_PCI_COMMON_Q_SELECT, index);
+            if first {
+                self.common.write16(VIRTIO_PCI_COMMON_Q_RESET, 1);
+            }
+            // A register that cannot be read reads as busy.
+            self.common.read16(VIRTIO_PCI_COMMON_Q_RESET).unwrap_or(1) != 0
+                || self.common.read16(VIRTIO_PCI_COMMON_Q_ENABLE).unwrap_or(1) != 0
+        };
+        // The select lock cannot be held while sleeping: after a sleep
+        // the queue is selected again.
+        let mut still = busy(true);
+        let mut waited = 0;
+        while still {
+            if waited == QUEUE_RESET_TIMEOUT_MS {
+                return false;
+            }
+            kernel::time::delay::msleep(1);
+            waited += 1;
+            still = busy(false);
+        }
+        true
+    }
+
+    /// Whether queue `index` is still being reset
+    /// (`vp_modern_get_queue_reset`).
+    pub fn get_queue_reset(&self, index: u16) -> bool {
+        let _select = self.select.lock();
+        self.common.write16(VIRTIO_PCI_COMMON_Q_SELECT, index);
+        self.common.read16(VIRTIO_PCI_COMMON_Q_RESET).unwrap_or(1) != 0
     }
 
     /// Whether queue `index` is on (`vp_modern_get_queue_enable`).
