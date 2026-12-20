@@ -25,6 +25,10 @@ pub enum ReqOp {
     Write,
     /// `REQ_OP_FLUSH`: make the writes completed so far durable.
     Flush,
+    /// `REQ_OP_DISCARD`: the sectors' contents may go.
+    Discard,
+    /// `REQ_OP_WRITE_ZEROES`: the sectors read as zeros, no data sent.
+    WriteZeroes,
 }
 
 /// Where a request is in its life.
@@ -44,6 +48,8 @@ pub(crate) struct Shared {
     op: ReqOp,
     sector: u64,
     bytes: u32,
+    /// `REQ_NOUNMAP`, for a write-zeroes request.
+    nounmap: bool,
     hw_queue: u32,
     tag: u32,
     tags: Arc<Tags>,
@@ -54,9 +60,10 @@ pub(crate) struct Shared {
 
 impl Shared {
     #[allow(clippy::too_many_arguments)]
+    /// A request of `bytes` bytes, moving `data` (which a discard or
+    /// write-zeroes request has none of).
     pub(crate) fn new(
-        op: ReqOp,
-        sector: u64,
+        (op, sector, bytes, nounmap): (ReqOp, u64, u32, bool),
         data: Vec<u8>,
         hw_queue: u32,
         tags: Arc<Tags>,
@@ -66,7 +73,8 @@ impl Shared {
         Arc::new(Shared {
             op,
             sector,
-            bytes: data.len() as u32,
+            bytes,
+            nounmap,
             hw_queue,
             tag,
             tags,
@@ -228,9 +236,23 @@ impl<T: Operations> Request<T> {
         self.shared().bytes >> crate::block::SECTOR_SHIFT
     }
 
-    /// How many bytes it moves (`blk_rq_bytes`).
+    /// How many bytes it moves (`blk_rq_bytes`), or covers for a discard
+    /// or write-zeroes request.
     pub fn bytes(&self) -> u32 {
         self.shared().bytes
+    }
+
+    /// Whether a write-zeroes request must keep the space allocated
+    /// (`cmd_flags & REQ_NOUNMAP`).
+    pub fn nounmap(&self) -> bool {
+        self.shared().nounmap
+    }
+
+    /// How many ranges a discard or write-zeroes request has
+    /// (`blk_rq_nr_discard_segments`): one, as Kestrel's block layer
+    /// does not merge them.
+    pub fn nr_discard_segments(&self) -> u16 {
+        1
     }
 
     /// Its tag (`rq->tag`): no other request in flight on its hardware

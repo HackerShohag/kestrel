@@ -42,6 +42,8 @@ struct Ram {
     held: SpinLock<Vec<ARef<Request<RamDisk>>>>,
     refused: AtomicU32,
     seen: SpinLock<Vec<(ReqOp, u64, u32, u32)>>,
+    /// Whether each discard or write-zeroes request may unmap.
+    unmaps: SpinLock<Vec<bool>>,
 }
 
 struct RamDisk;
@@ -58,6 +60,10 @@ impl RamDisk {
                 rq.with_data(|data| image[start..start + data.len()].copy_from_slice(data))
             }
             ReqOp::Flush => {}
+            ReqOp::Discard | ReqOp::WriteZeroes => {
+                ram.unmaps.lock().push(!rq.nounmap());
+                image[start..start + rq.bytes() as usize].fill(0);
+            }
         }
     }
 }
@@ -116,6 +122,16 @@ fn disk(
     blocks: usize,
     mode: Mode,
 ) -> (GenDisk<RamDisk>, Arc<Ram>, Arc<TagSet<RamDisk>>) {
+    disk_with(name, blocks, mode, |builder| builder)
+}
+
+/// [`disk`], its builder given to `limits` first.
+fn disk_with(
+    name: &str,
+    blocks: usize,
+    mode: Mode,
+    limits: impl FnOnce(GenDiskBuilder) -> GenDiskBuilder,
+) -> (GenDisk<RamDisk>, Arc<Ram>, Arc<TagSet<RamDisk>>) {
     let tagset = Arc::pin_init(TagSet::new(2, 4, 1), GFP_KERNEL).unwrap();
     let ram = Arc::new(
         Ram {
@@ -125,15 +141,19 @@ fn disk(
             held: SpinLock::__new(Vec::new()),
             refused: AtomicU32::new(0),
             seen: SpinLock::__new(Vec::new()),
+            unmaps: SpinLock::__new(Vec::new()),
         },
         GFP_KERNEL,
     )
     .unwrap();
-    let gendisk = GenDiskBuilder::new()
+    let builder = GenDiskBuilder::new()
         .capacity_sectors((blocks * BLOCK_SIZE / 512) as u64)
         .logical_block_size(512)
         .unwrap()
-        .write_cache(true)
+        .physical_block_size(512)
+        .unwrap()
+        .write_cache(true);
+    let gendisk = limits(builder)
         .build(fmt!("{}", name), tagset.clone(), ram.clone())
         .unwrap();
     *ram.mode.lock() = mode;
@@ -385,4 +405,70 @@ fn requests_are_split_to_the_queue_limits() {
         .max_segment_size(2048)
         .build(fmt!("rmq11"), tagset, ram);
     assert_eq!(small.err(), Some(EINVAL));
+}
+
+#[test]
+fn discards_and_write_zeroes_reach_disks_that_take_them() {
+    let (_gendisk, ram, _) = disk_with("rmq20", 64, Mode::AtOnce, |builder| {
+        builder
+            .max_hw_discard_sectors(64)
+            .discard_granularity(512)
+            .max_write_zeroes_sectors(32)
+    });
+    ram.image.lock().fill(0x77);
+    let rmq20 = block_disk("rmq20");
+    assert_eq!(
+        (
+            rmq20.max_discard_sectors(),
+            rmq20.max_write_zeroes_sectors()
+        ),
+        (64, 32)
+    );
+    rmq20.issue_discard(5, 100).unwrap();
+    let zero = |nounmap| kestrel_blk::ZeroFlags {
+        nounmap,
+        nofallback: false,
+    };
+    rmq20.issue_zeroout(200, 40, zero(true)).unwrap();
+    rmq20.issue_zeroout(300, 8, zero(false)).unwrap();
+    let seen: Vec<_> = ram
+        .seen
+        .lock()
+        .iter()
+        .map(|&(op, sector, sectors, _)| (op, sector, sectors))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (ReqOp::Discard, 5, 64),
+            (ReqOp::Discard, 69, 36),
+            (ReqOp::WriteZeroes, 200, 32),
+            (ReqOp::WriteZeroes, 232, 8),
+            (ReqOp::WriteZeroes, 300, 8)
+        ]
+    );
+    assert_eq!(*ram.unmaps.lock(), [true, true, false, false, true]);
+    let image = ram.image.lock();
+    assert!(image[5 * 512..105 * 512].iter().all(|&byte| byte == 0));
+    assert_eq!(image[105 * 512], 0x77);
+    drop(image);
+
+    // A disk that takes neither: discards are dropped, zeros written.
+    let (_plain, ram, _) = disk("rmq21", 4, Mode::AtOnce);
+    ram.image.lock().fill(0x77);
+    let rmq21 = block_disk("rmq21");
+    rmq21.issue_discard(0, 8).unwrap();
+    rmq21.issue_zeroout(8, 8, zero(false)).unwrap();
+    assert!(
+        ram.seen
+            .lock()
+            .iter()
+            .all(|seen| seen.0 == ReqOp::Write || seen.0 == ReqOp::Read)
+    );
+    assert!(
+        ram.image.lock()[8 * 512..16 * 512]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    assert_eq!(ram.image.lock()[0], 0x77, "nothing was discarded");
 }

@@ -144,6 +144,8 @@ fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Resul
         ReqOp::Read => (VIRTIO_BLK_T_IN, req.sector(), false),
         ReqOp::Write => (VIRTIO_BLK_T_OUT, req.sector(), true),
         ReqOp::Flush => (VIRTIO_BLK_T_FLUSH, 0, false),
+        // Never sent: the disk is made without them.
+        ReqOp::Discard | ReqOp::WriteZeroes => return Err(EOPNOTSUPP),
     };
     let mut header = [0u8; OUT_HDR_LEN];
     header[0..4].copy_from_slice(&kind.to_le_bytes());

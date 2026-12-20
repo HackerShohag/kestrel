@@ -63,6 +63,9 @@ pub struct GenDiskBuilder {
     max_hw_sectors: u32,
     max_segments: u32,
     max_segment_size: u32,
+    max_hw_discard_sectors: u32,
+    discard_granularity: u32,
+    max_write_zeroes_sectors: u32,
 }
 
 impl Default for GenDiskBuilder {
@@ -77,6 +80,9 @@ impl Default for GenDiskBuilder {
             max_hw_sectors: 0,
             max_segments: 0,
             max_segment_size: 0,
+            max_hw_discard_sectors: 0,
+            discard_granularity: 0,
+            max_write_zeroes_sectors: 0,
         }
     }
 }
@@ -162,6 +168,30 @@ impl GenDiskBuilder {
         self
     }
 
+    /// The most sectors the hardware discards in one request (Kestrel's,
+    /// for Linux's `queue_limits.max_hw_discard_sectors`; 0, the default,
+    /// for no discards).
+    pub fn max_hw_discard_sectors(mut self, sectors: u32) -> GenDiskBuilder {
+        self.max_hw_discard_sectors = sectors;
+        self
+    }
+
+    /// The unit it discards in, in bytes (Kestrel's, for Linux's
+    /// `queue_limits.discard_granularity`); at least the physical block,
+    /// as Linux makes it.
+    pub fn discard_granularity(mut self, bytes: u32) -> GenDiskBuilder {
+        self.discard_granularity = bytes;
+        self
+    }
+
+    /// The most sectors it zeroes in one write-zeroes request (Kestrel's,
+    /// for Linux's `queue_limits.max_write_zeroes_sectors`; 0, the
+    /// default, for none).
+    pub fn max_write_zeroes_sectors(mut self, sectors: u32) -> GenDiskBuilder {
+        self.max_write_zeroes_sectors = sectors;
+        self
+    }
+
     /// Make the disk and list it as `name` (`add_disk`), with the
     /// partitions its table describes. `EEXIST` if the name is taken.
     pub fn build<T: Operations + 'static>(
@@ -195,6 +225,13 @@ impl GenDiskBuilder {
                 self.max_segments,
                 self.logical_block_size,
             ),
+            max_discard_sectors: self.max_hw_discard_sectors,
+            // `blk_validate_limits`.
+            discard_granularity: self
+                .discard_granularity
+                .max(self.physical_block_size)
+                .max(self.logical_block_size),
+            max_write_zeroes_sectors: self.max_write_zeroes_sectors,
             gone: AtomicBool::new(false),
         });
         let (handle, warnings) =
@@ -202,7 +239,7 @@ impl GenDiskBuilder {
         for warning in warnings {
             crate::pr_warn!("{}: {}\n", text, warning);
         }
-        let _ = (self.rotational, self.physical_block_size);
+        let _ = self.rotational;
         Ok(GenDisk {
             queue,
             handle: Some(handle),
@@ -242,6 +279,9 @@ struct Queue<T: Operations + 'static> {
     write_cache: bool,
     /// The most pages a request holds ([`max_pages`]).
     max_pages: usize,
+    max_discard_sectors: u32,
+    discard_granularity: u32,
+    max_write_zeroes_sectors: u32,
     gone: AtomicBool,
 }
 
@@ -271,30 +311,46 @@ impl<T: Operations + 'static> kestrel_blk::Device for Queue<T> {
         self.read_only
     }
 
+    fn max_discard_sectors(&self) -> u32 {
+        self.max_discard_sectors
+    }
+
+    fn discard_granularity(&self) -> u32 {
+        self.discard_granularity
+    }
+
+    fn max_write_zeroes_sectors(&self) -> u32 {
+        self.max_write_zeroes_sectors
+    }
+
     fn submit(&self, queue: usize, request: kestrel_blk::Request, done: Completion) {
         if self.gone.load(Ordering::Acquire) {
             done.complete(Err(kestrel_vfs::Errno::ENXIO));
             return;
         }
-        let op = match request.operation {
-            Operation::Read => ReqOp::Read,
-            Operation::Write => ReqOp::Write,
+        let sector = request.block * (BLOCK_SIZE as u64 >> SECTOR_SHIFT);
+        let bytes = request.data.len() as u32;
+        let what = match request.operation {
+            Operation::Read => (ReqOp::Read, sector, bytes, false),
+            Operation::Write => (ReqOp::Write, sector, bytes, false),
             Operation::Flush if !self.write_cache => {
                 done.complete(Ok(request.data));
                 return;
             }
-            Operation::Flush => ReqOp::Flush,
-            // Never asked: the disk says it has neither.
-            Operation::Discard { .. } | Operation::WriteZeroes { .. } => {
-                done.complete(Err(kestrel_vfs::Errno::EOPNOTSUPP));
-                return;
+            Operation::Flush => (ReqOp::Flush, sector, bytes, false),
+            Operation::Discard { sector, sectors } => {
+                (ReqOp::Discard, sector, sectors << SECTOR_SHIFT, false)
             }
+            Operation::WriteZeroes {
+                sector,
+                sectors,
+                unmap,
+            } => (ReqOp::WriteZeroes, sector, sectors << SECTOR_SHIFT, !unmap),
         };
         let hw_queue = queue % self.tagset.hw_queues();
         let tags = self.tagset.tags(hw_queue).clone();
         let tag = tags.get();
-        let sector = request.block * (BLOCK_SIZE as u64 >> SECTOR_SHIFT);
-        let shared = Shared::new(op, sector, request.data, hw_queue as u32, tags, tag, done);
+        let shared = Shared::new(what, request.data, hw_queue as u32, tags, tag, done);
         loop {
             let rq = Request::<T>::new(shared.clone());
             match T::queue_rq(T::QueueData::borrow(&self.queue_data), rq, true) {
