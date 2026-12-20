@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kestrel_blk::{BLOCK_SIZE, Disk, genhd};
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_vfs::{Errno, FileType, Metadata, OpenFile, Result, Whence};
 
 use crate::blocknum::Numbering;
@@ -201,7 +201,7 @@ pub fn open(rdev: (u32, u32), node: OpenFile) -> Result<Arc<dyn File>> {
     Ok(Arc::new(BlockFile {
         disk,
         node,
-        position: SpinLock::new(0),
+        position: Mutex::new(0),
         logical_block_size,
     }))
 }
@@ -210,7 +210,8 @@ pub struct BlockFile {
     disk: Arc<Disk>,
     /// The node it was opened through, which `fstat` reports.
     node: OpenFile,
-    position: SpinLock<u64>,
+    /// Held across the disk I/O a read or write does, so a sleeping lock.
+    position: Mutex<u64>,
     logical_block_size: u32,
 }
 

@@ -30,14 +30,17 @@ const CACHE: usize = 1024;
 /// The file system, kept mounted after the test.
 static MOUNTED: Once<Lfs> = Once::new();
 
-/// The disk is listed, its first block is the file system's superblock,
-/// and the disk's BusyBox reads its marker, writes, syncs and reads back.
+/// The disk is listed, its first block is the file system's superblock, a
+/// read of blocks nothing has read yet (so it waits for the device) comes
+/// back whole, and the disk's BusyBox reads its marker, writes, syncs and
+/// reads back.
 const SCRIPT: &str = "grep -q ' vda$' /proc/partitions && echo listed; \
                       dd if=/dev/vda bs=512 count=1 2>/dev/null | head -c 8; echo; \
+                      dd if=/dev/vda bs=65536 count=1 skip=200 2>/dev/null | wc -c; \
                       chroot /mnt/vda /bin/sh -c 'cat /etc/kestrel-disk; \
                       echo written > /tmp/vda-test && sync && cat /tmp/vda-test; \
                       rm /tmp/vda-test; ls /bin/busybox'; exit 5";
-const EXPECTED: &str = "listed\nKESTRLFS\nKESTREL-DISK\nwritten\n/bin/busybox\n";
+const EXPECTED: &str = "listed\nKESTRLFS\n65536\nKESTREL-DISK\nwritten\n/bin/busybox\n";
 
 /// BusyBox runs from a virtio disk.
 pub fn busybox_runs_from_a_virtio_disk() -> Result<(), String> {
