@@ -215,6 +215,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-net-drivers"
+version = "0.1.0"
+dependencies = [
+ "kestrel-net",
+ "kestrel-rfl",
+ "kestrel-vfs",
+]
+
+[[package]]
 name = "kestrel-power-reset"
 version = "0.1.0"
 dependencies = [

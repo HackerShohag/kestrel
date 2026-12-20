@@ -28,6 +28,7 @@ members = [
     "drivers/tty/serial",
     "drivers/video/fbdev",
     "drivers/block",
+    "drivers/net",
     "drivers/virtio",
     "fs",
     "fs/ext2",

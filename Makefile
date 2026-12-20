@@ -79,6 +79,7 @@ check:
 	cargo test -p kestrel-cpufreq
 	cargo test -p kestrel-virtio
 	cargo test -p kestrel-block-drivers
+	cargo test -p kestrel-net-drivers
 	cargo test -p xtask
 
 clean:

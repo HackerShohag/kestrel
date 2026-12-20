@@ -252,6 +252,13 @@ D: drivers/block/src/virtio_blk.rs is translated in part (read, write and
 D: flush on multiple queues) from Linux 7.3.5's drivers/block/virtio_blk.c,
 D: which Rusty Russell wrote at IBM in 2007.
 
+N: Rusty Russell, IBM and the other authors of Linux's virtio network driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/net/virtio_net.c
+D: drivers/net/src/virtio_net.rs is translated in part (one queue pair,
+D: small receive buffers, the MAC and link status from the device's
+D: configuration) from Linux 7.3.5's drivers/net/virtio_net.c, which
+D: Rusty Russell wrote at IBM in 2007.
+
 N: Andreas Hindborg and the other authors of Linux's Rust null block driver and configfs sample
 E: a.hindborg@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/block/rnull
