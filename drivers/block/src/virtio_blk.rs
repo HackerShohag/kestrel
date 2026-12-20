@@ -54,6 +54,9 @@ mod config {
     pub const SEG_MAX: usize = 12;
     pub const BLK_SIZE: usize = 20;
     pub const PHYSICAL_BLOCK_EXP: usize = 24;
+    pub const ALIGNMENT_OFFSET: usize = 25;
+    pub const MIN_IO_SIZE: usize = 26;
+    pub const OPT_IO_SIZE: usize = 28;
     pub const WCE: usize = 32;
     pub const NUM_QUEUES: usize = 34;
 }
@@ -420,6 +423,11 @@ fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
         if exp != 0 && exp < 16 {
             physical_block_size = logical_block_size << exp;
         }
+        // Read as Linux reads them; Kestrel's block layer has no use for
+        // the alignment and the I/O sizes yet.
+        let _alignment_offset = vdev.cread8(config::ALIGNMENT_OFFSET);
+        let _min_io_size = vdev.cread16(config::MIN_IO_SIZE);
+        let _opt_io_size = vdev.cread32(config::OPT_IO_SIZE);
     }
     Limits {
         max_segments: sg_elems,
@@ -485,6 +493,7 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
     let queue_depth = (vqs[0].vq.num_free() / 2).max(1);
     let tag_set = Arc::pin_init(TagSet::new(vqs.len() as u32, queue_depth, 1), GFP_KERNEL)?;
     let lim = virtblk_read_limits(vdev);
+    let write_cache = virtblk_get_cache_mode(vdev);
     let capacity = vdev.cread64(config::CAPACITY);
     let name = virtblk_name_format("vd", index);
     let queues = Arc::new(
@@ -514,7 +523,7 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
         .physical_block_size(lim.physical_block_size)?
         .capacity_sectors(capacity)
         .read_only(vdev.has_feature(VIRTIO_BLK_F_RO))
-        .write_cache(virtblk_get_cache_mode(vdev))
+        .write_cache(write_cache)
         .max_segments(lim.max_segments)
         .max_hw_sectors(lim.max_hw_sectors)
         .max_segment_size(lim.max_segment_size)
