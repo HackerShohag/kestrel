@@ -26,7 +26,7 @@ use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 use crate::wire::{Address, PROTOCOL_ICMP, PROTOCOL_ICMPV6, Packet, checksum, checksum_with, v4};
-use crate::{Endpoint, Family, LOOPBACK, MTU, Stack, UDP_QUEUE, is_any, source_for};
+use crate::{ANY4, Endpoint, Family, MTU, Stack, UDP_QUEUE, is_any};
 
 /// The protocol of a raw socket that only sends whole IPv4 packets.
 pub const IPPROTO_RAW: u8 = 255;
@@ -245,7 +245,8 @@ impl Stack {
                 packet[4..6].copy_from_slice(&(self.id() as u16).to_be_bytes());
             }
             if packet[12..16] == [0; 4] {
-                packet[12..16].copy_from_slice(&LOOPBACK[12..]);
+                let source = self.source_for(ANY4, peer)?;
+                packet[12..16].copy_from_slice(&source[12..]);
             }
             packet[10..12].copy_from_slice(&[0, 0]);
             let sum = checksum(&[&packet[..header_len]]);
@@ -257,7 +258,7 @@ impl Stack {
                 return Err(Errno::EMSGSIZE);
             }
             let local = raw.filter.lock().0;
-            let source = source_for(local, peer)?;
+            let source = self.source_for(local, peer)?;
             let mut payload = data.to_vec();
             // ICMPv6 is checksummed by the stack, whoever sends it.
             if raw.protocol == PROTOCOL_ICMPV6 && raw.family == Family::V6 {

@@ -9,7 +9,8 @@
 //!   and ARP.
 //! - [`tcp`]: a TCP connection as a state machine.
 //! - [`raw`]: ICMP echo, raw sockets and ping sockets.
-//! - [`Stack`]: interfaces (loopback, for now), the connection tables and
+//! - [`iface`]: interfaces on drivers' links, routes and ARP.
+//! - [`Stack`]: loopback, the interfaces, the connection tables and
 //!   ports; [`Socket`]: what a program holds.
 //!
 //! Built per core, as the spec asks: connections live in shards chosen by
@@ -34,6 +35,7 @@
 extern crate alloc;
 
 pub mod ether;
+pub mod iface;
 pub mod raw;
 pub mod tcp;
 pub mod wire;
@@ -47,6 +49,7 @@ use core::time::Duration;
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
+pub use iface::{IfAddress, Interface, Link, Route};
 use tcp::{State, Tcb};
 pub use wire::{Address, mapped, v4};
 use wire::{Datagram, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, Packet, Segment};
@@ -82,8 +85,7 @@ pub struct Endpoint {
     pub port: u16,
 }
 
-/// Whether `address` is on loopback, 127.0.0.0/8 or `::1`: the only
-/// interface so far.
+/// Whether `address` is on loopback, 127.0.0.0/8 or `::1`.
 pub fn is_local(address: Address) -> bool {
     match v4(&address) {
         Some(v4) => v4[0] == 127,
@@ -108,20 +110,6 @@ fn to_this_host(peer: Endpoint) -> Endpoint {
             ..peer
         },
         _ => peer,
-    }
-}
-
-/// The source address for sending to `peer` from a socket bound to
-/// `bound`: the loopback address of the peer's family, unless the socket
-/// is bound to one. An address of the other family cannot reach it.
-fn source_for(bound: Address, peer: Address) -> Result<Address> {
-    let peer_v4 = v4(&peer).is_some();
-    if is_any(bound) {
-        Ok(if peer_v4 { LOOPBACK } else { LOOPBACK6 })
-    } else if v4(&bound).is_some() == peer_v4 {
-        Ok(bound)
-    } else {
-        Err(Errno::ENETUNREACH)
     }
 }
 
@@ -203,6 +191,9 @@ pub struct Stack {
     /// Whether loopback is up: a stack made for a new network namespace
     /// starts with it down, as on Linux, and reaches nothing then.
     up: AtomicBool,
+    /// Interfaces other than loopback, and the routes through them.
+    interfaces: SpinLock<Vec<Arc<Interface>>>,
+    routes: SpinLock<Vec<Route>>,
     /// TCP ports in use: bound, listening, or the local port of an outgoing
     /// connection.
     tcp_ports: SpinLock<BTreeSet<u16>>,
@@ -224,6 +215,8 @@ impl Stack {
             raw: SpinLock::new(BTreeMap::new()),
             next_raw: AtomicU32::new(0),
             up: AtomicBool::new(true),
+            interfaces: SpinLock::new(Vec::new()),
+            routes: SpinLock::new(Vec::new()),
             tcp_ports: SpinLock::new(BTreeSet::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
             next_id: AtomicU32::new(0x1234_5678),
@@ -243,12 +236,6 @@ impl Stack {
     /// Bring loopback up or down. Down, nothing is sent or received.
     pub fn set_up(&self, up: bool) {
         self.up.store(up, Ordering::Release);
-    }
-
-    /// Whether a packet for `address` gets anywhere: an address of this
-    /// host, while loopback is up.
-    fn reachable(&self, address: Address) -> bool {
-        self.is_up() && is_local(address)
     }
 
     fn shard(&self, quad: &Quad) -> &SpinLock<BTreeMap<Quad, Arc<Connection>>> {
@@ -311,25 +298,27 @@ impl Stack {
             .collect()
     }
 
-    /// Send packets, and whatever they cause in turn, to completion.
+    /// Send packets: out of their interfaces, or, for this host, to its
+    /// own input, with whatever they cause in turn, to completion.
     fn transmit(&self, packets: Vec<Vec<u8>>) {
         if packets.is_empty() {
             return;
         }
-        let mut queue: VecDeque<Vec<u8>> = packets.into();
+        let mut queue: VecDeque<Vec<u8>> = self.output(packets).into();
         while let Some(packet) = queue.pop_front() {
-            queue.extend(self.receive(&packet));
+            let replies = self.receive(&packet);
+            queue.extend(self.output(replies));
         }
         (self.hooks.changed)();
         (self.hooks.timer_armed)();
     }
 
-    /// A packet arrived on loopback: what it sends back.
+    /// A packet for this host arrived: what it sends back.
     fn receive(&self, packet: &[u8]) -> Vec<Vec<u8>> {
         let Some(ip) = Packet::decode(packet) else {
             return Vec::new();
         };
-        if !self.reachable(ip.destination) {
+        if !self.takes_destination(ip.destination) {
             return Vec::new();
         }
         self.raw_input(&ip, packet);
@@ -385,8 +374,9 @@ impl Stack {
                 // A full backlog drops the SYN; the peer tries again.
                 return Vec::new();
             }
+            let mss = self.mss_for(ip.source);
             let (tcb, syn_ack) =
-                Tcb::accept(segment.destination_port, &segment, self.id(), MSS, now);
+                Tcb::accept(segment.destination_port, &segment, self.id(), mss, now);
             let connection = Arc::new(Connection {
                 quad,
                 tcb: SpinLock::new(tcb),
@@ -486,6 +476,9 @@ impl Stack {
             }
         }
         self.transmit(packets);
+        if let Some(due) = self.run_arp_timers() {
+            next = Some(next.map_or(due, |next| next.min(due)));
+        }
         next
     }
 }
@@ -715,7 +708,7 @@ impl Socket {
                 Errno::ENETUNREACH => Errno::EINVAL,
                 error => error,
             })?;
-        if !is_any(endpoint.address) && !is_local(endpoint.address) {
+        if !is_any(endpoint.address) && !self.stack.is_own(endpoint.address) {
             return Err(Errno::EADDRNOTAVAIL);
         }
         let mut state = self.state.lock();
@@ -839,7 +832,7 @@ impl Socket {
                 })?,
                 _ => return Err(Errno::EINVAL),
             };
-            source_for(socket.local.address, peer.address)?;
+            self.stack.source_for(socket.local.address, peer.address)?;
             *state = SocketState::Udp {
                 socket,
                 peer: Some(peer),
@@ -866,7 +859,9 @@ impl Socket {
             Some(endpoint) => endpoint.port,
             None => self.stack.take_tcp_port(0)?,
         };
-        let local_address = match source_for(bound.map_or(ANY, |bound| bound.address), peer.address)
+        let local_address = match self
+            .stack
+            .source_for(bound.map_or(ANY, |bound| bound.address), peer.address)
         {
             Ok(address) => address,
             Err(error) => {
@@ -878,7 +873,8 @@ impl Socket {
         };
         let quad = (local_address, local_port, peer.address, peer.port);
         let now = self.stack.now();
-        let (tcb, syn) = Tcb::connect(local_port, peer.port, self.stack.id(), MSS, now);
+        let mss = self.stack.mss_for(peer.address);
+        let (tcb, syn) = Tcb::connect(local_port, peer.port, self.stack.id(), mss, now);
         let connection = Arc::new(Connection {
             quad,
             tcb: SpinLock::new(tcb),
@@ -1021,7 +1017,7 @@ impl Socket {
         if !self.stack.reachable(peer.address) {
             return Err(Errno::ENETUNREACH);
         }
-        let source = source_for(socket.local.address, peer.address)?;
+        let source = self.stack.source_for(socket.local.address, peer.address)?;
         let most = if v4(&peer.address).is_some() {
             MAX_DATAGRAM
         } else {
@@ -1260,5 +1256,7 @@ impl Drop for Socket {
     }
 }
 
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod tests;
