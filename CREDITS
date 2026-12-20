@@ -269,6 +269,13 @@ D: rust/kernel/block/mq and rust/kernel/configfs.rs.
 D: samples/rust/src/rust_configfs.rs: Linux 7.3.5's samples/rust/rust_configfs.rs,
 D: unchanged, built as a test of kestrel-rfl's configfs.
 
+N: David S. Miller, Solarflare Communications, Jeff Garzik and the other authors of Linux's MII, MDIO and ethtool headers
+D: rust/kernel/src/uapi.rs holds the constants of Linux 7.3.5's
+D: include/uapi/linux/mii.h, mdio.h and ethtool.h (GPL-2.0 WITH
+D: Linux-syscall-note). Copyright (C) 1996, 1999, 2001 David S. Miller;
+D: Copyright 2006-2009 Solarflare Communications Inc.; Copyright 2001
+D: Jeff Garzik.
+
 N: The designs Kestrel follows
 D: Its architecture combines published work: Asterinas and its OSTD
 D: (framekernel, all unsafe code in one small crate), RedLeaf (language
