@@ -472,8 +472,6 @@ fn offered() -> u64 {
         | bit(feature::VERSION_1)
         | bit(feature::ACCESS_PLATFORM)
         | bit(feature::RING_F_EVENT_IDX)
-        | bit(feature::RING_F_INDIRECT_DESC)
-        | bit(feature::RING_PACKED)
 }
 
 fn count(counter: &AtomicU32) -> u32 {
@@ -703,7 +701,11 @@ fn the_ring_is_laid_out_and_signals_as_linux_s() {
         .sum();
     assert_eq!(
         features & transport,
-        bit(feature::RING_F_EVENT_IDX) | bit(feature::VERSION_1) | bit(feature::ACCESS_PLATFORM)
+        bit(feature::RING_F_EVENT_IDX)
+            | bit(feature::RING_F_INDIRECT_DESC)
+            | bit(feature::RING_PACKED)
+            | bit(feature::VERSION_1)
+            | bit(feature::ACCESS_PLATFORM)
     );
     assert_eq!(features & !transport, !transport, "device features stay");
 }
@@ -723,4 +725,27 @@ fn shutdown_breaks_the_queues_and_resets_the_device() {
     assert_eq!(transport.resets.load(Ordering::Acquire), resets + 1);
     assert_eq!(transport.get_status(), 0);
     assert!(bus.devices()[0].2.is_some());
+}
+
+#[test]
+fn indirect_descriptors_and_the_packed_ring_are_taken() {
+    let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let offered = offered()
+        | bit(feature::RING_F_INDIRECT_DESC)
+        | bit(feature::RING_PACKED)
+        | bit(feature::IN_ORDER)
+        | bit(feature::NOTIFICATION_DATA);
+    let (transport, _, _) = setup(0x16, offered, false);
+    // The ring takes the first two; in-order use and notification data
+    // it does not do.
+    assert_eq!(
+        transport.accepted.load(Ordering::Acquire),
+        bit(F_WANTED)
+            | bit(feature::VERSION_1)
+            | bit(feature::ACCESS_PLATFORM)
+            | bit(feature::RING_F_EVENT_IDX)
+            | bit(feature::RING_F_INDIRECT_DESC)
+            | bit(feature::RING_PACKED)
+    );
+    assert!(transport.queues.lock()[0].is_packed());
 }

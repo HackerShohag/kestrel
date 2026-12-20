@@ -39,13 +39,24 @@ const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
 const F_MQ: u64 = 1 << 12;
 
-/// A `sectors`-sector device with `features`, `queues` queues of
-/// `queue_size` entries and at most `seg_max` data segments.
+/// A `sectors`-sector device with `features`, `queues` queues of 16
+/// entries and at most `seg_max` data segments.
 fn device(
     sectors: u64,
     features: u64,
     queues: u16,
     seg_max: u32,
+) -> (Arc<fake::Fake>, Arc<SpinLock<Image>>) {
+    device_with_rings(sectors, features, queues, seg_max, 0)
+}
+
+/// As [`device`], offering the transport features `ring` too.
+fn device_with_rings(
+    sectors: u64,
+    features: u64,
+    queues: u16,
+    seg_max: u32,
+    ring: u64,
 ) -> (Arc<fake::Fake>, Arc<SpinLock<Image>>) {
     let image = Arc::new(SpinLock::__new(Image {
         bytes: vec![0; sectors as usize * 512],
@@ -65,6 +76,7 @@ fn device(
         features,
         config,
         queue_size: 16,
+        ring_features: ring,
         serve: Box::new(move |queue, read, room| {
             let kind = u32::from_le_bytes(read[0..4].try_into().unwrap());
             let sector = u64::from_le_bytes(read[8..16].try_into().unwrap());
@@ -153,6 +165,45 @@ fn a_virtio_disk_is_read_written_and_flushed() {
         "and has no driver"
     );
     assert_eq!(disk.read(0, 1), Err(kestrel_vfs::Errno::ENXIO));
+}
+
+#[test]
+fn requests_go_through_indirect_tables_and_packed_rings() {
+    let _serial = start();
+    let indirect = 1 << virtio::feature::RING_F_INDIRECT_DESC;
+    let packed = 1 << virtio::feature::RING_PACKED;
+    for (n, ring) in [indirect, packed, packed | indirect]
+        .into_iter()
+        .enumerate()
+    {
+        let (fake, image) = device_with_rings(2048, F_SEG_MAX | F_FLUSH, 1, 8, ring);
+        assert_eq!(fake.accepted() & (indirect | packed), ring, "ring {n}");
+        let disk = disk("vda");
+        // More requests than the 16 entries of the queue, so that the
+        // packed ring wraps (twice, for chains of three descriptors), of
+        // several segments each.
+        for round in 0..40u64 {
+            let blocks = 1 + (round % 4) as usize;
+            let block = round * 4;
+            let data: Vec<u8> = (0..blocks * BLOCK_SIZE)
+                .map(|i| (i as u64 + round) as u8)
+                .collect();
+            disk.write(block, data.clone()).unwrap();
+            assert_eq!(
+                disk.read(block, blocks).unwrap(),
+                data,
+                "ring {n} round {round}"
+            );
+        }
+        disk.flush().unwrap();
+        assert_eq!(image.lock().requests.last().map(|r| r.1), Some(4));
+        // Every request is a chain of a header, data and a status: with
+        // indirect descriptors each took a table.
+        let chains = image.lock().requests.len() as u32;
+        let tables = if ring & indirect != 0 { chains } else { 0 };
+        assert_eq!(fake.indirect_chains(), tables, "ring {n}");
+        fake.remove();
+    }
 }
 
 #[test]

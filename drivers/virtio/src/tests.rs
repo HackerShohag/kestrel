@@ -570,6 +570,7 @@ fn a_device_with_a_vector_per_queue() {
     let accepted = bit(0)
         | bit(feature::VERSION_1)
         | bit(feature::ACCESS_PLATFORM)
+        | bit(feature::RING_F_INDIRECT_DESC)
         | bit(feature::RING_F_EVENT_IDX);
     assert_eq!(features, accepted);
     fake.state(|state| {

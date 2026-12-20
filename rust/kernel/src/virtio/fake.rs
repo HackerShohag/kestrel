@@ -15,7 +15,8 @@
 //! give yet (a network card's receive queue) leaves the chain for later;
 //! the test makes it look again with [`Fake::serve`], as if something had
 //! arrived, and changes its configuration with [`Fake::write_config`]. It
-//! offers neither event indices nor indirect descriptors.
+//! offers no event indices; indirect descriptors and the packed ring if
+//! the test asks for them ([`Description::ring_features`]).
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -51,6 +52,9 @@ pub struct Description {
     pub config: Vec<u8>,
     /// Entries in each queue (a power of two).
     pub queue_size: u16,
+    /// Transport features to offer on top:
+    /// `1 << feature::RING_F_INDIRECT_DESC`, `1 << feature::RING_PACKED`.
+    pub ring_features: u64,
     /// How it serves its queues.
     pub serve: Serve,
 }
@@ -65,7 +69,12 @@ pub struct Fake {
     serve: Serve,
     dma: SpinLock<Option<DmaDevice>>,
     queues: SpinLock<Vec<Virtqueue>>,
+    /// Where the device is in each packed queue: the queue's index, the
+    /// position of the next chain and its wrap counter.
+    packed: SpinLock<Vec<(u16, u16, bool)>>,
     notified: AtomicU32,
+    /// Chains it found in indirect tables.
+    indirect: AtomicU32,
     resets: AtomicU32,
     pci: SpinLock<Option<(&'static pci::Bus, rust_alloc::string::String)>>,
     /// Reports configuration changes; taken when the device is removed,
@@ -86,7 +95,7 @@ impl Fake {
         if let Some(vq) = vq
             && self.serve_queue(&vq) > 0
         {
-            vq.interrupt();
+            interrupt(&vq);
         }
     }
 
@@ -121,6 +130,11 @@ impl Fake {
         self.notified.load(Ordering::Acquire)
     }
 
+    /// How many chains it was given in indirect tables.
+    pub fn indirect_chains(&self) -> u32 {
+        self.indirect.load(Ordering::Acquire)
+    }
+
     /// How often it was reset.
     pub fn resets(&self) -> u32 {
         self.resets.load(Ordering::Acquire)
@@ -143,6 +157,65 @@ impl Fake {
 
     /// Serve every chain made available on `vq`; returns how many.
     fn serve_queue(&self, vq: &Virtqueue) -> usize {
+        if vq.is_packed() {
+            self.serve_packed(vq)
+        } else {
+            self.serve_split(vq)
+        }
+    }
+
+    /// Give the chain's readable bytes to the test's function and write
+    /// its reply into the writable buffers; how much was written, or
+    /// `None` if the chain waits.
+    fn serve_chain(&self, vq: &Virtqueue, buffers: &[(u64, u32, bool)]) -> Option<u32> {
+        let mut read = Vec::new();
+        let mut writable = Vec::new();
+        for &(addr, len, write) in buffers {
+            if write {
+                writable.push((addr, len as usize));
+            } else {
+                read.extend(device_read(addr, len as usize).expect("a readable buffer"));
+            }
+        }
+        let room = writable.iter().map(|&(_, len)| len).sum();
+        let reply = (self.serve)(vq.index(), &read, room)?;
+        let mut written = 0;
+        for (addr, len) in writable {
+            let part = &reply[written.min(reply.len())..(written + len).min(reply.len())];
+            assert!(device_write(addr, part), "the IOMMU lets the device write");
+            written += part.len();
+        }
+        Some(written as u32)
+    }
+
+    /// The buffers of an indirect table at `addr`, `len` bytes long; a
+    /// table's chain is linked by `next` in the split ring's format and
+    /// in order in the packed one's.
+    fn table(&self, addr: u64, len: u32, packed: bool) -> Vec<(u64, u32, bool)> {
+        self.indirect.fetch_add(1, Ordering::AcqRel);
+        let entries = (len / 16) as u16;
+        let mut buffers = Vec::new();
+        let mut i = 0;
+        for _ in 0..entries {
+            let at = addr + 16 * u64::from(i);
+            let (buffer, len) = (read64(at), read32(at + 8));
+            let flags = read16(at + if packed { 14 } else { 12 });
+            assert_eq!(flags & 4, 0, "an indirect table holds no indirect entry");
+            buffers.push((buffer, len, flags & 2 != 0));
+            if packed {
+                i += 1;
+            } else {
+                if flags & 1 == 0 {
+                    break;
+                }
+                i = read16(at + 14);
+                assert!(i < entries, "the chain stays in its table");
+            }
+        }
+        buffers
+    }
+
+    fn serve_split(&self, vq: &Virtqueue) -> usize {
         let desc = vq.desc_addr();
         let avail = vq.avail_addr();
         let used = vq.used_addr();
@@ -156,38 +229,106 @@ impl Fake {
                 return served;
             }
             let head = read16(avail + 4 + 2 * u64::from(next % num));
-            let mut read = Vec::new();
-            let mut writable = Vec::new();
+            let mut buffers = Vec::new();
             let mut i = head;
             for _ in 0..num {
                 let at = desc + 16 * u64::from(i % num);
                 let (addr, len, flags) = (read64(at), read32(at + 8), read16(at + 12));
-                if flags & 2 == 0 {
-                    read.extend(device_read(addr, len as usize).expect("a readable buffer"));
-                } else {
-                    writable.push((addr, len as usize));
+                if flags & 4 != 0 {
+                    assert_eq!(flags & 1, 0, "an indirect descriptor ends its chain");
+                    buffers.extend(self.table(addr, len, false));
+                    break;
                 }
+                buffers.push((addr, len, flags & 2 != 0));
                 if flags & 1 == 0 {
                     break;
                 }
                 i = read16(at + 14);
             }
-            let room = writable.iter().map(|&(_, len)| len).sum();
-            let Some(reply) = (self.serve)(vq.index(), &read, room) else {
+            let Some(written) = self.serve_chain(vq, &buffers) else {
                 return served;
             };
-            let mut written = 0;
-            for (addr, len) in writable {
-                let part = &reply[written.min(reply.len())..(written + len).min(reply.len())];
-                assert!(device_write(addr, part), "the IOMMU lets the device write");
-                written += part.len();
-            }
             let slot = u64::from(next % num);
             write32(used + 4 + 8 * slot, u32::from(head));
-            write32(used + 8 + 8 * slot, written as u32);
+            write32(used + 8 + 8 * slot, written);
             write16(used + 2, next.wrapping_add(1));
             served += 1;
         }
+    }
+
+    /// The packed ring, served in order: a chain is available at the
+    /// device's position when its flags' available bit is the device's
+    /// wrap counter and its used bit is not; the device then writes the
+    /// used descriptor over the chain's first one.
+    fn serve_packed(&self, vq: &Virtqueue) -> usize {
+        let desc = vq.desc_addr();
+        let num = vq.vring_size() as u16;
+        let mut packed = self.packed.lock();
+        let at = match packed.iter().position(|&(index, _, _)| index == vq.index()) {
+            Some(at) => at,
+            None => {
+                packed.push((vq.index(), 0, true));
+                packed.len() - 1
+            }
+        };
+        let mut served = 0;
+        loop {
+            let (_, start, wrap) = packed[at];
+            let flags = read16(desc + 16 * u64::from(start) + 14);
+            let avail = flags & 1 << 7 != 0;
+            let used = flags & 1 << 15 != 0;
+            if avail != wrap || used == wrap {
+                return served;
+            }
+            let mut buffers = Vec::new();
+            let (mut i, mut i_wrap, mut count) = (start, wrap, 0);
+            let mut id;
+            loop {
+                let at = desc + 16 * u64::from(i);
+                let (addr, len) = (read64(at), read32(at + 8));
+                let flags = read16(at + 14);
+                id = read16(at + 12);
+                if flags & 4 != 0 {
+                    buffers.extend(self.table(addr, len, true));
+                } else {
+                    buffers.push((addr, len, flags & 2 != 0));
+                }
+                count += 1;
+                i += 1;
+                if i == num {
+                    i = 0;
+                    i_wrap = !i_wrap;
+                }
+                assert!(count <= num, "a chain is at most the ring long");
+                if flags & 1 == 0 {
+                    break;
+                }
+            }
+            let Some(written) = self.serve_chain(vq, &buffers) else {
+                return served;
+            };
+            let at_start = desc + 16 * u64::from(start);
+            write16(at_start + 12, id);
+            write32(at_start + 8, written);
+            let used_flags = if wrap { 1 << 7 | 1 << 15 } else { 0 };
+            write16(at_start + 14, used_flags);
+            packed[at] = (vq.index(), i, i_wrap);
+            served += 1;
+        }
+    }
+}
+
+/// Interrupt for `vq` unless the driver asked the device not to: the
+/// split ring's `VRING_AVAIL_F_NO_INTERRUPT`, the packed ring's driver
+/// event flags set to disabled (there are no event indices).
+fn interrupt(vq: &Virtqueue) {
+    let flags = if vq.is_packed() {
+        read16(vq.avail_addr() + 2)
+    } else {
+        read16(vq.avail_addr())
+    };
+    if flags & 1 == 0 {
+        vq.interrupt();
     }
 }
 
@@ -248,6 +389,7 @@ impl ConfigOps for Transport {
     fn reset(&self) {
         self.0.status.store(0, Ordering::Release);
         self.0.resets.fetch_add(1, Ordering::AcqRel);
+        self.0.packed.lock().clear();
         for vq in self.0.queues.lock().iter() {
             vq.break_queue();
         }
@@ -286,7 +428,7 @@ impl ConfigOps for Transport {
                     };
                     fake.notified.fetch_add(1, Ordering::AcqRel);
                     if fake.serve_queue(vq) > 0 {
-                        vq.interrupt();
+                        interrupt(vq);
                     }
                     true
                 }),
@@ -381,14 +523,19 @@ pub fn add(description: Description) -> Arc<Fake> {
     let location = (0x70 + (n / 32) as u8, (n % 32) as u8);
     let fake = Arc::new(Fake {
         status: AtomicU8::new(0),
-        offered: description.features | 1 << feature::VERSION_1 | 1 << feature::ACCESS_PLATFORM,
+        offered: description.features
+            | description.ring_features
+            | 1 << feature::VERSION_1
+            | 1 << feature::ACCESS_PLATFORM,
         accepted: SpinLock::__new(0),
         config: SpinLock::__new(description.config),
         queue_size: description.queue_size,
         serve: description.serve,
         dma: SpinLock::__new(None),
         queues: SpinLock::__new(Vec::new()),
+        packed: SpinLock::__new(Vec::new()),
         notified: AtomicU32::new(0),
+        indirect: AtomicU32::new(0),
         resets: AtomicU32::new(0),
         pci: SpinLock::__new(None),
         notifier: SpinLock::__new(None),

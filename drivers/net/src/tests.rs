@@ -79,6 +79,20 @@ impl Card {
 }
 
 fn card(features: u64, queue_size: u16) -> Card {
+    card_on(features, queue_size, 0)
+}
+
+/// The transport features the tests run over in turn: the split ring,
+/// with indirect descriptors, the packed ring and both.
+const RINGS: [u64; 4] = [
+    0,
+    1 << virtio::feature::RING_F_INDIRECT_DESC,
+    1 << virtio::feature::RING_PACKED,
+    1 << virtio::feature::RING_PACKED | 1 << virtio::feature::RING_F_INDIRECT_DESC,
+];
+
+/// A card offering the transport features `ring` too.
+fn card_on(features: u64, queue_size: u16, ring: u64) -> Card {
     let wire = Arc::new(Mutex::new(Wire {
         taking: true,
         ..Wire::default()
@@ -92,6 +106,7 @@ fn card(features: u64, queue_size: u16) -> Card {
         features,
         config,
         queue_size,
+        ring_features: ring,
         serve: Box::new(move |queue, read, room| {
             let mut wire = served.lock().unwrap();
             if queue == 0 {
@@ -182,8 +197,15 @@ fn datagram_for_us(port: u16, payload: &[u8]) -> Vec<u8> {
 #[test]
 fn frames_go_out_and_come_in_through_a_virtio_card() {
     let _serial = start();
+    for ring in RINGS {
+        frames_go_out_and_come_in(ring);
+    }
+}
+
+fn frames_go_out_and_come_in(ring: u64) {
     let stack = home();
-    let card = card(F_MAC | F_STATUS, 16);
+    let card = card_on(F_MAC | F_STATUS, 16, ring);
+    assert_eq!(card.fake.accepted() & ring, ring);
     let interface = stack.interface("eth0").expect("the card's interface");
     assert_eq!(interface.mac(), MAC);
     // The link is up: the status says so.
@@ -297,8 +319,14 @@ fn card_without(features: u64) -> Card {
 #[test]
 fn a_full_send_queue_stops_until_the_card_catches_up() {
     let _serial = start();
+    for ring in RINGS {
+        a_full_send_queue_stops(ring);
+    }
+}
+
+fn a_full_send_queue_stops(ring: u64) {
     let stack = home();
-    let card = card(F_MAC | F_STATUS, 4);
+    let card = card_on(F_MAC | F_STATUS, 4, ring);
     let interface = stack.interface("eth0").unwrap();
     configure(&stack, &interface);
     // Learn the gateway first.

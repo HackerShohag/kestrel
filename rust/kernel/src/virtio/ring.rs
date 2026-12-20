@@ -2,22 +2,29 @@
 
 // Copyright 2007 Rusty Russell IBM Corporation
 
-// Translated in part (the split ring) from Linux 7.3.5's
-// drivers/virtio/virtio_ring.c (GPL-2.0-or-later, used here under
-// GPL-2.0), onto kestrel-rfl.
+// Translated in part (the split and the packed ring, with indirect
+// descriptors) from Linux 7.3.5's drivers/virtio/virtio_ring.c
+// (GPL-2.0-or-later, used here under GPL-2.0), onto kestrel-rfl.
 
-//! Virtqueues: the split ring of virtio 1.0 (section 2.7).
+//! Virtqueues: the split and the packed ring of virtio 1.x (sections 2.7
+//! and 2.8).
 //!
-//! A queue is three parts in one DMA allocation of the device: the
+//! A split queue is three parts in one DMA allocation of the device: the
 //! descriptor table (where each buffer is and whether the device writes
 //! it), the available ring (the driver's list of chains for the device)
 //! and the used ring (the device's list of chains it is done with, and
-//! how much it wrote). [`Virtqueue::add_sgs`] puts a chain of buffers on
-//! the available ring with a token; [`Virtqueue::kick`] tells the device
-//! if it wants to know; [`Virtqueue::get_buf`] takes a used chain back and
-//! returns its token and length. With `VIRTIO_RING_F_EVENT_IDX` both
-//! sides say at which index they next want an interrupt or a
-//! notification.
+//! how much it wrote). A packed queue (`VIRTIO_F_RING_PACKED`) is one ring
+//! of descriptors that the driver makes available and the device marks
+//! used in place, told apart by wrap counters, and two small areas where
+//! each side says when it wants to hear from the other.
+//!
+//! [`Virtqueue::add_sgs`] puts a chain of buffers on the queue with a
+//! token; [`Virtqueue::kick`] tells the device if it wants to know;
+//! [`Virtqueue::get_buf`] takes a used chain back and returns its token
+//! and length. With `VIRTIO_RING_F_EVENT_IDX` both sides say at which
+//! index they next want an interrupt or a notification. With
+//! `VIRTIO_RING_F_INDIRECT_DESC` a chain of more than one buffer takes a
+//! single descriptor of the ring, which points to a table of its own.
 //!
 //! Where Kestrel differs from Linux:
 //!
@@ -29,9 +36,11 @@
 //! - Each operation takes the queue's lock, where Linux leaves the
 //!   locking to its callers; a callback must not capture its own queue
 //!   (it gets it as its argument), or the queue is never freed.
-//! - Not here: the packed ring, indirect descriptors, in-order use,
-//!   premapped buffers, notification data, resizing and resetting a
-//!   queue.
+//! - An indirect table is DMA memory of the device, allocated a page at a
+//!   time; tables a chain is done with are kept for the next ones rather
+//!   than freed, as Linux frees its `kmalloc`ed ones.
+//! - Not here: in-order use, premapped buffers, notification data and
+//!   per-buffer contexts.
 
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
@@ -50,13 +59,33 @@ use crate::str::CStr;
 const VRING_DESC_F_NEXT: u16 = 1;
 /// The device writes this buffer (otherwise it reads it).
 const VRING_DESC_F_WRITE: u16 = 2;
+/// The buffer is a table of descriptors.
+const VRING_DESC_F_INDIRECT: u16 = 4;
 /// The driver does not want an interrupt when buffers are used.
 const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
 /// The device does not want a notification when buffers are added.
 const VRING_USED_F_NO_NOTIFY: u16 = 1;
 
-/// The largest queue the split ring can describe.
+/// A packed descriptor's available and used bits.
+const VRING_PACKED_DESC_F_AVAIL: u16 = 1 << 7;
+const VRING_PACKED_DESC_F_USED: u16 = 1 << 15;
+/// What a packed queue's event areas ask for: every event, none, or the
+/// one at the index given.
+const VRING_PACKED_EVENT_FLAG_ENABLE: u16 = 0;
+const VRING_PACKED_EVENT_FLAG_DISABLE: u16 = 1;
+const VRING_PACKED_EVENT_FLAG_DESC: u16 = 2;
+/// The bit of an event index (and of `last_used_idx`) that holds the wrap
+/// counter.
+const VRING_PACKED_EVENT_F_WRAP_CTR: u16 = 15;
+
+/// The largest queue either ring can describe.
 const MAX_SIZE: u32 = 32768;
+
+/// A descriptor, of either ring and of an indirect table.
+const DESC_SIZE: usize = 16;
+
+/// The smallest indirect table allocated: the DMA allocator's page.
+const MIN_TABLE: usize = 4096;
 
 /// What a queue calls when the device has used buffers. It runs in the
 /// transport's interrupt handler and must not sleep.
@@ -99,8 +128,8 @@ impl Sg {
     }
 }
 
-/// Where the parts of a ring of `num` entries are (Linux's `vring_init`
-/// and `vring_size`), with the used ring aligned to `align`.
+/// Where the parts of a split ring of `num` entries are (Linux's
+/// `vring_init` and `vring_size`), with the used ring aligned to `align`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     num: u16,
@@ -112,7 +141,7 @@ struct Layout {
 impl Layout {
     fn new(num: u16, align: usize) -> Layout {
         let entries = usize::from(num);
-        let avail = 16 * entries;
+        let avail = DESC_SIZE * entries;
         // Flags, index, the ring and the used event.
         let used = (avail + 2 * (3 + entries)).next_multiple_of(align);
         Layout {
@@ -122,10 +151,6 @@ impl Layout {
             // Flags, index, the ring and the available event.
             size: used + 2 * 3 + 8 * entries,
         }
-    }
-
-    fn desc(&self, index: u16) -> usize {
-        16 * usize::from(index)
     }
 
     fn avail_flags(&self) -> usize {
@@ -163,6 +188,36 @@ impl Layout {
     }
 }
 
+/// Where the parts of a packed ring of `num` entries are: the
+/// descriptors, then the driver's and the device's event areas (offset
+/// and wrap counter, then flags), which Linux allocates apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedLayout {
+    num: u16,
+    driver: usize,
+    device: usize,
+    size: usize,
+}
+
+impl PackedLayout {
+    fn new(num: u16) -> PackedLayout {
+        let driver = DESC_SIZE * usize::from(num);
+        PackedLayout {
+            num,
+            driver,
+            device: driver + 4,
+            size: driver + 8,
+        }
+    }
+}
+
+/// Which ring a queue is.
+#[derive(Clone, Copy, Debug)]
+enum Format {
+    Split(Layout),
+    Packed(PackedLayout),
+}
+
 /// Linux's `vring_need_event`: given the index the other side wants an
 /// event at, and that ours moved from `old` to `new`, whether to send one.
 fn need_event(event: u16, new: u16, old: u16) -> bool {
@@ -180,32 +235,69 @@ struct Extra {
     next: u16,
 }
 
-/// The queue's state, under its lock (Linux's `vring_virtqueue` and
+/// What a split queue keeps beside the shared part (Linux's
 /// `vring_virtqueue_split`).
 struct Split {
     /// Last written value of the available ring's flags.
     avail_flags_shadow: u16,
     /// Last written value of the available ring's index.
     avail_idx_shadow: u16,
-    /// Head of the free descriptor list.
+}
+
+/// What a packed queue keeps (Linux's `vring_virtqueue_packed`).
+struct Packed {
+    /// Where the next chain goes in the ring.
+    next_avail_idx: u16,
+    avail_wrap_counter: bool,
+    /// The available and used bits a descriptor made available now gets.
+    avail_used_flags: u16,
+    /// Last written value of the driver's event flags.
+    event_flags_shadow: u16,
+    /// How many descriptors each chain takes, by its buffer ID.
+    num: Vec<u16>,
+    /// The last descriptor record of each chain, by its buffer ID.
+    last: Vec<u16>,
+}
+
+enum Rings {
+    Split(Split),
+    Packed(Packed),
+}
+
+/// The queue's state, under its lock (Linux's `vring_virtqueue`).
+struct State {
+    /// Head of the free descriptor list (split) or buffer ID list
+    /// (packed).
     free_head: u16,
     num_free: u16,
-    /// Chains added since the last kick.
+    /// Descriptors (packed) or chains (split) added since the last kick.
     num_added: u16,
-    /// The used ring's index as far as the driver has taken buffers.
+    /// Where the driver has taken used buffers up to: the used ring's
+    /// index (split), or the ring position with the wrap counter in bit
+    /// 15 (packed).
     last_used_idx: u16,
-    /// The token of each chain, by its head descriptor.
+    /// The token of each chain, by its head descriptor (split) or buffer
+    /// ID (packed).
     tokens: Vec<Option<usize>>,
+    /// The indirect table of each chain that has one, by the same index.
+    tables: Vec<Option<Coherent<[u8]>>>,
+    /// Indirect tables no chain uses, kept for the next ones.
+    spare_tables: Vec<Coherent<[u8]>>,
     extra: Vec<Extra>,
+    rings: Rings,
 }
 
 struct Vq {
     index: u16,
     name: &'static CStr,
-    layout: Layout,
+    format: Format,
     ring: Coherent<[u8]>,
+    /// The device's DMA, for indirect tables.
+    dma: DmaDevice,
     /// `VIRTIO_RING_F_EVENT_IDX` was negotiated.
     event: bool,
+    /// `VIRTIO_RING_F_INDIRECT_DESC` was negotiated.
+    indirect: bool,
     /// The device made a mess of the ring, or is gone: nothing more is
     /// done with it.
     broken: AtomicBool,
@@ -214,7 +306,7 @@ struct Vq {
     event_triggered: AtomicBool,
     callback: Option<Callback>,
     notify: Notify,
-    state: crate::sync::SpinLock<Split>,
+    state: crate::sync::SpinLock<State>,
 }
 
 /// A virtqueue (Linux's `struct virtqueue`). Cloning gives another handle
@@ -222,10 +314,11 @@ struct Vq {
 #[derive(Clone)]
 pub struct Virtqueue(Arc<Vq>);
 
-/// Make a queue of `num` entries (a power of 2), or fewer if
-/// `may_reduce_num` and memory is short, for the device whose DMA is
-/// `dma` and which negotiated `features` (Linux's
-/// `vring_create_virtqueue`, split ring). The used ring is aligned to
+/// Make a queue of `num` entries, for the device whose DMA is `dma` and
+/// which negotiated `features` (Linux's `vring_create_virtqueue`): a
+/// packed ring if `VIRTIO_F_RING_PACKED` was negotiated, otherwise a
+/// split ring of `num` entries (a power of 2), or fewer if
+/// `may_reduce_num` and memory is short, with the used ring aligned to
 /// `align`.
 #[allow(clippy::too_many_arguments)]
 pub fn vring_create_virtqueue(
@@ -239,53 +332,98 @@ pub fn vring_create_virtqueue(
     callback: Option<Callback>,
     name: &'static CStr,
 ) -> Result<Virtqueue> {
-    if num == 0 || !num.is_power_of_two() || num > MAX_SIZE || !align.is_power_of_two() {
+    let packed = features & 1 << feature::RING_PACKED != 0;
+    if num == 0 || num > MAX_SIZE || !align.is_power_of_two() {
         return Err(EINVAL);
     }
-    let mut num = num as u16;
-    let (layout, ring) = loop {
-        let layout = Layout::new(num, align);
-        match dma.zeroed_slice::<u8>(layout.size) {
-            Ok(ring) => break (layout, ring),
-            Err(error) if !may_reduce_num || num == 1 => return Err(error),
-            Err(_) => num /= 2,
+    let (format, ring) = if packed {
+        let layout = PackedLayout::new(num as u16);
+        (Format::Packed(layout), dma.zeroed_slice::<u8>(layout.size)?)
+    } else {
+        if !num.is_power_of_two() {
+            return Err(EINVAL);
+        }
+        let mut num = num as u16;
+        loop {
+            let layout = Layout::new(num, align);
+            match dma.zeroed_slice::<u8>(layout.size) {
+                Ok(ring) => break (Format::Split(layout), ring),
+                Err(error) if !may_reduce_num || num == 1 => return Err(error),
+                Err(_) => num /= 2,
+            }
         }
     };
-    let event = features & 1 << feature::RING_F_EVENT_IDX != 0;
+    let num = match format {
+        Format::Split(layout) => layout.num,
+        Format::Packed(layout) => layout.num,
+    };
     let entries = usize::from(num);
+    // The free list, which wraps (Linux's `vring_alloc_desc_extra`).
     let extra = (0..entries)
         .map(|index| Extra {
-            next: (index + 1) as u16,
+            next: ((index + 1) % entries) as u16,
             ..Extra::default()
         })
         .collect();
+    let rings = if packed {
+        Rings::Packed(Packed {
+            next_avail_idx: 0,
+            avail_wrap_counter: true,
+            avail_used_flags: VRING_PACKED_DESC_F_AVAIL,
+            event_flags_shadow: 0,
+            num: vec![0; entries],
+            last: vec![0; entries],
+        })
+    } else {
+        Rings::Split(Split {
+            avail_flags_shadow: 0,
+            avail_idx_shadow: 0,
+        })
+    };
+    let event = features & 1 << feature::RING_F_EVENT_IDX != 0;
     let vq = Virtqueue(Arc::new(Vq {
         index,
         name,
-        layout,
+        format,
         ring,
+        dma: dma.clone(),
         event,
+        indirect: features & 1 << feature::RING_F_INDIRECT_DESC != 0,
         broken: AtomicBool::new(false),
         event_triggered: AtomicBool::new(false),
         callback,
         notify,
-        state: crate::sync::SpinLock::__new(Split {
-            avail_flags_shadow: 0,
-            avail_idx_shadow: 0,
+        state: crate::sync::SpinLock::__new(State {
             free_head: 0,
             num_free: num,
             num_added: 0,
-            last_used_idx: 0,
+            last_used_idx: if packed {
+                1 << VRING_PACKED_EVENT_F_WRAP_CTR
+            } else {
+                0
+            },
             tokens: vec![None; entries],
+            tables: (0..entries).map(|_| None).collect(),
+            spare_tables: Vec::new(),
             extra,
+            rings,
         }),
     }));
     // No callback? Tell the other side not to bother us.
     if vq.0.callback.is_none() {
         let mut state = vq.0.state.lock();
-        state.avail_flags_shadow |= VRING_AVAIL_F_NO_INTERRUPT;
-        if !event {
-            vq.write16(layout.avail_flags(), state.avail_flags_shadow);
+        match (&mut state.rings, format) {
+            (Rings::Split(split), Format::Split(layout)) => {
+                split.avail_flags_shadow |= VRING_AVAIL_F_NO_INTERRUPT;
+                if !event {
+                    vq.write16(layout.avail_flags(), split.avail_flags_shadow);
+                }
+            }
+            (Rings::Packed(packed), Format::Packed(layout)) => {
+                packed.event_flags_shadow = VRING_PACKED_EVENT_FLAG_DISABLE;
+                vq.write16(layout.driver + 2, packed.event_flags_shadow);
+            }
+            _ => unreachable!("the state matches the format"),
         }
     }
     Ok(vq)
@@ -293,33 +431,38 @@ pub fn vring_create_virtqueue(
 
 /// Drop the transport features the ring does not take from `features`
 /// (Linux's `vring_transport_features`, less what Kestrel's ring lacks:
-/// indirect descriptors, the packed ring, in-order use, notification
-/// data and platform ordering).
+/// in-order use, notification data and platform ordering).
 pub fn vring_transport_features(features: &mut u64) {
     for fbit in feature::TRANSPORT_F_START..feature::TRANSPORT_F_END {
         match fbit {
-            feature::RING_F_EVENT_IDX | feature::VERSION_1 | feature::ACCESS_PLATFORM => {}
+            feature::RING_F_INDIRECT_DESC
+            | feature::RING_F_EVENT_IDX
+            | feature::VERSION_1
+            | feature::ACCESS_PLATFORM
+            | feature::RING_PACKED => {}
             _ => *features &= !(1 << fbit),
         }
     }
 }
 
+/// Write descriptor `index` of the table `table` (a ring's or an indirect
+/// one): address, length, then `tail`: the split ring's flags and next,
+/// a packed indirect entry's buffer ID and flags, or a packed ring
+/// descriptor's buffer ID alone, its flags being written apart, last.
+fn write_desc<T: ?Sized>(table: &Coherent<T>, index: usize, addr: u64, len: u32, tail: &[u16]) {
+    let mut bytes = [0; DESC_SIZE];
+    bytes[..8].copy_from_slice(&addr.to_le_bytes());
+    bytes[8..12].copy_from_slice(&len.to_le_bytes());
+    for (n, half) in tail.iter().take(2).enumerate() {
+        bytes[12 + 2 * n..14 + 2 * n].copy_from_slice(&half.to_le_bytes());
+    }
+    table
+        .write_bytes(DESC_SIZE * index, &bytes[..12 + 2 * tail.len().min(2)])
+        .expect("inside the descriptor table");
+}
+
 impl Virtqueue {
     fn write16(&self, offset: usize, value: u16) {
-        self.0
-            .ring
-            .write_bytes(offset, &value.to_le_bytes())
-            .expect("inside the ring");
-    }
-
-    fn write32(&self, offset: usize, value: u32) {
-        self.0
-            .ring
-            .write_bytes(offset, &value.to_le_bytes())
-            .expect("inside the ring");
-    }
-
-    fn write64(&self, offset: usize, value: u64) {
         self.0
             .ring
             .write_bytes(offset, &value.to_le_bytes())
@@ -344,8 +487,11 @@ impl Virtqueue {
         u32::from_le_bytes(bytes)
     }
 
-    fn used_idx(&self) -> u16 {
-        self.read16(self.0.layout.used_idx())
+    fn num(&self) -> u16 {
+        match self.0.format {
+            Format::Split(layout) => layout.num,
+            Format::Packed(layout) => layout.num,
+        }
     }
 
     /// The device sent something we cannot make sense of: stop using the
@@ -357,6 +503,28 @@ impl Virtqueue {
             what
         );
         self.0.broken.store(true, Ordering::Release);
+    }
+
+    /// An indirect table for `entries` descriptors: a spare one big
+    /// enough, or a new one. `None` if there is no memory for one, and
+    /// the chain goes in the ring itself (Linux's `alloc_indirect_*`,
+    /// whose failure falls back on direct descriptors).
+    fn take_table(&self, state: &mut State, entries: usize) -> Option<Coherent<[u8]>> {
+        let len = DESC_SIZE * entries;
+        if let Some(at) = state.spare_tables.iter().position(|t| t.size() >= len) {
+            return Some(state.spare_tables.swap_remove(at));
+        }
+        self.0.dma.zeroed_slice::<u8>(len.max(MIN_TABLE)).ok()
+    }
+
+    /// Keep the table of a chain that is done for the next ones, as many
+    /// as the queue has entries.
+    fn give_table(&self, state: &mut State, table: Option<Coherent<[u8]>>) {
+        if let Some(table) = table
+            && state.spare_tables.len() < usize::from(self.num())
+        {
+            state.spare_tables.push(table);
+        }
     }
 
     /// Put the chain `out` (the device reads them) then `inp` (it writes
@@ -372,52 +540,221 @@ impl Virtqueue {
         if total == 0 {
             return Err(EINVAL);
         }
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
-        if usize::from(state.num_free) < total {
-            drop(state);
-            // For historical reasons Linux notifies here if there are
-            // outgoing parts, so that the device services the ring.
-            if !out.is_empty() {
-                self.notify();
+        // If the device supports indirect descriptor tables, and we have
+        // multiple buffers, then go indirect.
+        let table = if self.0.indirect && total > 1 && state.num_free > 0 {
+            self.take_table(&mut state, total)
+        } else {
+            None
+        };
+        let result = match self.0.format {
+            Format::Split(layout) => self.add_split(&mut state, layout, out, inp, token, table),
+            Format::Packed(layout) => self.add_packed(&mut state, layout, out, inp, token, table),
+        };
+        let overflowing = state.num_added == u16::MAX;
+        drop(state);
+        match result {
+            Err(ENOSPC) => {
+                // For historical reasons Linux notifies here if there are
+                // outgoing parts, so that the device services the ring;
+                // only for the split ring.
+                if matches!(self.0.format, Format::Split(_)) && !out.is_empty() {
+                    self.notify();
+                }
+                Err(ENOSPC)
             }
+            Err(error) => Err(error),
+            Ok(()) => {
+                // Very unlikely, but possible: kick before the count
+                // wraps.
+                if overflowing {
+                    self.kick();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The buffers of a chain in order, each with whether the device
+    /// writes it.
+    fn chain<'a>(out: &'a [Sg], inp: &'a [Sg]) -> impl Iterator<Item = (usize, &'a Sg, bool)> {
+        out.iter()
+            .map(|sg| (sg, false))
+            .chain(inp.iter().map(|sg| (sg, true)))
+            .enumerate()
+            .map(|(n, (sg, write))| (n, sg, write))
+    }
+
+    /// Linux's `virtqueue_add_split`.
+    fn add_split(
+        &self,
+        state: &mut State,
+        layout: Layout,
+        out: &[Sg],
+        inp: &[Sg],
+        token: usize,
+        table: Option<Coherent<[u8]>>,
+    ) -> Result {
+        let total = out.len() + inp.len();
+        let descs_used = if table.is_some() { 1 } else { total };
+        if usize::from(state.num_free) < descs_used {
+            self.give_table(state, table);
             return Err(ENOSPC);
         }
         let head = state.free_head;
-        let mut i = head;
-        for (n, sg) in out.iter().chain(inp).enumerate() {
-            let mut flags = if n < out.len() { 0 } else { VRING_DESC_F_WRITE };
-            if n + 1 != total {
-                flags |= VRING_DESC_F_NEXT;
+        if let Some(table) = &table {
+            // The chain in its table, then one descriptor of the ring for
+            // the table.
+            for (n, sg, write) in Self::chain(out, inp) {
+                let mut flags = if write { VRING_DESC_F_WRITE } else { 0 };
+                if n + 1 != total {
+                    flags |= VRING_DESC_F_NEXT;
+                }
+                write_desc(table, n, sg.addr, sg.len, &[flags, (n + 1) as u16]);
             }
-            let at = layout.desc(i);
-            self.write64(at, sg.addr);
-            self.write32(at + 8, sg.len);
-            self.write16(at + 12, flags);
-            let extra = &mut state.extra[usize::from(i)];
-            extra.len = sg.len;
-            extra.flags = flags;
+            let len = (DESC_SIZE * total) as u32;
+            let extra = &mut state.extra[usize::from(head)];
+            extra.len = len;
+            extra.flags = VRING_DESC_F_INDIRECT;
             let next = extra.next;
-            self.write16(at + 14, next);
-            i = next;
+            write_desc(
+                &self.0.ring,
+                usize::from(head),
+                table.dma_address(),
+                len,
+                &[VRING_DESC_F_INDIRECT, next],
+            );
+            state.free_head = next;
+        } else {
+            let mut i = head;
+            for (n, sg, write) in Self::chain(out, inp) {
+                let mut flags = if write { VRING_DESC_F_WRITE } else { 0 };
+                if n + 1 != total {
+                    flags |= VRING_DESC_F_NEXT;
+                }
+                let extra = &mut state.extra[usize::from(i)];
+                extra.len = sg.len;
+                extra.flags = flags;
+                let next = extra.next;
+                write_desc(
+                    &self.0.ring,
+                    usize::from(i),
+                    sg.addr,
+                    sg.len,
+                    &[flags, next],
+                );
+                i = next;
+            }
+            state.free_head = i;
         }
-        state.num_free -= total as u16;
-        state.free_head = i;
+        state.num_free -= descs_used as u16;
         state.tokens[usize::from(head)] = Some(token);
+        state.tables[usize::from(head)] = table;
+        let Rings::Split(split) = &mut state.rings else {
+            unreachable!("a split queue's state");
+        };
         // Into the available ring, but the index is not moved until the
         // descriptors and the entry are visible to the device.
-        let slot = state.avail_idx_shadow & (layout.num - 1);
+        let slot = split.avail_idx_shadow & (layout.num - 1);
         self.write16(layout.avail_ring(slot), head);
         crate::dma::dma_wmb();
-        state.avail_idx_shadow = state.avail_idx_shadow.wrapping_add(1);
-        self.write16(layout.avail_idx(), state.avail_idx_shadow);
+        split.avail_idx_shadow = split.avail_idx_shadow.wrapping_add(1);
+        self.write16(layout.avail_idx(), split.avail_idx_shadow);
         state.num_added = state.num_added.wrapping_add(1);
-        let overflowing = state.num_added == u16::MAX;
-        drop(state);
-        // Very unlikely, but possible: kick before the count wraps.
-        if overflowing {
-            self.kick();
+        Ok(())
+    }
+
+    /// Linux's `virtqueue_add_packed` and `virtqueue_add_indirect_packed`.
+    fn add_packed(
+        &self,
+        state: &mut State,
+        layout: PackedLayout,
+        out: &[Sg],
+        inp: &[Sg],
+        token: usize,
+        table: Option<Coherent<[u8]>>,
+    ) -> Result {
+        let total = out.len() + inp.len();
+        let descs_used = if table.is_some() { 1 } else { total };
+        if usize::from(state.num_free) < descs_used {
+            self.give_table(state, table);
+            return Err(ENOSPC);
         }
+        let id = state.free_head;
+        let Rings::Packed(packed) = &mut state.rings else {
+            unreachable!("a packed queue's state");
+        };
+        let head = packed.next_avail_idx;
+        let head_flags;
+        let mut last = id;
+        if let Some(table) = &table {
+            for (n, sg, write) in Self::chain(out, inp) {
+                let flags = if write { VRING_DESC_F_WRITE } else { 0 };
+                write_desc(table, n, sg.addr, sg.len, &[0, flags]);
+            }
+            write_desc(
+                &self.0.ring,
+                usize::from(head),
+                table.dma_address(),
+                (DESC_SIZE * total) as u32,
+                &[id],
+            );
+            head_flags = VRING_DESC_F_INDIRECT | packed.avail_used_flags;
+            let mut next = head + 1;
+            if next >= layout.num {
+                next = 0;
+                packed.avail_wrap_counter ^= true;
+                packed.avail_used_flags ^= VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED;
+            }
+            packed.next_avail_idx = next;
+            state.free_head = state.extra[usize::from(id)].next;
+        } else {
+            let mut i = head;
+            let mut curr = id;
+            let mut first_flags = 0;
+            for (n, sg, write) in Self::chain(out, inp) {
+                let mut flags = packed.avail_used_flags;
+                if n + 1 != total {
+                    flags |= VRING_DESC_F_NEXT;
+                }
+                if write {
+                    flags |= VRING_DESC_F_WRITE;
+                }
+                write_desc(&self.0.ring, usize::from(i), sg.addr, sg.len, &[id]);
+                if i == head {
+                    first_flags = flags;
+                } else {
+                    self.write16(DESC_SIZE * usize::from(i) + 14, flags);
+                }
+                let extra = &mut state.extra[usize::from(curr)];
+                extra.len = sg.len;
+                extra.flags = flags;
+                last = curr;
+                curr = extra.next;
+                i += 1;
+                if i >= layout.num {
+                    i = 0;
+                    packed.avail_used_flags ^= VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED;
+                }
+            }
+            if i <= head {
+                packed.avail_wrap_counter ^= true;
+            }
+            head_flags = first_flags;
+            packed.next_avail_idx = i;
+            state.free_head = curr;
+        }
+        packed.num[usize::from(id)] = descs_used as u16;
+        packed.last[usize::from(id)] = last;
+        state.num_free -= descs_used as u16;
+        state.tokens[usize::from(id)] = Some(token);
+        state.tables[usize::from(id)] = table;
+        // A driver must not make the first descriptor of the chain
+        // available before all the others are.
+        crate::dma::dma_wmb();
+        self.write16(DESC_SIZE * usize::from(head) + 14, head_flags);
+        state.num_added = state.num_added.wrapping_add(descs_used as u16);
         Ok(())
     }
 
@@ -425,17 +762,37 @@ impl Virtqueue {
     /// last call (Linux's `virtqueue_kick_prepare`); then
     /// [`notify`](Self::notify) it.
     pub fn kick_prepare(&self) -> bool {
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
         // The new entries must be visible before the event is read.
         fence(Ordering::SeqCst);
-        let new = state.avail_idx_shadow;
-        let old = new.wrapping_sub(state.num_added);
-        state.num_added = 0;
-        if self.0.event {
-            need_event(self.read16(layout.avail_event()), new, old)
-        } else {
-            self.read16(layout.used_flags()) & VRING_USED_F_NO_NOTIFY == 0
+        let num_added = core::mem::take(&mut state.num_added);
+        match (&state.rings, self.0.format) {
+            (Rings::Split(split), Format::Split(layout)) => {
+                let new = split.avail_idx_shadow;
+                let old = new.wrapping_sub(num_added);
+                if self.0.event {
+                    need_event(self.read16(layout.avail_event()), new, old)
+                } else {
+                    self.read16(layout.used_flags()) & VRING_USED_F_NO_NOTIFY == 0
+                }
+            }
+            (Rings::Packed(packed), Format::Packed(layout)) => {
+                let new = packed.next_avail_idx;
+                let old = new.wrapping_sub(num_added);
+                // Offset and flags, read together.
+                let snapshot = self.read32(layout.device);
+                let (off_wrap, flags) = (snapshot as u16, (snapshot >> 16) as u16);
+                if flags != VRING_PACKED_EVENT_FLAG_DESC {
+                    return flags != VRING_PACKED_EVENT_FLAG_DISABLE;
+                }
+                let wrap_counter = off_wrap >> VRING_PACKED_EVENT_F_WRAP_CTR != 0;
+                let mut event_idx = off_wrap & !(1 << VRING_PACKED_EVENT_F_WRAP_CTR);
+                if wrap_counter != packed.avail_wrap_counter {
+                    event_idx = event_idx.wrapping_sub(layout.num);
+                }
+                need_event(event_idx, new, old)
+            }
+            _ => unreachable!("the state matches the format"),
         }
     }
 
@@ -464,10 +821,11 @@ impl Virtqueue {
 
     /// Put chain `head` back on the free list (Linux's
     /// `detach_buf_split`).
-    fn detach_buf(&self, state: &mut Split, head: u16) {
+    fn detach_buf_split(&self, state: &mut State, head: u16) {
         let mut i = head;
-        // A chain is at most the whole table long.
-        for _ in 0..self.0.layout.num {
+        // A chain is at most the whole table long; one with an indirect
+        // table takes one descriptor.
+        for _ in 0..self.num() {
             let extra = state.extra[usize::from(i)];
             state.num_free += 1;
             if extra.flags & VRING_DESC_F_NEXT == 0 {
@@ -477,10 +835,47 @@ impl Virtqueue {
         }
         state.extra[usize::from(i)].next = state.free_head;
         state.free_head = head;
+        let table = state.tables[usize::from(head)].take();
+        self.give_table(state, table);
     }
 
-    fn more_used(&self, state: &Split) -> bool {
-        state.last_used_idx != self.used_idx()
+    /// Put buffer ID `id` back on the free list (Linux's
+    /// `detach_buf_packed`).
+    fn detach_buf_packed(&self, state: &mut State, id: u16) {
+        let Rings::Packed(packed) = &state.rings else {
+            unreachable!("a packed queue's state");
+        };
+        let (last, num) = (packed.last[usize::from(id)], packed.num[usize::from(id)]);
+        state.extra[usize::from(last)].next = state.free_head;
+        state.free_head = id;
+        state.num_free += num;
+        let table = state.tables[usize::from(id)].take();
+        self.give_table(state, table);
+    }
+
+    /// Whether the packed ring's descriptor `idx` is used, for the wrap
+    /// counter given (Linux's `is_used_desc_packed`).
+    fn is_used_desc_packed(&self, idx: u16, used_wrap_counter: bool) -> bool {
+        let flags = self.read16(DESC_SIZE * usize::from(idx) + 14);
+        let avail = flags & VRING_PACKED_DESC_F_AVAIL != 0;
+        let used = flags & VRING_PACKED_DESC_F_USED != 0;
+        avail == used && used == used_wrap_counter
+    }
+
+    /// Whether the packed ring has a used chain at `off_wrap`, a
+    /// position with the wrap counter in bit 15 (Linux's
+    /// `virtqueue_poll_packed`).
+    fn poll_packed(&self, off_wrap: u16) -> bool {
+        let wrap_counter = off_wrap >> VRING_PACKED_EVENT_F_WRAP_CTR != 0;
+        let used_idx = off_wrap & !(1 << VRING_PACKED_EVENT_F_WRAP_CTR);
+        used_idx < self.num() && self.is_used_desc_packed(used_idx, wrap_counter)
+    }
+
+    fn more_used(&self, state: &State) -> bool {
+        match self.0.format {
+            Format::Split(layout) => state.last_used_idx != self.read16(layout.used_idx()),
+            Format::Packed(_) => self.poll_packed(state.last_used_idx),
+        }
     }
 
     /// The next chain the device is done with: its token and how many
@@ -489,17 +884,31 @@ impl Virtqueue {
         if self.is_broken() {
             return None;
         }
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
         if !self.more_used(&state) {
             return None;
         }
         // Only read the used entry once the index says it is there.
         crate::dma::dma_rmb();
-        let slot = state.last_used_idx & (layout.num - 1);
-        let id = self.read32(layout.used_elem(slot));
-        let len = self.read32(layout.used_elem(slot) + 4);
-        if id >= u32::from(layout.num) {
+        let num = self.num();
+        let last_used_idx = state.last_used_idx;
+        let (id, len, last_used, wrap) = match self.0.format {
+            Format::Split(layout) => {
+                let slot = last_used_idx & (num - 1);
+                let id = self.read32(layout.used_elem(slot));
+                let len = self.read32(layout.used_elem(slot) + 4);
+                (id, len, 0, false)
+            }
+            Format::Packed(_) => {
+                let wrap = last_used_idx >> VRING_PACKED_EVENT_F_WRAP_CTR != 0;
+                let last_used = last_used_idx & !(1 << VRING_PACKED_EVENT_F_WRAP_CTR);
+                let at = DESC_SIZE * usize::from(last_used);
+                let id = u32::from(self.read16(at + 12));
+                let len = self.read32(at + 8);
+                (id, len, last_used, wrap)
+            }
+        };
+        if id >= u32::from(num) {
             drop(state);
             self.bad_ring(format_args!("id {id} out of range"));
             return None;
@@ -509,13 +918,40 @@ impl Virtqueue {
             self.bad_ring(format_args!("id {id} is not a head!"));
             return None;
         };
-        self.detach_buf(&mut state, id as u16);
-        state.last_used_idx = state.last_used_idx.wrapping_add(1);
-        // If we want an interrupt for the next entry, say so, and make
-        // the write visible before the next read of the used index.
-        if state.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT == 0 {
-            self.write16(layout.used_event(), state.last_used_idx);
-            fence(Ordering::SeqCst);
+        match self.0.format {
+            Format::Split(layout) => {
+                self.detach_buf_split(&mut state, id as u16);
+                state.last_used_idx = last_used_idx.wrapping_add(1);
+                // If we want an interrupt for the next entry, say so, and
+                // make the write visible before the next read of the used
+                // index.
+                let Rings::Split(split) = &state.rings else {
+                    unreachable!("a split queue's state");
+                };
+                if split.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT == 0 {
+                    self.write16(layout.used_event(), state.last_used_idx);
+                    fence(Ordering::SeqCst);
+                }
+            }
+            Format::Packed(layout) => {
+                self.detach_buf_packed(&mut state, id as u16);
+                // Linux's `update_last_used_idx_packed`.
+                let Rings::Packed(packed) = &state.rings else {
+                    unreachable!("a packed queue's state");
+                };
+                let mut last_used = last_used + packed.num[id as usize];
+                let mut wrap = wrap;
+                if last_used >= num {
+                    last_used -= num;
+                    wrap ^= true;
+                }
+                let event_desc = packed.event_flags_shadow == VRING_PACKED_EVENT_FLAG_DESC;
+                state.last_used_idx = last_used | u16::from(wrap) << VRING_PACKED_EVENT_F_WRAP_CTR;
+                if event_desc {
+                    self.write16(layout.driver, state.last_used_idx);
+                    fence(Ordering::SeqCst);
+                }
+            }
         }
         Some((token, len))
     }
@@ -523,21 +959,48 @@ impl Virtqueue {
     /// Ask the device not to interrupt for this queue; a hint only
     /// (Linux's `virtqueue_disable_cb`).
     pub fn disable_cb(&self) {
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
-        if state.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT != 0 {
-            return;
-        }
-        state.avail_flags_shadow |= VRING_AVAIL_F_NO_INTERRUPT;
         // If the device already sent an event it will not send another:
         // nothing to write.
-        if self.0.event_triggered.load(Ordering::Relaxed) {
-            return;
+        let triggered = self.0.event_triggered.load(Ordering::Relaxed);
+        match (&mut state.rings, self.0.format) {
+            (Rings::Split(split), Format::Split(layout)) => {
+                if split.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT != 0 {
+                    return;
+                }
+                split.avail_flags_shadow |= VRING_AVAIL_F_NO_INTERRUPT;
+                if triggered {
+                    return;
+                }
+                if self.0.event {
+                    self.write16(layout.used_event(), 0);
+                } else {
+                    self.write16(layout.avail_flags(), split.avail_flags_shadow);
+                }
+            }
+            (Rings::Packed(packed), Format::Packed(layout)) => {
+                if packed.event_flags_shadow == VRING_PACKED_EVENT_FLAG_DISABLE {
+                    return;
+                }
+                packed.event_flags_shadow = VRING_PACKED_EVENT_FLAG_DISABLE;
+                if !triggered {
+                    self.write16(layout.driver + 2, packed.event_flags_shadow);
+                }
+            }
+            _ => unreachable!("the state matches the format"),
         }
-        if self.0.event {
-            self.write16(layout.used_event(), 0);
-        } else {
-            self.write16(layout.avail_flags(), state.avail_flags_shadow);
+    }
+
+    /// Turn the packed ring's driver events back on, if they are off
+    /// (the end of Linux's `virtqueue_enable_cb_*_packed`).
+    fn enable_events_packed(&self, packed: &mut Packed, layout: PackedLayout) {
+        if packed.event_flags_shadow == VRING_PACKED_EVENT_FLAG_DISABLE {
+            packed.event_flags_shadow = if self.0.event {
+                VRING_PACKED_EVENT_FLAG_DESC
+            } else {
+                VRING_PACKED_EVENT_FLAG_ENABLE
+            };
+            self.write16(layout.driver + 2, packed.event_flags_shadow);
         }
     }
 
@@ -546,16 +1009,28 @@ impl Virtqueue {
     /// (Linux's `virtqueue_enable_cb_prepare`).
     pub fn enable_cb_prepare(&self) -> u16 {
         self.0.event_triggered.store(false, Ordering::Relaxed);
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
-        if state.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT != 0 {
-            state.avail_flags_shadow &= !VRING_AVAIL_F_NO_INTERRUPT;
-            if !self.0.event {
-                self.write16(layout.avail_flags(), state.avail_flags_shadow);
-            }
-        }
         let last = state.last_used_idx;
-        self.write16(layout.used_event(), last);
+        match (&mut state.rings, self.0.format) {
+            (Rings::Split(split), Format::Split(layout)) => {
+                if split.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT != 0 {
+                    split.avail_flags_shadow &= !VRING_AVAIL_F_NO_INTERRUPT;
+                    if !self.0.event {
+                        self.write16(layout.avail_flags(), split.avail_flags_shadow);
+                    }
+                }
+                self.write16(layout.used_event(), last);
+            }
+            (Rings::Packed(packed), Format::Packed(layout)) => {
+                if self.0.event {
+                    // The offset and wrap counter before the flags.
+                    self.write16(layout.driver, last);
+                    crate::dma::dma_wmb();
+                }
+                self.enable_events_packed(packed, layout);
+            }
+            _ => unreachable!("the state matches the format"),
+        }
         last
     }
 
@@ -567,7 +1042,10 @@ impl Virtqueue {
             return false;
         }
         fence(Ordering::SeqCst);
-        last_used_idx != self.used_idx()
+        match self.0.format {
+            Format::Split(layout) => last_used_idx != self.read16(layout.used_idx()),
+            Format::Packed(_) => self.poll_packed(last_used_idx),
+        }
     }
 
     /// Ask for interrupts again; false if buffers came meanwhile, which
@@ -585,32 +1063,66 @@ impl Virtqueue {
             return true;
         }
         self.0.event_triggered.store(false, Ordering::Relaxed);
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
-        if state.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT != 0 {
-            state.avail_flags_shadow &= !VRING_AVAIL_F_NO_INTERRUPT;
-            if !self.0.event {
-                self.write16(layout.avail_flags(), state.avail_flags_shadow);
+        let (last_used_idx, num_free) = (state.last_used_idx, state.num_free);
+        match (&mut state.rings, self.0.format) {
+            (Rings::Split(split), Format::Split(layout)) => {
+                if split.avail_flags_shadow & VRING_AVAIL_F_NO_INTERRUPT != 0 {
+                    split.avail_flags_shadow &= !VRING_AVAIL_F_NO_INTERRUPT;
+                    if !self.0.event {
+                        self.write16(layout.avail_flags(), split.avail_flags_shadow);
+                    }
+                }
+                let outstanding = split.avail_idx_shadow.wrapping_sub(last_used_idx);
+                let bufs = (u32::from(outstanding) * 3 / 4) as u16;
+                self.write16(layout.used_event(), last_used_idx.wrapping_add(bufs));
+                fence(Ordering::SeqCst);
+                self.read16(layout.used_idx()).wrapping_sub(last_used_idx) <= bufs
             }
+            (Rings::Packed(packed), Format::Packed(layout)) => {
+                if self.0.event {
+                    let bufs = (u32::from(layout.num - num_free) * 3 / 4) as u16;
+                    let mut wrap = last_used_idx >> VRING_PACKED_EVENT_F_WRAP_CTR;
+                    let mut used_idx =
+                        (last_used_idx & !(1 << VRING_PACKED_EVENT_F_WRAP_CTR)) + bufs;
+                    if used_idx >= layout.num {
+                        used_idx -= layout.num;
+                        wrap ^= 1;
+                    }
+                    self.write16(
+                        layout.driver,
+                        used_idx | wrap << VRING_PACKED_EVENT_F_WRAP_CTR,
+                    );
+                    crate::dma::dma_wmb();
+                }
+                self.enable_events_packed(packed, layout);
+                // The event area before the check for more used buffers.
+                fence(Ordering::SeqCst);
+                !self.poll_packed(last_used_idx)
+            }
+            _ => unreachable!("the state matches the format"),
         }
-        let outstanding = state.avail_idx_shadow.wrapping_sub(state.last_used_idx);
-        let bufs = (u32::from(outstanding) * 3 / 4) as u16;
-        self.write16(layout.used_event(), state.last_used_idx.wrapping_add(bufs));
-        fence(Ordering::SeqCst);
-        self.used_idx().wrapping_sub(state.last_used_idx) <= bufs
     }
 
     /// Take back a chain the device never used, after the device was
     /// reset (Linux's `virtqueue_detach_unused_buf`). `None` once there
     /// are none.
     pub fn detach_unused_buf(&self) -> Option<usize> {
-        let layout = self.0.layout;
         let mut state = self.0.state.lock();
         let head = state.tokens.iter().position(Option::is_some)?;
         let token = state.tokens[head].take();
-        self.detach_buf(&mut state, head as u16);
-        state.avail_idx_shadow = state.avail_idx_shadow.wrapping_sub(1);
-        self.write16(layout.avail_idx(), state.avail_idx_shadow);
+        match self.0.format {
+            Format::Split(layout) => {
+                self.detach_buf_split(&mut state, head as u16);
+                let Rings::Split(split) = &mut state.rings else {
+                    unreachable!("a split queue's state");
+                };
+                split.avail_idx_shadow = split.avail_idx_shadow.wrapping_sub(1);
+                let shadow = split.avail_idx_shadow;
+                self.write16(layout.avail_idx(), shadow);
+            }
+            Format::Packed(_) => self.detach_buf_packed(&mut state, head as u16),
+        }
         token
     }
 
@@ -656,7 +1168,7 @@ impl Virtqueue {
 
     /// How many entries it has (`virtqueue_get_vring_size`).
     pub fn vring_size(&self) -> u32 {
-        u32::from(self.0.layout.num)
+        u32::from(self.num())
     }
 
     /// How many descriptors are free.
@@ -664,20 +1176,35 @@ impl Virtqueue {
         u32::from(self.0.state.lock().num_free)
     }
 
-    /// Where the device finds the descriptor table
+    /// Whether it is a packed ring.
+    pub fn is_packed(&self) -> bool {
+        matches!(self.0.format, Format::Packed(_))
+    }
+
+    /// Where the device finds the descriptors
     /// (`virtqueue_get_desc_addr`).
     pub fn desc_addr(&self) -> DmaAddress {
         self.0.ring.dma_address()
     }
 
-    /// Where it finds the available ring (`virtqueue_get_avail_addr`).
+    /// Where it finds the driver's area: the available ring, or the
+    /// packed ring's driver events (`virtqueue_get_avail_addr`).
     pub fn avail_addr(&self) -> DmaAddress {
-        self.0.ring.dma_address() + self.0.layout.avail as u64
+        let offset = match self.0.format {
+            Format::Split(layout) => layout.avail,
+            Format::Packed(layout) => layout.driver,
+        };
+        self.0.ring.dma_address() + offset as u64
     }
 
-    /// Where it finds the used ring (`virtqueue_get_used_addr`).
+    /// Where it finds the device's area: the used ring, or the packed
+    /// ring's device events (`virtqueue_get_used_addr`).
     pub fn used_addr(&self) -> DmaAddress {
-        self.0.ring.dma_address() + self.0.layout.used as u64
+        let offset = match self.0.format {
+            Format::Split(layout) => layout.used,
+            Format::Packed(layout) => layout.device,
+        };
+        self.0.ring.dma_address() + offset as u64
     }
 }
 

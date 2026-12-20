@@ -483,7 +483,9 @@ impl CoherentHandle {
 /// `struct device *` around for this (a Qualcomm serial engine maps its
 /// buffers on its wrapper's device, which has the `iommus`); a
 /// `DmaDevice` is made from the bound device and shared instead. It holds
-/// the device's streams and IO address space while it lives.
+/// the device's streams and IO address space while it lives; a clone
+/// holds them too.
+#[derive(Clone)]
 pub struct DmaDevice {
     dev: crate::sync::aref::ARef<device::Device>,
     context: Arc<Context>,
