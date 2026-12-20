@@ -41,7 +41,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::pin::pin;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
@@ -249,6 +249,9 @@ struct VirtioInner {
     ops: Arc<dyn ConfigOps>,
     dma: DmaDevice,
     features: AtomicU64,
+    /// A driver failed on the device and left it reset and marked
+    /// failed: the next one starts with a reset.
+    failed: AtomicBool,
     config: crate::sync::SpinLock<ConfigState>,
     config_changed: crate::sync::SpinLock<Option<ConfigChanged>>,
 }
@@ -581,6 +584,7 @@ impl Registration {
             ops,
             dma: DmaDevice::new(parent)?,
             features: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
             config: crate::sync::SpinLock::__new(ConfigState {
                 core_enabled: false,
                 driver_disabled: false,
@@ -740,8 +744,10 @@ fn features_ok(vdev: &Device<Core<'_>>) -> Result {
 /// Everything of `virtio_dev_probe` before the driver's `probe`.
 fn prepare<T: Driver>(vdev: &Device<Core<'_>>) -> Result {
     let inner = vdev.inner();
-    // A device another driver gave up on, or left set up, starts over.
-    if inner.ops.get_status() != status::ACKNOWLEDGE {
+    // A device another driver failed on starts over. Otherwise it was
+    // reset and acknowledged when it was found or last unbound, and Linux
+    // goes straight on.
+    if inner.failed.swap(false, Ordering::AcqRel) {
         inner.ops.reset();
         inner.add_status(status::ACKNOWLEDGE);
     }
@@ -806,6 +812,7 @@ impl<T: Driver + 'static> AnyDriver<Virtio> for Adapter<T> {
                 inner.add_status(status::FAILED);
                 stop(&inner);
                 inner.add_status(status::ACKNOWLEDGE | status::FAILED);
+                inner.failed.store(true, Ordering::Release);
                 base.dev.unbind();
                 return;
             };
