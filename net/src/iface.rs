@@ -81,7 +81,7 @@ impl IfAddress {
         (address | !u32::from_be_bytes(self.mask())).to_be_bytes()
     }
 
-    fn contains(&self, address: [u8; 4]) -> bool {
+    pub fn contains(&self, address: [u8; 4]) -> bool {
         matches(address, self.address, self.prefix)
     }
 }
@@ -93,6 +93,18 @@ pub fn mask(prefix: u8) -> [u8; 4] {
         [0; 4]
     } else {
         (u32::MAX << (32 - bits)).to_be_bytes()
+    }
+}
+
+/// The prefix Linux gives an address set alone (`inet_abc_len`): its
+/// class's, from before CIDR. `None` for multicast and class E.
+pub fn class_prefix(address: [u8; 4]) -> Option<u8> {
+    match address[0] {
+        _ if address == [0; 4] => Some(0),
+        0..=127 => Some(8),
+        128..=191 => Some(16),
+        192..=223 => Some(24),
+        _ => None,
     }
 }
 

@@ -38,6 +38,7 @@ extern crate alloc;
 pub mod device;
 pub mod ether;
 pub mod iface;
+pub mod ipconfig;
 pub mod raw;
 pub mod tcp;
 pub mod wire;

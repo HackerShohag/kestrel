@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write;
 
-use kestrel_net::iface::{IfAddress, Route, prefix_of};
+use kestrel_net::iface::{IfAddress, Route, class_prefix, prefix_of};
 use kestrel_net::{Interface, Stack};
 use kestrel_vfs::{Errno, Result};
 
@@ -183,18 +183,6 @@ pub fn name_by_index(stack: &Stack, index: i32) -> Option<String> {
         .into_iter()
         .find(|interface| interface.index() as i32 == index)
         .map(|interface| String::from(interface.name()))
-}
-
-/// The prefix Linux gives an address set alone (`inet_abc_len`): its
-/// class's, from before CIDR. `None` for multicast and class E.
-fn class_prefix(address: [u8; 4]) -> Option<u8> {
-    match address[0] {
-        _ if address == [0; 4] => Some(0),
-        0..=127 => Some(8),
-        128..=191 => Some(16),
-        192..=223 => Some(24),
-        _ => None,
-    }
 }
 
 /// Answer the interface request `request` on `ifreq` in place, for the
