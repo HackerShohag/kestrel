@@ -198,7 +198,14 @@ impl SocketFile {
     }
 
     /// Receive, and from where for a datagram socket.
-    pub fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<(usize, Option<Endpoint>)> {
+    /// Receive, waiting unless `nonblocking`; with `peek` (`MSG_PEEK`)
+    /// what is read stays.
+    pub fn recv(
+        &self,
+        buffer: &mut [u8],
+        nonblocking: bool,
+        peek: bool,
+    ) -> Result<(usize, Option<Endpoint>)> {
         let datagram = !self.socket.kind().is_stream();
         wait(
             !nonblocking,
@@ -206,10 +213,10 @@ impl SocketFile {
             || {
                 if datagram {
                     self.socket
-                        .recv_from(buffer)
+                        .recv_from(buffer, peek)
                         .map(|(len, from)| (len, Some(from)))
                 } else {
-                    self.socket.recv(buffer).map(|len| (len, None))
+                    self.socket.recv(buffer, peek).map(|len| (len, None))
                 }
             },
         )
@@ -218,7 +225,7 @@ impl SocketFile {
 
 impl File for SocketFile {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.recv(buffer, false).map(|(len, _)| len)
+        self.recv(buffer, false, false).map(|(len, _)| len)
     }
 
     fn write(&self, data: &[u8]) -> Result<usize> {
@@ -226,7 +233,7 @@ impl File for SocketFile {
     }
 
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.recv(buffer, true).map(|(len, _)| len)
+        self.recv(buffer, true, false).map(|(len, _)| len)
     }
 
     fn try_write(&self, data: &[u8]) -> Result<usize> {

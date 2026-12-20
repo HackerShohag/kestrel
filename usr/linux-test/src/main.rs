@@ -80,6 +80,8 @@ mod nr {
     pub const CLONE: u64 = 56;
     pub const FSYNC: u64 = 74;
     pub const SOCKET: u64 = 41;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
     pub const CONNECT: u64 = 42;
     pub const SENDTO: u64 = 44;
     pub const RECVFROM: u64 = 45;
@@ -219,6 +221,8 @@ mod nr {
     pub const CLONE: u64 = 220;
     pub const FSYNC: u64 = 82;
     pub const SOCKET: u64 = 198;
+    pub const SETSOCKOPT: u64 = 208;
+    pub const GETSOCKOPT: u64 = 209;
     pub const BIND: u64 = 200;
     pub const LISTEN: u64 = 201;
     pub const CONNECT: u64 = 203;
@@ -1882,6 +1886,122 @@ fn network(checks: &mut Checks) {
         "udp over loopback",
         bound && sent && got == 8 && &buffer[..8] == b"datagram" && port_of(&from) == 6001,
         "a datagram did not arrive with its sender's address",
+    );
+}
+
+/// `setsockopt` of an `int`.
+fn set_int(fd: u64, level: u64, name: u64, value: i32) -> i64 {
+    syscall(
+        nr::SETSOCKOPT,
+        [fd, level, name, &raw const value as u64, 4, 0],
+    )
+}
+
+/// `getsockopt` of an `int`, or the error.
+fn get_int(fd: u64, level: u64, name: u64) -> Result<i32, i64> {
+    let mut value = 0i32;
+    let mut len = 4u32;
+    let result = syscall(
+        nr::GETSOCKOPT,
+        [
+            fd,
+            level,
+            name,
+            &raw mut value as u64,
+            &raw mut len as u64,
+            0,
+        ],
+    );
+    if result == 0 { Ok(value) } else { Err(result) }
+}
+
+/// Socket options read back as Linux gives them, MSG_PEEK, and
+/// SO_REUSEADDR against a connection in TIME_WAIT.
+fn socket_options(checks: &mut Checks) {
+    const SOL_SOCKET: u64 = 1;
+    const SO_REUSEADDR: u64 = 2;
+    const SO_SNDBUF: u64 = 7;
+    const SO_RCVBUF: u64 = 8;
+    const SO_KEEPALIVE: u64 = 9;
+    const IPPROTO_TCP: u64 = 6;
+    const TCP_NODELAY: u64 = 1;
+    const TCP_MAXSEG: u64 = 2;
+    const TCP_KEEPIDLE: u64 = 4;
+    const TCP_KEEPCNT: u64 = 6;
+    const MSG_PEEK: u64 = 2;
+    const EINVAL: i64 = -22;
+    const EADDRINUSE: i64 = -98;
+    let socket = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let set = set_int(socket, SOL_SOCKET, SO_RCVBUF, 10_000) == 0
+        && set_int(socket, SOL_SOCKET, SO_SNDBUF, 1) == 0
+        && set_int(socket, SOL_SOCKET, SO_KEEPALIVE, 1) == 0
+        && set_int(socket, IPPROTO_TCP, TCP_NODELAY, 1) == 0
+        && set_int(socket, IPPROTO_TCP, TCP_MAXSEG, 1000) == 0
+        && set_int(socket, IPPROTO_TCP, TCP_KEEPIDLE, 60) == 0;
+    let refused = set_int(socket, IPPROTO_TCP, TCP_KEEPIDLE, 0) == EINVAL
+        && set_int(socket, IPPROTO_TCP, TCP_KEEPCNT, 128) == EINVAL
+        && set_int(socket, IPPROTO_TCP, TCP_MAXSEG, 10) == EINVAL;
+    // Buffers come back doubled, the send buffer no smaller than Linux's
+    // least.
+    let read = get_int(socket, SOL_SOCKET, SO_RCVBUF) == Ok(20_000)
+        && get_int(socket, SOL_SOCKET, SO_SNDBUF) == Ok(4608)
+        && get_int(socket, SOL_SOCKET, SO_KEEPALIVE) == Ok(1)
+        && get_int(socket, IPPROTO_TCP, TCP_NODELAY) == Ok(1)
+        && get_int(socket, IPPROTO_TCP, TCP_MAXSEG) == Ok(1000)
+        && get_int(socket, IPPROTO_TCP, TCP_KEEPIDLE) == Ok(60)
+        && get_int(socket, SOL_SOCKET, SO_REUSEADDR) == Ok(0);
+    call(nr::CLOSE, socket, 0, 0);
+    checks.check(
+        "socket options",
+        set && refused && read,
+        "SO_RCVBUF, SO_SNDBUF, SO_KEEPALIVE or a TCP option did not read back as set",
+    );
+
+    // A listener with SO_REUSEADDR; its connection closed first from its
+    // side lingers in TIME_WAIT. Another socket may take the port with
+    // SO_REUSEADDR, not without.
+    let address = loopback(7795);
+    let server = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let listening = set_int(server, SOL_SOCKET, SO_REUSEADDR, 1) == 0
+        && get_int(server, SOL_SOCKET, SO_REUSEADDR) == Ok(1)
+        && call(nr::BIND, server, address.as_ptr() as u64, 16) == 0
+        && call(nr::LISTEN, server, 4, 0) == 0;
+    let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let connected = call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0;
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let sent = accepted >= 0 && write(client, b"peek") == 4;
+    let mut buffer = [0u8; 8];
+    let peeked = accepted >= 0
+        && syscall(
+            nr::RECVFROM,
+            [
+                accepted as u64,
+                buffer.as_mut_ptr() as u64,
+                8,
+                MSG_PEEK,
+                0,
+                0,
+            ],
+        ) == 4
+        && call(nr::READ, accepted as u64, buffer.as_mut_ptr() as u64, 8) == 4
+        && &buffer[..4] == b"peek";
+    // The accepted side closes first, then the client: the accepted
+    // connection waits in TIME_WAIT.
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    call(nr::CLOSE, client, 0, 0);
+    call(nr::CLOSE, server, 0, 0);
+    let plain = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let in_use = call(nr::BIND, plain, address.as_ptr() as u64, 16) == EADDRINUSE;
+    call(nr::CLOSE, plain, 0, 0);
+    let again = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let reused = set_int(again, SOL_SOCKET, SO_REUSEADDR, 1) == 0
+        && call(nr::BIND, again, address.as_ptr() as u64, 16) == 0
+        && call(nr::LISTEN, again, 4, 0) == 0;
+    call(nr::CLOSE, again, 0, 0);
+    checks.check(
+        "SO_REUSEADDR and MSG_PEEK",
+        listening && connected && sent && peeked && in_use && reused,
+        "a port in TIME_WAIT was not taken as SO_REUSEADDR allows, or MSG_PEEK took the data",
     );
 }
 
@@ -4018,6 +4138,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     rings(&mut checks);
     disk_files(&mut checks);
     network(&mut checks);
+    socket_options(&mut checks);
     network6(&mut checks);
     ping_socket(&mut checks);
     leases(&mut checks);

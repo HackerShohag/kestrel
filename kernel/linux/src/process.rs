@@ -103,6 +103,9 @@ struct Inet {
     v6_only: bool,
     header_included: Option<bool>,
     icmp_filter: Option<[u32; 8]>,
+    reuse: bool,
+    options: kestrel_net::tcp::Options,
+    max_segment: usize,
 }
 
 impl Inet {
@@ -114,8 +117,61 @@ impl Inet {
             v6_only: socket.v6_only(),
             header_included: socket.header_included(),
             icmp_filter: socket.icmp_filter(),
+            reuse: socket.reuse_address(),
+            options: socket.options(),
+            max_segment: socket.max_segment(),
         }
     }
+}
+
+/// Apply `setsockopt` of `value` at `level`, `name` to `options`, as
+/// Linux checks it: buffers doubled within bounds, keepalive times in
+/// whole seconds of at most 32767, at most 127 probes, a segment size
+/// from 88 to 32767.
+fn tcp_option(
+    options: &mut kestrel_net::tcp::Options,
+    level: u64,
+    name: u64,
+    value: i32,
+    kind: Kind,
+) -> Result<()> {
+    use kestrel_net::tcp;
+    const SOL_SOCKET: u64 = 1;
+    let seconds = |value: i32| {
+        if (1..=32767).contains(&value) {
+            Ok(Duration::from_secs(value as u64))
+        } else {
+            Err(Errno::EINVAL)
+        }
+    };
+    match (level, name) {
+        (SOL_SOCKET, 7 | 32) => options.snd_buf = tcp::buffer_size(value, tcp::MIN_SNDBUF),
+        (SOL_SOCKET, 8 | 33) => options.rcv_buf = tcp::buffer_size(value, tcp::MIN_RCVBUF),
+        (SOL_SOCKET, 9) => options.keepalive = value != 0,
+        _ if kind != Kind::Stream => return Err(Errno::ENOPROTOOPT),
+        (_, 1) => options.nodelay = value != 0,
+        (_, 2) => {
+            let size = usize::try_from(value).map_err(|_| Errno::EINVAL)?;
+            // 0 is "no limit", as Linux takes it.
+            if size == 0 {
+                options.max_seg = None;
+            } else if (tcp::MIN_MSS..=tcp::MAX_MSS).contains(&size) {
+                options.max_seg = Some(size);
+            } else {
+                return Err(Errno::EINVAL);
+            }
+        }
+        (_, 3) => options.cork = value != 0,
+        (_, 4) => options.keep_idle = seconds(value)?,
+        (_, 5) => options.keep_interval = seconds(value)?,
+        _ => {
+            if !(1..=127).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            options.keep_count = value as u32;
+        }
+    }
+    Ok(())
 }
 
 /// The size of socket option `name` at `level` on a socket of `kind`
@@ -2689,6 +2745,28 @@ impl Process {
                     (IPPROTO_IP, IP_HDRINCL) => {
                         self.with_socket(a[0], |socket| {
                             socket.socket().set_header_included(int != 0)
+                        })?;
+                    }
+                    // SO_REUSEADDR
+                    (1, 2) => {
+                        self.with_socket(a[0], |socket| {
+                            socket.socket().set_reuse_address(int != 0);
+                            Ok(())
+                        })?;
+                    }
+                    // SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, SO_SNDBUFFORCE,
+                    // SO_RCVBUFFORCE; the TCP options of a stream.
+                    (1, 7 | 8 | 9 | 32 | 33) | (6, 1..=6) => {
+                        // SO_SNDBUFFORCE and SO_RCVBUFFORCE are
+                        // CAP_NET_ADMIN's.
+                        if a[1] == 1 && a[2] >= 32 && self.shared.ids().euid != 0 {
+                            return Err(Errno::EPERM);
+                        }
+                        let mut options = inet.options;
+                        tcp_option(&mut options, a[1], a[2], int, inet.kind)?;
+                        self.with_socket(a[0], |socket| {
+                            socket.socket().set_options(options);
+                            Ok(())
                         })?;
                     }
                     (IPPROTO_IPV6, IPV6_V6ONLY) => {
@@ -5479,6 +5557,7 @@ impl Process {
     ) -> Result<(usize, Option<Endpoint>)> {
         const MSG_DONTWAIT: u64 = 0x40;
         const MSG_OOB: u64 = 1;
+        const MSG_PEEK: u64 = 2;
         const MSG_ERRQUEUE: u64 = 0x2000;
         let nonblocking = self.files().nonblocking(fd) || flags & MSG_DONTWAIT != 0;
         self.with_socket(fd, |socket| {
@@ -5489,7 +5568,7 @@ impl Process {
             if flags & MSG_ERRQUEUE != 0 {
                 return Err(Errno::EAGAIN);
             }
-            socket.recv(buffer, nonblocking)
+            socket.recv(buffer, nonblocking, flags & MSG_PEEK != 0)
         })
     }
 
@@ -5686,8 +5765,39 @@ impl Process {
             ),
             // SO_ERROR
             (SOL_SOCKET, 4) => int(&mut answer, error.unwrap_or(0)),
-            // SO_SNDBUF, SO_RCVBUF
-            (SOL_SOCKET, 7 | 8) => int(&mut answer, kestrel_net::tcp::DEFAULT_BUFFER as i32),
+            // SO_REUSEADDR
+            (SOL_SOCKET, 2) => int(&mut answer, i32::from(inet.is_some_and(|inet| inet.reuse))),
+            // SO_SNDBUF, SO_RCVBUF: a Unix socket's are Linux's defaults.
+            (SOL_SOCKET, 7) => int(
+                &mut answer,
+                inet.map_or(212_992, |inet| inet.options.snd_buf) as i32,
+            ),
+            (SOL_SOCKET, 8) => int(
+                &mut answer,
+                inet.map_or(212_992, |inet| inet.options.rcv_buf) as i32,
+            ),
+            // SO_KEEPALIVE
+            (SOL_SOCKET, 9) => int(
+                &mut answer,
+                i32::from(inet.is_some_and(|inet| inet.options.keepalive)),
+            ),
+            // TCP_NODELAY, TCP_MAXSEG, TCP_CORK, TCP_KEEPIDLE, TCP_KEEPINTVL,
+            // TCP_KEEPCNT
+            (6, 1..=6) if kind == Some(Kind::Stream) => {
+                let inet = inet.expect("an Internet stream");
+                let options = inet.options;
+                int(
+                    &mut answer,
+                    match name {
+                        1 => i32::from(options.nodelay),
+                        2 => inet.max_segment as i32,
+                        3 => i32::from(options.cork),
+                        4 => options.keep_idle.as_secs() as i32,
+                        5 => options.keep_interval.as_secs() as i32,
+                        _ => options.keep_count as i32,
+                    },
+                )
+            }
             // SO_PEERCRED: who is at the other end of a Unix connection.
             (SOL_SOCKET, 17) => {
                 let (pid, uid, gid) = peer.unwrap_or((0, u32::MAX, u32::MAX));

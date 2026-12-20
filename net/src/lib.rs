@@ -44,10 +44,10 @@ pub mod reassembly;
 pub mod tcp;
 pub mod wire;
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::SpinLock;
@@ -78,8 +78,12 @@ pub const MAX_DATAGRAM: usize = MTU - 28;
 /// The largest UDP payload over IPv6, whose length field leaves out the
 /// fixed header.
 pub const MAX_DATAGRAM6: usize = MTU - 8;
-/// Datagrams a UDP socket holds before it drops new ones.
-const UDP_QUEUE: usize = 256;
+/// What holding a datagram costs besides its bytes, so that a buffer of
+/// tiny datagrams cannot hold without end (Linux counts the `sk_buff`).
+const DATAGRAM_OVERHEAD: usize = 256;
+/// The buffers a datagram socket starts with (Linux's `rmem_default` and
+/// `wmem_default`).
+pub const DATAGRAM_BUFFER: usize = 212_992;
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
 
 /// An address and a port.
@@ -171,13 +175,34 @@ struct Connection {
     tcb: SpinLock<Tcb>,
     /// The listener whose accept queue it joins once established.
     listener: SpinLock<Option<Weak<Listener>>>,
-    /// Whether it owns its local port (it connected from an ephemeral or
-    /// bound port; accepted ones share the listener's).
-    owns_port: bool,
+    /// Its claim on its local port: its own when it connected, a share of
+    /// the listener's when it was accepted.
+    claim: u64,
+}
+
+/// One user of a TCP port: a bound or listening socket, or a connection.
+#[derive(Clone, Copy, Debug)]
+struct Claim {
+    id: u64,
+    /// `SO_REUSEADDR`.
+    reuse: bool,
+    listening: bool,
+}
+
+/// Linux's `inet_bind_conflict`: a new user of a port conflicts with one
+/// already there unless both have `SO_REUSEADDR` and the other is not
+/// listening. (Linux also lets sockets bound to different addresses
+/// share a port; Kestrel does not yet.)
+fn conflicts(reuse: bool, other: &Claim) -> bool {
+    !(reuse && other.reuse && !other.listening)
 }
 
 struct Listener {
     port: u16,
+    claim: u64,
+    reuse: bool,
+    /// The options its connections start with.
+    options: SpinLock<tcp::Options>,
     accepts: Accepts,
     /// The family of the sockets it hands out.
     family: Family,
@@ -190,7 +215,28 @@ struct Listener {
 struct Udp {
     local: Endpoint,
     accepts: Accepts,
-    queue: SpinLock<VecDeque<(Endpoint, Vec<u8>)>>,
+    /// Datagrams, and what they take of the buffer.
+    queue: SpinLock<(Datagrams, usize)>,
+    /// `SO_RCVBUF`.
+    rcv_buf: AtomicUsize,
+}
+
+/// Datagrams waiting to be read, with where they came from.
+type Datagrams = VecDeque<(Endpoint, Vec<u8>)>;
+
+impl Udp {
+    /// Queue a datagram, if the buffer has room. It takes its length and
+    /// an allowance for what holding it costs; one always fits in an
+    /// empty buffer, as on Linux.
+    fn deliver(&self, from: Endpoint, payload: Vec<u8>) {
+        let cost = payload.len() + DATAGRAM_OVERHEAD;
+        let mut queue = self.queue.lock();
+        let (datagrams, held) = &mut *queue;
+        if *held == 0 || *held + cost <= self.rcv_buf.load(Ordering::Relaxed) {
+            datagrams.push_back((from, payload));
+            *held += cost;
+        }
+    }
 }
 
 /// The stack: tables of connections, listeners, UDP ports, ping
@@ -211,7 +257,8 @@ pub struct Stack {
     routes: SpinLock<Vec<Route>>,
     /// TCP ports in use: bound, listening, or the local port of an outgoing
     /// connection.
-    tcp_ports: SpinLock<BTreeSet<u16>>,
+    tcp_ports: SpinLock<BTreeMap<u16, Vec<Claim>>>,
+    next_claim: AtomicU64,
     /// IPv4 packets that arrived in pieces, being put together.
     reassembly: SpinLock<reassembly::Reassembly>,
     next_port: AtomicU32,
@@ -234,7 +281,8 @@ impl Stack {
             up: AtomicBool::new(true),
             interfaces: SpinLock::new(Vec::new()),
             routes: SpinLock::new(Vec::new()),
-            tcp_ports: SpinLock::new(BTreeSet::new()),
+            tcp_ports: SpinLock::new(BTreeMap::new()),
+            next_claim: AtomicU64::new(1),
             reassembly: SpinLock::new(reassembly::Reassembly::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
             next_id: AtomicU32::new(0x1234_5678),
@@ -276,29 +324,77 @@ impl Stack {
             .wrapping_add(now.wrapping_mul(4))
     }
 
-    /// Take `port` for TCP, or a free ephemeral port when 0.
-    fn take_tcp_port(&self, port: u16) -> Result<u16> {
+    /// Claim `port` for TCP, or a free ephemeral port when 0: the port and
+    /// the claim.
+    fn take_tcp_port(&self, port: u16, reuse: bool) -> Result<(u16, u64)> {
+        let claim = Claim {
+            id: self.next_claim.fetch_add(1, Ordering::Relaxed),
+            reuse,
+            listening: false,
+        };
         let mut ports = self.tcp_ports.lock();
         if port != 0 {
-            return if ports.insert(port) {
-                Ok(port)
-            } else {
-                Err(Errno::EADDRINUSE)
-            };
+            let users = ports.entry(port).or_default();
+            if users.iter().any(|other| conflicts(reuse, other)) {
+                return Err(Errno::EADDRINUSE);
+            }
+            users.push(claim);
+            return Ok((port, claim.id));
         }
         let count = u32::from(*EPHEMERAL.end() - *EPHEMERAL.start()) + 1;
         for _ in 0..count {
             let offset = self.next_port.fetch_add(1, Ordering::Relaxed) % count;
             let port = *EPHEMERAL.start() + offset as u16;
-            if ports.insert(port) {
-                return Ok(port);
+            if let alloc::collections::btree_map::Entry::Vacant(free) = ports.entry(port) {
+                free.insert(alloc::vec![claim]);
+                return Ok((port, claim.id));
             }
         }
         Err(Errno::EADDRNOTAVAIL)
     }
 
-    fn release_tcp_port(&self, port: u16) {
-        self.tcp_ports.lock().remove(&port);
+    /// A claim on `port` for a connection a listener accepted, which uses
+    /// the listener's port as it is.
+    fn share_tcp_port(&self, port: u16, reuse: bool) -> u64 {
+        let id = self.next_claim.fetch_add(1, Ordering::Relaxed);
+        self.tcp_ports.lock().entry(port).or_default().push(Claim {
+            id,
+            reuse,
+            listening: false,
+        });
+        id
+    }
+
+    /// The claim `id` on `port` starts listening, if no other user of the
+    /// port is in the way.
+    fn listen_on(&self, port: u16, id: u64) -> Result<()> {
+        let mut ports = self.tcp_ports.lock();
+        let users = ports.get_mut(&port).ok_or(Errno::EINVAL)?;
+        let reuse = users
+            .iter()
+            .find(|claim| claim.id == id)
+            .ok_or(Errno::EINVAL)?
+            .reuse;
+        if users
+            .iter()
+            .any(|other| other.id != id && conflicts(reuse, other))
+        {
+            return Err(Errno::EADDRINUSE);
+        }
+        for claim in users.iter_mut().filter(|claim| claim.id == id) {
+            claim.listening = true;
+        }
+        Ok(())
+    }
+
+    fn release_tcp_port(&self, port: u16, id: u64) {
+        let mut ports = self.tcp_ports.lock();
+        if let Some(users) = ports.get_mut(&port) {
+            users.retain(|claim| claim.id != id);
+            if users.is_empty() {
+                ports.remove(&port);
+            }
+        }
     }
 
     fn encode_tcp(&self, quad: &Quad, segments: Vec<Segment>) -> Vec<Vec<u8>> {
@@ -439,20 +535,22 @@ impl Stack {
                 return Vec::new();
             }
             let mss = self.mss_for(ip.source);
+            let options = *listener.options.lock();
             let (mut tcb, syn_ack) = Tcb::accept(
                 segment.destination_port,
                 &segment,
                 self.id(),
                 mss,
-                &tcp::Options::default(),
+                &options,
                 now,
             );
             tcb.set_time_wait(time_wait(ip.source));
+            let claim = self.share_tcp_port(listener.port, listener.reuse);
             let connection = Arc::new(Connection {
                 quad,
                 tcb: SpinLock::new(tcb),
                 listener: SpinLock::new(Some(Arc::downgrade(&listener))),
-                owns_port: false,
+                claim,
             });
             listener.embryonic.fetch_add(1, Ordering::Relaxed);
             self.shard(&quad).lock().insert(quad, connection);
@@ -496,8 +594,8 @@ impl Stack {
         {
             listener.embryonic.fetch_sub(1, Ordering::Relaxed);
         }
-        if removed && connection.owns_port {
-            self.release_tcp_port(connection.quad.1);
+        if removed {
+            self.release_tcp_port(connection.quad.1, connection.claim);
         }
     }
 
@@ -514,14 +612,11 @@ impl Stack {
         else {
             return;
         };
-        let mut queue = socket.queue.lock();
-        if queue.len() < UDP_QUEUE {
-            let from = Endpoint {
-                address: ip.source,
-                port: datagram.source_port,
-            };
-            queue.push_back((from, datagram.payload));
-        }
+        let from = Endpoint {
+            address: ip.source,
+            port: datagram.source_port,
+        };
+        socket.deliver(from, datagram.payload);
     }
 
     /// Run every connection's timers. Returns when to run them next.
@@ -613,6 +708,14 @@ pub struct Socket {
     /// A UDP datagram sent in parts with `MSG_MORE`: where to, and what so
     /// far.
     pending: SpinLock<Option<(Option<Endpoint>, Vec<u8>)>>,
+    /// `SO_REUSEADDR`.
+    reuse: AtomicBool,
+    /// The claim on the port a stream is bound to, until a listener or a
+    /// connection takes it over.
+    claim: SpinLock<Option<u64>>,
+    /// The options a stream's connection starts with; of a datagram
+    /// socket, its buffer sizes.
+    options: SpinLock<tcp::Options>,
 }
 
 impl Socket {
@@ -622,6 +725,15 @@ impl Socket {
             Kind::Raw(protocol) => SocketState::Raw(stack.new_raw(family, protocol)),
             _ => SocketState::Fresh { bound: None },
         };
+        let options = if kind == Kind::Stream {
+            tcp::Options::default()
+        } else {
+            tcp::Options {
+                rcv_buf: DATAGRAM_BUFFER,
+                snd_buf: DATAGRAM_BUFFER,
+                ..tcp::Options::default()
+            }
+        };
         Socket {
             stack,
             kind,
@@ -629,6 +741,9 @@ impl Socket {
             v6_only: AtomicBool::new(false),
             state: SpinLock::new(state),
             pending: SpinLock::new(None),
+            reuse: AtomicBool::new(false),
+            claim: SpinLock::new(None),
+            options: SpinLock::new(options),
         }
     }
 
@@ -763,14 +878,19 @@ impl Socket {
         }
     }
 
-    fn accepted(stack: Arc<Stack>, connection: Arc<Connection>, family: Family) -> Socket {
+    /// A socket for a connection `listener` accepted: it has the
+    /// listener's options, as Linux's copy of the listening socket has.
+    fn accepted(stack: Arc<Stack>, connection: Arc<Connection>, listener: &Listener) -> Socket {
         Socket {
             stack,
             kind: Kind::Stream,
-            v6: AtomicBool::new(family == Family::V6),
+            v6: AtomicBool::new(listener.family == Family::V6),
             v6_only: AtomicBool::new(false),
             state: SpinLock::new(SocketState::Connected(connection)),
             pending: SpinLock::new(None),
+            reuse: AtomicBool::new(listener.reuse),
+            claim: SpinLock::new(None),
+            options: SpinLock::new(*listener.options.lock()),
         }
     }
 
@@ -795,7 +915,9 @@ impl Socket {
         match self.kind {
             Kind::Raw(_) => return Err(Errno::EINVAL),
             Kind::Stream => {
-                let port = self.stack.take_tcp_port(endpoint.port)?;
+                let reuse = self.reuse.load(Ordering::Relaxed);
+                let (port, claim) = self.stack.take_tcp_port(endpoint.port, reuse)?;
+                *self.claim.lock() = Some(claim);
                 *state = SocketState::Fresh {
                     bound: Some(Endpoint { port, ..endpoint }),
                 };
@@ -828,7 +950,8 @@ impl Socket {
         let socket = Arc::new(Udp {
             local: Endpoint { port, ..endpoint },
             accepts: self.accepts(endpoint.address),
-            queue: SpinLock::new(VecDeque::new()),
+            queue: SpinLock::new((VecDeque::new(), 0)),
+            rcv_buf: AtomicUsize::new(self.options.lock().rcv_buf),
         });
         table.insert(port, socket.clone());
         Ok(socket)
@@ -840,16 +963,29 @@ impl Socket {
             return Err(Errno::EOPNOTSUPP);
         }
         let mut state = self.state.lock();
-        let (address, port) = match *state {
+        let reuse = self.reuse.load(Ordering::Relaxed);
+        let (address, port, claim) = match *state {
             SocketState::Fresh {
                 bound: Some(endpoint),
-            } => (endpoint.address, endpoint.port),
-            SocketState::Fresh { bound: None } => (self.any(), self.stack.take_tcp_port(0)?),
+            } => {
+                let claim = self.claim.lock().expect("a bound stream has a claim");
+                (endpoint.address, endpoint.port, claim)
+            }
+            SocketState::Fresh { bound: None } => {
+                let (port, claim) = self.stack.take_tcp_port(0, reuse)?;
+                *self.claim.lock() = Some(claim);
+                (self.any(), port, claim)
+            }
             SocketState::Listening(_) => return Ok(()),
             _ => return Err(Errno::EINVAL),
         };
+        self.stack.listen_on(port, claim)?;
+        *self.claim.lock() = None;
         let listener = Arc::new(Listener {
             port,
+            claim,
+            reuse,
+            options: SpinLock::new(*self.options.lock()),
             accepts: self.accepts(address),
             family: self.family(),
             backlog: backlog.clamp(1, 4096),
@@ -875,9 +1011,8 @@ impl Socket {
             address: connection.quad.2,
             port: connection.quad.3,
         };
-        let family = listener.family;
         Ok((
-            Socket::accepted(self.stack.clone(), connection, family),
+            Socket::accepted(self.stack.clone(), connection, listener),
             peer,
         ))
     }
@@ -928,9 +1063,14 @@ impl Socket {
             SocketState::Fresh { bound } => bound,
             _ => None,
         };
-        let local_port = match bound {
-            Some(endpoint) => endpoint.port,
-            None => self.stack.take_tcp_port(0)?,
+        let (local_port, claim) = match bound {
+            Some(endpoint) => (
+                endpoint.port,
+                self.claim.lock().expect("a bound stream has a claim"),
+            ),
+            None => self
+                .stack
+                .take_tcp_port(0, self.reuse.load(Ordering::Relaxed))?,
         };
         let local_address = match self
             .stack
@@ -939,7 +1079,7 @@ impl Socket {
             Ok(address) => address,
             Err(error) => {
                 if bound.is_none() {
-                    self.stack.release_tcp_port(local_port);
+                    self.stack.release_tcp_port(local_port, claim);
                 }
                 return Err(error);
             }
@@ -947,30 +1087,30 @@ impl Socket {
         let quad = (local_address, local_port, peer.address, peer.port);
         let now = self.stack.now();
         let mss = self.stack.mss_for(peer.address);
-        let (mut tcb, syn) = Tcb::connect(
-            local_port,
-            peer.port,
-            self.stack.id(),
-            mss,
-            &tcp::Options::default(),
-            now,
-        );
+        let options = *self.options.lock();
+        let (mut tcb, syn) =
+            Tcb::connect(local_port, peer.port, self.stack.id(), mss, &options, now);
         tcb.set_time_wait(time_wait(peer.address));
         let connection = Arc::new(Connection {
             quad,
             tcb: SpinLock::new(tcb),
             listener: SpinLock::new(None),
-            owns_port: true,
+            claim,
         });
-        let duplicate = self
-            .stack
-            .shard(&quad)
-            .lock()
-            .insert(quad, connection.clone())
-            .is_some();
-        if duplicate {
-            return Err(Errno::EADDRINUSE);
+        {
+            let mut shard = self.stack.shard(&quad).lock();
+            if shard.contains_key(&quad) {
+                // That connection is there already (two sockets sharing a
+                // port by SO_REUSEADDR, to the same peer).
+                drop(shard);
+                if bound.is_none() {
+                    self.stack.release_tcp_port(local_port, claim);
+                }
+                return Err(Errno::EADDRINUSE);
+            }
+            shard.insert(quad, connection.clone());
         }
+        *self.claim.lock() = None;
         *state = SocketState::Connected(connection);
         drop(state);
         self.stack
@@ -1016,13 +1156,14 @@ impl Socket {
     }
 
     /// Receive from a connection: `EAGAIN` while more may come, 0 at the
-    /// end. For a datagram socket, one datagram.
-    pub fn recv(&self, buffer: &mut [u8]) -> Result<usize> {
+    /// end. For a datagram socket, one datagram. With `peek`
+    /// (`MSG_PEEK`), what is read stays to be read again.
+    pub fn recv(&self, buffer: &mut [u8], peek: bool) -> Result<usize> {
         if !self.kind.is_stream() {
-            return self.recv_from(buffer).map(|(len, _)| len);
+            return self.recv_from(buffer, peek).map(|(len, _)| len);
         }
         let connection = self.connection()?;
-        let (len, out) = connection.tcb.lock().recv(buffer, false)?;
+        let (len, out) = connection.tcb.lock().recv(buffer, peek)?;
         self.stack
             .transmit(self.stack.encode_tcp(&connection.quad, out));
         Ok(len)
@@ -1130,10 +1271,16 @@ impl Socket {
     }
 
     /// One datagram and where it came from; a longer one is cut to fit.
-    pub fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Endpoint)> {
+    pub fn recv_from(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Endpoint)> {
         let state = self.state.lock();
         if let SocketState::Raw(raw) = &*state {
-            let (from, data) = raw.queue.lock().pop_front().ok_or(Errno::EAGAIN)?;
+            let mut queue = raw.queue.lock();
+            let (from, data) = if peek {
+                queue.front().cloned()
+            } else {
+                queue.pop_front()
+            }
+            .ok_or(Errno::EAGAIN)?;
             let len = data.len().min(buffer.len());
             buffer[..len].copy_from_slice(&data[..len]);
             return Ok((
@@ -1150,10 +1297,73 @@ impl Socket {
                 _ => Err(Errno::EAGAIN),
             };
         };
-        let (from, payload) = socket.queue.lock().pop_front().ok_or(Errno::EAGAIN)?;
+        let mut queue = socket.queue.lock();
+        let (datagrams, held) = &mut *queue;
+        let (from, payload) = if peek {
+            datagrams.front().cloned()
+        } else {
+            datagrams.pop_front().inspect(|(_, payload)| {
+                *held -= payload.len() + DATAGRAM_OVERHEAD;
+            })
+        }
+        .ok_or(Errno::EAGAIN)?;
         let len = payload.len().min(buffer.len());
         buffer[..len].copy_from_slice(&payload[..len]);
         Ok((len, from))
+    }
+
+    /// `SO_REUSEADDR`.
+    pub fn reuse_address(&self) -> bool {
+        self.reuse.load(Ordering::Relaxed)
+    }
+
+    /// Set `SO_REUSEADDR`. It counts from the next `bind` (or `listen` or
+    /// `connect` that picks a port); a port already taken keeps its claim,
+    /// as on Linux, where the flag is read when the port is.
+    pub fn set_reuse_address(&self, on: bool) {
+        self.reuse.store(on, Ordering::Relaxed);
+    }
+
+    /// The socket's options: of its connection when it has one, of its
+    /// listener when it listens.
+    pub fn options(&self) -> tcp::Options {
+        match &*self.state.lock() {
+            SocketState::Connected(connection) => connection.tcb.lock().options(),
+            SocketState::Listening(listener) => *listener.options.lock(),
+            _ => *self.options.lock(),
+        }
+    }
+
+    /// Change the socket's options, and so its connection's, its
+    /// listener's (for connections it accepts from now on) or its UDP
+    /// port's buffer.
+    pub fn set_options(&self, options: tcp::Options) {
+        *self.options.lock() = options;
+        let state = self.state.lock();
+        match &*state {
+            SocketState::Connected(connection) => {
+                let connection = connection.clone();
+                drop(state);
+                let now = self.stack.now();
+                let out = connection.tcb.lock().set_options(options, now);
+                self.stack
+                    .transmit(self.stack.encode_tcp(&connection.quad, out));
+            }
+            SocketState::Listening(listener) => *listener.options.lock() = options,
+            SocketState::Udp { socket, .. } => {
+                socket.rcv_buf.store(options.rcv_buf, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// `TCP_MAXSEG`: the segment size of the connection, or what the
+    /// socket asked for before it had one (Linux's 536 if nothing).
+    pub fn max_segment(&self) -> usize {
+        match &*self.state.lock() {
+            SocketState::Connected(connection) => connection.tcb.lock().mss(),
+            _ => self.options.lock().max_seg.unwrap_or(tcp::DEFAULT_MSS),
+        }
     }
 
     /// Shut down sending (and receiving, which needs nothing here).
@@ -1174,7 +1384,7 @@ impl Socket {
     /// A listener goes, and resets what it never accepted.
     fn stop_listening(&self, listener: &Listener) {
         self.stack.listeners.lock().remove(&listener.port);
-        self.stack.release_tcp_port(listener.port);
+        self.stack.release_tcp_port(listener.port, listener.claim);
         let waiting: Vec<Arc<Connection>> = listener.queue.lock().drain(..).collect();
         for connection in waiting {
             let out = connection.tcb.lock().abort();
@@ -1284,7 +1494,7 @@ impl Socket {
                 hangup: false,
             },
             SocketState::Udp { socket, .. } => Readiness {
-                readable: !socket.queue.lock().is_empty(),
+                readable: !socket.queue.lock().0.is_empty(),
                 writable: true,
                 hangup: false,
             },
@@ -1309,7 +1519,9 @@ impl Drop for Socket {
             SocketState::Fresh {
                 bound: Some(endpoint),
             } if self.kind == Kind::Stream => {
-                self.stack.release_tcp_port(endpoint.port);
+                if let Some(claim) = self.claim.lock().take() {
+                    self.stack.release_tcp_port(endpoint.port, claim);
+                }
             }
             SocketState::Listening(listener) => self.stop_listening(&listener),
             SocketState::Connected(connection) => {

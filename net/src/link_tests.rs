@@ -183,14 +183,14 @@ fn tcp_between_two_hosts_after_arp() {
         for frame in pump(&a, &b) {
             assert!(frame.len() <= ether::HEADER + ether::MTU);
         }
-        while let Ok(n) = accepted.recv(&mut buffer) {
+        while let Ok(n) = accepted.recv(&mut buffer, false) {
             received.extend_from_slice(&buffer[..n]);
         }
     }
     assert_eq!(received, data);
     accepted.send(b"done").unwrap();
     pump(&a, &b);
-    assert_eq!(client.recv(&mut buffer), Ok(4));
+    assert_eq!(client.recv(&mut buffer, false), Ok(4));
     assert!(a.interface.stats.tx_packets.load(Ordering::Relaxed) > 60);
 }
 
@@ -203,20 +203,20 @@ fn udp_and_ping_between_two_hosts() {
     sender.send_to(b"hello", Some(at(B, 5000)), false).unwrap();
     pump(&a, &b);
     let mut buffer = [0u8; 64];
-    let (n, from) = receiver.recv_from(&mut buffer).unwrap();
+    let (n, from) = receiver.recv_from(&mut buffer, false).unwrap();
     assert_eq!((&buffer[..n], from.address), (&b"hello"[..], mapped(A)));
     // The answer needs no ARP: B learnt A from its request.
     receiver.send_to(b"back", Some(from), false).unwrap();
     assert_eq!(arp_of(&b.port.sent.lock()[0]), None);
     pump(&a, &b);
-    assert_eq!(sender.recv_from(&mut buffer).unwrap().0, 4);
+    assert_eq!(sender.recv_from(&mut buffer, false).unwrap().0, 4);
 
     // The other host answers an echo request itself.
     let ping = Socket::new(a.stack.clone(), Family::V4, Kind::Ping);
     let request = [8, 0, 0, 0, 0, 0, 0, 1, b'p', b'i', b'n', b'g'];
     ping.send_to(&request, Some(at(B, 0)), false).unwrap();
     pump(&a, &b);
-    let (n, from) = ping.recv_from(&mut buffer).unwrap();
+    let (n, from) = ping.recv_from(&mut buffer, false).unwrap();
     assert_eq!(
         (buffer[0], &buffer[8..n], from.address),
         (0, &b"ping"[..], mapped(B))
@@ -247,9 +247,9 @@ fn a_large_datagram_goes_in_fragments() {
         b.stack.receive_frame(&b.interface, frame);
     }
     let mut buffer = [0u8; 8192];
-    let (n, from) = receiver.recv_from(&mut buffer).unwrap();
+    let (n, from) = receiver.recv_from(&mut buffer, false).unwrap();
     assert_eq!((&buffer[..n], from.address), (&data[..], mapped(A)));
-    assert_eq!(receiver.recv_from(&mut buffer), Err(Errno::EAGAIN));
+    assert_eq!(receiver.recv_from(&mut buffer, false), Err(Errno::EAGAIN));
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn pieces_that_never_complete_time_out_with_an_icmp_error() {
     b.stack.receive_frame(&b.interface, &frames[0]);
     b.stack.receive_frame(&b.interface, &frames[2]);
     let mut buffer = [0u8; 8192];
-    assert_eq!(receiver.recv_from(&mut buffer), Err(Errno::EAGAIN));
+    assert_eq!(receiver.recv_from(&mut buffer, false), Err(Errno::EAGAIN));
     let due = b.stack.run_timers().unwrap();
     assert_eq!(due, now() + reassembly::TIMEOUT);
     advance(reassembly::TIMEOUT);
@@ -284,7 +284,7 @@ fn pieces_that_never_complete_time_out_with_an_icmp_error() {
     assert_eq!(&ip.payload[8 + 20 + 2..8 + 20 + 4], &9u16.to_be_bytes());
     // The lost piece coming late makes nothing.
     b.stack.receive_frame(&b.interface, &frames[1]);
-    assert_eq!(receiver.recv_from(&mut buffer), Err(Errno::EAGAIN));
+    assert_eq!(receiver.recv_from(&mut buffer, false), Err(Errno::EAGAIN));
 }
 
 #[test]
@@ -452,10 +452,13 @@ fn a_host_takes_only_frames_and_requests_for_itself() {
     .encode(1);
     let elsewhere = ether::encode([2, 0, 0, 0, 0, 1], MAC_A, ETHERTYPE_IPV4, &packet);
     b.stack.receive_frame(&b.interface, &elsewhere);
-    assert_eq!(receiver.recv_from(&mut [0; 8]).err(), Some(Errno::EAGAIN));
+    assert_eq!(
+        receiver.recv_from(&mut [0; 8], false).err(),
+        Some(Errno::EAGAIN)
+    );
     let ours = ether::encode(MAC_B, MAC_A, ETHERTYPE_IPV4, &packet);
     b.stack.receive_frame(&b.interface, &ours);
-    assert_eq!(receiver.recv_from(&mut [0; 8]).unwrap().0, 1);
+    assert_eq!(receiver.recv_from(&mut [0; 8], false).unwrap().0, 1);
 }
 
 #[test]

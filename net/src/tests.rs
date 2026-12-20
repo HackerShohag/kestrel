@@ -50,7 +50,7 @@ fn read_all(socket: &Socket, len: usize) -> Vec<u8> {
     let mut got = Vec::new();
     let mut buffer = alloc::vec![0u8; 10_000];
     while got.len() < len {
-        match socket.recv(&mut buffer) {
+        match socket.recv(&mut buffer, false) {
             Ok(0) => break,
             Ok(n) => got.extend_from_slice(&buffer[..n]),
             Err(Errno::EAGAIN) => break,
@@ -144,7 +144,10 @@ fn a_closed_listener_resets_what_it_never_accepted() {
     assert_eq!(second.connect(at(7100)), Err(Errno::EALREADY));
     drop(server);
     let mut buffer = [0u8; 4];
-    assert_eq!(first.recv(&mut buffer).err(), Some(Errno::ECONNRESET));
+    assert_eq!(
+        first.recv(&mut buffer, false).err(),
+        Some(Errno::ECONNRESET)
+    );
     // The retried SYN finds nobody listening.
     advance(Duration::from_secs(2));
     stack.run_timers();
@@ -160,14 +163,14 @@ fn datagrams() {
     b.bind(at(5001)).unwrap();
     assert_eq!(a.send_to(b"ping", Some(at(5001)), false), Ok(4));
     let mut buffer = [0u8; 16];
-    assert_eq!(b.recv_from(&mut buffer), Ok((4, at(5000))));
+    assert_eq!(b.recv_from(&mut buffer, false), Ok((4, at(5000))));
     assert_eq!(&buffer[..4], b"ping");
-    assert_eq!(b.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(b.recv_from(&mut buffer, false).err(), Some(Errno::EAGAIN));
     // Connected, and unbound (an ephemeral port is taken).
     let c = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
     c.connect(at(5000)).unwrap();
     assert_eq!(c.send(b"pong"), Ok(4));
-    let (len, from) = a.recv_from(&mut buffer).unwrap();
+    let (len, from) = a.recv_from(&mut buffer, false).unwrap();
     // Sent from loopback, on the port the socket was given.
     assert_eq!(
         (len, from.address, from.port),
@@ -239,7 +242,7 @@ fn ipv6_and_the_dual_stack() {
     // Disconnected, it resets the client and can listen afresh.
     assert_eq!(accepted.disconnect(), Ok(()));
     let mut buffer = [0u8; 4];
-    assert_eq!(old.recv(&mut buffer), Err(Errno::ECONNRESET));
+    assert_eq!(old.recv(&mut buffer, false), Err(Errno::ECONNRESET));
     accepted
         .bind(Endpoint {
             address: ANY4,
@@ -301,7 +304,7 @@ fn ipv6_datagrams() {
     assert_eq!(to.address, LOOPBACK6);
     assert_eq!(a.send_to(b"over six", Some(to), false), Ok(8));
     let mut buffer = [0u8; 16];
-    assert_eq!(b.recv_from(&mut buffer), Ok((8, a.local())));
+    assert_eq!(b.recv_from(&mut buffer, false), Ok((8, a.local())));
     // Bound to ::1, it cannot send to an IPv4 address.
     assert_eq!(a.send_to(b"x", Some(at(9)), false), Err(Errno::ENETUNREACH));
     // Unbound, an IPv6 socket reaches IPv4 ones, from 127.0.0.1.
@@ -309,7 +312,7 @@ fn ipv6_datagrams() {
     let d = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
     d.bind(at(5100)).unwrap();
     assert_eq!(c.send_to(b"down", Some(at(5100)), false), Ok(4));
-    let (len, from) = d.recv_from(&mut buffer).unwrap();
+    let (len, from) = d.recv_from(&mut buffer, false).unwrap();
     assert_eq!((len, from.address), (4, LOOPBACK));
     assert!(MAX_DATAGRAM6 > MAX_DATAGRAM);
     assert_eq!(
@@ -342,7 +345,7 @@ fn ping_sockets_get_their_replies() {
     let ident = ping.local().port;
     assert_ne!(ident, 0);
     let mut buffer = [0u8; 64];
-    let (len, from) = ping.recv_from(&mut buffer).unwrap();
+    let (len, from) = ping.recv_from(&mut buffer, false).unwrap();
     // A reply, with the identifier the stack gave, from 127.0.0.1.
     assert_eq!((len, from), (15, at(0)));
     assert_eq!(buffer[0], 0);
@@ -350,7 +353,10 @@ fn ping_sockets_get_their_replies() {
     assert_eq!(&buffer[8..15], b"payload");
     assert_eq!(wire::checksum(&[&buffer[..len]]), 0);
     // Only its own.
-    assert_eq!(other.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(
+        other.recv_from(&mut buffer, false).err(),
+        Some(Errno::EAGAIN)
+    );
     // Only echo requests go out.
     assert_eq!(
         ping.send_to(&echo(0, 0, 1), Some(at(0)), false),
@@ -364,7 +370,7 @@ fn ping_sockets_get_their_replies() {
     // The same over IPv6, and an IPv6 ping socket cannot reach IPv4.
     let six = Socket::new(stack.clone(), Family::V6, Kind::Ping);
     assert_eq!(six.send_to(&echo(128, 0, 2), Some(at6(0)), false), Ok(15));
-    let (len, from) = six.recv_from(&mut buffer).unwrap();
+    let (len, from) = six.recv_from(&mut buffer, false).unwrap();
     assert_eq!((len, from.address, buffer[0]), (15, LOOPBACK6, 129));
     assert_eq!(
         six.send_to(&echo(128, 0, 2), Some(at(0)), false),
@@ -386,28 +392,37 @@ fn raw_sockets_see_their_protocol() {
     // Its own request and the stack's reply, each with its IPv4 header.
     let mut buffer = [0u8; 128];
     for kind in [8, 0] {
-        let (len, from) = icmp.recv_from(&mut buffer).unwrap();
+        let (len, from) = icmp.recv_from(&mut buffer, false).unwrap();
         assert_eq!((len, from.address), (20 + 15, LOOPBACK));
         assert_eq!((buffer[0], buffer[9], buffer[20]), (0x45, 1, kind));
     }
-    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
-    assert_eq!(tcp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(
+        icmp.recv_from(&mut buffer, false).err(),
+        Some(Errno::EAGAIN)
+    );
+    assert_eq!(tcp.recv_from(&mut buffer, false).err(), Some(Errno::EAGAIN));
     // Echo requests blocked, only the reply comes.
     assert_eq!(tcp.set_icmp_filter([0; 8]), Err(Errno::EOPNOTSUPP));
     icmp.set_icmp_filter([1 << 8, 0, 0, 0, 0, 0, 0, 0]).unwrap();
     assert_eq!(icmp.send_to(&request, Some(at(0)), false), Ok(15));
-    icmp.recv_from(&mut buffer).unwrap();
+    icmp.recv_from(&mut buffer, false).unwrap();
     assert_eq!(buffer[20], 0);
-    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(
+        icmp.recv_from(&mut buffer, false).err(),
+        Some(Errno::EAGAIN)
+    );
     icmp.set_icmp_filter([0; 8]).unwrap();
     // A TCP connection's segments reach the TCP raw socket only.
     let server = listening(&stack, 7300, 8);
     let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
     client.connect(at(7300)).unwrap();
-    let (len, _) = tcp.recv_from(&mut buffer).unwrap();
+    let (len, _) = tcp.recv_from(&mut buffer, false).unwrap();
     assert_eq!(buffer[9], wire::PROTOCOL_TCP);
     assert!(len >= 40);
-    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(
+        icmp.recv_from(&mut buffer, false).err(),
+        Some(Errno::EAGAIN)
+    );
     drop((server, client));
 
     // IP_HDRINCL: the program writes the header and the stack completes
@@ -415,12 +430,15 @@ fn raw_sockets_see_their_protocol() {
     assert_eq!(icmp.set_header_included(true), Ok(()));
     let packet = raw::bare_header(wire::PROTOCOL_ICMP, [127, 0, 0, 1], &request);
     assert_eq!(icmp.send_to(&packet, Some(at(0)), false), Ok(35));
-    let replies = core::iter::from_fn(|| icmp.recv_from(&mut buffer).ok()).count();
+    let replies = core::iter::from_fn(|| icmp.recv_from(&mut buffer, false).ok()).count();
     assert_eq!(replies, 2);
     // A packet that is no IPv4 packet goes nowhere, and a short one is
     // refused.
     assert_eq!(icmp.send_to(&[0xcc; 100], Some(at(0)), false), Ok(100));
-    assert_eq!(icmp.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(
+        icmp.recv_from(&mut buffer, false).err(),
+        Some(Errno::EAGAIN)
+    );
     assert_eq!(
         icmp.send_to(&[0x45; 10], Some(at(0)), false),
         Err(Errno::EINVAL)
@@ -435,7 +453,7 @@ fn raw_sockets_see_their_protocol() {
     six.connect(at6(0)).unwrap();
     assert_eq!(six.send(&echo(128, 9, 1)), Ok(15));
     for kind in [128, 129] {
-        let (len, from) = six.recv_from(&mut buffer).unwrap();
+        let (len, from) = six.recv_from(&mut buffer, false).unwrap();
         assert_eq!((len, from.address, buffer[0]), (15, LOOPBACK6, kind));
     }
     assert_eq!(
@@ -454,19 +472,19 @@ fn more_is_coming() {
     let (accepted, _) = server.accept().unwrap();
     let mut buffer = [0u8; 64];
     assert_eq!(client.send_to(b"0123456789", None, true), Ok(10));
-    assert_eq!(accepted.recv(&mut buffer), Err(Errno::EAGAIN));
+    assert_eq!(accepted.recv(&mut buffer, false), Err(Errno::EAGAIN));
     assert_eq!(client.send(b"!"), Ok(1));
-    assert_eq!(accepted.recv(&mut buffer), Ok(11));
+    assert_eq!(accepted.recv(&mut buffer, false), Ok(11));
     // A UDP socket sends the parts as one datagram.
     let a = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
     let b = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
     b.bind(at(5200)).unwrap();
     assert_eq!(a.send_to(b"part one, ", Some(at(5200)), true), Ok(10));
-    assert_eq!(b.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(b.recv_from(&mut buffer, false).err(), Some(Errno::EAGAIN));
     assert_eq!(a.send_to(b"two", None, false), Ok(3));
-    let (len, _) = b.recv_from(&mut buffer).unwrap();
+    let (len, _) = b.recv_from(&mut buffer, false).unwrap();
     assert_eq!(&buffer[..len], b"part one, two");
-    assert_eq!(b.recv_from(&mut buffer).err(), Some(Errno::EAGAIN));
+    assert_eq!(b.recv_from(&mut buffer, false).err(), Some(Errno::EAGAIN));
 }
 
 #[test]
@@ -487,4 +505,130 @@ fn a_stack_whose_loopback_is_down_reaches_nothing() {
     let again = Socket::new(stack.clone(), Family::V4, Kind::Stream);
     assert_eq!(again.connect(at(7500)), Ok(()));
     drop(server);
+}
+
+/// A stream socket bound to `port`, with `SO_REUSEADDR` or not.
+fn bound(stack: &Arc<Stack>, port: u16, reuse: bool) -> Result<Socket> {
+    let socket = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    socket.set_reuse_address(reuse);
+    socket.bind(at(port))?;
+    Ok(socket)
+}
+
+#[test]
+fn a_port_is_shared_as_so_reuseaddr_allows() {
+    let stack = stack();
+    // Two sockets with SO_REUSEADDR may share a port; one without may not
+    // join them.
+    let first = bound(&stack, 7000, true).unwrap();
+    let second = bound(&stack, 7000, true).unwrap();
+    assert_eq!(bound(&stack, 7000, false).err(), Some(Errno::EADDRINUSE));
+    // Once one listens, nobody else may listen or bind there.
+    first.listen(4).unwrap();
+    assert_eq!(second.listen(4), Err(Errno::EADDRINUSE));
+    assert_eq!(bound(&stack, 7000, true).err(), Some(Errno::EADDRINUSE));
+    drop(second);
+
+    // A connection the listener accepted and closed first lingers in
+    // TIME_WAIT: a new server may take the port only with SO_REUSEADDR,
+    // since the listener had it too.
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(client.connect(at(7000)), Ok(()));
+    let (accepted, _) = first.accept().unwrap();
+    drop(accepted);
+    drop(client);
+    drop(first);
+    assert_eq!(bound(&stack, 7000, false).err(), Some(Errno::EADDRINUSE));
+    let again = bound(&stack, 7000, true).unwrap();
+    again.listen(4).unwrap();
+    drop(again);
+    // Without SO_REUSEADDR on the listener, its connections block the
+    // port for everyone until TIME_WAIT is over.
+    let plain = listening(&stack, 7001, 4);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(client.connect(at(7001)), Ok(()));
+    drop(plain.accept().unwrap().0);
+    drop(client);
+    drop(plain);
+    assert_eq!(bound(&stack, 7001, true).err(), Some(Errno::EADDRINUSE));
+    advance(Duration::from_secs(2));
+    stack.run_timers();
+    assert!(bound(&stack, 7001, false).is_ok());
+}
+
+#[test]
+fn options_reach_the_connection_and_accepted_sockets_inherit_them() {
+    let stack = stack();
+    let server = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    let options = tcp::Options {
+        nodelay: true,
+        keepalive: true,
+        keep_idle: Duration::from_secs(30),
+        rcv_buf: tcp::buffer_size(50_000, tcp::MIN_RCVBUF),
+        ..server.options()
+    };
+    assert_eq!(options.rcv_buf, 100_000);
+    server.set_options(options);
+    server.bind(at(7100)).unwrap();
+    server.listen(4).unwrap();
+    assert_eq!(server.options(), options);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    let mut asked = client.options();
+    asked.max_seg = Some(1000);
+    client.set_options(asked);
+    assert_eq!(client.max_segment(), 1000);
+    assert_eq!(client.connect(at(7100)), Ok(()));
+    let (accepted, _) = server.accept().unwrap();
+    assert_eq!(accepted.options(), options);
+    // The segment size asked for holds for both ends.
+    assert_eq!((client.max_segment(), accepted.max_segment()), (1000, 1000));
+    // Changing an option of a connected socket changes its connection.
+    let mut changed = accepted.options();
+    changed.nodelay = false;
+    accepted.set_options(changed);
+    assert!(!accepted.options().nodelay);
+}
+
+#[test]
+fn peeking_and_a_datagram_buffer() {
+    let stack = stack();
+    let receiver = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    assert_eq!(receiver.options().rcv_buf, DATAGRAM_BUFFER);
+    receiver.bind(at(7200)).unwrap();
+    let sender = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    sender.send_to(b"first", Some(at(7200)), false).unwrap();
+    sender.send_to(b"second", Some(at(7200)), false).unwrap();
+    let mut buffer = [0u8; 16];
+    assert_eq!(receiver.recv_from(&mut buffer, true).unwrap().0, 5);
+    assert_eq!(receiver.recv_from(&mut buffer, true).unwrap().0, 5);
+    assert_eq!(receiver.recv(&mut buffer, false), Ok(5));
+    assert_eq!(receiver.recv(&mut buffer, false), Ok(6));
+    // A small buffer takes few datagrams; an empty one always takes one.
+    let mut options = receiver.options();
+    options.rcv_buf = tcp::buffer_size(1000, tcp::MIN_RCVBUF);
+    receiver.set_options(options);
+    for _ in 0..10 {
+        sender.send_to(&[1; 500], Some(at(7200)), false).unwrap();
+    }
+    let mut taken = 0;
+    while receiver.recv(&mut buffer, false).is_ok() {
+        taken += 1;
+    }
+    assert_eq!(taken, 2304 / (500 + DATAGRAM_OVERHEAD));
+    options.rcv_buf = tcp::MIN_RCVBUF;
+    receiver.set_options(options);
+    sender.send_to(&[1; 4000], Some(at(7200)), false).unwrap();
+    sender.send_to(&[1; 10], Some(at(7200)), false).unwrap();
+    let mut big = [0u8; 8192];
+    assert_eq!(receiver.recv(&mut big, false), Ok(4000));
+    assert_eq!(receiver.recv(&mut big, false), Err(Errno::EAGAIN));
+
+    // A stream peeks too.
+    let server = listening(&stack, 7201, 4);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(client.connect(at(7201)), Ok(()));
+    let (accepted, _) = server.accept().unwrap();
+    client.send(b"peek").unwrap();
+    assert_eq!(accepted.recv(&mut buffer, true), Ok(4));
+    assert_eq!(read_all(&accepted, 4), b"peek");
 }

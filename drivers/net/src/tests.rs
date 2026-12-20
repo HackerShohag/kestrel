@@ -227,14 +227,14 @@ fn frames_go_out_and_come_in_through_a_virtio_card() {
     }
     let mut buffer = [0u8; 16];
     for n in 0..100u8 {
-        let (len, from) = socket.recv_from(&mut buffer).unwrap();
+        let (len, from) = socket.recv_from(&mut buffer, false).unwrap();
         assert_eq!(
             (&buffer[..len], from.address),
             (&[n; 3][..], mapped(GATEWAY))
         );
     }
     assert_eq!(
-        socket.recv_from(&mut buffer).err(),
+        socket.recv_from(&mut buffer, false).err(),
         Some(kestrel_vfs::Errno::EAGAIN)
     );
     // A frame shorter than an Ethernet header is dropped by the driver.

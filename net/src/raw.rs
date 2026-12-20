@@ -26,7 +26,7 @@ use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 use crate::wire::{Address, PROTOCOL_ICMP, PROTOCOL_ICMPV6, Packet, checksum, checksum_with, v4};
-use crate::{ANY4, Endpoint, Family, MTU, Stack, UDP_QUEUE, is_any};
+use crate::{ANY4, Endpoint, Family, MTU, Stack, is_any};
 
 /// The protocol of a raw socket that only sends whole IPv4 packets.
 pub const IPPROTO_RAW: u8 = 255;
@@ -215,14 +215,11 @@ impl Stack {
                 .filter(|socket| socket.accepts.takes(&ip.destination))
                 .cloned();
             if let Some(socket) = socket {
-                let mut queue = socket.queue.lock();
-                if queue.len() < UDP_QUEUE {
-                    let from = Endpoint {
-                        address: ip.source,
-                        port: 0,
-                    };
-                    queue.push_back((from, message.clone()));
-                }
+                let from = Endpoint {
+                    address: ip.source,
+                    port: 0,
+                };
+                socket.deliver(from, message.clone());
             }
         }
         Vec::new()

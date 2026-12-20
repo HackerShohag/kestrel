@@ -644,12 +644,13 @@ impl Tcb {
                 self.snd_nxt.wrapping_sub(self.snd_una) as usize
             };
             let room = self.cwnd.saturating_sub(in_flight);
-            if sack_recovery && room >= self.mss {
-                if let Some((seq, len)) = self.next_hole() {
-                    out.extend(self.resend(seq, len));
-                    self.high_rxt = seq.wrapping_add(len as u32);
-                    continue;
-                }
+            if sack_recovery
+                && room >= self.mss
+                && let Some((seq, len)) = self.next_hole()
+            {
+                out.extend(self.resend(seq, len));
+                self.high_rxt = seq.wrapping_add(len as u32);
+                continue;
             }
             let data_sent = self.data_in_flight();
             let unsent = self.send.len().saturating_sub(data_sent);
@@ -730,7 +731,7 @@ impl Tcb {
                 self.rttvar = rtt / 2;
             }
             Some(srtt) => {
-                let error = if srtt > rtt { srtt - rtt } else { rtt - srtt };
+                let error = srtt.abs_diff(rtt);
                 self.rttvar = (self.rttvar * 3 + error) / 4;
                 self.srtt = Some((srtt * 7 + rtt) / 8);
             }
@@ -2136,6 +2137,9 @@ mod tests {
         let before = link.a.retransmissions();
         link.run(out, Vec::new());
         assert!(link.drop.is_empty());
+        // Repaired by one fast retransmission, without a timeout.
+        let after = link.a.retransmissions();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
     }
 
     #[test]
