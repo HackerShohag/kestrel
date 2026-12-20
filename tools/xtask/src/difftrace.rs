@@ -673,7 +673,13 @@ fn recording(command: &mut Command, dir: &Path, name: &str) {
 pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     options.require_emulated("difftrace")?;
     let arch = options.arch;
-    let dir = root.join("target/difftrace").join(arch.dir());
+    // With `--packed` both kernels drive packed rings: a run of its own.
+    let name = if options.packed {
+        format!("{}-packed", arch.dir())
+    } else {
+        arch.dir().to_string()
+    };
+    let dir = root.join("target/difftrace").join(name);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let initrd = dir.join("initramfs.cpio");
     initramfs(root, arch, &initrd)?;

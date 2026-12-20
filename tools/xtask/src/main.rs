@@ -152,6 +152,8 @@ struct Options {
     /// The virtio disk's image, instead of one made afresh with BusyBox on
     /// Kestrel's file system.
     virtio_disk: Option<PathBuf>,
+    /// Give the virtio devices packed rings (`packed=on`).
+    packed: bool,
 }
 
 fn main() -> ExitCode {
@@ -282,6 +284,7 @@ Cleaning:
 Options for the targets that build (make: XTASKFLAGS=\"...\", or ARCH=):
   --defconfig NAME | --arch x86|arm64   configure this command only
   --release   --cmdline TEXT   --initrd FILE   --smp N   --mem MIB   --kvm   --cpu MODEL
+  --packed    the virtio devices use packed rings
 
 Documentation/kbuild/kconfig.md describes all of it."
     );
@@ -306,6 +309,7 @@ impl Default for Options {
             initrd: None,
             ltp: false,
             virtio_disk: None,
+            packed: false,
         }
     }
 }
@@ -321,6 +325,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
         match arg.as_str() {
             "--release" => options.release = true,
             "--kvm" => options.kvm = true,
+            "--packed" => options.packed = true,
             "--smp" => options.smp = number("--smp")?,
             "--mem" => options.memory_mib = number("--mem")?,
             "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
@@ -718,6 +723,15 @@ const VIRTIO_BLK: &str = "virtio-blk-pci,drive=vd0,disable-legacy=on,iommu_platf
 /// iPXE for it).
 const VIRTIO_NET: &str = "virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on,romfile=";
 
+/// A virtio device's QEMU options, with packed rings if asked for.
+fn virtio(options: &Options, device: &str) -> String {
+    if options.packed {
+        format!("{device},packed=on")
+    } else {
+        device.to_string()
+    }
+}
+
 /// The self-test's static address on the user network, as Linux's `ip=`
 /// gives it.
 const IP_CONFIG: &str = "ip=10.0.2.15::10.0.2.2:255.255.255.0:kestrel:eth0:off";
@@ -735,7 +749,7 @@ fn qemu_aarch64(options: &Options, kernel: &Path) -> Command {
         // modern only, and behind the IOMMU (QEMU's virtio devices bypass
         // it unless told otherwise, and would then take our IO addresses
         // for physical ones).
-        .args(["-device", VIRTIO_RNG])
+        .args(["-device", &virtio(options, VIRTIO_RNG)])
         .args(["-smp", &options.smp.to_string()])
         .args(["-m", &format!("{}M", options.memory_mib)])
         .arg("-kernel")
@@ -796,9 +810,9 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
             "-drive",
             &format!("if=none,id=vd0,format=raw,file={}", vd.display()),
         ])
-        .args(["-device", VIRTIO_BLK])
+        .args(["-device", &virtio(options, VIRTIO_BLK)])
         .args(["-netdev", "user,id=net0"])
-        .args(["-device", VIRTIO_NET]);
+        .args(["-device", &virtio(options, VIRTIO_NET)]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
         command.args(extra.split_whitespace());
     }
@@ -843,7 +857,7 @@ fn qemu_x86(options: &Options, esp: &Path) -> Result<Command> {
         // modern only, and behind the IOMMU (QEMU's virtio devices bypass
         // it unless told otherwise, and would then take our IO addresses
         // for physical ones).
-        .args(["-device", VIRTIO_RNG])
+        .args(["-device", &virtio(options, VIRTIO_RNG)])
         .args(["-serial", "stdio", "-display", "none", "-no-reboot"]);
     if options.kvm {
         command.arg("-enable-kvm");
