@@ -25,6 +25,33 @@ use crate::types::ForeignOwnable;
 /// The page size, the largest logical block Linux allows.
 const PAGE_SIZE: u32 = BLOCK_SIZE as u32;
 
+/// Linux's defaults for limits a driver leaves at zero
+/// (`blk_validate_limits`), and its cap on a request's size. A segment
+/// holds at least a page, so its size never limits a request of pages.
+const BLK_SAFE_MAX_SECTORS: u32 = 255;
+const BLK_MAX_SEGMENTS: u32 = 128;
+const BLK_DEF_MAX_SECTORS_CAP: u32 = (4 << 20) >> SECTOR_SHIFT;
+
+/// The most pages one request of a queue with these limits holds, as
+/// Linux splits bios to them (`bio_split_rw`): no more sectors than
+/// `max_sectors` (the hardware limit, at most 4 MiB, in whole logical
+/// blocks), and one segment per page, as the pages of a request in
+/// Kestrel (and of a direct or page cache I/O in Linux) seldom touch.
+fn max_pages(max_hw_sectors: u32, max_segments: u32, logical_block_size: u32) -> usize {
+    let logical = logical_block_size >> SECTOR_SHIFT;
+    let hw = match max_hw_sectors {
+        0 => BLK_SAFE_MAX_SECTORS,
+        sectors => sectors,
+    };
+    let sectors = hw.min(BLK_DEF_MAX_SECTORS_CAP) / logical * logical;
+    let segments = match max_segments {
+        0 => BLK_MAX_SEGMENTS,
+        segments => segments,
+    };
+    let pages = (u64::from(sectors) << SECTOR_SHIFT) / u64::from(PAGE_SIZE);
+    (pages as usize).min(segments as usize).max(1)
+}
+
 /// Builds a [`GenDisk`].
 pub struct GenDiskBuilder {
     rotational: bool,
@@ -33,6 +60,9 @@ pub struct GenDiskBuilder {
     capacity_sectors: u64,
     read_only: bool,
     write_cache: bool,
+    max_hw_sectors: u32,
+    max_segments: u32,
+    max_segment_size: u32,
 }
 
 impl Default for GenDiskBuilder {
@@ -44,6 +74,9 @@ impl Default for GenDiskBuilder {
             capacity_sectors: 0,
             read_only: false,
             write_cache: false,
+            max_hw_sectors: 0,
+            max_segments: 0,
+            max_segment_size: 0,
         }
     }
 }
@@ -107,6 +140,28 @@ impl GenDiskBuilder {
         self
     }
 
+    /// The most sectors the hardware takes in one request (Kestrel's, for
+    /// Linux's `queue_limits.max_hw_sectors`; 0 is Linux's default of 255).
+    pub fn max_hw_sectors(mut self, sectors: u32) -> GenDiskBuilder {
+        self.max_hw_sectors = sectors;
+        self
+    }
+
+    /// The most data segments in one request (Kestrel's, for Linux's
+    /// `queue_limits.max_segments`; 0 is Linux's default of 128).
+    pub fn max_segments(mut self, segments: u32) -> GenDiskBuilder {
+        self.max_segments = segments;
+        self
+    }
+
+    /// The largest data segment (Kestrel's, for Linux's
+    /// `queue_limits.max_segment_size`; 0 is Linux's default of 64 KiB). As
+    /// in Linux it must hold at least a page.
+    pub fn max_segment_size(mut self, size: u32) -> GenDiskBuilder {
+        self.max_segment_size = size;
+        self
+    }
+
     /// Make the disk and list it as `name` (`add_disk`), with the
     /// partitions its table describes. `EEXIST` if the name is taken.
     pub fn build<T: Operations + 'static>(
@@ -115,6 +170,14 @@ impl GenDiskBuilder {
         tagset: Arc<TagSet<T>>,
         queue_data: T::QueueData,
     ) -> Result<GenDisk<T>> {
+        // Linux's `blk_validate_limits`: a request and a segment hold at
+        // least a page.
+        let page_sectors = PAGE_SIZE >> SECTOR_SHIFT;
+        if (self.max_hw_sectors != 0 && self.max_hw_sectors < page_sectors)
+            || (self.max_segment_size != 0 && self.max_segment_size < PAGE_SIZE)
+        {
+            return Err(EINVAL);
+        }
         let mut text = String::new();
         text.write_fmt(name).map_err(|_| EINVAL)?;
         if text.is_empty() || text.contains('/') {
@@ -127,6 +190,11 @@ impl GenDiskBuilder {
             logical_block_size: self.logical_block_size,
             read_only: self.read_only,
             write_cache: self.write_cache,
+            max_pages: max_pages(
+                self.max_hw_sectors,
+                self.max_segments,
+                self.logical_block_size,
+            ),
             gone: AtomicBool::new(false),
         });
         let (handle, warnings) =
@@ -172,6 +240,8 @@ struct Queue<T: Operations + 'static> {
     logical_block_size: u32,
     read_only: bool,
     write_cache: bool,
+    /// The most pages a request holds ([`max_pages`]).
+    max_pages: usize,
     gone: AtomicBool,
 }
 
@@ -191,6 +261,10 @@ impl<T: Operations + 'static> kestrel_blk::Device for Queue<T> {
 
     fn logical_block_size(&self) -> usize {
         self.logical_block_size as usize
+    }
+
+    fn max_blocks(&self) -> usize {
+        self.max_pages
     }
 
     fn read_only(&self) -> bool {

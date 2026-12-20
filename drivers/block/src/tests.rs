@@ -156,7 +156,7 @@ fn a_virtio_disk_is_read_written_and_flushed() {
 }
 
 #[test]
-fn requests_go_to_the_queue_of_their_cpu_and_large_ones_are_refused() {
+fn requests_go_to_the_queue_of_their_cpu_and_are_split_to_the_limits() {
     let _serial = start();
     let (fake, image) = device(64, F_SEG_MAX | F_MQ, 2, 1);
     assert_eq!(
@@ -173,8 +173,12 @@ fn requests_go_to_the_queue_of_their_cpu_and_large_ones_are_refused() {
     let disk = disk(&name);
     disk.read(1, 1).unwrap();
     assert_eq!(image.lock().requests.last().unwrap().0, 0);
-    // Without SIZE_MAX a request is one segment, which fits seg_max = 1.
+    // A page is a segment, as in Linux: with seg_max = 1 the block layer
+    // sends four pages as four requests.
+    image.lock().requests.clear();
     disk.read(0, 4).unwrap();
+    let sectors: Vec<u64> = image.lock().requests.iter().map(|r| r.2).collect();
+    assert_eq!(sectors, [0, 8, 16, 24]);
     fake.remove();
 
     let (fake, image) = device(64, F_SEG_MAX | F_SIZE_MAX, 1, 2);
@@ -186,13 +190,13 @@ fn requests_go_to_the_queue_of_their_cpu_and_large_ones_are_refused() {
         .name;
     let disk = self::disk(&name);
     image.lock().requests.clear();
-    disk.read(0, 2).unwrap();
+    disk.read(0, 3).unwrap();
+    let pieces: Vec<(u64, usize)> = image.lock().requests.iter().map(|r| (r.2, r.3)).collect();
     assert_eq!(
-        disk.read(0, 3),
-        Err(kestrel_vfs::Errno::EIO),
-        "three pages are three segments, more than the device takes"
+        pieces,
+        [(0, 2 * 4096), (16, 4096)],
+        "three pages are three segments, one more than the device takes"
     );
-    assert_eq!(image.lock().requests.len(), 1, "the device never saw it");
     fake.remove();
 }
 

@@ -323,3 +323,66 @@ fn flushes_reach_only_disks_with_a_write_cache_and_read_only_disks_take_no_write
     );
     drop(plain);
 }
+
+#[test]
+fn requests_are_split_to_the_queue_limits() {
+    // Without limits of its own a disk gets Linux's defaults: 255
+    // sectors, so 31 pages, a request.
+    let (_gendisk, ram, _tagset) = disk("rmq9", 64, Mode::AtOnce);
+    let disk = block_disk("rmq9");
+    ram.image.lock()[40 * BLOCK_SIZE - 1] = 3;
+    let data = disk.read(0, 40).unwrap();
+    assert_eq!(
+        data[40 * BLOCK_SIZE - 1],
+        3,
+        "the pieces come back in order"
+    );
+    let sizes = |ram: &Ram| {
+        let seen: Vec<_> = ram
+            .seen
+            .lock()
+            .drain(..)
+            .map(|(op, sector, sectors, _)| (op, sector, sectors))
+            .collect();
+        seen
+    };
+    assert_eq!(sizes(&ram), [(ReqOp::Read, 0, 248), (ReqOp::Read, 248, 72)]);
+
+    // virtio-blk's: no sector limit, 254 segments of a page each.
+    let tagset = Arc::pin_init(TagSet::<RamDisk>::new(1, 4, 1), GFP_KERNEL).unwrap();
+    let limited = GenDiskBuilder::new()
+        .capacity_sectors(600 * 8)
+        .logical_block_size(512)
+        .unwrap()
+        .max_hw_sectors(u32::MAX)
+        .max_segments(254)
+        .max_segment_size(u32::MAX)
+        .build(fmt!("rmq10"), tagset, ram.clone())
+        .unwrap();
+    ram.seen.lock().clear();
+    *ram.image.lock() = vec![0; 600 * BLOCK_SIZE];
+    block_disk("rmq10").read(0, 300).unwrap();
+    assert_eq!(
+        sizes(&ram),
+        [
+            (ReqOp::Read, 0, 254 * 8),
+            (ReqOp::Read, 254 * 8, 2 * 8),
+            (ReqOp::Read, 256 * 8, 44 * 8)
+        ],
+        "a bio of 256 pages split at 254, then the rest"
+    );
+    drop(limited);
+
+    // As in Linux, a request and a segment hold at least a page.
+    let tagset = Arc::pin_init(TagSet::<RamDisk>::new(1, 4, 1), GFP_KERNEL).unwrap();
+    let small = GenDiskBuilder::new()
+        .capacity_sectors(64)
+        .max_hw_sectors(4)
+        .build(fmt!("rmq11"), tagset.clone(), ram.clone());
+    assert_eq!(small.err(), Some(EINVAL));
+    let small = GenDiskBuilder::new()
+        .capacity_sectors(64)
+        .max_segment_size(2048)
+        .build(fmt!("rmq11"), tagset, ram);
+    assert_eq!(small.err(), Some(EINVAL));
+}

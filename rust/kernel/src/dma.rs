@@ -184,6 +184,20 @@ fn set_mask(dev: &device::Device<Core<'_>>, mask: DmaMask, coherent: bool) -> Re
     Ok(())
 }
 
+/// The largest buffer the core maps for a device at once: 1 MiB.
+pub const MAX_MAPPING_SIZE: usize = 1 << 20;
+
+#[cfg(target_os = "none")]
+const _: () = assert!(MAX_MAPPING_SIZE == kestrel_core::dma::MAX_BUFFER);
+
+/// The largest buffer `dev` can have mapped at once (Linux's
+/// `dma_max_mapping_size`): [`MAX_MAPPING_SIZE`] for every device, as the
+/// core maps buffers for all of them the same way.
+pub fn max_mapping_size<Ctx: device::DeviceContext>(dev: &device::Device<Ctx>) -> usize {
+    let _ = dev;
+    MAX_MAPPING_SIZE
+}
+
 /// Order this CPU's writes to DMA memory before its later ones as devices
 /// see them (Linux's `dma_wmb`): a descriptor before the index that
 /// publishes it.
@@ -639,7 +653,7 @@ mod backend {
     use super::Context;
     use super::fake::{self, Memory};
     use crate::device::{self, Bound};
-    use crate::error::{ENODEV, Result};
+    use crate::error::{ENODEV, ENOMEM, Result};
 
     pub(super) fn context(dev: &device::Device<Bound>) -> Result<Context> {
         let node = dev.fwnode().ok_or(ENODEV)?;
@@ -656,6 +670,10 @@ mod backend {
 
     impl Buffer {
         pub(super) fn new(context: Arc<Context>, size: usize) -> Result<Buffer> {
+            // The core's limit, so that host tests meet it too.
+            if size > super::MAX_MAPPING_SIZE {
+                return Err(ENOMEM);
+            }
             let memory = fake::add(vec![0; size]);
             Ok(Buffer {
                 memory,

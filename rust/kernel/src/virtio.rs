@@ -382,6 +382,13 @@ impl<Ctx: DeviceContext> Device<Ctx> {
         &self.inner().dma
     }
 
+    /// The largest buffer one descriptor can point to
+    /// (`virtio_max_dma_size`): what the DMA underneath maps at once, as
+    /// Kestrel's devices always go through it (`VIRTIO_F_ACCESS_PLATFORM`).
+    pub fn max_dma_size(&self) -> usize {
+        crate::dma::max_mapping_size(self.dma().dev())
+    }
+
     /// The name of the device underneath (`virtio_bus_name`).
     pub fn bus_name(&self) -> &CStr {
         self.inner().ops.bus_name()

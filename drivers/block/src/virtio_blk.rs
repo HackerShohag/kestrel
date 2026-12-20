@@ -26,6 +26,7 @@ use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
+use kernel::block::SECTOR_SHIFT;
 use kernel::block::mq::gen_disk::{GenDisk, GenDiskBuilder};
 use kernel::block::mq::{Operations, ReqOp, Request, TagSet};
 use kernel::device::Core;
@@ -168,8 +169,8 @@ fn virtblk_map_data(
         at += len;
     }
     if sgs.len() > queues.max_segments as usize {
-        // Linux's block layer splits requests to the limits; Kestrel's
-        // does not know them.
+        // The block layer splits requests to the limits the disk was made
+        // with, so this is a request it should not have sent.
         return Err(EIO);
     }
     Ok(sgs)
@@ -388,6 +389,7 @@ fn virtblk_get_cache_mode(vdev: &Device<Core<'_>>) -> bool {
 /// The disk's limits (Linux's `virtblk_read_limits`).
 struct Limits {
     max_segments: u32,
+    max_hw_sectors: u32,
     max_segment_size: u32,
     logical_block_size: u32,
     physical_block_size: u32,
@@ -399,8 +401,17 @@ fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
         .filter(|&elems| elems != 0)
         .unwrap_or(1)
         .min(VIRTIO_BLK_MAX_SG_ELEMS - 2);
+    // No real sector limit in Linux. Kestrel moves a request's data
+    // through one buffer with its header and status, so the request is as
+    // long as that buffer can be.
+    let max_dma_size = vdev.max_dma_size();
+    let max_hw_sectors =
+        u32::try_from((max_dma_size - OUT_HDR_LEN - 1) >> SECTOR_SHIFT).unwrap_or(u32::MAX);
+    let max_size = u32::try_from(max_dma_size).unwrap_or(u32::MAX);
+    // Host can optionally specify maximum segment size and number of
+    // segments.
     let max_size = cread32_feature(vdev, VIRTIO_BLK_F_SIZE_MAX, config::SIZE_MAX)
-        .map_or(u32::MAX, |size| size.max(512));
+        .map_or(max_size, |size| max_size.min(size));
     let logical_block_size = cread32_feature(vdev, VIRTIO_BLK_F_BLK_SIZE, config::BLK_SIZE)
         .unwrap_or(kernel::block::SECTOR_SIZE);
     let mut physical_block_size = logical_block_size;
@@ -412,6 +423,7 @@ fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
     }
     Limits {
         max_segments: sg_elems,
+        max_hw_sectors,
         max_segment_size: max_size,
         logical_block_size,
         physical_block_size,
@@ -503,6 +515,9 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
         .capacity_sectors(capacity)
         .read_only(vdev.has_feature(VIRTIO_BLK_F_RO))
         .write_cache(virtblk_get_cache_mode(vdev))
+        .max_segments(lim.max_segments)
+        .max_hw_sectors(lim.max_hw_sectors)
+        .max_segment_size(lim.max_segment_size)
         .build(fmt!("{}", name), tag_set, queues)?;
     *data.disk.lock() = Some(disk);
     Ok(data)
