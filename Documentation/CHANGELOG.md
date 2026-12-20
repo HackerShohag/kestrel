@@ -120,6 +120,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - Route A: Linux's Rust null block driver, `drivers/block/rnull`, builds unchanged on `kestrel-rfl`. It brought `module!` with `Module` and `InPlaceModule`, configfs with Linux's Rust API (mounted at `/sys/kernel/config`; `mount -t configfs` works too), `Box` in the prelude, `kstrtobool`, `str::Formatter` and `page::PAGE_SIZE`. Linux's `samples/rust/rust_configfs.rs` builds unchanged too and is tested. As on Linux, `mkdir /sys/kernel/config/rnull/nullb0`, a size, and `echo 1 > power` make a disk; the self-test does that from BusyBox's shell.
 - Disks that come after boot get their node in `/dev`, and lose it when they go, as with Linux's devtmpfs (`kestrel_blk::genhd::set_listener`).
 - LTP on x86 with the new locks: 1338 tests, 93.1% of those that ran pass, as before. The lock checker reported nothing.
+- The phone's boot loader adds `root=PARTUUID=...` for Android to every command line. Kestrel ignores a `root=` that does not name a disk, so the phone still runs its self-test. Phone run (on slot b): self-test passes, 148 ok, rnull among them (virtio-blk not exercised, the phone has no PCI).
 
 #### 2026-12-16: milestone 5.12, virtio: the PCI transport and the split ring
 
