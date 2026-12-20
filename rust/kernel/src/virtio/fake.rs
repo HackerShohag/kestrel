@@ -303,6 +303,14 @@ impl ConfigOps for Transport {
         self.0.queues.lock().clear();
     }
 
+    fn break_vqs(&self) {
+        for vq in self.0.queues.lock().iter() {
+            vq.break_queue();
+        }
+    }
+
+    fn synchronize_cbs(&self) {}
+
     fn bus_name(&self) -> &CStr {
         c"0000:7f:00.0"
     }

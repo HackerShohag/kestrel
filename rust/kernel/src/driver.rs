@@ -36,7 +36,12 @@ pub type Outcome = Arc<SpinLock<Option<Result>>>;
 pub struct Binding {
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
     unbind: Arc<AtomicBool>,
+    shutdown: Option<ShutdownHook>,
 }
+
+/// What a bus does to a bound device before the machine goes down
+/// (Linux's `bus_type.shutdown`).
+pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Ready once the binding is told to end.
 pub struct Unbound(Arc<AtomicBool>);
@@ -66,6 +71,7 @@ impl Binding {
         let mut binding = Binding {
             future: Box::pin(make(Unbound(unbind.clone()), outcome.clone())),
             unbind,
+            shutdown: None,
         };
         let finished = binding.poll();
         let result = outcome.lock().take();
@@ -76,6 +82,17 @@ impl Binding {
             // without reporting, broke the protocol above.
             _ => Err(crate::error::EINVAL),
         }
+    }
+
+    /// Run `hook` on the device when the machine goes down, while it is
+    /// bound ([`bus::device_shutdown`]).
+    pub fn on_shutdown(mut self, hook: impl Fn() + Send + Sync + 'static) -> Binding {
+        self.shutdown = Some(Arc::new(hook));
+        self
+    }
+
+    pub(crate) fn shutdown_hook(&self) -> Option<ShutdownHook> {
+        self.shutdown.clone()
     }
 
     fn poll(&mut self) -> bool {

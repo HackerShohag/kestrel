@@ -305,6 +305,17 @@ impl ConfigOps for VpDevice {
         self.del_vqs_of(&made);
     }
 
+    fn break_vqs(&self) {
+        for vq in self.vqs.lock().iter().flatten() {
+            vq.break_queue();
+        }
+    }
+
+    /// Linux's `vp_synchronize_vectors`.
+    fn synchronize_cbs(&self) {
+        self.synchronize_vectors();
+    }
+
     fn bus_name(&self) -> &CStr {
         &self.name
     }

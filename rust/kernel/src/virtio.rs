@@ -225,6 +225,13 @@ pub trait ConfigOps: Send + Sync + 'static {
     fn find_vqs(&self, features: u64, vqs: &[VirtqueueInfo]) -> Result<Vec<Option<Virtqueue>>>;
     /// Delete every queue: the device must be reset first.
     fn del_vqs(&self);
+    /// Mark every queue broken: no buffer goes in or comes out any more
+    /// (`virtio_break_device`, which walks the device's queues; here the
+    /// transport holds them).
+    fn break_vqs(&self);
+    /// Wait for the queue callbacks running now to end
+    /// (`synchronize_cbs`).
+    fn synchronize_cbs(&self);
     /// The name of the device underneath (`0000:00:03.0`).
     fn bus_name(&self) -> &CStr;
 }
@@ -765,6 +772,16 @@ fn prepare<T: Driver>(vdev: &Device<Core<'_>>) -> Result {
     features_ok(vdev)
 }
 
+/// Stop a bound device before the machine goes down
+/// (`virtio_device_shutdown`, the bus's shutdown for a driver without
+/// one): queues broken so nothing kicks it after the reset, no callback
+/// left running, then the reset, as the IOMMU's is next.
+fn device_shutdown(inner: &VirtioInner) {
+    inner.ops.break_vqs();
+    inner.ops.synchronize_cbs();
+    inner.ops.reset();
+}
+
 /// Stop the device and give its queues back, after a failed probe or an
 /// unbind.
 fn stop(inner: &VirtioInner) {
@@ -794,6 +811,7 @@ impl<T: Driver + 'static> AnyDriver<Virtio> for Adapter<T> {
 
     fn bind(&self, base: VirtioBase, id: Option<usize>) -> Result<Binding> {
         let name = self.name;
+        let shutdown = base.inner.clone();
         Binding::start(move |unbound, outcome| async move {
             base.dev.bind(name);
             let vdev: Device<Core<'static>> = VirtioFamily::make(base.clone());
@@ -839,6 +857,7 @@ impl<T: Driver + 'static> AnyDriver<Virtio> for Adapter<T> {
             inner.add_status(status::ACKNOWLEDGE);
             base.dev.unbind();
         })
+        .map(|binding| binding.on_shutdown(move || device_shutdown(&shutdown)))
     }
 }
 

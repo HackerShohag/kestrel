@@ -89,6 +89,7 @@ pub fn call_reboot_notifiers(action: u64, cmd: Option<&str>) {
 #[cfg(target_os = "none")]
 pub fn kernel_restart(cmd: Option<&str>) -> ! {
     call_reboot_notifiers(SYS_RESTART, cmd);
+    crate::driver::bus::device_shutdown();
     kestrel_core::power::reset()
 }
 
@@ -97,6 +98,7 @@ pub fn kernel_restart(cmd: Option<&str>) -> ! {
 #[cfg(target_os = "none")]
 pub fn kernel_halt() -> ! {
     call_reboot_notifiers(SYS_HALT, None);
+    crate::driver::bus::device_shutdown();
     kestrel_core::power::exit(kestrel_core::power::ExitCode::Success)
 }
 
@@ -106,6 +108,7 @@ pub fn kernel_halt() -> ! {
 #[cfg(target_os = "none")]
 pub fn kernel_power_off() -> ! {
     call_reboot_notifiers(SYS_POWER_OFF, None);
+    crate::driver::bus::device_shutdown();
     kestrel_core::power::exit(kestrel_core::power::ExitCode::Success)
 }
 

@@ -163,6 +163,26 @@ impl<B: BusType> Bus<B> {
         })
     }
 
+    /// The shutdown hooks of the bound devices, the newest first; called
+    /// with no lock held, as they may take the driver's.
+    fn shutdown_hooks(&self) -> Vec<crate::driver::ShutdownHook> {
+        let state = self.state.lock();
+        state
+            .devices
+            .iter()
+            .rev()
+            .filter_map(|entry| entry.bound.as_ref()?.1.shutdown_hook())
+            .collect()
+    }
+
+    /// Run the shutdown hooks of this bus's bound devices, as
+    /// [`device_shutdown`] does for every bus.
+    pub fn shutdown(&self) {
+        for hook in self.shutdown_hooks() {
+            hook();
+        }
+    }
+
     /// Add `driver` and offer it the unbound devices.
     pub fn register(&'static self, driver: &'static dyn AnyDriver<B>) {
         self.state.lock().drivers.push(driver);
@@ -448,15 +468,33 @@ impl<B: BusType> Bus<B> {
 trait AnyBus: Sync {
     fn remove_children(&'static self, parent: &Arc<DeviceInner>);
     fn device_of(&self, node: &FwNode) -> Option<(CString, bool)>;
+    fn shutdown_hooks(&self) -> Vec<crate::driver::ShutdownHook>;
 }
 
 impl<B: BusType> AnyBus for Bus<B> {
+    fn shutdown_hooks(&self) -> Vec<crate::driver::ShutdownHook> {
+        Bus::shutdown_hooks(self)
+    }
+
     fn remove_children(&'static self, parent: &Arc<DeviceInner>) {
         Bus::remove_children(self, parent)
     }
 
     fn device_of(&self, node: &FwNode) -> Option<(CString, bool)> {
         Bus::device_of(self, node)
+    }
+}
+
+/// Bring every bound device into a safe state before the machine
+/// restarts or goes off (Linux's `device_shutdown`): the bus's hook of
+/// each, the newest device first, so children before their parents. The
+/// devices stay bound; nothing runs after this but the machine's end.
+pub fn device_shutdown() {
+    let buses: Vec<&'static dyn AnyBus> = BUSES.lock().clone();
+    for bus in buses.iter().rev() {
+        for hook in bus.shutdown_hooks() {
+            hook();
+        }
     }
 }
 

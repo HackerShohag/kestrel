@@ -176,6 +176,14 @@ impl ConfigOps for FakeTransport {
         self.queues.lock().clear();
     }
 
+    fn break_vqs(&self) {
+        for vq in self.queues.lock().iter() {
+            vq.break_queue();
+        }
+    }
+
+    fn synchronize_cbs(&self) {}
+
     fn bus_name(&self) -> &CStr {
         c"0000:00:10.0"
     }
@@ -698,4 +706,21 @@ fn the_ring_is_laid_out_and_signals_as_linux_s() {
         bit(feature::RING_F_EVENT_IDX) | bit(feature::VERSION_1) | bit(feature::ACCESS_PLATFORM)
     );
     assert_eq!(features & !transport, !transport, "device features stay");
+}
+
+#[test]
+fn shutdown_breaks_the_queues_and_resets_the_device() {
+    let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (transport, bus, _) = setup(0x15, offered(), false);
+    let resets = transport.resets.load(Ordering::Acquire);
+    let queues: Vec<Virtqueue> = transport.queues.lock().clone();
+    assert_eq!(queues.len(), 1);
+    assert!(!queues[0].is_broken());
+    bus.shutdown();
+    // virtio_device_shutdown: broken first, so nothing kicks the device
+    // after its reset; the driver stays bound.
+    assert!(queues[0].is_broken());
+    assert_eq!(transport.resets.load(Ordering::Acquire), resets + 1);
+    assert_eq!(transport.get_status(), 0);
+    assert!(bus.devices()[0].2.is_some());
 }
