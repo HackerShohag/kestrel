@@ -5,7 +5,8 @@
 //! `kestrel-net`: the network stack. IPv4, IPv6, TCP, UDP and ICMP, in safe
 //! Rust.
 //!
-//! - [`wire`]: packet formats and checksums.
+//! - [`wire`]: packet formats and checksums; [`ether`]: Ethernet frames
+//!   and ARP.
 //! - [`tcp`]: a TCP connection as a state machine.
 //! - [`raw`]: ICMP echo, raw sockets and ping sockets.
 //! - [`Stack`]: interfaces (loopback, for now), the connection tables and
@@ -32,6 +33,7 @@
 
 extern crate alloc;
 
+pub mod ether;
 pub mod raw;
 pub mod tcp;
 pub mod wire;
