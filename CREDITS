@@ -269,6 +269,15 @@ D: rust/kernel/block/mq and rust/kernel/configfs.rs.
 D: samples/rust/src/rust_configfs.rs: Linux 7.3.5's samples/rust/rust_configfs.rs,
 D: unchanged, built as a test of kestrel-rfl's configfs.
 
+N: Andy Fleming, Freescale Semiconductor, Maciej W. Rozycki and the other authors of Linux's PHY library
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/phy
+D: rust/kernel/src/net/phy.rs and net/phy/mdio.rs are translated in part
+D: (the generic Clause 22 and Clause 45 code, the state machine, link
+D: capabilities, bus scanning and indirect MMD access) from Linux 7.3.5's
+D: drivers/net/phy/phy_device.c, phy.c, phy-core.c, phy-c45.c,
+D: phy_caps.c and mdio_bus.c. Copyright (c) 2004 Freescale
+D: Semiconductor, Inc.; Copyright (c) 2006, 2007 Maciej W. Rozycki.
+
 N: David S. Miller, Solarflare Communications, Jeff Garzik and the other authors of Linux's MII, MDIO and ethtool headers
 D: rust/kernel/src/uapi.rs holds the constants of Linux 7.3.5's
 D: include/uapi/linux/mii.h, mdio.h and ethtool.h (GPL-2.0 WITH

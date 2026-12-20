@@ -27,6 +27,8 @@
 //! weight means it is done (`napi_complete_done`) and has turned the
 //! interrupts on again.
 
+pub mod phy;
+
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use rust_alloc::boxed::Box as HeapBox;

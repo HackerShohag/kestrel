@@ -19,6 +19,11 @@ const MAX_ERRNO: i32 = 4095;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Error(NonZeroI32);
 
+/// What a `#[vtable]` trait's default methods say when called: they are
+/// there to be overridden, and callers look at the `HAS_*` constants.
+pub const VTABLE_DEFAULT_ERROR: &str =
+    "This function must not be called, see the #[vtable] documentation.";
+
 /// The result of something that can fail with an [`Error`].
 pub type Result<T = (), E = Error> = core::result::Result<T, E>;
 
