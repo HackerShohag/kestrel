@@ -4,7 +4,8 @@
 
 //! Network drivers from Linux 7.3.5's `drivers/net` on `kestrel-rfl`, one
 //! module per Linux driver: virtio's network device (translated from C),
-//! on `kernel::net`.
+//! on `kernel::net`, and Linux's Rust PHY drivers (unchanged), on
+//! `kernel::net::phy`.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -13,8 +14,20 @@ extern crate alloc;
 
 pub mod virtio_net;
 
-/// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&virtio_net::THIS_MODULE];
+/// PHY drivers (`drivers/net/phy`).
+pub mod phy {
+    pub mod ax88796b_rust;
+    pub mod qt2025;
+}
 
+/// The modules of this crate, for the kernel to start.
+pub static MODULES: &[&kernel::ThisModule] = &[
+    &virtio_net::THIS_MODULE,
+    &phy::ax88796b_rust::THIS_MODULE,
+    &phy::qt2025::THIS_MODULE,
+];
+
+#[cfg(test)]
+mod phy_tests;
 #[cfg(test)]
 mod tests;

@@ -269,6 +269,16 @@ D: rust/kernel/block/mq and rust/kernel/configfs.rs.
 D: samples/rust/src/rust_configfs.rs: Linux 7.3.5's samples/rust/rust_configfs.rs,
 D: unchanged, built as a test of kestrel-rfl's configfs.
 
+N: FUJITA Tomonori and the other authors of Linux's Rust PHY abstractions and drivers
+E: fujita.tomonori@gmail.com
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/rust/kernel/net
+D: drivers/net/src/phy/ax88796b_rust.rs and qt2025.rs: Linux 7.3.5's
+D: drivers/net/phy/ax88796b_rust.rs and qt2025.rs (the latter also
+D: Copyright Tehuti Networks Ltd.), unchanged, built on kestrel-rfl's
+D: kernel::net::phy, which follows the API of his rust/kernel/net/phy.rs
+D: and rust/kernel/net/phy/reg.rs (reg.rs keeps Linux's text, with the
+D: calls into C replaced).
+
 N: Andy Fleming, Freescale Semiconductor, Maciej W. Rozycki and the other authors of Linux's PHY library
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/phy
 D: rust/kernel/src/net/phy.rs and net/phy/mdio.rs are translated in part
