@@ -85,7 +85,7 @@ fn device(
             image.requests.push((queue, kind, sector, len));
             let mut reply = reply;
             reply.push(image.fail.unwrap_or(0));
-            reply
+            Some(reply)
         }),
     });
     (fake, image)

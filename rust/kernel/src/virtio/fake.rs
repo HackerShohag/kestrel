@@ -11,8 +11,11 @@
 //! what the chain gives the device to read, and what that returns is
 //! written into the chain's writable buffers, through the IOMMU's view of
 //! DMA memory. The device then interrupts, at once, so requests complete
-//! before the driver's notification returns. It offers neither event
-//! indices nor indirect descriptors.
+//! before the driver's notification returns. A device with nothing to
+//! give yet (a network card's receive queue) leaves the chain for later;
+//! the test makes it look again with [`Fake::serve`], as if something had
+//! arrived, and changes its configuration with [`Fake::write_config`]. It
+//! offers neither event indices nor indirect descriptors.
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -33,8 +36,9 @@ use crate::sync::SpinLock;
 
 /// What the device does with one chain: given the queue's index, the
 /// bytes the chain lets it read and how many it lets it write, the bytes
-/// to write into its writable buffers.
-pub type Serve = Box<dyn Fn(u16, &[u8], usize) -> Vec<u8> + Send + Sync>;
+/// to write into its writable buffers; `None` leaves the chain, and the
+/// rest of the queue, for later.
+pub type Serve = Box<dyn Fn(u16, &[u8], usize) -> Option<Vec<u8>> + Send + Sync>;
 
 /// A device to simulate.
 pub struct Description {
@@ -64,9 +68,44 @@ pub struct Fake {
     notified: AtomicU32,
     resets: AtomicU32,
     pci: SpinLock<Option<(&'static pci::Bus, rust_alloc::string::String)>>,
+    /// Reports configuration changes; taken when the device is removed,
+    /// since it holds the device.
+    notifier: SpinLock<Option<super::ConfigNotifier>>,
 }
 
 impl Fake {
+    /// Serve queue `index` again, as if the device now had something for
+    /// it, and interrupt if it used a chain.
+    pub fn serve(&self, index: u16) {
+        let vq = self
+            .queues
+            .lock()
+            .iter()
+            .find(|vq| vq.index() == index)
+            .cloned();
+        if let Some(vq) = vq
+            && self.serve_queue(&vq) > 0
+        {
+            vq.interrupt();
+        }
+    }
+
+    /// Change the configuration space at `offset`, and report it.
+    pub fn write_config(&self, offset: usize, bytes: &[u8]) {
+        {
+            let mut config = self.config.lock();
+            for (i, byte) in bytes.iter().enumerate() {
+                if let Some(slot) = config.get_mut(offset + i) {
+                    *slot = *byte;
+                }
+            }
+        }
+        let notifier = self.notifier.lock().clone();
+        if let Some(notifier) = notifier {
+            notifier.config_changed();
+        }
+    }
+
     /// The features the driver side accepted.
     pub fn accepted(&self) -> u64 {
         *self.accepted.lock()
@@ -95,6 +134,7 @@ impl Fake {
     /// Remove the device, as hot-unplugging its PCI function would: its
     /// driver is unbound.
     pub fn remove(&self) {
+        drop(self.notifier.lock().take());
         if let Some((bus, name)) = self.pci.lock().take() {
             let name = crate::str::CString::try_from_str(&name).expect("a PCI name");
             bus.unbind(&name);
@@ -133,7 +173,9 @@ impl Fake {
                 i = read16(at + 14);
             }
             let room = writable.iter().map(|&(_, len)| len).sum();
-            let reply = (self.serve)(vq.index(), &read, room);
+            let Some(reply) = (self.serve)(vq.index(), &read, room) else {
+                return served;
+            };
             let mut written = 0;
             for (addr, len) in writable {
                 let part = &reply[written.min(reply.len())..(written + len).min(reply.len())];
@@ -311,7 +353,13 @@ impl pci::Driver for FakePci {
             pdev.set_master();
             let dev: &crate::device::Device<crate::device::Bound> = (**pdev).as_ref();
             *fake.dma.lock() = Some(DmaDevice::new(dev)?);
-            Registration::add(dev, DeviceId::new(device_type), Arc::new(Transport(fake)))
+            let registration = Registration::add(
+                dev,
+                DeviceId::new(device_type),
+                Arc::new(Transport(fake.clone())),
+            )?;
+            *fake.notifier.lock() = Some(registration.notifier());
+            Ok(registration)
         })
     }
 }
@@ -335,6 +383,7 @@ pub fn add(description: Description) -> Arc<Fake> {
         notified: AtomicU32::new(0),
         resets: AtomicU32::new(0),
         pci: SpinLock::__new(None),
+        notifier: SpinLock::__new(None),
     });
     WAITING
         .lock()
