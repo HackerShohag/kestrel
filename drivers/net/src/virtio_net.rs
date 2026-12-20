@@ -193,7 +193,7 @@ fn virtnet_receive(info: &VirtnetInfo, budget: usize) -> (Vec<Vec<u8>>, usize) {
             let len = len as usize;
             // receive_buf: a frame shorter than the header and an
             // Ethernet header is dropped.
-            if len < HDR_LEN + ETH_HLEN || len > HDR_LEN + GOOD_PACKET_LEN {
+            if !(HDR_LEN + ETH_HLEN..=HDR_LEN + GOOD_PACKET_LEN).contains(&len) {
                 pr_debug!("virtio_net: short packet {}\n", len);
             } else {
                 let mut frame = alloc::vec![0; len - HDR_LEN];
@@ -382,6 +382,21 @@ impl Driver for VirtioNet {
     }
 }
 
+/// A MAC address as Linux's `%pM` prints it: `52:54:00:12:34:56`.
+struct Mac<'a>(&'a [u8; ETH_ALEN]);
+
+impl kernel::fmt::Display for Mac<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (i, byte) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(":")?;
+            }
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 fn virtnet_probe(vdev: &Device<Core<'_>>) -> Result<VirtnetData> {
     // Configuration may specify what MAC to use. Otherwise random.
     let mac = if vdev.has_feature(VIRTIO_NET_F_MAC) {
@@ -390,7 +405,11 @@ fn virtnet_probe(vdev: &Device<Core<'_>>) -> Result<VirtnetData> {
         addr
     } else {
         let addr = eth_hw_addr_random(vdev.index());
-        dev_info!(vdev.as_ref(), "Assigned random MAC address {:02x?}\n", addr);
+        dev_info!(
+            vdev.as_ref(),
+            "Assigned random MAC address {}\n",
+            Mac(&addr)
+        );
         addr
     };
 
@@ -445,9 +464,9 @@ fn virtnet_probe(vdev: &Device<Core<'_>>) -> Result<VirtnetData> {
     let registration = register_netdev("eth%d", mac, ETH_DATA_LEN, info.clone())?;
     dev_info!(
         vdev.as_ref(),
-        "{}: {:02x?}\n",
+        "{}: {}\n",
         registration.device().name(),
-        mac
+        Mac(&mac)
     );
     *info.dev.lock() = Some(registration.device().clone());
     DEVICES.lock().insert(vdev.index(), info.clone());
