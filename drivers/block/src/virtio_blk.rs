@@ -490,7 +490,11 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
     let vqs = init_vq(vdev)?;
     // Default queue sizing is to fill the ring, but without indirect
     // descriptors a request takes two (or more) descriptors.
-    let queue_depth = (vqs[0].vq.num_free() / 2).max(1);
+    let mut queue_depth = vqs[0].vq.num_free();
+    if !vdev.has_feature(virtio::feature::RING_F_INDIRECT_DESC) {
+        queue_depth /= 2;
+    }
+    let queue_depth = queue_depth.max(1);
     let tag_set = Arc::pin_init(TagSet::new(vqs.len() as u32, queue_depth, 1), GFP_KERNEL)?;
     let lim = virtblk_read_limits(vdev);
     let write_cache = virtblk_get_cache_mode(vdev);
