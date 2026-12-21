@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
 
-use kestrel_blk::Completion;
+use kestrel_blk::{Completion, Data, Memory};
 
 use super::Operations;
 use super::tag_set::Tags;
@@ -54,6 +54,9 @@ pub(crate) struct Shared {
     tag: u32,
     tags: Arc<Tags>,
     data: SpinLock<Vec<u8>>,
+    /// A read's data in memory the driver lent, which goes back to the
+    /// submitter in place of `data`.
+    lent: SpinLock<Option<Data>>,
     done: Completion,
     stage: SpinLock<Stage>,
 }
@@ -79,6 +82,7 @@ impl Shared {
             tag,
             tags,
             data: SpinLock::__new(data),
+            lent: SpinLock::__new(None),
             done,
             stage: SpinLock::__new(Stage::Dispatching { dropped: false }),
         })
@@ -94,10 +98,13 @@ impl Shared {
             }
             *stage = Stage::Ended;
         }
-        let data = core::mem::take(&mut *self.data.lock());
+        let data = match self.lent.lock().take() {
+            Some(lent) => lent,
+            None => Data::from(core::mem::take(&mut *self.data.lock())),
+        };
         self.tags.put(self.tag);
         self.done
-            .complete(result.map(|()| data).map_err(crate::scsi::to_errno));
+            .complete_data(result.map(|()| data).map_err(crate::scsi::to_errno));
     }
 
     /// `queue_rq` returned: the request is the driver's now, or, if its
@@ -271,5 +278,21 @@ impl<T: Operations> Request<T> {
     /// the request has ended. `action` runs under a spin lock.
     pub fn with_data<R>(&self, action: impl FnOnce(&mut [u8]) -> R) -> R {
         action(&mut self.shared().data.lock())
+    }
+
+    /// Hand a read's data back in `memory` from `offset` on, instead of
+    /// in the request's own buffer: what the device read into a DMA
+    /// buffer goes to the submitter without a copy, and `memory` with
+    /// it, until the submitter lets go. Kestrel's alone; Linux's reads
+    /// land in the submitter's pages to begin with. `EINVAL` unless the
+    /// request is a read and `memory` holds all of its data there.
+    pub fn lend_data(&self, memory: Arc<dyn Memory>, offset: usize) -> Result {
+        if self.op() != ReqOp::Read {
+            return Err(crate::error::code::EINVAL);
+        }
+        let data = Data::lent(memory, offset, self.bytes() as usize)
+            .map_err(|_| crate::error::code::EINVAL)?;
+        *self.shared().lent.lock() = Some(data);
+        Ok(())
     }
 }

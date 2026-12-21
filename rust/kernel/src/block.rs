@@ -11,6 +11,9 @@
 
 pub mod mq;
 
+/// Memory a driver lends a read's data in ([`mq::Request::lend_data`]).
+pub use kestrel_blk::Memory;
+
 /// Sectors are 512 bytes: the unit of `capacity_sectors` and of a
 /// request's position, whatever the disk's logical block size.
 pub const SECTOR_SHIFT: u32 = 9;

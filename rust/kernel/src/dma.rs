@@ -265,6 +265,19 @@ impl<T: ?Sized> Coherent<T> {
     }
 }
 
+/// A DMA buffer can hold a read's data on its way to the block layer's
+/// reader ([`crate::block::mq::Request::lend_data`]).
+impl kestrel_blk::Memory for Coherent<[u8]> {
+    fn len(&self) -> usize {
+        self.size()
+    }
+
+    fn read(&self, offset: usize, bytes: &mut [u8]) {
+        self.read_bytes(offset, bytes)
+            .expect("kestrel_blk::Data reads only inside the memory");
+    }
+}
+
 impl<T: AsBytes + FromBytes> Coherent<T> {
     fn alloc(dev: &device::Device<Bound>, len: usize) -> Result<backend::Buffer> {
         Self::alloc_in(context(dev)?, dev, len)
