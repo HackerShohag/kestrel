@@ -11,7 +11,9 @@
 //! opens as a [`BlockFile`]. Reads and writes go through whole blocks: a
 //! write that covers part of one reads it first. The size `ioctl`s
 //! programs ask (`BLKGETSIZE64` and the rest) are answered by
-//! [`BlockFile::ioctl`]. A read-only disk does not open for writing
+//! [`BlockFile::ioctl`], those that take a range (`BLKDISCARD`,
+//! `BLKZEROOUT`) by [`BlockFile::range_ioctl`], and `fallocate` by
+//! [`BlockFile::fallocate`]. A read-only disk does not open for writing
 //! (`EACCES`, as Linux's `bdev_permission`).
 
 use alloc::collections::BTreeMap;
@@ -19,7 +21,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use kestrel_blk::{BLOCK_SIZE, Disk, genhd};
+use kestrel_blk::{BLOCK_SIZE, Disk, SECTOR_SIZE, ZeroFlags, genhd};
 use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_vfs::{Errno, FileType, Metadata, OpenFile, Result, Whence};
 
@@ -261,6 +263,128 @@ impl BlockFile {
         Ok(len)
     }
 
+    /// Whether it was opened for writing (`BLK_OPEN_WRITE`).
+    fn open_for_write(&self) -> bool {
+        self.node.options().write
+    }
+
+    /// Linux's `blk_validate_byte_range`: `len` bytes from `start` on,
+    /// whole logical blocks, inside the disk.
+    fn validate_byte_range(&self, start: u64, len: u64) -> Result<()> {
+        let mask = u64::from(self.logical_block_size.max(1)) - 1;
+        if (start | len) & mask != 0 || len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        match start.checked_add(len) {
+            Some(end) if end <= self.size() => Ok(()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// The `ioctl`s that take a range of two 64-bit numbers, start and
+    /// length in bytes, which `range` reads from the caller: `None` if
+    /// `request` is not one. As Linux's `blk_ioctl_discard`,
+    /// `blk_ioctl_zeroout` and `blk_ioctl_secure_erase`, checks included,
+    /// in their order. The disk has no page cache to drop.
+    pub fn range_ioctl(
+        &self,
+        request: u64,
+        range: impl FnOnce() -> Result<[u64; 2]>,
+    ) -> Option<Result<()>> {
+        const BLKDISCARD: u64 = 0x1277;
+        const BLKSECDISCARD: u64 = 0x127d;
+        const BLKZEROOUT: u64 = 0x127f;
+        Some(match request {
+            BLKDISCARD => (|| {
+                let [start, len] = range()?;
+                if self.disk.max_discard_sectors() == 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                if !self.open_for_write() {
+                    return Err(Errno::EBADF);
+                }
+                if self.disk.read_only() {
+                    return Err(Errno::EPERM);
+                }
+                self.validate_byte_range(start, len)?;
+                self.disk
+                    .issue_discard(start / SECTOR_SIZE, len / SECTOR_SIZE)
+            })(),
+            BLKZEROOUT => (|| {
+                if !self.open_for_write() {
+                    return Err(Errno::EBADF);
+                }
+                let [start, len] = range()?;
+                let end = start.wrapping_add(len).wrapping_sub(1);
+                if start % SECTOR_SIZE != 0
+                    || len % SECTOR_SIZE != 0
+                    || end >= self.size()
+                    || end < start
+                {
+                    return Err(Errno::EINVAL);
+                }
+                self.disk.issue_zeroout(
+                    start / SECTOR_SIZE,
+                    len / SECTOR_SIZE,
+                    ZeroFlags {
+                        nounmap: true,
+                        nofallback: false,
+                    },
+                )
+            })(),
+            // No disk Kestrel drives erases securely.
+            BLKSECDISCARD if !self.open_for_write() => Err(Errno::EBADF),
+            BLKSECDISCARD => Err(Errno::EOPNOTSUPP),
+            _ => return None,
+        })
+    }
+
+    /// `fallocate` on the device (Linux's `blkdev_fallocate`, after the
+    /// checks `vfs_fallocate` makes): zero a range, keeping the space
+    /// (`FALLOC_FL_ZERO_RANGE`) or not, and only with the device's own
+    /// write-zeroes (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`).
+    pub fn fallocate(&self, mode: u64, start: u64, len: u64) -> Result<()> {
+        const KEEP_SIZE: u64 = 0x01;
+        const PUNCH_HOLE: u64 = 0x02;
+        const ZERO_RANGE: u64 = 0x10;
+        const WRITE_ZEROES: u64 = 0x80;
+        if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE | WRITE_ZEROES) != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // Kestrel's disks never unmap what they zero
+        // (`bdev_write_zeroes_unmap_sectors`).
+        if mode & WRITE_ZEROES != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let size = self.size();
+        let mut len = len;
+        if start >= size {
+            return Err(Errno::EINVAL);
+        }
+        if start.saturating_add(len) > size {
+            if mode & KEEP_SIZE == 0 {
+                return Err(Errno::EINVAL);
+            }
+            len = size - start;
+        }
+        if (start | len) & (u64::from(self.logical_block_size.max(1)) - 1) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let flags = match mode {
+            ZERO_RANGE | 0x11 => ZeroFlags {
+                nounmap: true,
+                nofallback: false,
+            },
+            0x03 => ZeroFlags {
+                nounmap: false,
+                nofallback: true,
+            },
+            _ => return Err(Errno::EOPNOTSUPP),
+        };
+        self.disk
+            .issue_zeroout(start / SECTOR_SIZE, len / SECTOR_SIZE, flags)
+    }
+
     /// The block device `ioctl`s: `None` if `request` is not one.
     pub fn ioctl(&self, request: u64) -> Option<Result<u64>> {
         const BLKGETSIZE64: u64 = 0x8008_1272;
@@ -269,7 +393,10 @@ impl BlockFile {
         const BLKBSZGET: u64 = 0x8008_1270;
         const BLKFLSBUF: u64 = 0x1261;
         const BLKROGET: u64 = 0x125e;
+        const BLKDISCARDZEROES: u64 = 0x127c;
         Some(match request {
+            // Discarded blocks read as anything.
+            BLKDISCARDZEROES => Ok(0),
             BLKGETSIZE64 => Ok(self.size()),
             // In 512-byte sectors.
             BLKGETSIZE => Ok(self.size() / 512),

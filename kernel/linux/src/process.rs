@@ -4533,6 +4533,9 @@ impl Process {
                 const PUNCH_HOLE: u64 = 2;
                 const ZERO_RANGE: u64 = 0x10;
                 let (mode, offset, len) = (a[1], a[2] as i64, a[3] as i64);
+                // The descriptor first, as Linux looks it up before
+                // `vfs_fallocate`.
+                let file = self.files().get(a[0])?;
                 if offset < 0 || len <= 0 {
                     return Err(Errno::EINVAL);
                 }
@@ -4541,11 +4544,13 @@ impl Process {
                 if !matches!(mode, 0 | KEEP_SIZE | 0x3 | ZERO_RANGE | 0x11) {
                     return Err(Errno::EOPNOTSUPP);
                 }
-                self.size_within_limit((offset as u64).saturating_add(len as u64))?;
-                let file = self.files().get(a[0])?;
                 if file.access_mode() == 0 {
                     return Err(Errno::EBADF);
                 }
+                if let Some(block) = file.block_device() {
+                    return block.fallocate(mode, offset as u64, len as u64).map(|()| 0);
+                }
+                self.size_within_limit((offset as u64).saturating_add(len as u64))?;
                 let inode = file.vfs().ok_or(Errno::ENODEV)?.inode().clone();
                 if !inode.can_allocate() {
                     return Err(Errno::EOPNOTSUPP);
@@ -9729,6 +9734,20 @@ impl Process {
             let mut user = LockedMemory(&self.memory);
             return i2c.ioctl(request as u32, argument, &mut user);
         }
+        if let Some(block) = file.block_device() {
+            let range = || {
+                let mut raw = [0u8; 16];
+                self.memory().read(argument, &mut raw)?;
+                Ok([
+                    u64::from_le_bytes(raw[..8].try_into().expect("8 bytes")),
+                    u64::from_le_bytes(raw[8..].try_into().expect("8 bytes")),
+                ])
+            };
+            if let Some(answer) = block.range_ioctl(request, range) {
+                return answer.map(|()| 0);
+            }
+        }
+        const BLKDISCARDZEROES: u64 = 0x127c;
         if let Some(block) = file.block_device()
             && let Some(answer) = block.ioctl(request)
         {
@@ -9736,7 +9755,7 @@ impl Process {
             match request {
                 BLKFLSBUF => {}
                 // An int.
-                BLKSSZGET | BLKROGET => self
+                BLKSSZGET | BLKROGET | BLKDISCARDZEROES => self
                     .memory()
                     .write(argument, &(value as u32).to_le_bytes())?,
                 _ => self.memory().write(argument, &value.to_le_bytes())?,
