@@ -68,6 +68,12 @@ blkdiscard -o 1048576 -l 65536 /dev/vda && echo discarded
 dd if=/dev/vda bs=4096 count=17 skip=512 iflag=direct 2>/dev/null | md5sum
 ping -c 2 10.0.2.2
 wget -q -O - http://10.0.2.2:47815/big | md5sum
+ifconfig eth0 promisc
+ifconfig eth0 allmulti
+ifconfig eth0 hw ether 52:54:00:12:34:57
+sleep 1
+echo DIFFTRACE-QMP
+sleep 3
 echo DIFFTRACE-END
 poweroff -f
 ";
@@ -84,8 +90,15 @@ const EVENTS: &[&str] = &[
     "bdrv_co_pwrite_zeroes",
 ];
 
-/// The guest's MAC address on QEMU's user network.
+/// The guest's MAC address on QEMU's user network, and the one the
+/// workload gives it at the end.
 const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+const NEW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+
+/// What the workload prints when xtask is to ask QEMU, over QMP, for
+/// the card's receive filter (what the driver's commands set) and then
+/// to have the card ask for an announcement.
+const QMP_MARKER: &str = "DIFFTRACE-QMP";
 
 /// A register block of a modern virtio PCI device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -390,6 +403,38 @@ pub fn pcap_frames(bytes: &[u8]) -> Vec<&[u8]> {
     frames
 }
 
+/// The frames the guest sent after its last TCP segment (the
+/// announcement's), as text: ARP whole, the rest by type and size.
+pub fn guest_frames_after_tcp(frames: &[&[u8]]) -> Vec<String> {
+    let from_guest =
+        |frame: &[u8]| frame.len() >= 34 && (frame[6..12] == GUEST_MAC || frame[6..12] == NEW_MAC);
+    let tcp = |frame: &[u8]| u16::from_be_bytes([frame[12], frame[13]]) == 0x0800 && frame[23] == 6;
+    let start = frames
+        .iter()
+        .rposition(|frame| from_guest(frame) && tcp(frame))
+        .map_or(0, |at| at + 1);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    frames[start..]
+        .iter()
+        .filter(|frame| from_guest(frame))
+        .map(|frame| match u16::from_be_bytes([frame[12], frame[13]]) {
+            0x0806 => format!("arp {}", hex(frame)),
+            other => format!("ethertype {other:#06x} {} bytes", frame.len()),
+        })
+        .collect()
+}
+
+/// QEMU's answer to `query-rx-filter`, a line per field: what each
+/// driver's control commands left in the card.
+pub fn rx_filter_lines(answer: &str) -> Vec<String> {
+    answer
+        .split(['{', '}', '[', ']', ','])
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty() && *piece != "\"return\":")
+        .map(String::from)
+        .collect()
+}
+
 /// The frames the guest sent before its first TCP segment, as text: ARP
 /// whole; IPv4 with what each stack picks for itself masked (the
 /// identification, checksums, ICMP's identifier, sequence and data).
@@ -533,6 +578,8 @@ pub struct Run<'a> {
     pub trace: &'a Trace,
     pub frames: &'a [&'a [u8]],
     pub console: &'a str,
+    /// QEMU's answer to `query-rx-filter`.
+    pub rx_filter: &'a str,
 }
 
 /// Compare the records of a Linux run and a Kestrel run.
@@ -618,6 +665,18 @@ pub fn compare(linux_run: &Run<'_>, kestrel_run: &Run<'_>) -> Report {
         &guest_frames_before_tcp(kestrel_frames),
         true,
     );
+    report.section(
+        "virtio-net: the card's receive filter at the end",
+        &rx_filter_lines(linux_run.rx_filter),
+        &rx_filter_lines(kestrel_run.rx_filter),
+        true,
+    );
+    report.section(
+        "virtio-net: frames from the guest after TCP (the announcement)",
+        &guest_frames_after_tcp(linux_frames),
+        &guest_frames_after_tcp(kestrel_frames),
+        true,
+    );
     report
 }
 
@@ -664,9 +723,57 @@ fn initramfs(root: &Path, arch: Arch, path: &Path) -> Result<()> {
     fs::write(path, archive.finish()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Ask QEMU's monitor at `socket` for the card's receive filter, which
+/// goes into `out`, then have the card ask its driver for an
+/// announcement (one round).
+fn qmp(socket: &Path, out: &Path) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let failed = |e: std::io::Error| format!("QMP at {}: {e}", socket.display());
+    let mut stream = UnixStream::connect(socket).map_err(failed)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(failed)?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(failed)?);
+    let mut line = String::new();
+    // The greeting.
+    reader.read_line(&mut line).map_err(failed)?;
+    let mut ask = |command: &str| -> Result<String> {
+        stream
+            .write_all(format!("{command}\n").as_bytes())
+            .map_err(failed)?;
+        // Events come in between; the answer has `return` or `error`.
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).map_err(failed)? == 0 {
+                return Err(format!("QMP at {}: closed", socket.display()));
+            }
+            if line.starts_with("{\"return\"") {
+                return Ok(line.trim().to_string());
+            }
+            if line.starts_with("{\"error\"") {
+                return Err(format!("QMP: {command}: {}", line.trim()));
+            }
+        }
+    };
+    ask(r#"{"execute": "qmp_capabilities"}"#)?;
+    let filter = ask(r#"{"execute": "query-rx-filter"}"#)?;
+    ask(
+        r#"{"execute": "announce-self", "arguments": {"initial": 50, "max": 50, "rounds": 1, "step": 10}}"#,
+    )?;
+    fs::write(out, filter).map_err(|e| format!("{}: {e}", out.display()))
+}
+
 /// Boot `command` (a QEMU machine), its console into `console`, until it
-/// ends or `limit` passes.
-fn boot(mut command: Command, console: &Path, limit: Duration) -> Result<String> {
+/// ends or `limit` passes; when the workload says so, ask QEMU's monitor
+/// at `socket`, the receive filter going into `filter`.
+fn boot(
+    mut command: Command,
+    console: &Path,
+    limit: Duration,
+    socket: &Path,
+    filter: &Path,
+) -> Result<String> {
     let file = fs::File::create(console).map_err(|e| e.to_string())?;
     let mut child = command
         .stdin(Stdio::null())
@@ -675,11 +782,25 @@ fn boot(mut command: Command, console: &Path, limit: Duration) -> Result<String>
         .spawn()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
     let start = Instant::now();
+    let _ = fs::remove_file(filter);
+    let mut asked = false;
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
             break;
+        }
+        if !asked
+            && fs::read_to_string(console)
+                .unwrap_or_default()
+                .contains(QMP_MARKER)
+        {
+            asked = true;
+            if let Err(error) = qmp(socket, filter) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -693,8 +814,14 @@ fn boot(mut command: Command, console: &Path, limit: Duration) -> Result<String>
     Ok(text)
 }
 
-/// The QEMU options that record a run into `dir` as `name`.
+/// The QEMU options that record a run into `dir` as `name`, with a
+/// monitor socket there.
 fn recording(command: &mut Command, dir: &Path, name: &str) {
+    let socket = dir.join(format!("{name}.qmp"));
+    let _ = fs::remove_file(&socket);
+    command
+        .arg("-qmp")
+        .arg(format!("unix:{},server=on,wait=off", socket.display()));
     for event in EVENTS {
         command.args(["-trace", event]);
     }
@@ -766,7 +893,13 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         "xtask: booting Linux {} with the workload",
         crate::linux::VERSION
     );
-    let linux_console = boot(command, &dir.join("linux.console"), limit)?;
+    let linux_console = boot(
+        command,
+        &dir.join("linux.console"),
+        limit,
+        &dir.join("linux.qmp"),
+        &dir.join("linux.rxfilter"),
+    )?;
 
     // Kestrel.
     let kestrel_disk = dir.join("disk-kestrel.img");
@@ -778,7 +911,18 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let mut command = crate::qemu(options, &boot_from)?;
     recording(&mut command, &dir, "kestrel");
     println!("xtask: booting Kestrel with the workload");
-    let kestrel_console = boot(command, &dir.join("kestrel.console"), limit)?;
+    let kestrel_console = boot(
+        command,
+        &dir.join("kestrel.console"),
+        limit,
+        &dir.join("kestrel.qmp"),
+        &dir.join("kestrel.rxfilter"),
+    )?;
+    let filter = |name: &str| fs::read_to_string(dir.join(format!("{name}.rxfilter")));
+    let (linux_filter, kestrel_filter) = (
+        filter("linux").map_err(|e| format!("linux.rxfilter: {e}"))?,
+        filter("kestrel").map_err(|e| format!("kestrel.rxfilter: {e}"))?,
+    );
 
     let read = |name: &str| -> Result<(Trace, Vec<u8>)> {
         let trace = fs::read_to_string(dir.join(format!("{name}.trace")))
@@ -794,11 +938,13 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
             trace: &linux,
             frames: &linux_frames,
             console: &linux_console,
+            rx_filter: &linux_filter,
         },
         &Run {
             trace: &kestrel,
             frames: &kestrel_frames,
             console: &kestrel_console,
+            rx_filter: &kestrel_filter,
         },
     );
     let path: PathBuf = dir.join("report.txt");

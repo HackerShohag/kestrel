@@ -225,7 +225,49 @@ fn run(trace: &Trace) -> Run<'_> {
         trace,
         frames: &[],
         console: "",
+        rx_filter: "",
     }
+}
+
+#[test]
+fn the_receive_filter_is_a_line_per_field() {
+    let answer = r#"{"return": [{"promiscuous": true, "name": "net0", "main-mac": "52:54:00:12:34:57", "vlan-table": [], "multicast-table": ["01:00:5e:00:00:01"]}]}"#;
+    assert_eq!(
+        rx_filter_lines(answer),
+        [
+            r#""promiscuous": true"#,
+            r#""name": "net0""#,
+            r#""main-mac": "52:54:00:12:34:57""#,
+            r#""vlan-table":"#,
+            r#""multicast-table":"#,
+            r#""01:00:5e:00:00:01""#,
+        ]
+    );
+}
+
+#[test]
+fn the_frames_after_tcp_are_the_announcement() {
+    let frame = |source: [u8; 6], ethertype: u16, protocol: u8| {
+        let mut bytes = vec![0xffu8; 6];
+        bytes.extend(source);
+        bytes.extend(ethertype.to_be_bytes());
+        bytes.resize(60, 0);
+        bytes[23] = protocol;
+        bytes
+    };
+    let guest = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let new = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+    let host = [0x52, 0x55, 10, 0, 2, 2];
+    let frames = [
+        frame(guest, 0x0806, 0),
+        frame(guest, 0x0800, 6),
+        frame(host, 0x0806, 0),
+        frame(new, 0x0806, 0),
+    ];
+    let frames: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    let after = guest_frames_after_tcp(&frames);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].starts_with("arp ffffffffffff525400123457"));
 }
 
 #[test]
