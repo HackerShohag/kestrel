@@ -30,6 +30,8 @@ struct Image {
     requests: Vec<(u16, u32, u64, usize)>,
     /// Status to answer with instead of success.
     fail: Option<u8>,
+    /// Answer without a status at all.
+    silent: bool,
     /// Discard and write-zeroes ranges by (type, sector, sectors, flags).
     ranges: Vec<(u32, u64, u32, u32)>,
 }
@@ -66,6 +68,7 @@ fn device_with_rings(
         bytes: vec![0; sectors as usize * 512],
         requests: Vec::new(),
         fail: None,
+        silent: false,
         ranges: Vec::new(),
     }));
     let mut config = vec![0u8; 64];
@@ -118,7 +121,9 @@ fn device_with_rings(
             };
             image.requests.push((queue, kind, sector, len));
             let mut reply = reply;
-            reply.push(image.fail.unwrap_or(0));
+            if !image.silent {
+                reply.push(image.fail.unwrap_or(0));
+            }
             Some(reply)
         }),
     });
@@ -174,6 +179,24 @@ fn a_virtio_disk_is_read_written_and_flushed() {
         "VIRTIO_BLK_S_UNSUPP"
     );
     image.lock().fail = None;
+    // Buffers are kept for later requests, with the last one's status in
+    // them: without a status of its own a request has failed.
+    image.lock().silent = true;
+    assert_eq!(disk.read(7, 1), Err(kestrel_vfs::Errno::EIO), "no status");
+    image.lock().silent = false;
+
+    // A read's data stays in its DMA buffer until the reader lets go, and
+    // no later request has the buffer meanwhile.
+    let held = disk.read_data(7, 1).unwrap();
+    disk.write(7, vec![0x5a; BLOCK_SIZE]).unwrap();
+    for _ in 0..4 {
+        assert_eq!(disk.read(7, 1).unwrap(), vec![0x5a; BLOCK_SIZE]);
+    }
+    let mut out = vec![0; BLOCK_SIZE];
+    held.copy_to(0, &mut out).unwrap();
+    assert_eq!(out, vec![0x3c; BLOCK_SIZE], "the held read kept its data");
+    drop(held);
+    assert_eq!(disk.read(7, 1).unwrap(), vec![0x5a; BLOCK_SIZE]);
 
     fake.remove();
     assert!(

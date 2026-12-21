@@ -105,11 +105,91 @@ const VQ_NAMES: [&CStr; 16] = [
 /// Disk indices in use (Linux's `vd_index_ida`).
 static VD_INDEX_IDA: SpinLock<BTreeSet<u32>> = SpinLock::__new(BTreeSet::new());
 
+/// How many bytes of finished requests' buffers a disk keeps for the
+/// next ones.
+const POOL_BYTES: usize = 8 << 20;
+
+/// DMA buffers of finished requests, still mapped for the device, kept
+/// for the next requests of the same size: allocating, zeroing, mapping
+/// and, after the request, unmapping and flushing the IOMMU for each one
+/// costs more than the transfer of a small one. Kestrel's alone: Linux
+/// maps the request's own pages instead, which Kestrel's devices may not
+/// reach. A buffer the device has had holds only this disk's data.
+struct BufferPool {
+    free: SpinLock<(Vec<Coherent<[u8]>>, usize)>,
+}
+
+impl BufferPool {
+    /// A buffer of `size` bytes (a whole number of pages): one kept, or a
+    /// new one.
+    fn get(pool: &alloc::sync::Arc<BufferPool>, vdev: &Device, size: usize) -> Result<Buffer> {
+        let kept = {
+            let mut free = pool.free.lock();
+            let (buffers, bytes) = &mut *free;
+            let found = buffers.iter().position(|buffer| buffer.size() == size);
+            found.map(|at| {
+                *bytes -= size;
+                buffers.swap_remove(at)
+            })
+        };
+        let buffer = match kept {
+            Some(buffer) => buffer,
+            None => vdev.dma().zeroed_slice::<u8>(size).map_err(|_| ENOMEM)?,
+        };
+        Ok(Buffer {
+            buffer: Some(buffer),
+            pool: alloc::sync::Arc::downgrade(pool),
+        })
+    }
+
+    fn put(&self, buffer: Coherent<[u8]>) {
+        let mut free = self.free.lock();
+        let (buffers, bytes) = &mut *free;
+        if *bytes + buffer.size() <= POOL_BYTES {
+            *bytes += buffer.size();
+            buffers.push(buffer);
+        }
+    }
+}
+
+/// A request's buffer, which goes back to its pool when the last holder
+/// (the driver, or for a read the reader it was lent to) lets go.
+struct Buffer {
+    buffer: Option<Coherent<[u8]>>,
+    pool: alloc::sync::Weak<BufferPool>,
+}
+
+impl core::ops::Deref for Buffer {
+    type Target = Coherent<[u8]>;
+
+    fn deref(&self) -> &Coherent<[u8]> {
+        self.buffer.as_ref().expect("held until dropped")
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let (Some(buffer), Some(pool)) = (self.buffer.take(), self.pool.upgrade()) {
+            pool.put(buffer);
+        }
+    }
+}
+
+impl kernel::block::Memory for Buffer {
+    fn len(&self) -> usize {
+        self.size()
+    }
+
+    fn read(&self, offset: usize, bytes: &mut [u8]) {
+        kernel::block::Memory::read(&**self, offset, bytes);
+    }
+}
+
 /// A request the device has: its buffer, and the request to end.
 struct VirtblkReq {
     rq: ARef<Request<VirtioBlk>>,
     /// Header, data (or a discard's range) and status, in that order.
-    buffer: Coherent<[u8]>,
+    buffer: Buffer,
     /// How long the data part is.
     data_len: usize,
 }
@@ -135,6 +215,7 @@ struct VirtioBlkQueues {
     max_segment_size: u32,
     /// Most data segments in a request (`max_segments`).
     max_segments: u32,
+    pool: alloc::sync::Arc<BufferPool>,
 }
 
 /// The driver's data for a device.
@@ -212,11 +293,7 @@ fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Resul
         ReqOp::Discard | ReqOp::WriteZeroes => {
             virtblk_setup_discard_write_zeroes(req, buffer, unmap)?
         }
-        ReqOp::Write => {
-            let mut data = alloc::vec![0; req.bytes() as usize];
-            req.with_data(|bytes| data.copy_from_slice(bytes));
-            buffer.write_bytes(OUT_HDR_LEN, &data)?;
-        }
+        ReqOp::Write => req.with_data(|bytes| buffer.write_bytes(OUT_HDR_LEN, bytes))?,
         ReqOp::Read | ReqOp::Flush => {}
     }
     Ok(out)
@@ -272,14 +349,15 @@ fn virtblk_request_done(vbr: VirtblkReq) {
         .buffer
         .read_bytes(OUT_HDR_LEN + bytes, &mut status)
         .and_then(|()| virtblk_result(status[0]));
-    if result.is_ok() && vbr.rq.op() == ReqOp::Read {
-        let mut data = alloc::vec![0; bytes];
-        result = vbr.buffer.read_bytes(OUT_HDR_LEN, &mut data);
-        vbr.rq.with_data(|into| into.copy_from_slice(&data));
-    }
     let VirtblkReq { rq, buffer, .. } = vbr;
-    // The device has let go of the buffer.
-    drop(buffer);
+    if result.is_ok() && rq.op() == ReqOp::Read {
+        // The data stays where the device put it, and goes to the reader
+        // with the buffer.
+        result = rq.lend_data(alloc::sync::Arc::new(buffer), OUT_HDR_LEN);
+    } else {
+        // The device has let go of the buffer.
+        drop(buffer);
+    }
     if Request::end(rq, result).is_err() {
         pr_err!("virtio_blk: a request is still referenced at its end\n");
     }
@@ -321,11 +399,11 @@ impl Operations for VirtioBlk {
         let qid = rq.hw_queue() as usize;
         let vq = queues.vqs.get(qid).ok_or(EIO)?;
         let data_len = virtblk_data_len(&rq);
-        let buffer = queues
-            .vdev
-            .dma()
-            .zeroed_slice::<u8>(OUT_HDR_LEN + data_len + 1)
-            .map_err(|_| ENOMEM)?;
+        let size = (OUT_HDR_LEN + data_len + 1).next_multiple_of(4096);
+        let buffer = BufferPool::get(&queues.pool, &queues.vdev, size)?;
+        // A kept buffer has the last request's status: the device writes
+        // this one's, and until it does the request has failed.
+        buffer.write_bytes(OUT_HDR_LEN + data_len, &[0xff])?;
         let out = virtblk_setup_cmd(&rq, &buffer)?;
         let data = virtblk_map_data(&queues, &buffer, data_len)?;
         let tag = rq.tag() as usize;
@@ -610,6 +688,9 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
             vqs,
             max_segment_size: lim.max_segment_size,
             max_segments: lim.max_segments,
+            pool: alloc::sync::Arc::new(BufferPool {
+                free: SpinLock::__new((Vec::new(), 0)),
+            }),
         },
         GFP_KERNEL,
     )?;
