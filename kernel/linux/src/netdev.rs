@@ -38,6 +38,9 @@ pub const SIOCSIFMTU: u32 = 0x8922;
 pub const SIOCGIFHWADDR: u32 = 0x8927;
 pub const SIOCGIFINDEX: u32 = 0x8933;
 pub const SIOCGIFTXQLEN: u32 = 0x8942;
+pub const SIOCSIFHWADDR: u32 = 0x8924;
+pub const SIOCADDMULTI: u32 = 0x8931;
+pub const SIOCDELMULTI: u32 = 0x8932;
 pub const SIOCADDRT: u32 = 0x890b;
 pub const SIOCDELRT: u32 = 0x890c;
 
@@ -74,6 +77,9 @@ pub fn is_interface_request(request: u32) -> bool {
             | SIOCGIFMTU
             | SIOCSIFMTU
             | SIOCGIFHWADDR
+            | SIOCSIFHWADDR
+            | SIOCADDMULTI
+            | SIOCDELMULTI
             | SIOCGIFINDEX
             | SIOCGIFTXQLEN
     )
@@ -136,8 +142,13 @@ pub fn answer(
             union[..16].fill(0);
             union[..2].copy_from_slice(&ARPHRD_LOOPBACK.to_le_bytes());
         }
-        SIOCSIFFLAGS | SIOCSIFADDR if !privileged => return Err(Errno::EPERM),
+        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFHWADDR | SIOCADDMULTI | SIOCDELMULTI if !privileged => {
+            return Err(Errno::EPERM);
+        }
         SIOCSIFFLAGS => set_up(u16::from_le_bytes([union[0], union[1]]) & IFF_UP != 0),
+        // Loopback has no `ndo_set_mac_address` and no `ndo_set_rx_mode`.
+        SIOCSIFHWADDR => return Err(Errno::EOPNOTSUPP),
+        SIOCADDMULTI | SIOCDELMULTI => return Err(Errno::EINVAL),
         SIOCSIFADDR => {
             if union[..2] != AF_INET.to_le_bytes() || union[4..8] != ADDRESS {
                 return Err(Errno::EOPNOTSUPP);
@@ -170,7 +181,10 @@ pub fn configuration(stack: &Stack) -> alloc::vec::Vec<u8> {
 }
 
 const IFF_BROADCAST: u16 = 0x2;
+const IFF_PROMISC: u16 = 0x100;
+const IFF_ALLMULTI: u16 = 0x200;
 const IFF_MULTICAST: u16 = 0x1000;
+const AF_UNSPEC: u16 = 0;
 const ARPHRD_ETHER: u16 = 1;
 
 /// The name of the interface numbered `index` in `stack`.
@@ -196,7 +210,14 @@ pub fn answer_ethernet(
 ) -> Result<()> {
     let setting = matches!(
         request,
-        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFNETMASK | SIOCSIFBRDADDR | SIOCSIFMTU
+        SIOCSIFFLAGS
+            | SIOCSIFADDR
+            | SIOCSIFNETMASK
+            | SIOCSIFBRDADDR
+            | SIOCSIFMTU
+            | SIOCSIFHWADDR
+            | SIOCADDMULTI
+            | SIOCDELMULTI
     );
     if setting && !privileged {
         return Err(Errno::EPERM);
@@ -218,9 +239,40 @@ pub fn answer_ethernet(
             if interface.is_running() {
                 flags |= IFF_RUNNING;
             }
+            let (promisc, allmulti) = interface.receive_flags();
+            if promisc {
+                flags |= IFF_PROMISC;
+            }
+            if allmulti {
+                flags |= IFF_ALLMULTI;
+            }
             union[..2].copy_from_slice(&flags.to_le_bytes());
         }
-        SIOCSIFFLAGS => interface.set_up(u16::from_le_bytes([union[0], union[1]]) & IFF_UP != 0),
+        SIOCSIFFLAGS => {
+            let flags = u16::from_le_bytes([union[0], union[1]]);
+            interface.change_flags(
+                flags & IFF_UP != 0,
+                flags & IFF_PROMISC != 0,
+                flags & IFF_ALLMULTI != 0,
+            );
+        }
+        SIOCSIFHWADDR => {
+            if union[..2] != ARPHRD_ETHER.to_le_bytes() {
+                return Err(Errno::EINVAL);
+            }
+            interface.set_mac(union[2..8].try_into().expect("6 bytes"))?;
+        }
+        SIOCADDMULTI | SIOCDELMULTI => {
+            if union[..2] != AF_UNSPEC.to_le_bytes() {
+                return Err(Errno::EINVAL);
+            }
+            let mac = union[2..8].try_into().expect("6 bytes");
+            if request == SIOCADDMULTI {
+                interface.add_multicast(mac, true);
+            } else {
+                interface.delete_multicast(mac, true)?;
+            }
+        }
         SIOCGIFADDR | SIOCGIFNETMASK | SIOCGIFBRDADDR => {
             let own = interface.address().ok_or(Errno::EADDRNOTAVAIL)?;
             let value = match request {
@@ -445,6 +497,29 @@ pub fn device_table(stack: &Stack) -> String {
     out
 }
 
+/// `/proc/net/dev_mcast`: each interface's multicast addresses, with how
+/// many added each and whether a program did, as Linux prints them.
+pub fn multicast_table(stack: &Stack) -> String {
+    let mut out = String::new();
+    for interface in stack.interfaces() {
+        for (mac, users, global) in interface.multicast() {
+            let _ = write!(
+                out,
+                "{:<4} {:<15} {:<5} {:<5} ",
+                interface.index(),
+                interface.name(),
+                users,
+                u8::from(global)
+            );
+            for byte in mac {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// `/proc/net/arp`: the neighbours each interface knows.
 pub fn arp_table(stack: &Stack) -> String {
     let mut out = String::from(
@@ -573,6 +648,118 @@ mod tests {
         );
         let interface = stack.attach("eth0", Arc::new(Card));
         (stack, interface)
+    }
+
+    /// A card whose address changes, and which keeps its receive modes.
+    struct Changing {
+        mac: kestrel_core::sync::SpinLock<[u8; 6]>,
+        modes: kestrel_core::sync::SpinLock<alloc::vec::Vec<kestrel_net::RxMode>>,
+    }
+
+    impl kestrel_net::Link for Changing {
+        fn transmit(&self, _frame: alloc::vec::Vec<u8>) {}
+        fn mac(&self) -> [u8; 6] {
+            *self.mac.lock()
+        }
+        fn set_rx_mode(&self, mode: &kestrel_net::RxMode) {
+            self.modes.lock().push(mode.clone());
+        }
+        fn set_mac(&self, mac: [u8; 6], _up: bool) -> Result<()> {
+            *self.mac.lock() = mac;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn promiscuity_multicast_and_the_hardware_address_as_ifconfig_sets_them() {
+        let (stack, plain) = stack_with_card();
+        let card = Arc::new(Changing {
+            mac: kestrel_core::sync::SpinLock::new([0x52, 0x54, 0, 0x12, 0x34, 0x56]),
+            modes: kestrel_core::sync::SpinLock::new(alloc::vec::Vec::new()),
+        });
+        let eth1 = stack.attach("eth1", card.clone());
+        let ask = |request, ifreq: &mut [u8; IFREQ_SIZE], privileged| {
+            answer_ethernet(request, ifreq, privileged, &stack, &eth1)
+        };
+        let with_flags = |flags: u16| {
+            let mut ifreq = named(b"eth1");
+            ifreq[16..18].copy_from_slice(&flags.to_le_bytes());
+            ifreq
+        };
+        // `ifconfig eth1 up promisc`: up first, then promiscuous.
+        ask(SIOCSIFFLAGS, &mut with_flags(IFF_UP | IFF_PROMISC), true).unwrap();
+        let promisc: alloc::vec::Vec<bool> = card.modes.lock().iter().map(|m| m.promisc).collect();
+        assert_eq!(promisc, [false, false, true]);
+        let mut flags = named(b"eth1");
+        ask(SIOCGIFFLAGS, &mut flags, false).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([flags[16], flags[17]]),
+            IFF_UP | IFF_BROADCAST | IFF_MULTICAST | IFF_RUNNING | IFF_PROMISC
+        );
+        // The same flags again: the card hears the mode once more.
+        card.modes.lock().clear();
+        ask(SIOCSIFFLAGS, &mut with_flags(IFF_UP | IFF_PROMISC), true).unwrap();
+        assert_eq!(card.modes.lock().len(), 1);
+        ask(SIOCSIFFLAGS, &mut with_flags(IFF_UP | IFF_ALLMULTI), true).unwrap();
+        assert_eq!(eth1.receive_flags(), (false, true));
+        // `ip maddr add`: SIOCADDMULTI with AF_UNSPEC.
+        let group = |family: u16| {
+            let mut ifreq = named(b"eth1");
+            ifreq[16..18].copy_from_slice(&family.to_le_bytes());
+            ifreq[18..24].copy_from_slice(&[0x01, 0x00, 0x5e, 0x7f, 0x00, 0x02]);
+            ifreq
+        };
+        assert_eq!(
+            ask(SIOCADDMULTI, &mut group(AF_UNSPEC), false),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            ask(SIOCADDMULTI, &mut group(AF_INET), true),
+            Err(Errno::EINVAL)
+        );
+        ask(SIOCADDMULTI, &mut group(AF_UNSPEC), true).unwrap();
+        ask(SIOCADDMULTI, &mut group(AF_UNSPEC), true).unwrap();
+        assert_eq!(
+            card.modes.lock().last().unwrap().multicast,
+            [[0x01, 0x00, 0x5e, 0, 0, 1], [0x01, 0x00, 0x5e, 0x7f, 0, 2]]
+        );
+        assert_eq!(
+            multicast_table(&stack),
+            "3    eth1            1     0     01005e000001\n\
+             3    eth1            1     1     01005e7f0002\n"
+        );
+        ask(SIOCDELMULTI, &mut group(AF_UNSPEC), true).unwrap();
+        assert_eq!(
+            ask(SIOCDELMULTI, &mut group(AF_UNSPEC), true),
+            Err(Errno::ENOENT)
+        );
+        // `ifconfig eth1 hw ether 52:54:00:12:34:57`.
+        let mut hwaddr = named(b"eth1");
+        hwaddr[16..18].copy_from_slice(&ARPHRD_ETHER.to_le_bytes());
+        hwaddr[18..24].copy_from_slice(&[0x52, 0x54, 0, 0x12, 0x34, 0x57]);
+        ask(SIOCSIFHWADDR, &mut hwaddr, true).unwrap();
+        assert_eq!(eth1.mac(), [0x52, 0x54, 0, 0x12, 0x34, 0x57]);
+        let mut wrong = hwaddr;
+        wrong[16..18].copy_from_slice(&AF_INET.to_le_bytes());
+        assert_eq!(ask(SIOCSIFHWADDR, &mut wrong, true), Err(Errno::EINVAL));
+        // A card that cannot change its address says so.
+        assert_eq!(
+            answer_ethernet(SIOCSIFHWADDR, &mut hwaddr, true, &stack, &plain),
+            Err(Errno::EOPNOTSUPP)
+        );
+        // Loopback has neither.
+        let mut lo = named(b"lo");
+        assert_eq!(
+            answer(SIOCSIFHWADDR, &mut lo, true, true, |_| {}),
+            Err(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(
+            answer(SIOCADDMULTI, &mut lo, true, true, |_| {}),
+            Err(Errno::EINVAL)
+        );
+        // Down, the stack's own group goes.
+        ask(SIOCSIFFLAGS, &mut with_flags(0), true).unwrap();
+        assert_eq!(multicast_table(&stack), "");
     }
 
     fn with_address(request: &[u8], address: [u8; 4]) -> [u8; IFREQ_SIZE] {

@@ -125,7 +125,7 @@ pub fn sys_number(directory: &str, name: &str) -> Option<u64> {
 const SYSV_IPC: [&str; 3] = ["msg", "sem", "shm"];
 
 /// `/proc/net`: the reader's network namespace's tables (see `netdev`).
-const NET: [&str; 3] = ["arp", "dev", "route"];
+const NET: [&str; 4] = ["arp", "dev", "dev_mcast", "route"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Node {
@@ -365,6 +365,7 @@ impl ProcInode {
                 out = match NET[index] {
                     "arp" => crate::netdev::arp_table(&stack),
                     "dev" => crate::netdev::device_table(&stack),
+                    "dev_mcast" => crate::netdev::multicast_table(&stack),
                     _ => crate::netdev::route_table(&stack),
                 }
             }
