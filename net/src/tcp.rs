@@ -20,9 +20,11 @@
 //! algorithm, `TCP_CORK` and `MSG_MORE`; the receiver's silly window
 //! avoidance (RFC 1122); probes into a closed window; keepalive probes;
 //! orderly close with `FIN` and `TIME_WAIT`; resets; timestamps (RFC
-//! 7323), for round-trip times and to drop old duplicates (PAWS).
+//! 7323), for round-trip times and to drop old duplicates (PAWS);
+//! D-SACK (RFC 2883) both ways, undoing a window cut that a D-SACK shows
+//! was for nothing, as Linux does.
 //!
-//! Left out: D-SACK, the rescue
+//! Left out: the rescue
 //! retransmission of RFC 6675, RACK, ECN, and growing the buffers by
 //! themselves (Linux's autotuning).
 
@@ -209,6 +211,15 @@ pub struct Tcb {
     /// Where the latest out-of-order segment went: its block is the first
     /// SACK block.
     latest_block: Option<u32>,
+    /// Data that arrived again, for the next acknowledgement's first SACK
+    /// block (a D-SACK, RFC 2883).
+    dsack: Option<(u32, u32)>,
+    /// The window and threshold before the latest cut, while it may yet
+    /// turn out to have been for nothing, and the segments sent again
+    /// since that the peer has not reported twice (Linux's `undo_marker`,
+    /// `prior_cwnd`, `prior_ssthresh` and `undo_retrans`).
+    undo: Option<(u32, usize, usize)>,
+    undo_retrans: u32,
     /// What the peer said it holds beyond `snd_una`: blocks in order,
     /// apart.
     scoreboard: Vec<(u32, u32)>,
@@ -246,9 +257,11 @@ pub struct Tcb {
     /// since.
     last_heard: Duration,
     probes: u32,
-    /// Segments sent again, and retransmission timeouts.
+    /// Segments sent again, retransmission timeouts, and window cuts
+    /// undone.
     retransmitted: u64,
     timeouts: u64,
+    undone: u64,
     /// Why the connection ended, if it did not end well.
     pub error: Option<Errno>,
 }
@@ -296,6 +309,9 @@ impl Tcb {
             out_of_order: Vec::new(),
             out_of_order_fin: None,
             latest_block: None,
+            dsack: None,
+            undo: None,
+            undo_retrans: 0,
             scoreboard: Vec::new(),
             fin_queued: false,
             fin_seq: None,
@@ -322,6 +338,7 @@ impl Tcb {
             probes: 0,
             retransmitted: 0,
             timeouts: 0,
+            undone: 0,
             error: None,
         }
     }
@@ -485,6 +502,7 @@ impl Tcb {
         if flags & ACK != 0 {
             segment.ack = self.rcv_nxt;
             segment.sack = self.sack_blocks();
+            self.dsack = None;
             self.rcv_adv = edge;
             self.rcv_wup = self.rcv_nxt;
             self.unacked = 0;
@@ -525,8 +543,13 @@ impl Tcb {
     /// The SACK blocks to send: the block of the latest out-of-order
     /// segment first, then the others in order (RFC 2018).
     fn sack_blocks(&self) -> Vec<(u32, u32)> {
-        if !self.sack_ok || self.out_of_order.is_empty() {
+        if !self.sack_ok {
             return Vec::new();
+        }
+        // A duplicate goes first, once (RFC 2883 4).
+        let dsack = self.dsack.into_iter();
+        if self.out_of_order.is_empty() {
+            return dsack.collect();
         }
         let blocks = self
             .out_of_order
@@ -537,8 +560,8 @@ impl Tcb {
                 .clone()
                 .find(|&(start, end)| at_or_before(start, seq) && before(seq, end))
         });
-        latest
-            .into_iter()
+        dsack
+            .chain(latest)
             .chain(blocks.filter(|&block| Some(block) != latest))
             .take(MAX_SACK_BLOCKS)
             .collect()
@@ -704,6 +727,7 @@ impl Tcb {
         let offset = seq.wrapping_sub(self.snd_una) as usize;
         let fin_out = self.fin_seq.filter(|&fin| before(fin, self.snd_max));
         self.retransmitted += 1;
+        self.undo_retrans += u32::from(self.undo.is_some());
         if offset < self.send.len() {
             let len = len.min(self.send.len() - offset);
             let payload: Vec<u8> = self.send.range(offset..offset + len).copied().collect();
@@ -794,6 +818,7 @@ impl Tcb {
             // Below `snd_max` it went before: after a timeout, going back.
             if before(seq, self.snd_max) {
                 self.retransmitted += 1;
+                self.undo_retrans += u32::from(self.undo.is_some());
             }
             if before(self.snd_max, self.snd_nxt) {
                 // New data: time it if nothing else is timed.
@@ -858,6 +883,11 @@ impl Tcb {
     /// ran out (Linux's `tcpi_total_retrans` and `tcpi_retransmits`).
     pub fn retransmissions(&self) -> (u64, u64) {
         (self.retransmitted, self.timeouts)
+    }
+
+    /// How many window cuts D-SACKs showed were for nothing, and undid.
+    pub fn undone(&self) -> u64 {
+        self.undone
     }
 
     /// The smoothed round-trip time and its variation, once measured.
@@ -934,6 +964,39 @@ impl Tcb {
         out
     }
 
+    /// The window is about to be cut: remember it, in case the cut turns
+    /// out to be for nothing (Linux's `tcp_init_undo`).
+    fn start_undo(&mut self) {
+        let ssthresh = self.ssthresh.max(self.cwnd / 4 * 3);
+        self.undo = Some((self.snd_una, self.cwnd, ssthresh));
+        self.undo_retrans = 0;
+    }
+
+    /// The peer got `[start, end)` twice (a D-SACK, RFC 2883). When that
+    /// is data we sent again since the last cut, one retransmission fewer
+    /// was needed; once none was, the cut was for nothing and is undone
+    /// (Linux's `tcp_try_undo_dsack`, RFC 3708).
+    fn take_dsack(&mut self, start: u32, end: u32) {
+        let Some((marker, cwnd, ssthresh)) = self.undo else {
+            return;
+        };
+        if !before(start, end)
+            || before(start, marker)
+            || before(self.snd_max, end)
+            || self.undo_retrans == 0
+        {
+            return;
+        }
+        let segments = (end.wrapping_sub(start) as usize).div_ceil(self.mss) as u32;
+        self.undo_retrans = self.undo_retrans.saturating_sub(segments);
+        if self.undo_retrans == 0 {
+            self.cwnd = self.cwnd.max(cwnd);
+            self.ssthresh = self.ssthresh.max(ssthresh);
+            self.undo = None;
+            self.undone += 1;
+        }
+    }
+
     /// Take the peer's SACK blocks into the scoreboard; blocks outside
     /// what is in flight are ignored.
     fn take_sack(&mut self, blocks: &[(u32, u32)]) {
@@ -985,6 +1048,7 @@ impl Tcb {
                     && before(self.recover, self.snd_una.wrapping_add(1))
                 {
                     // Fast retransmit (RFC 5681 3.2, RFC 6675 5).
+                    self.start_undo();
                     let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
                     self.ssthresh = (in_flight / 2).max(2 * self.mss);
                     self.recovery = Some(self.snd_max);
@@ -1012,6 +1076,7 @@ impl Tcb {
         let end = start + data.len();
         let mut pieces = Vec::new();
         let mut at = start;
+        let mut reported = false;
         for (block, kept) in &self.out_of_order {
             let (block_start, block_end) = (rel(*block, base), rel(*block, base) + kept.len());
             if block_end <= at {
@@ -1019,6 +1084,14 @@ impl Tcb {
             }
             if block_start >= end {
                 break;
+            }
+            if !reported {
+                // The first part already held is reported as a duplicate
+                // (Linux's `tcp_data_queue_ofo`).
+                reported = true;
+                let from = block_start.max(start);
+                let to = block_end.min(end);
+                self.dsack = Some((base.wrapping_add(from as u32), base.wrapping_add(to as u32)));
             }
             if block_start > at {
                 pieces.push((at, block_start));
@@ -1108,6 +1181,10 @@ impl Tcb {
         let end = segment.seq.wrapping_add(payload.len() as u32);
         if at_or_before(segment.seq, self.rcv_nxt) {
             let skip = (self.rcv_nxt.wrapping_sub(segment.seq) as usize).min(payload.len());
+            if skip > 0 {
+                // Some of it came before (Linux's `tcp_dsack_set`).
+                self.dsack = Some((segment.seq, segment.seq.wrapping_add(skip as u32)));
+            }
             let room = edge.wrapping_sub(self.rcv_nxt) as usize;
             let new = &payload[skip..];
             let take = new.len().min(room);
@@ -1258,6 +1335,18 @@ impl Tcb {
             && self.snd_una != self.snd_max
             && self.state != State::SynReceived;
         let sacked_before = self.sacked(self.snd_una, self.snd_max);
+        // A first block below the acknowledgement, or inside the second,
+        // reports a duplicate (RFC 2883 4).
+        if self.sack_ok
+            && let Some(&(start, end)) = segment.sack.first()
+            && (at_or_before(end, ack)
+                || segment
+                    .sack
+                    .get(1)
+                    .is_some_and(|&(s, e)| at_or_before(s, start) && at_or_before(end, e)))
+        {
+            self.take_dsack(start, end);
+        }
         if self.sack_ok && !segment.sack.is_empty() {
             self.take_sack(&segment.sack);
         }
@@ -1513,6 +1602,9 @@ impl Tcb {
         // window of one segment, and SACK news is forgotten, since the
         // peer may have dropped what it held (RFC 2018 8).
         self.timing = None;
+        if self.undo.is_none() {
+            self.start_undo();
+        }
         let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
         self.ssthresh = (in_flight / 2).max(2 * self.mss);
         self.cwnd = self.mss;
@@ -2022,9 +2114,14 @@ mod tests {
             out[0].sack,
             alloc::vec![(start + 300, start + 400), (start + 100, start + 200)]
         );
-        // A piece across a kept block adds only what is new.
+        // A piece across a kept block adds only what is new, and the
+        // first part B already held is reported as a duplicate first, as
+        // Linux reports it.
         let out = link.b.input(&piece(start.wrapping_add(150), 200), now);
-        assert_eq!(out[0].sack, alloc::vec![(start + 100, start + 400)]);
+        assert_eq!(
+            out[0].sack,
+            alloc::vec![(start + 150, start + 200), (start + 100, start + 400)]
+        );
         // The hole fills: everything is in order, and acknowledged at once.
         let out = link.b.input(&piece(start, 100), now);
         assert_eq!((out[0].ack, out[0].sack.len()), (start + 400, 0));
@@ -2334,6 +2431,53 @@ mod tests {
         let plain = connected_with(0, &Options::default(), &options, |_| {});
         assert!(!plain.a.ts_ok && !plain.b.ts_ok);
         assert_eq!(plain.a.mss(), 1460);
+    }
+
+    #[test]
+    fn duplicates_are_reported_and_a_needless_cut_undone() {
+        let mut link = connected(0);
+        let now = link.now;
+        let mss = link.a.mss();
+        let (_, out) = link.a.send(&pattern(6 * mss), false, now).unwrap();
+        assert_eq!(out.len(), 6);
+        let window = link.a.cwnd;
+        // The first is late, not lost: B reports the rest, and A takes it
+        // for lost and sends it again, cutting its window.
+        let mut acks = Vec::new();
+        for segment in &out[1..] {
+            acks.extend(link.b.input(segment, now));
+        }
+        let mut again = Vec::new();
+        for ack in &acks {
+            again.extend(link.a.input(ack, now));
+        }
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].seq, out[0].seq);
+        assert!(link.a.cwnd < window);
+        // The original arrives, then the copy: B reports the copy as a
+        // duplicate, below its acknowledgement, first.
+        let late = link.b.input(&out[0], now);
+        let copy = link.b.input(&again[0], now);
+        let end = out[0].seq.wrapping_add(mss as u32);
+        assert_eq!(copy[0].sack[0], (out[0].seq, end));
+        assert!(at_or_before(end, copy[0].ack));
+        // A learns that its one retransmission was needless: the cut is
+        // undone.
+        for ack in late.iter().chain(&copy) {
+            link.a.input(ack, now);
+        }
+        assert_eq!(link.a.undone(), 1);
+        assert!(link.a.cwnd >= window);
+        // The next acknowledgement reports no duplicate.
+        let (_, more) = link.a.send(b"more", false, now).unwrap();
+        let ack = link.b.input(&more[0], now + DELAYED_ACK);
+        link.run(Vec::new(), ack);
+        assert!(
+            link.b
+                .timer(link.now + DELAYED_ACK)
+                .iter()
+                .all(|s| s.sack.is_empty())
+        );
     }
 
     #[test]
