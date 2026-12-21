@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::iommu;
 use crate::io::{Claim, IoError};
+use crate::mm::iova::Ranges;
 use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, kspace, phys_to_virt};
 use crate::pci::PciFunction;
 pub use crate::streams::Stream;
@@ -210,8 +211,8 @@ struct Space {
     owner: u64,
     hardware: iommu::Space,
     table: IoTable,
-    /// The next IO address to hand out.
-    next: u64,
+    /// The IO addresses no buffer has.
+    free: Ranges,
     buffers: Vec<Option<Buffer>>,
 }
 
@@ -355,7 +356,7 @@ fn new_space(owner: u64) -> Result<(usize, u64), IoError> {
             owner,
             hardware,
             table,
-            next: IO_BASE,
+            free: Ranges::new(IO_BASE, IO_LIMIT),
             buffers: Vec::new(),
         };
         if slot == spaces.len() {
@@ -393,10 +394,7 @@ impl DmaSpace {
             // An unmapped page after each buffer catches a device that
             // runs past its end.
             let size = (pages as u64 + 1) * PAGE_SIZE as u64;
-            if space.next + size > IO_LIMIT {
-                return Err(IoError::OutOfMemory);
-            }
-            let address = space.next;
+            let address = space.free.take(size).ok_or(IoError::OutOfMemory)?;
             let mut taken = Vec::with_capacity(pages);
             for page in 0..pages {
                 let mapped = alloc_page().and_then(|got| {
@@ -410,6 +408,7 @@ impl DmaSpace {
                         space.table.unmap(address + (page * PAGE_SIZE) as u64);
                     }
                     iommu::flush(space.hardware);
+                    space.free.give(address, size);
                     release(&Buffer {
                         generation: 0,
                         address,
@@ -418,7 +417,6 @@ impl DmaSpace {
                     return Err(IoError::OutOfMemory);
                 }
             }
-            space.next += size;
             let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
             let buffer = Buffer {
                 generation,
@@ -651,8 +649,12 @@ impl Drop for DmaBuffer {
                 .table
                 .unmap(buffer.address + (page * PAGE_SIZE) as u64);
         }
-        // Once the flush is done no device reaches the frames.
+        // Once the flush is done no device reaches the frames, nor the
+        // addresses, which another buffer may have from now on. The free
+        // ranges are the kernel's, whoever drops the buffer.
         iommu::flush(space.hardware);
+        let size = (buffer.pages.len() as u64 + 1) * PAGE_SIZE as u64;
+        in_kernel_heap(|| space.free.give(buffer.address, size));
         release(&buffer);
     }
 }

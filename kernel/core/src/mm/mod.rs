@@ -6,6 +6,7 @@
 //! and the boot heap.
 
 pub mod buddy;
+pub mod iova;
 pub mod page_table;
 mod pages;
 mod slab;

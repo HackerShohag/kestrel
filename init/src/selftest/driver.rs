@@ -226,5 +226,39 @@ fn exercise(address: kestrel_core::pci::PciAddress) -> Result<(), String> {
         back == records,
         "the records did not come back through the device"
     );
+    addresses_come_back(&device.space)
+}
+
+/// A freed buffer's IO addresses go to the next buffer that fits: a space
+/// serves any number of buffers over its life, not only as many as its
+/// addresses hold at once.
+fn addresses_come_back(space: &DmaSpace) -> Result<(), String> {
+    let buffer = |len| {
+        space
+            .allocate(len, true)
+            .map_err(|e| alloc::format!("a buffer of {len} bytes: {e:?}"))
+    };
+    let first = buffer(dma::MAX_BUFFER)?;
+    let middle = buffer(dma::MAX_BUFFER)?;
+    let last = buffer(dma::MAX_BUFFER)?;
+    let hole = middle.io_address();
+    check!(
+        first.io_address() < hole && hole < last.io_address(),
+        "buffers were not placed in order"
+    );
+    drop(middle);
+    let small = buffer(64 * 1024)?;
+    check!(
+        small.io_address() == hole,
+        "a freed buffer's addresses were not used again ({:#x}, not {hole:#x})",
+        small.io_address()
+    );
+    drop((first, small, last));
+    // More than the space holds at once (1 GiB, a guard page after each).
+    for round in 0..1100 {
+        if let Err(error) = buffer(dma::MAX_BUFFER) {
+            return Err(alloc::format!("round {round}: {error}"));
+        }
+    }
     Ok(())
 }
