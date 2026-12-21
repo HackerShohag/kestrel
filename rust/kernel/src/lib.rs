@@ -96,6 +96,7 @@ pub mod transmute;
 pub mod types;
 pub mod uapi;
 pub mod virtio;
+pub mod workqueue;
 
 pub use module::{InPlaceModule, Module, ThisModule};
 
