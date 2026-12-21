@@ -20,6 +20,17 @@
 //! dropped (TCP sends again, the rest is lost, as on Linux). Frames go to
 //! the driver with no lock of the stack held.
 //!
+//! An interface keeps what its link is to receive besides its own
+//! address and broadcasts, as Linux's device flags and address lists: all
+//! frames (`IFF_PROMISC`), all multicast frames (`IFF_ALLMULTI`) and the
+//! multicast groups joined, one of them all hosts' (224.0.0.1) while the
+//! interface is up, as Linux's `ip_mc_up` joins it. The link hears of
+//! each change through [`Link::set_rx_mode`] while the interface is up
+//! (Linux's `__dev_set_rx_mode`). The stack itself still takes only
+//! frames to the interface's address and broadcasts: it has no multicast
+//! sockets yet, and frames for other hosts are dropped, as Linux drops
+//! `PACKET_OTHERHOST`.
+//!
 //! IPv6 over Ethernet (neighbour discovery) is not here yet: IPv6
 //! destinations off this host have no route.
 
@@ -60,6 +71,51 @@ pub trait Link: Send + Sync {
     fn carrier(&self) -> bool {
         true
     }
+    /// What it is to receive changed (Linux's `ndo_set_rx_mode`). Called
+    /// while the interface is up, with no lock of the stack held.
+    fn set_rx_mode(&self, _mode: &RxMode) {}
+    /// Take `mac` as its hardware address (`ndo_set_mac_address`), the
+    /// interface being `up` or not: from then on [`Link::mac`] gives it.
+    /// `EOPNOTSUPP` if it cannot change.
+    fn set_mac(&self, _mac: Mac, _up: bool) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+}
+
+/// What a link is to receive besides frames to its own address and
+/// broadcasts (what Linux's `ndo_set_rx_mode` reads from the device).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct RxMode {
+    /// Every frame (`IFF_PROMISC`).
+    pub promisc: bool,
+    /// Every multicast frame (`IFF_ALLMULTI`).
+    pub allmulti: bool,
+    /// More unicast addresses (Linux's `dev->uc`; the stack adds none).
+    pub unicast: Vec<Mac>,
+    /// The multicast addresses joined (`dev->mc`), oldest first.
+    pub multicast: Vec<Mac>,
+}
+
+/// The multicast address of all hosts' group, 224.0.0.1.
+pub const ALL_HOSTS: Mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
+
+/// A multicast address on an interface's list (Linux's `struct
+/// netdev_hw_addr`).
+struct Group {
+    mac: Mac,
+    /// Those who added it.
+    users: u32,
+    /// Added by a program (`SIOCADDMULTI`, Linux's `global_use`), which
+    /// counts once.
+    global: bool,
+}
+
+/// An interface's receive flags and multicast list.
+#[derive(Default)]
+struct Filter {
+    promisc: bool,
+    allmulti: bool,
+    multicast: Vec<Group>,
 }
 
 /// An IPv4 address of an interface, with its prefix length.
@@ -153,6 +209,7 @@ pub struct Interface {
     /// Its IPv4 addresses, the first the primary one.
     addresses: SpinLock<Vec<IfAddress>>,
     neighbours: SpinLock<BTreeMap<[u8; 4], Neighbour>>,
+    filter: SpinLock<Filter>,
     pub stats: Stats,
 }
 
@@ -193,12 +250,163 @@ impl Interface {
         self.is_up() && self.link.carrier()
     }
 
-    /// Bring it up or down. Down, it forgets its neighbours.
+    /// Bring it up or down. Up, the link gets its receive mode, and the
+    /// interface joins all hosts' group (Linux's `dev_open`, then
+    /// `ip_mc_up`); down, it leaves the group and forgets its neighbours.
     pub fn set_up(&self, up: bool) {
-        self.up.store(up, Ordering::Release);
-        if !up {
+        if self.up.swap(up, Ordering::AcqRel) == up {
+            return;
+        }
+        if up {
+            self.sync_rx_mode();
+            self.add_multicast(ALL_HOSTS, false);
+        } else {
+            let _ = self.delete_multicast(ALL_HOSTS, false);
             self.neighbours.lock().clear();
         }
+    }
+
+    /// What its link is to receive now.
+    pub fn rx_mode(&self) -> RxMode {
+        let filter = self.filter.lock();
+        RxMode {
+            promisc: filter.promisc,
+            allmulti: filter.allmulti,
+            unicast: Vec::new(),
+            multicast: filter.multicast.iter().map(|group| group.mac).collect(),
+        }
+    }
+
+    /// Tell the link what it is to receive, if the interface is up
+    /// (`__dev_set_rx_mode`).
+    fn sync_rx_mode(&self) {
+        if self.is_up() {
+            self.link.set_rx_mode(&self.rx_mode());
+        }
+    }
+
+    /// Receive every frame (`IFF_PROMISC`) or every multicast frame
+    /// (`IFF_ALLMULTI`), as `SIOCSIFFLAGS` sets them.
+    pub fn set_receive_flags(&self, promisc: bool, allmulti: bool) {
+        let changed = {
+            let mut filter = self.filter.lock();
+            let changed = (filter.promisc, filter.allmulti) != (promisc, allmulti);
+            filter.promisc = promisc;
+            filter.allmulti = allmulti;
+            changed
+        };
+        if changed {
+            self.sync_rx_mode();
+        }
+    }
+
+    /// Its flags as `SIOCSIFFLAGS` sets them (Linux's
+    /// `__dev_change_flags`): the link hears the receive mode again, the
+    /// interface goes up or down, then promiscuous and all-multicast
+    /// reception follow.
+    pub fn change_flags(&self, up: bool, promisc: bool, allmulti: bool) {
+        self.sync_rx_mode();
+        self.set_up(up);
+        let (_, old_allmulti) = self.receive_flags();
+        self.set_receive_flags(promisc, old_allmulti);
+        self.set_receive_flags(promisc, allmulti);
+    }
+
+    /// Its multicast list: each address, how many added it, and whether
+    /// a program did (Linux's `/proc/net/dev_mcast`).
+    pub fn multicast(&self) -> Vec<(Mac, u32, bool)> {
+        self.filter
+            .lock()
+            .multicast
+            .iter()
+            .map(|group| (group.mac, group.users, group.global))
+            .collect()
+    }
+
+    /// Whether it receives every frame, and every multicast frame.
+    pub fn receive_flags(&self) -> (bool, bool) {
+        let filter = self.filter.lock();
+        (filter.promisc, filter.allmulti)
+    }
+
+    /// Join the multicast address `mac`, for a program (`global`, as
+    /// `SIOCADDMULTI`: it counts once however often it is added) or for
+    /// the stack (Linux's `dev_mc_add_global` and `dev_mc_add`).
+    pub fn add_multicast(&self, mac: Mac, global: bool) {
+        {
+            let mut filter = self.filter.lock();
+            match filter.multicast.iter_mut().find(|group| group.mac == mac) {
+                Some(group) if global && group.global => {}
+                Some(group) => {
+                    group.global |= global;
+                    group.users += 1;
+                }
+                None => filter.multicast.push(Group {
+                    mac,
+                    users: 1,
+                    global,
+                }),
+            }
+        }
+        self.sync_rx_mode();
+    }
+
+    /// Leave `mac` once, as [`Interface::add_multicast`] joined it:
+    /// `ENOENT` if it was not joined that way (`dev_mc_del_global`).
+    pub fn delete_multicast(&self, mac: Mac, global: bool) -> Result<()> {
+        {
+            let mut filter = self.filter.lock();
+            let at = filter
+                .multicast
+                .iter()
+                .position(|group| group.mac == mac && (!global || group.global))
+                .ok_or(Errno::ENOENT)?;
+            let group = &mut filter.multicast[at];
+            if global {
+                group.global = false;
+            }
+            group.users -= 1;
+            if group.users == 0 {
+                filter.multicast.remove(at);
+            }
+        }
+        self.sync_rx_mode();
+        Ok(())
+    }
+
+    /// Give it the hardware address `mac` (Linux's `dev_set_mac_address`):
+    /// the link takes it, and the neighbours are asked again from it
+    /// (`neigh_changeaddr`).
+    pub fn set_mac(&self, mac: Mac) -> Result<()> {
+        self.link.set_mac(mac, self.is_up())?;
+        self.neighbours.lock().clear();
+        Ok(())
+    }
+
+    /// Tell the neighbours where it is (Linux's `NETDEV_NOTIFY_PEERS`,
+    /// after the link moved): a gratuitous ARP request for each of its
+    /// addresses (`inetdev_send_gratuitous_arp`).
+    pub fn notify_peers(&self) {
+        let frames = self
+            .addresses()
+            .iter()
+            .map(|own| {
+                let message = Arp {
+                    operation: ARP_REQUEST,
+                    sender_mac: self.mac(),
+                    sender_ip: own.address,
+                    target_mac: [0; 6],
+                    target_ip: own.address,
+                };
+                ether::encode(
+                    BROADCAST,
+                    self.mac(),
+                    ether::ETHERTYPE_ARP,
+                    &message.encode(),
+                )
+            })
+            .collect();
+        self.send(frames);
     }
 
     pub fn addresses(&self) -> Vec<IfAddress> {
@@ -480,6 +688,7 @@ impl Stack {
             mtu: AtomicUsize::new(mtu),
             addresses: SpinLock::new(Vec::new()),
             neighbours: SpinLock::new(BTreeMap::new()),
+            filter: SpinLock::new(Filter::default()),
             stats: Stats::default(),
         });
         interfaces.push(interface.clone());

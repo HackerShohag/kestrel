@@ -53,7 +53,7 @@ use core::time::Duration;
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
-pub use iface::{IfAddress, Interface, Link, Route};
+pub use iface::{IfAddress, Interface, Link, Route, RxMode};
 use tcp::{State, Tcb};
 pub use wire::{Address, mapped, v4};
 use wire::{Datagram, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, Packet, Segment};

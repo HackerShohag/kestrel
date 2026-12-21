@@ -77,6 +77,13 @@ fn receive(entry: &Entry, frame: &[u8]) {
     }
 }
 
+fn notify_peers(entry: &Entry) {
+    let place = entry.place.lock().clone();
+    if let Some((_, interface)) = place {
+        interface.notify_peers();
+    }
+}
+
 /// See [`Registration::receiver`].
 #[derive(Clone)]
 pub struct Receiver {
@@ -88,6 +95,14 @@ impl Receiver {
     pub fn receive(&self, frame: &[u8]) {
         if let Some(entry) = self.entry.upgrade() {
             receive(&entry, frame);
+        }
+    }
+
+    /// The device moved: its interface tells the neighbours (Linux's
+    /// `netdev_notify_peers`, see [`Interface::notify_peers`]).
+    pub fn notify_peers(&self) {
+        if let Some(entry) = self.entry.upgrade() {
+            notify_peers(&entry);
         }
     }
 }

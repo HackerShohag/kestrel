@@ -6,7 +6,10 @@
 //! routes, TCP, UDP and ping between them.
 
 use super::*;
-use crate::ether::{ARP_REPLY, ARP_REQUEST, Arp, ETHERTYPE_ARP, ETHERTYPE_IPV4, Frame, Mac};
+use crate::ether::{
+    ARP_REPLY, ARP_REQUEST, Arp, BROADCAST, ETHERTYPE_ARP, ETHERTYPE_IPV4, Frame, Mac,
+};
+use crate::iface::ALL_HOSTS;
 use core::cell::Cell;
 
 std::thread_local! {
@@ -40,9 +43,11 @@ const B: [u8; 4] = [10, 0, 2, 2];
 
 /// One end of the segment: what it sends is kept for the test to deliver.
 struct Port {
-    mac: Mac,
+    mac: SpinLock<Mac>,
     sent: SpinLock<Vec<Vec<u8>>>,
     carrier: AtomicBool,
+    /// The receive modes it was given, in order.
+    modes: SpinLock<Vec<RxMode>>,
 }
 
 impl Link for Port {
@@ -50,10 +55,17 @@ impl Link for Port {
         self.sent.lock().push(frame);
     }
     fn mac(&self) -> Mac {
-        self.mac
+        *self.mac.lock()
     }
     fn carrier(&self) -> bool {
         self.carrier.load(Ordering::Relaxed)
+    }
+    fn set_rx_mode(&self, mode: &RxMode) {
+        self.modes.lock().push(mode.clone());
+    }
+    fn set_mac(&self, mac: Mac, _up: bool) -> Result<()> {
+        *self.mac.lock() = mac;
+        Ok(())
     }
 }
 
@@ -66,9 +78,10 @@ struct Host {
 fn host(mac: Mac, address: [u8; 4]) -> Host {
     let stack = stack();
     let port = Arc::new(Port {
-        mac,
+        mac: SpinLock::new(mac),
         sent: SpinLock::new(Vec::new()),
         carrier: AtomicBool::new(true),
+        modes: SpinLock::new(Vec::new()),
     });
     let interface = stack.attach("eth0", port.clone());
     assert!(!interface.is_up());
@@ -520,4 +533,104 @@ fn ipv6_off_the_host_has_no_route_and_loopback_still_works() {
     a.interface.set_up(false);
     let late = Socket::new(a.stack.clone(), Family::V4, Kind::Stream);
     assert_eq!(late.connect(at(A, 22)), Err(Errno::ENETUNREACH));
+}
+
+#[test]
+fn the_link_hears_what_to_receive_while_up() {
+    let (a, b) = pair();
+    let mode = |promisc, allmulti, multicast: &[Mac]| RxMode {
+        promisc,
+        allmulti,
+        unicast: Vec::new(),
+        multicast: multicast.to_vec(),
+    };
+    // Up: the mode as it was, then with all hosts' group (dev_open, then
+    // ip_mc_up).
+    assert_eq!(
+        *a.port.modes.lock(),
+        [mode(false, false, &[]), mode(false, false, &[ALL_HOSTS])]
+    );
+    a.port.modes.lock().clear();
+    a.interface.set_receive_flags(true, false);
+    a.interface.set_receive_flags(true, false);
+    a.interface.set_receive_flags(false, true);
+    const GROUP: Mac = [0x01, 0x00, 0x5e, 0x01, 0x02, 0x03];
+    // A program's address counts once, however often it is added.
+    a.interface.add_multicast(GROUP, true);
+    a.interface.add_multicast(GROUP, true);
+    assert_eq!(
+        *a.port.modes.lock(),
+        [
+            mode(true, false, &[ALL_HOSTS]),
+            mode(false, true, &[ALL_HOSTS]),
+            mode(false, true, &[ALL_HOSTS, GROUP]),
+            mode(false, true, &[ALL_HOSTS, GROUP]),
+        ]
+    );
+    assert_eq!(a.interface.delete_multicast(GROUP, true), Ok(()));
+    assert_eq!(
+        a.interface.delete_multicast(GROUP, true),
+        Err(Errno::ENOENT)
+    );
+    // The stack's own group is not a program's to leave.
+    assert_eq!(
+        a.interface.delete_multicast(ALL_HOSTS, true),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(a.interface.rx_mode(), mode(false, true, &[ALL_HOSTS]));
+    // Down, the group goes and the link hears nothing; up again, it
+    // comes back.
+    a.port.modes.lock().clear();
+    a.interface.set_up(false);
+    a.interface.set_up(false);
+    a.interface.set_receive_flags(false, false);
+    assert!(a.port.modes.lock().is_empty());
+    assert_eq!(a.interface.rx_mode(), mode(false, false, &[]));
+    a.interface.set_up(true);
+    a.interface.set_up(true);
+    assert_eq!(
+        *a.port.modes.lock(),
+        [mode(false, false, &[]), mode(false, false, &[ALL_HOSTS])]
+    );
+    drop(b);
+}
+
+#[test]
+fn a_new_address_is_told_to_the_neighbours() {
+    let (a, b) = pair();
+    // B knows A once they have talked.
+    let socket = Socket::new(b.stack.clone(), Family::V4, Kind::Datagram);
+    socket.send_to(b"x", Some(at(A, 9)), false).unwrap();
+    pump(&a, &b);
+    assert_eq!(b.interface.neighbours(), [(A, MAC_A)]);
+    assert_eq!(a.interface.neighbours(), [(B, MAC_B)]);
+    // A takes a new hardware address: it forgets its neighbours, and
+    // tells them where it is with a gratuitous ARP request.
+    const MAC_C: Mac = [0x02, 0, 0, 0, 0, 0x0c];
+    assert_eq!(a.interface.set_mac(MAC_C), Ok(()));
+    assert_eq!(a.interface.mac(), MAC_C);
+    assert!(a.interface.neighbours().is_empty());
+    a.interface.notify_peers();
+    let sent = core::mem::take(&mut *a.port.sent.lock());
+    assert_eq!(sent.len(), 1);
+    let frame = Frame::decode(&sent[0]).unwrap();
+    assert_eq!((frame.destination, frame.source), (BROADCAST, MAC_C));
+    assert_eq!(
+        arp_of(&sent[0]),
+        Some(Arp {
+            operation: ARP_REQUEST,
+            sender_mac: MAC_C,
+            sender_ip: A,
+            target_mac: [0; 6],
+            target_ip: A,
+        })
+    );
+    // B, which knew A, takes the new address; it does not answer.
+    b.stack.receive_frame(&b.interface, &sent[0]);
+    assert_eq!(b.interface.neighbours(), [(A, MAC_C)]);
+    assert!(b.port.sent.lock().is_empty());
+    // Without an address, there is nothing to tell.
+    a.stack.set_address(&a.interface, None);
+    a.interface.notify_peers();
+    assert!(a.port.sent.lock().is_empty());
 }
