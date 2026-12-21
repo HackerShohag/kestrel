@@ -561,6 +561,16 @@ impl Device<Bound> {
     pub fn config_driver_enable(&self) {
         self.inner().set_reporting(false, true);
     }
+
+    /// Report a configuration change to the driver as the device would
+    /// (`virtio_config_changed`), for a driver that wants to read the
+    /// configuration the way a change does. While reports are held back
+    /// (by the driver, or by the bus until probing is done) it waits.
+    pub fn config_changed(&self) {
+        let inner = self.inner();
+        let mut config = inner.config.lock();
+        inner.changed_locked(&mut config);
+    }
 }
 
 impl<Ctx: DeviceContext> AsRef<device::Device<Ctx>> for Device<Ctx> {
