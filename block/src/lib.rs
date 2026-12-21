@@ -24,6 +24,7 @@
 extern crate alloc;
 
 pub mod cache;
+mod data;
 pub mod genhd;
 pub mod partitions;
 #[cfg(target_os = "none")]
@@ -35,6 +36,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
+
+pub use data::{Data, Memory};
 
 /// The size of a block, the unit of every request. The same as a page, so
 /// that the page cache holds whole blocks.
@@ -106,7 +109,7 @@ pub struct Request {
 }
 
 struct Done {
-    result: SpinLock<Option<Result<Vec<u8>>>>,
+    result: SpinLock<Option<Result<Data>>>,
     #[cfg(target_os = "none")]
     waiters: kestrel_sync::WaitQueue,
     /// Set for a piece of a request the block layer split: where its
@@ -124,12 +127,12 @@ struct Split {
 
 struct Pieces {
     /// Each piece's result, once it has one.
-    results: Vec<Option<Result<Vec<u8>>>>,
+    results: Vec<Option<Result<Data>>>,
     left: usize,
 }
 
 impl Split {
-    fn piece_done(&self, index: usize, result: Result<Vec<u8>>) {
+    fn piece_done(&self, index: usize, result: Result<Data>) {
         let results = {
             let mut pieces = self.pieces.lock();
             let Some(slot @ None) = pieces.results.get_mut(index) else {
@@ -142,18 +145,19 @@ impl Split {
             }
             core::mem::take(&mut pieces.results)
         };
-        // The whole fails with the first piece that failed.
-        let mut data = Vec::new();
+        // The whole fails with the first piece that failed. The pieces'
+        // data is put together as it is, not copied.
+        let mut data = Data::default();
         for result in results.into_iter().flatten() {
             match result {
-                Ok(piece) => data.extend_from_slice(&piece),
+                Ok(piece) => data.append(piece),
                 Err(error) => {
-                    self.whole.complete(Err(error));
+                    self.whole.complete_data(Err(error));
                     return;
                 }
             }
         }
-        self.whole.complete(Ok(data));
+        self.whole.complete_data(Ok(data));
     }
 }
 
@@ -179,6 +183,13 @@ impl Completion {
     /// The driver's part: the request is finished. Only the first call
     /// counts.
     pub fn complete(&self, result: Result<Vec<u8>>) {
+        self.complete_data(result.map(Data::from));
+    }
+
+    /// [`complete`](Completion::complete) with data that may be in a
+    /// driver's memory: a read the device made into a DMA buffer, handed
+    /// on without a copy.
+    pub fn complete_data(&self, result: Result<Data>) {
         if let Some((split, index)) = &self.0.piece {
             split.piece_done(*index, result);
             return;
@@ -198,8 +209,14 @@ impl Completion {
         self.0.result.lock().is_some()
     }
 
-    /// Wait for the request to finish.
+    /// Wait for the request to finish: its data in one buffer.
     pub fn wait(self) -> Result<Vec<u8>> {
+        self.wait_data().map(Data::into_vec)
+    }
+
+    /// Wait for the request to finish: its data as the driver handed it
+    /// back, for a reader that copies it to where it goes.
+    pub fn wait_data(self) -> Result<Data> {
         #[cfg(target_os = "none")]
         return self.0.waiters.wait_until(|| self.0.result.lock().take());
         #[cfg(not(target_os = "none"))]
@@ -596,6 +613,13 @@ impl Disk {
 
     /// Read `count` blocks from `block` on.
     pub fn read(&self, block: u64, count: usize) -> Result<Vec<u8>> {
+        self.read_data(block, count).map(Data::into_vec)
+    }
+
+    /// Read `count` blocks from `block` on, as the driver hands them back:
+    /// for a reader that copies them to where they go, so that what the
+    /// device put in a DMA buffer is copied once.
+    pub fn read_data(&self, block: u64, count: usize) -> Result<Data> {
         let data = alloc::vec![0; count * BLOCK_SIZE];
         let data = self
             .submit(Request {
@@ -603,7 +627,7 @@ impl Disk {
                 block,
                 data,
             })?
-            .wait()?;
+            .wait_data()?;
         if data.len() != count * BLOCK_SIZE {
             // A driver that hands back the wrong buffer is a driver bug;
             // the caller gets an error, not short data.
@@ -619,7 +643,7 @@ impl Disk {
             block,
             data,
         })?
-        .wait()
+        .wait_data()
         .map(|_| ())
     }
 
@@ -630,7 +654,7 @@ impl Disk {
             block: 0,
             data: Vec::new(),
         })?
-        .wait()
+        .wait_data()
         .map(|_| ())
     }
 }
@@ -640,7 +664,7 @@ impl Disk {
 fn wait_all(pending: Vec<Result<Completion>>, ignored: Option<Errno>) -> Result<()> {
     let mut result = Ok(());
     for submitted in pending {
-        let outcome = submitted.and_then(|done| done.wait().map(|_| ()));
+        let outcome = submitted.and_then(|done| done.wait_data().map(|_| ()));
         if let Err(error) = outcome
             && Some(error) != ignored
             && result.is_ok()

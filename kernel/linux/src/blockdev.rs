@@ -231,9 +231,11 @@ impl BlockFile {
         let len = (buffer.len() as u64).min(size - offset) as usize;
         let block = BLOCK_SIZE as u64;
         let (first, last) = (offset / block, (offset + len as u64 - 1) / block);
-        let data = self.disk.read(first, (last - first + 1) as usize)?;
+        // Copied straight from where the driver left it, a DMA buffer for
+        // a disk that hands those on.
+        let data = self.disk.read_data(first, (last - first + 1) as usize)?;
         let start = (offset - first * block) as usize;
-        buffer[..len].copy_from_slice(&data[start..start + len]);
+        data.copy_to(start, &mut buffer[..len])?;
         Ok(len)
     }
 
