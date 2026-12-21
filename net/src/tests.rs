@@ -580,8 +580,9 @@ fn options_reach_the_connection_and_accepted_sockets_inherit_them() {
     assert_eq!(client.connect(at(7100)), Ok(()));
     let (accepted, _) = server.accept().unwrap();
     assert_eq!(accepted.options(), options);
-    // The segment size asked for holds for both ends.
-    assert_eq!((client.max_segment(), accepted.max_segment()), (1000, 1000));
+    // The segment size asked for holds for both ends, less the room for
+    // the timestamp every segment carries, as on Linux.
+    assert_eq!((client.max_segment(), accepted.max_segment()), (988, 988));
     // Changing an option of a connected socket changes its connection.
     let mut changed = accepted.options();
     changed.nodelay = false;

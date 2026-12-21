@@ -270,8 +270,12 @@ pub struct Segment {
     /// SACK-permitted (RFC 2018), on a SYN.
     pub sack_permitted: bool,
     /// SACK blocks (RFC 2018): `[left, right)` edges of data received
-    /// beyond `ack`. At most [`MAX_SACK_BLOCKS`] go out.
+    /// beyond `ack`. At most [`MAX_SACK_BLOCKS`] go out, one fewer beside
+    /// a timestamp.
     pub sack: Vec<(u32, u32)>,
+    /// The timestamp option (RFC 7323): the sender's clock (TSval) and
+    /// the latest the sender had from us (TSecr).
+    pub timestamp: Option<(u32, u32)>,
     pub payload: Vec<u8>,
 }
 
@@ -303,13 +307,21 @@ impl Segment {
             options.extend_from_slice(&[2, 4]);
             options.extend_from_slice(&mss.to_be_bytes());
         }
-        if self.sack_permitted {
-            options.extend_from_slice(&[1, 1, 4, 2]);
+        // SACK-permitted takes the place of the no-ops before a timestamp.
+        match (self.timestamp, self.sack_permitted) {
+            (Some((value, echo)), sack) => {
+                options.extend_from_slice(if sack { &[4, 2, 8, 10] } else { &[1, 1, 8, 10] });
+                options.extend_from_slice(&value.to_be_bytes());
+                options.extend_from_slice(&echo.to_be_bytes());
+            }
+            (None, true) => options.extend_from_slice(&[1, 1, 4, 2]),
+            (None, false) => {}
         }
         if let Some(shift) = self.window_scale {
             options.extend_from_slice(&[1, 3, 3, shift]);
         }
-        let blocks = &self.sack[..self.sack.len().min(MAX_SACK_BLOCKS)];
+        let most = MAX_SACK_BLOCKS - usize::from(self.timestamp.is_some());
+        let blocks = &self.sack[..self.sack.len().min(most)];
         if !blocks.is_empty() {
             options.extend_from_slice(&[1, 1, 5, 2 + 8 * blocks.len() as u8]);
             for &(left, right) in blocks {
@@ -359,6 +371,7 @@ impl Segment {
         let flags = bytes[13] & 0x3f;
         let syn = flags & SYN != 0;
         let (mut mss, mut window_scale, mut sack_permitted) = (None, None, false);
+        let mut timestamp = None;
         let mut sack = Vec::new();
         let mut at = 20;
         while at < header_len {
@@ -377,6 +390,7 @@ impl Segment {
                         // A shift above 14 is taken as 14 (RFC 7323 2.3).
                         (3, 3) if syn => window_scale = Some(bytes[at + 2].min(MAX_WINDOW_SCALE)),
                         (4, 2) if syn => sack_permitted = true,
+                        (8, 10) => timestamp = Some((word(at + 2), word(at + 6))),
                         (5, _) if !syn && (len - 2) % 8 == 0 => {
                             for block in (at + 2..at + len).step_by(8) {
                                 sack.push((word(block), word(block + 4)));
@@ -399,6 +413,7 @@ impl Segment {
             window_scale,
             sack_permitted,
             sack,
+            timestamp,
             payload: bytes[header_len..].to_vec(),
         })
     }
@@ -483,6 +498,7 @@ mod tests {
             window_scale: Some(7),
             sack_permitted: true,
             sack: Vec::new(),
+            timestamp: Some((0x1234_5678, 0)),
             payload: b"hello".to_vec(),
         };
         let packet = Packet {
@@ -558,6 +574,28 @@ mod tests {
             (decoded.mss, decoded.window_scale, decoded.sack_permitted),
             (None, None, false)
         );
+        // Beside a timestamp three blocks fit, and the timestamp goes
+        // behind two no-ops, or behind SACK-permitted on a SYN.
+        let mut stamped = ack.clone();
+        stamped.timestamp = Some((7, 9));
+        let bytes = stamped.encode(A, B);
+        assert_eq!(bytes.len(), 20 + 12 + 28);
+        assert_eq!(&bytes[20..24], &[1, 1, 8, 10]);
+        let decoded = Segment::decode(&bytes, A, B).unwrap();
+        assert_eq!((decoded.timestamp, decoded.sack.len()), (Some((7, 9)), 3));
+        let syn = Segment {
+            flags: SYN,
+            mss: Some(1460),
+            sack_permitted: true,
+            timestamp: Some((7, 0)),
+            window_scale: Some(7),
+            ..Segment::default()
+        };
+        let bytes = syn.encode(A, B);
+        // Linux's SYN: MSS, SACK-permitted and timestamp, no-op and shift.
+        assert_eq!(bytes.len(), 20 + 20);
+        assert_eq!(&bytes[24..28], &[4, 2, 8, 10]);
+        assert_eq!(Segment::decode(&bytes, A, B), Some(syn));
         // A shift above 14 is 14.
         let syn = Segment {
             flags: SYN,

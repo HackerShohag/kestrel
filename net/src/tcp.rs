@@ -19,9 +19,10 @@
 //! second full segment, quick ones at first, as Linux does); Nagle's
 //! algorithm, `TCP_CORK` and `MSG_MORE`; the receiver's silly window
 //! avoidance (RFC 1122); probes into a closed window; keepalive probes;
-//! orderly close with `FIN` and `TIME_WAIT`; resets.
+//! orderly close with `FIN` and `TIME_WAIT`; resets; timestamps (RFC
+//! 7323), for round-trip times and to drop old duplicates (PAWS).
 //!
-//! Left out: timestamps (RFC 7323's PAWS and RTTM), D-SACK, the rescue
+//! Left out: D-SACK, the rescue
 //! retransmission of RFC 6675, RACK, ECN, and growing the buffers by
 //! themselves (Linux's autotuning).
 
@@ -61,6 +62,13 @@ const QUICK_ACKS: u32 = 16;
 /// How long `TIME_WAIT` lasts unless the stack says otherwise: twice a
 /// maximum segment lifetime of 30 s, Linux's `TCP_TIMEWAIT_LEN`.
 pub const TIME_WAIT: Duration = Duration::from_secs(60);
+/// The room a timestamp option takes in every segment (Linux's
+/// `TCPOLEN_TSTAMP_ALIGNED`).
+const TIMESTAMP_ROOM: usize = 12;
+/// How long a peer's timestamp stays the one later ones are held to
+/// (RFC 7323 5.5, Linux's `TCP_PAWS_24DAYS`).
+const PAWS_IDLE: Duration = Duration::from_secs(24 * 24 * 3600);
+
 /// The segment size assumed when the peer does not say.
 pub const DEFAULT_MSS: usize = 536;
 /// The bounds of `TCP_MAXSEG` (Linux's `TCP_MIN_MSS` and
@@ -85,6 +93,8 @@ pub struct Options {
     pub snd_buf: usize,
     /// `TCP_MAXSEG`: the most the connection's segments carry.
     pub max_seg: Option<usize>,
+    /// Offer and answer timestamps (Linux's `net.ipv4.tcp_timestamps`).
+    pub timestamps: bool,
 }
 
 impl Default for Options {
@@ -99,6 +109,7 @@ impl Default for Options {
             rcv_buf: DEFAULT_BUFFER,
             snd_buf: DEFAULT_BUFFER,
             max_seg: None,
+            timestamps: true,
         }
     }
 }
@@ -133,6 +144,11 @@ fn at_or_before(a: u32, b: u32) -> bool {
     a == b || before(a, b)
 }
 
+/// The later of two times: the clock a connection keeps never goes back.
+fn latest_time(a: Duration, b: Duration) -> Duration {
+    a.max(b)
+}
+
 /// The later of two sequence numbers.
 fn latest(a: u32, b: u32) -> u32 {
     if before(a, b) { b } else { a }
@@ -149,6 +165,9 @@ pub struct Tcb {
     /// The highest sequence number sent: `snd_nxt` goes back to `snd_una`
     /// after a timeout, while acknowledgements may still come up to here.
     snd_max: u32,
+    /// The end of the last segment sent shorter than the MSS (Linux's
+    /// `snd_sml`, for Minshall's Nagle).
+    snd_sml: u32,
     snd_wnd: u32,
     /// The segment and acknowledgement that last set `snd_wnd` (RFC 9293's
     /// SND.WL1 and SND.WL2).
@@ -159,6 +178,19 @@ pub struct Tcb {
     rcv_shift: u8,
     /// Both ends offered selective acknowledgements.
     sack_ok: bool,
+    /// Both ends offered timestamps (RFC 7323).
+    ts_ok: bool,
+    /// The peer's latest timestamp, which ours echo, and when it came.
+    ts_recent: u32,
+    ts_recent_stamp: Duration,
+    /// Added to the clock for our timestamps, so that they say nothing
+    /// about when the machine started (Linux's `ts_offset`).
+    ts_offset: u32,
+    /// The time of the latest call that said what time it is.
+    clock: Duration,
+    /// `rcv_nxt` when a window was last advertised (Linux's `rcv_wup`,
+    /// RFC 7323's Last.ACK.sent).
+    rcv_wup: u32,
     rcv_nxt: u32,
     /// The right edge of the window last advertised, which never moves
     /// left.
@@ -240,12 +272,21 @@ impl Tcb {
             snd_una: iss,
             snd_nxt: iss.wrapping_add(1),
             snd_max: iss.wrapping_add(1),
+            snd_sml: iss,
             snd_wnd: 0,
             snd_wl1: 0,
             snd_wl2: iss,
             snd_shift: 0,
             rcv_shift: 0,
             sack_ok: false,
+            ts_ok: false,
+            ts_recent: 0,
+            ts_recent_stamp: now,
+            // From the initial sequence number, which the stack makes
+            // unpredictable: no clock of its own.
+            ts_offset: iss.rotate_left(16) ^ 0x5bd1_e995,
+            clock: now,
+            rcv_wup: 0,
             rcv_nxt: 0,
             rcv_adv: 0,
             rcv_mss: mss.min(DEFAULT_MSS),
@@ -313,6 +354,7 @@ impl Tcb {
         let mut tcb = Tcb::new(local_port, syn.source_port, iss, mss, options, now);
         tcb.state = State::SynReceived;
         tcb.rcv_nxt = syn.seq.wrapping_add(1);
+        tcb.rcv_wup = tcb.rcv_nxt;
         tcb.peer_options(syn);
         tcb.rto_at = Some(now + tcb.rto);
         let syn_ack = tcb.syn(syn.window_scale.is_some(), syn.sack_permitted);
@@ -337,6 +379,55 @@ impl Tcb {
             self.rcv_shift = WINDOW_SHIFT;
         }
         self.sack_ok = syn.sack_permitted;
+        // We offer timestamps on every SYN, and answer them on a SYN-ACK
+        // only when offered.
+        if let Some((value, _)) = syn.timestamp.filter(|_| self.options.timestamps) {
+            self.ts_ok = true;
+            self.ts_recent = value;
+            self.ts_recent_stamp = self.clock;
+            // Every segment carries one, so a segment's data has that much
+            // less room (Linux's `mss_cache`).
+            self.mss = self.mss.saturating_sub(TIMESTAMP_ROOM).max(64);
+            self.rcv_mss = self.mss.min(DEFAULT_MSS);
+            self.cwnd = 10 * self.mss;
+        }
+    }
+
+    /// Our clock as the timestamp option carries it: milliseconds.
+    fn ts_value(&self) -> u32 {
+        (self.clock.as_millis() as u32).wrapping_add(self.ts_offset)
+    }
+
+    /// The peer's timestamp on `segment`, if it is one held to RFC 7323's
+    /// rules.
+    fn peer_timestamp(&self, segment: &Segment) -> Option<(u32, u32)> {
+        segment.timestamp.filter(|_| self.ts_ok)
+    }
+
+    /// PAWS (RFC 7323 5.3): `segment` is an old duplicate, its timestamp
+    /// older than the latest. A reset is never one (Linux takes it
+    /// anyway), and a timestamp that has stood for 24 days no longer
+    /// counts.
+    fn paws_rejects(&self, segment: &Segment) -> bool {
+        !segment.has(RST)
+            && self.peer_timestamp(segment).is_some_and(|(value, _)| {
+                before(value, self.ts_recent)
+                    && self.clock.saturating_sub(self.ts_recent_stamp) < PAWS_IDLE
+            })
+    }
+
+    /// Keep the peer's timestamp if `segment` is the one RFC 7323 4.3
+    /// says to: not older than the latest, and not beyond what our last
+    /// acknowledgement asked for (so a delayed acknowledgement echoes
+    /// the earliest of the segments it covers).
+    fn take_timestamp(&mut self, segment: &Segment) {
+        if let Some((value, _)) = self.peer_timestamp(segment)
+            && at_or_before(segment.seq, self.rcv_wup)
+            && at_or_before(self.ts_recent, value)
+        {
+            self.ts_recent = value;
+            self.ts_recent_stamp = self.clock;
+        }
     }
 
     /// What the receive buffer has room for.
@@ -388,12 +479,14 @@ impl Tcb {
             flags,
             window,
             payload,
+            timestamp: self.ts_ok.then(|| (self.ts_value(), self.ts_recent)),
             ..Segment::default()
         };
         if flags & ACK != 0 {
             segment.ack = self.rcv_nxt;
             segment.sack = self.sack_blocks();
             self.rcv_adv = edge;
+            self.rcv_wup = self.rcv_nxt;
             self.unacked = 0;
             self.ack_at = None;
         }
@@ -412,9 +505,16 @@ impl Tcb {
         let window = self.free().min(usize::from(u16::MAX));
         syn.window = window as u16;
         self.rcv_adv = self.rcv_nxt.wrapping_add(window as u32);
-        syn.mss = Some(self.mss.min(usize::from(u16::MAX)) as u16);
+        // What we take, options aside (Linux's `tcp_advertise_mss`): a
+        // timestamp's room is not the peer's business.
+        let advertised = self.mss + if self.ts_ok { TIMESTAMP_ROOM } else { 0 };
+        syn.mss = Some(advertised.min(usize::from(u16::MAX)) as u16);
         syn.window_scale = scale.then_some(WINDOW_SHIFT);
         syn.sack_permitted = sack;
+        // Offered on our SYN, answered on a SYN-ACK when offered.
+        if (self.state == State::SynSent && self.options.timestamps) || self.ts_ok {
+            syn.timestamp = Some((self.ts_value(), self.ts_recent));
+        }
         syn
     }
 
@@ -519,6 +619,7 @@ impl Tcb {
     /// Change the options of a connection. Taking off Nagle or the cork
     /// sends what they held back, as on Linux.
     pub fn set_options(&mut self, options: Options, now: Duration) -> Vec<Segment> {
+        self.clock = latest_time(self.clock, now);
         let pushed =
             (options.nodelay && !self.options.nodelay) || (self.options.cork && !options.cork);
         if options.keepalive && !self.options.keepalive {
@@ -668,10 +769,14 @@ impl Tcb {
                 break;
             }
             // A short last piece waits: for more data (`MSG_MORE`, the
-            // cork), or under Nagle for what is in flight to be
-            // acknowledged. Closing sends it.
+            // cork), or under Nagle for the short segment in flight to be
+            // acknowledged (Minshall's variant, as Linux has it: one short
+            // segment at a time, whatever else is in flight). Closing
+            // sends it.
             let short = len < self.mss && len == unsent && !self.fin_queued;
-            let nagle = !self.options.nodelay && self.snd_nxt != self.snd_una;
+            let nagle = !self.options.nodelay
+                && before(self.snd_una, self.snd_sml)
+                && at_or_before(self.snd_sml, self.snd_nxt);
             if short && (hold || self.options.cork || nagle) {
                 break;
             }
@@ -683,6 +788,9 @@ impl Tcb {
             let seq = self.snd_nxt;
             out.push(self.segment(seq, ACK | PSH, payload));
             self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
+            if len < self.mss {
+                self.snd_sml = self.snd_nxt;
+            }
             // Below `snd_max` it went before: after a timeout, going back.
             if before(seq, self.snd_max) {
                 self.retransmitted += 1;
@@ -758,7 +866,7 @@ impl Tcb {
     }
 
     /// Everything up to `ack` arrived: what to send again for it.
-    fn acknowledge(&mut self, ack: u32, now: Duration) -> Vec<Segment> {
+    fn acknowledge(&mut self, ack: u32, echo: Option<u32>, now: Duration) -> Vec<Segment> {
         let mut bytes = ack.wrapping_sub(self.snd_una) as usize;
         if self.snd_una == self.iss {
             bytes -= 1;
@@ -777,6 +885,16 @@ impl Tcb {
         {
             self.timing = None;
             self.sample_rtt(now.saturating_sub(sent));
+        } else if let Some(echo) = echo.filter(|&echo| echo != 0) {
+            // No segment of ours was timed (Karn's rule after a
+            // retransmission, or the timed one is still out): the echoed
+            // timestamp times this acknowledgement instead, as Linux
+            // falls back to (RFC 7323 4.1). One that echoes a time ahead
+            // of ours, or long gone, is ignored.
+            let rtt = self.ts_value().wrapping_sub(echo);
+            if (rtt as u128) < MAX_RTO.as_millis() {
+                self.sample_rtt(Duration::from_millis(u64::from(rtt)));
+            }
         }
         self.retries = 0;
         self.rto = self.computed_rto();
@@ -1043,6 +1161,7 @@ impl Tcb {
 
     /// A segment for this connection arrived.
     pub fn input(&mut self, segment: &Segment, now: Duration) -> Vec<Segment> {
+        self.clock = latest_time(self.clock, now);
         let mut out = Vec::new();
         match self.state {
             State::Closed => return out,
@@ -1082,6 +1201,12 @@ impl Tcb {
             }
             _ => {}
         }
+        if self.paws_rejects(segment) {
+            // An old duplicate: dropped, and acknowledged so that a peer
+            // whose acknowledgement went missing learns where we are.
+            out.push(self.ack());
+            return out;
+        }
         if segment.has(RST) {
             // Only a reset inside the window counts; anything else could be
             // forged or stale.
@@ -1116,6 +1241,7 @@ impl Tcb {
         if !segment.has(ACK) {
             return out;
         }
+        self.take_timestamp(segment);
         self.last_heard = now;
         self.probes = 0;
         let ack = segment.ack;
@@ -1137,7 +1263,8 @@ impl Tcb {
         }
         let sack_news = self.sacked(self.snd_una, self.snd_max) > sacked_before;
         if before(self.snd_una, ack) {
-            out.extend(self.acknowledge(ack, now));
+            let echo = self.peer_timestamp(segment).map(|(_, echo)| echo);
+            out.extend(self.acknowledge(ack, echo, now));
         } else if ack == self.snd_una && self.snd_una == self.snd_max {
             // The peer answers our probes of its closed window: it is
             // alive, so probing goes on for as long as it takes.
@@ -1196,6 +1323,7 @@ impl Tcb {
         more: bool,
         now: Duration,
     ) -> Result<(usize, Vec<Segment>)> {
+        self.clock = latest_time(self.clock, now);
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -1266,6 +1394,7 @@ impl Tcb {
 
     /// The application shuts down sending: a `FIN` follows the data.
     pub fn shutdown(&mut self, now: Duration) -> Vec<Segment> {
+        self.clock = latest_time(self.clock, now);
         match self.state {
             State::SynSent => {
                 self.state = State::Closed;
@@ -1321,6 +1450,7 @@ impl Tcb {
 
     /// Time passed: retransmit, probe, acknowledge, or end `TIME_WAIT`.
     pub fn timer(&mut self, now: Duration) -> Vec<Segment> {
+        self.clock = latest_time(self.clock, now);
         if self.time_wait_until.is_some_and(|until| now >= until) {
             self.state = State::Closed;
             self.time_wait_until = None;
@@ -1822,12 +1952,12 @@ mod tests {
             link.strip_sack = strip_sack;
         });
         assert_eq!(link.a.sack_ok, !strip_sack);
-        let base = link.a.snd_nxt;
+        let (base, mss) = (link.a.snd_nxt, link.a.mss());
         link.drop = offsets
             .iter()
-            .map(|&offset| base.wrapping_add(offset as u32 * 1460))
+            .map(|&offset| base.wrapping_add((offset * mss) as u32))
             .collect();
-        let data = pattern(300 * 1460);
+        let data = pattern(300 * mss);
         assert!(transfer(&mut link, &data, true) == data);
         assert!(link.drop.is_empty());
         link.a.retransmissions()
@@ -2147,7 +2277,7 @@ mod tests {
     fn an_older_segment_does_not_change_the_window() {
         let mut link = connected(0);
         let now = link.now;
-        let (_, out) = link.b.send(&pattern(2 * 1460), false, now).unwrap();
+        let (_, out) = link.b.send(&pattern(2 * link.b.mss()), false, now).unwrap();
         assert_eq!(out.len(), 2);
         let (mut first, mut second) = (out[0].clone(), out[1].clone());
         first.window = 100;
@@ -2159,11 +2289,92 @@ mod tests {
     }
 
     #[test]
-    fn nothing_sent_again_is_timed_and_a_timeout_forgets_sack() {
+    fn timestamps_are_agreed_echoed_and_old_duplicates_dropped() {
         let mut link = connected(0);
+        assert!(link.a.ts_ok && link.b.ts_ok);
+        // Room for the option comes out of every segment's data.
+        assert_eq!(link.a.mss(), 1460 - TIMESTAMP_ROOM);
+        let start = link.now;
+        let (_, old) = link.a.send(b"first", false, start).unwrap();
+        let (value, _) = old[0].timestamp.unwrap();
+        assert_eq!(value, link.a.ts_value());
+        let answer = link.b.input(&old[0], start);
+        // B echoes what A sent.
+        assert_eq!(answer[0].timestamp.unwrap().1, value);
+        link.run(Vec::new(), answer);
+        // Later data moves B's latest timestamp on.
+        link.now += Duration::from_secs(3);
+        let now = link.now;
+        let (_, later) = link.a.send(b"second", false, now).unwrap();
+        let acks = link.b.input(&later[0], now);
+        link.run(Vec::new(), acks);
+        assert_eq!(link.b.ts_recent, later[0].timestamp.unwrap().0);
+        // A segment with an older timestamp is an old duplicate even
+        // where its sequence numbers fit (they may have wrapped): its data
+        // is dropped, and B says where it is.
+        let mut stale = old[0].clone();
+        stale.seq = link.b.rcv_nxt;
+        stale.ack = link.a.rcv_nxt;
+        let expected = link.b.rcv_nxt;
+        let answer = link.b.input(&stale, now);
+        assert_eq!(link.b.rcv_nxt, expected);
+        assert_eq!((answer.len(), answer[0].ack), (1, expected));
+        // A reset is taken whatever its timestamp.
+        let mut reset = stale.clone();
+        reset.flags = RST;
+        reset.payload.clear();
+        link.b.input(&reset, now);
+        assert_eq!(link.b.state, State::Closed);
+
+        // A peer that offers none gets none, and its segments have room.
+        let options = Options {
+            timestamps: false,
+            ..Options::default()
+        };
+        let plain = connected_with(0, &Options::default(), &options, |_| {});
+        assert!(!plain.a.ts_ok && !plain.b.ts_ok);
+        assert_eq!(plain.a.mss(), 1460);
+    }
+
+    #[test]
+    fn nagle_holds_one_short_segment_at_a_time() {
+        let mut link = connected(0);
+        let now = link.now;
+        let mss = link.a.mss();
+        // Full segments in flight hold no short one back (Minshall), so the
+        // tail of a write goes with it.
+        let (_, first) = link.a.send(&pattern(2 * mss + 10), false, now).unwrap();
+        assert_eq!(first.len(), 3);
+        // The next short piece waits for the short one in flight, and
+        // goes when it is acknowledged, before any timer.
+        let (_, out) = link.a.send(b"tail", false, now).unwrap();
+        assert!(out.is_empty());
+        link.run(first, Vec::new());
+        assert_eq!(link.b.recv.len(), 2 * mss + 10 + 4);
+        assert_eq!(link.a.retransmissions(), (0, 0));
+        assert!(link.now < now + MIN_RTO);
+    }
+
+    #[test]
+    fn nothing_sent_again_is_timed_and_a_timeout_forgets_sack() {
+        // Without timestamps nothing tells which time an acknowledgement
+        // is for (Karn); with them the echo times the retransmission.
+        assert_eq!(timed_late(false), None);
+        assert_eq!(timed_late(true), Some(Duration::from_secs(5)));
+    }
+
+    /// Lose a segment, let the timer send it again and its acknowledgement
+    /// come 5 s later: the round trip measured from that, if any.
+    fn timed_late(timestamps: bool) -> Option<Duration> {
+        let options = Options {
+            timestamps,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &options, &options, |_| {});
+        assert_eq!((link.a.ts_ok, link.b.ts_ok), (timestamps, timestamps));
         let handshake = link.a.rtt();
         let now = link.now;
-        let (_, out) = link.a.send(&pattern(3 * 1460), false, now).unwrap();
+        let (_, out) = link.a.send(&pattern(3 * link.a.mss()), false, now).unwrap();
         assert_eq!(out.len(), 3);
         // B holds the last two; the first is lost.
         let acks: Vec<Segment> = out[1..].iter().flat_map(|s| link.b.input(s, now)).collect();
@@ -2184,6 +2395,11 @@ mod tests {
             link.a.input(ack, late);
         }
         assert_eq!(link.a.snd_una, link.a.snd_max);
-        assert_eq!(link.a.rtt(), handshake);
+        if link.a.rtt() == handshake {
+            None
+        } else {
+            // The only sample after the handshake's, of nothing.
+            Some(link.a.srtt.unwrap() * 8 - handshake.unwrap().0 * 7)
+        }
     }
 }
