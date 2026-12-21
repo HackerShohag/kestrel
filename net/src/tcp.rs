@@ -1223,9 +1223,10 @@ impl Tcb {
     pub fn recv(&mut self, buffer: &mut [u8], peek: bool) -> Result<(usize, Vec<Segment>)> {
         if !self.recv.is_empty() {
             let len = buffer.len().min(self.recv.len());
-            for (slot, byte) in buffer.iter_mut().zip(self.recv.range(..len)) {
-                *slot = *byte;
-            }
+            let (front, back) = self.recv.as_slices();
+            let first = len.min(front.len());
+            buffer[..first].copy_from_slice(&front[..first]);
+            buffer[first..len].copy_from_slice(&back[..len - first]);
             if peek {
                 return Ok((len, Vec::new()));
             }
