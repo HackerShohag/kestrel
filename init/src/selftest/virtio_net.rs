@@ -66,3 +66,36 @@ pub fn wget_reaches_the_host() -> Result<(), String> {
     kestrel_core::kprintln!("        ({} KiB in through eth0)", received / 1024);
     Ok(())
 }
+
+/// BusyBox's `ifconfig` sets the card's receive mode and hardware
+/// address, which the driver sends to it through its control queue, and
+/// `/proc/net/dev_mcast` lists all hosts' group, joined while the
+/// interface is up. All is put back as it was.
+const MODES: &str = "ifconfig eth0 promisc allmulti; \
+                     ifconfig eth0 | grep -q 'RUNNING PROMISC ALLMULTI' && echo promisc; \
+                     cat /proc/net/dev_mcast; \
+                     ifconfig eth0 hw ether 52:54:00:12:34:57; \
+                     ifconfig eth0 | grep -q 'HWaddr 52:54:00:12:34:57' && echo moved; \
+                     ifconfig eth0 hw ether 52:54:00:12:34:56; \
+                     ifconfig eth0 -promisc -allmulti; \
+                     ifconfig eth0 | grep -q PROMISC || echo back; exit 7";
+
+pub fn the_card_takes_receive_modes_and_addresses() -> Result<(), String> {
+    if kestrel_linux::socket::stack().interface("eth0").is_none() {
+        kestrel_core::kprintln!("        (no network card on this machine; not exercised)");
+        return Ok(());
+    }
+    if !busybox::present() {
+        return Ok(());
+    }
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", MODES.as_bytes()];
+    let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    let expected = "promisc\n2    eth0            1     0     01005e000001\nmoved\nback\n";
+    if exit != Exit::Code(7) || text != expected {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    Ok(())
+}

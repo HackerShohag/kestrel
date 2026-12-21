@@ -470,6 +470,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_net::wget_reaches_the_host,
     ),
     (
+        "virtio-net: the card takes receive modes and addresses",
+        virtio_net::the_card_takes_receive_modes_and_addresses,
+    ),
+    (
         "phy: Linux's Asix driver links a PHY up, and firmware loads",
         phy::an_asix_phy_links_up_and_firmware_loads,
     ),
