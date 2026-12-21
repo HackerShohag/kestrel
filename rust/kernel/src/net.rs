@@ -16,6 +16,15 @@
 //! `kestrel-net`'s stack through its registry, so a driver knows nothing
 //! of namespaces.
 //!
+//! The stack says what else the device is to receive (Linux's
+//! `ndo_set_rx_mode`, with the device's flags and multicast list as an
+//! [`RxMode`]), asks it to take a new hardware address
+//! (`ndo_set_mac_address`; the checks of `eth_prepare_mac_addr_change`
+//! are made here first), and a driver whose device moved has the stack
+//! tell the neighbours ([`NetDevice::notify_peers`]). The VLAN filter
+//! operations (`ndo_vlan_rx_add_vid`) are there for drivers that have
+//! them; Kestrel has no VLANs yet, so nothing calls them.
+//!
 //! Frames are whole Ethernet frames without their check sequence, as in
 //! an `sk_buff` from `eth_type_trans`'s point of view. Kestrel has no
 //! offloads yet: no checksums or segmentation by the card.
@@ -36,8 +45,10 @@ use rust_alloc::string::String;
 use rust_alloc::sync::{Arc, Weak};
 use rust_alloc::vec::Vec;
 
-use crate::error::{EEXIST, Result};
+use crate::error::{EADDRNOTAVAIL, EBUSY, EEXIST, EOPNOTSUPP, Error, Result};
 use crate::sync::SpinLock;
+
+pub use kestrel_net::RxMode;
 
 /// Octets in an Ethernet address.
 pub const ETH_ALEN: usize = 6;
@@ -65,6 +76,42 @@ pub trait NetDeviceOps: Send + Sync + 'static {
     /// Send `frame` (`ndo_start_xmit`). Called from any task, perhaps
     /// several at once, never with the device's queue stopped.
     fn start_xmit(&self, frame: &[u8]) -> NetdevTx;
+
+    /// The device may take a new address while up (Linux's
+    /// `IFF_LIVE_ADDR_CHANGE`).
+    const LIVE_ADDR_CHANGE: bool = false;
+
+    /// What the device is to receive changed (`ndo_set_rx_mode`). Called
+    /// while it is up, on the task that changed it, with no lock of the
+    /// stack held. Linux calls it where drivers may not sleep, so a
+    /// driver that must sleep schedules [`crate::workqueue::Work`].
+    fn set_rx_mode(&self, _mode: &RxMode) {}
+
+    /// Take `addr` as the hardware address (`ndo_set_mac_address`, after
+    /// `eth_prepare_mac_addr_change`): once this returns `Ok`, the device
+    /// has it (`eth_commit_mac_addr_change`). Without it, `EOPNOTSUPP`.
+    fn set_mac_address(&self, _addr: &[u8; ETH_ALEN]) -> Result {
+        Err(EOPNOTSUPP)
+    }
+
+    /// Receive VLAN `vid` of protocol `proto` (`ndo_vlan_rx_add_vid`).
+    fn vlan_rx_add_vid(&self, _proto: u16, _vid: u16) -> Result {
+        Ok(())
+    }
+
+    /// Stop receiving VLAN `vid` (`ndo_vlan_rx_kill_vid`).
+    fn vlan_rx_kill_vid(&self, _proto: u16, _vid: u16) -> Result {
+        Ok(())
+    }
+}
+
+/// Linux's `is_valid_ether_addr`: neither multicast nor all zeros.
+pub fn is_valid_ether_addr(addr: &[u8; ETH_ALEN]) -> bool {
+    addr[0] & 1 == 0 && *addr != [0; ETH_ALEN]
+}
+
+fn errno(error: Error) -> kestrel_vfs::Errno {
+    kestrel_vfs::Errno(u16::try_from(-error.to_errno()).unwrap_or(5))
 }
 
 /// What a device's link and the stack share.
@@ -76,7 +123,7 @@ struct State {
 /// The [`kestrel_net::Link`] a registered device is to the stack.
 struct Adapter<T: NetDeviceOps> {
     ops: Arc<T>,
-    mac: [u8; ETH_ALEN],
+    mac: SpinLock<[u8; ETH_ALEN]>,
     mtu: usize,
     state: Arc<State>,
 }
@@ -90,7 +137,7 @@ impl<T: NetDeviceOps> kestrel_net::Link for Adapter<T> {
     }
 
     fn mac(&self) -> [u8; ETH_ALEN] {
-        self.mac
+        *self.mac.lock()
     }
 
     fn mtu(&self) -> usize {
@@ -99,6 +146,23 @@ impl<T: NetDeviceOps> kestrel_net::Link for Adapter<T> {
 
     fn carrier(&self) -> bool {
         self.state.carrier.load(Ordering::Acquire)
+    }
+
+    fn set_rx_mode(&self, mode: &RxMode) {
+        self.ops.set_rx_mode(mode);
+    }
+
+    fn set_mac(&self, mac: [u8; ETH_ALEN], up: bool) -> kestrel_vfs::Result<()> {
+        // eth_prepare_mac_addr_change.
+        if !T::LIVE_ADDR_CHANGE && up {
+            return Err(errno(EBUSY));
+        }
+        if !is_valid_ether_addr(&mac) {
+            return Err(errno(EADDRNOTAVAIL));
+        }
+        self.ops.set_mac_address(&mac).map_err(errno)?;
+        *self.mac.lock() = mac;
+        Ok(())
     }
 }
 
@@ -159,6 +223,12 @@ impl NetDevice {
     pub fn queue_stopped(&self) -> bool {
         self.inner.state.stopped.load(Ordering::Acquire)
     }
+
+    /// The device moved (to another host, after a migration): the stack
+    /// tells the neighbours where it is (`netdev_notify_peers`).
+    pub fn notify_peers(&self) {
+        self.inner.receiver.notify_peers();
+    }
 }
 
 /// A device's registration: dropping it unregisters the device
@@ -198,7 +268,7 @@ pub fn register_netdev<T: NetDeviceOps>(
     });
     let link = Arc::new(Adapter {
         ops,
-        mac,
+        mac: SpinLock::__new(mac),
         mtu,
         state: state.clone(),
     });

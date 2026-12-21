@@ -15,12 +15,23 @@ use kestrel_net::{Endpoint, Family, Hooks, IfAddress, Kind, Socket, Stack, mappe
 /// A card that keeps what it is asked to send.
 struct Card {
     sent: Mutex<Vec<Vec<u8>>>,
+    modes: Mutex<Vec<RxMode>>,
+    addresses: Mutex<Vec<[u8; ETH_ALEN]>>,
 }
 
 impl NetDeviceOps for Card {
     fn start_xmit(&self, frame: &[u8]) -> NetdevTx {
         self.sent.lock().unwrap().push(frame.to_vec());
         NetdevTx::Ok
+    }
+
+    fn set_rx_mode(&self, mode: &RxMode) {
+        self.modes.lock().unwrap().push(mode.clone());
+    }
+
+    fn set_mac_address(&self, addr: &[u8; ETH_ALEN]) -> Result {
+        self.addresses.lock().unwrap().push(*addr);
+        Ok(())
     }
 }
 
@@ -47,6 +58,8 @@ const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 10, 0, 2, 2];
 fn a_device_joins_the_stack_and_carries_frames() {
     let card = Arc::new(Card {
         sent: Mutex::new(Vec::new()),
+        modes: Mutex::new(Vec::new()),
+        addresses: Mutex::new(Vec::new()),
     });
     let registration = register_netdev("eth%d", MAC, ETH_DATA_LEN, card.clone()).unwrap();
     let device = registration.device().clone();
@@ -96,6 +109,36 @@ fn a_device_joins_the_stack_and_carries_frames() {
     assert_eq!(&sent[0][..6], &GATEWAY_MAC);
     socket.send_to(b"r", Some(gateway), false).unwrap();
     assert_eq!(card.sent.lock().unwrap().len(), 1);
+    card.sent.lock().unwrap().clear();
+
+    // The card heard what to receive when the interface came up: then
+    // all hosts' group too.
+    let all_hosts = [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
+    assert_eq!(
+        card.modes.lock().unwrap().last().unwrap().multicast,
+        [all_hosts]
+    );
+    // Without IFF_LIVE_ADDR_CHANGE the address changes only while down,
+    // and never to a group address or zeros.
+    const NEW: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x57];
+    assert_eq!(interface.set_mac(NEW), Err(kestrel_vfs::Errno::EBUSY));
+    interface.set_up(false);
+    for bad in [all_hosts, [0; 6]] {
+        assert_eq!(
+            interface.set_mac(bad),
+            Err(kestrel_vfs::Errno::EADDRNOTAVAIL)
+        );
+    }
+    assert_eq!(interface.set_mac(NEW), Ok(()));
+    assert_eq!(*card.addresses.lock().unwrap(), [NEW]);
+    assert_eq!(interface.mac(), NEW);
+    // The driver has the stack tell the neighbours: a gratuitous ARP
+    // request from the new address.
+    interface.set_up(true);
+    device.notify_peers();
+    let sent = core::mem::take(&mut *card.sent.lock().unwrap());
+    assert_eq!(sent.len(), 1);
+    assert_eq!((&sent[0][..6], &sent[0][6..12]), (&[0xff; 6][..], &NEW[..]));
 
     // Unregistered, the interface is gone, and the handle does nothing.
     drop(registration);
