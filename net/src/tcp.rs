@@ -14,7 +14,8 @@
 //! it no shorter than Linux's 200 ms, backing off exponentially; slow
 //! start and congestion avoidance (RFC 5681); fast retransmit and NewReno
 //! recovery (RFC 6582); selective acknowledgements (RFC 2018) both ways,
-//! with recovery guided by them as RFC 6675 has it; segments that arrive
+//! with recovery guided by them as RFC 6675 has it, its rescue
+//! retransmission included; segments that arrive
 //! out of order are kept; acknowledgements are delayed (40 ms, or every
 //! second full segment, quick ones at first, as Linux does); Nagle's
 //! algorithm, `TCP_CORK` and `MSG_MORE`; the receiver's silly window
@@ -24,8 +25,7 @@
 //! D-SACK (RFC 2883) both ways, undoing a window cut that a D-SACK shows
 //! was for nothing, as Linux does.
 //!
-//! Left out: the rescue
-//! retransmission of RFC 6675, RACK, ECN, and growing the buffers by
+//! Left out: RACK, ECN, and growing the buffers by
 //! themselves (Linux's autotuning).
 
 use alloc::collections::VecDeque;
@@ -247,6 +247,9 @@ pub struct Tcb {
     /// The highest sequence number retransmitted in this recovery (RFC
     /// 6675's HighRxt).
     high_rxt: u32,
+    /// The recovery point of the recovery whose rescue retransmission was
+    /// sent (RFC 6675's RescueRxt).
+    rescue_rxt: Option<u32>,
     /// Data received and not yet acknowledged, and when the delayed
     /// acknowledgement goes.
     unacked: usize,
@@ -330,6 +333,7 @@ impl Tcb {
             recovery: None,
             recover: iss,
             high_rxt: iss,
+            rescue_rxt: None,
             unacked: 0,
             ack_at: None,
             quick_acks: QUICK_ACKS,
@@ -721,6 +725,33 @@ impl Tcb {
         None
     }
 
+    /// The rescue retransmission (RFC 6675's NextSeg, fourth rule): with
+    /// no hole to repair and nothing new to send, once a recovery, the
+    /// segment that ends with the highest byte the peer does not hold,
+    /// if that is above what was sent again. A lost tail then needs no
+    /// timeout.
+    fn rescue(&self) -> Option<(u32, usize)> {
+        if self.recovery.is_none() || self.rescue_rxt == self.recovery {
+            return None;
+        }
+        // The highest byte not held: below the last block, if that reaches
+        // the end, or the last byte sent.
+        let top = match self.scoreboard.last() {
+            Some(&(start, end)) if end == self.snd_max => start,
+            _ => self.snd_max,
+        };
+        // Our FIN takes the last sequence number and is no data.
+        let top = match self.fin_seq {
+            Some(fin) if top == fin.wrapping_add(1) => fin,
+            _ => top,
+        };
+        if !before(self.high_rxt, top) || !before(self.snd_una, top) {
+            return None;
+        }
+        let len = (top.wrapping_sub(self.snd_una) as usize).min(self.mss);
+        Some((top.wrapping_sub(len as u32), len))
+    }
+
     /// The segment that sends again what lies at `seq`, at most `len`
     /// bytes of it, with our `FIN` if it reaches it.
     fn resend(&mut self, seq: u32, len: usize) -> Option<Segment> {
@@ -780,6 +811,13 @@ impl Tcb {
             let data_sent = self.data_in_flight();
             let unsent = self.send.len().saturating_sub(data_sent);
             if unsent == 0 {
+                if sack_recovery
+                    && room >= self.mss
+                    && let Some((seq, len)) = self.rescue()
+                {
+                    out.extend(self.resend(seq, len));
+                    self.rescue_rxt = self.recovery;
+                }
                 break;
             }
             let window_end = self.snd_una.wrapping_add(self.snd_wnd);
@@ -1651,7 +1689,7 @@ mod tests {
     use alloc::vec::Vec;
 
     /// Two connections and the link between them. Every `loss`-th segment
-    /// is lost (0: none), and A's data segments starting at the sequence
+    /// is lost (0: none), and A's data segments holding the sequence
     /// numbers in `drop` are lost once. Each way takes `delay`. With
     /// `reorder`, segments sent together arrive in pairs swapped; with
     /// `strip_sack`, the link takes out SACK, as from a peer without it.
@@ -1713,7 +1751,12 @@ mod tests {
                 self.sent += 1;
                 let mut lose = self.loss != 0 && self.sent.is_multiple_of(self.loss);
                 if from_a && !segment.payload.is_empty() {
-                    if let Some(at) = self.drop.iter().position(|&seq| seq == segment.seq) {
+                    let end = segment.seq.wrapping_add(segment.payload.len() as u32);
+                    if let Some(at) = self
+                        .drop
+                        .iter()
+                        .position(|&seq| at_or_before(segment.seq, seq) && before(seq, end))
+                    {
                         self.drop.remove(at);
                         lose = true;
                     }
@@ -2040,6 +2083,12 @@ mod tests {
     /// Lose A's segments at these offsets into the data once, and send
     /// it all: the sender's retransmissions and timeouts.
     fn recover_from(offsets: &[usize], strip_sack: bool) -> (u64, u64) {
+        recover_from_bytes(offsets, &[], strip_sack)
+    }
+
+    /// As [`recover_from`], losing too the segments that hold these bytes
+    /// of the data.
+    fn recover_from_bytes(offsets: &[usize], bytes: &[usize], strip_sack: bool) -> (u64, u64) {
         let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
             link.strip_sack = strip_sack;
         });
@@ -2047,7 +2096,9 @@ mod tests {
         let (base, mss) = (link.a.snd_nxt, link.a.mss());
         link.drop = offsets
             .iter()
-            .map(|&offset| base.wrapping_add((offset * mss) as u32))
+            .map(|&offset| offset * mss)
+            .chain(bytes.iter().copied())
+            .map(|byte| base.wrapping_add(byte as u32))
             .collect();
         let data = pattern(300 * mss);
         assert!(transfer(&mut link, &data, true) == data);
@@ -2434,6 +2485,15 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_tail_is_rescued_in_recovery() {
+        // One loss in the window and the very last segment: the first is
+        // repaired by fast retransmit, the last by the rescue, and no
+        // timer runs out.
+        let last = 300 * (1460 - TIMESTAMP_ROOM) - 1;
+        assert_eq!(recover_from_bytes(&[290], &[last], false), (2, 0));
+    }
+
+    #[test]
     fn duplicates_are_reported_and_a_needless_cut_undone() {
         let mut link = connected(0);
         let now = link.now;
@@ -2447,10 +2507,9 @@ mod tests {
         for segment in &out[1..] {
             acks.extend(link.b.input(segment, now));
         }
-        let mut again = Vec::new();
-        for ack in &acks {
-            again.extend(link.a.input(ack, now));
-        }
+        // Only B's last acknowledgement reaches A, with all B holds: the
+        // first segment alone is missing.
+        let again = link.a.input(acks.last().unwrap(), now);
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].seq, out[0].seq);
         assert!(link.a.cwnd < window);
