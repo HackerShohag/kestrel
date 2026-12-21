@@ -737,8 +737,16 @@ pub mod fake {
 
     static MEMORY: SpinLock<Vec<Arc<Memory>>> = SpinLock::new(Vec::new());
     static NEXT: AtomicU64 = AtomicU64::new(0x10_0000);
+    static MADE: AtomicU64 = AtomicU64::new(0);
+
+    /// How many allocations have been made so far, for tests of drivers
+    /// that keep their buffers.
+    pub fn allocations() -> u64 {
+        MADE.load(Ordering::Relaxed)
+    }
 
     pub(super) fn add(bytes: Vec<u8>) -> Arc<Memory> {
+        MADE.fetch_add(1, Ordering::Relaxed);
         let pages = bytes.len().div_ceil(4096) as u64 + 1;
         let memory = Arc::new(Memory {
             address: NEXT.fetch_add(pages * 4096, Ordering::Relaxed),

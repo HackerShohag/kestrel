@@ -130,9 +130,26 @@ impl EwmaPktLen {
     }
 }
 
-/// Buffers a queue gave the device, by token.
+/// The size of a send or receive buffer: a page, which any frame of the
+/// MTU and any receive buffer Linux posts fit in. The device is given
+/// only as much of it as Linux's driver would give, so it sees the same
+/// buffers; the rest is there so that the buffer can be used again
+/// whatever the next length.
+const TX_BUFFER: usize = PAGE_SIZE;
+/// How many send buffers the device has finished with are kept for the
+/// next frames.
+const TX_KEEP: usize = 256;
+
+/// Buffers a queue gave the device, by token, with how much of each it
+/// was given (Linux's `truesize` for a receive buffer).
 struct Buffers {
-    by_token: BTreeMap<usize, Coherent<[u8]>>,
+    by_token: BTreeMap<usize, (Coherent<[u8]>, usize)>,
+    /// Send buffers the device is done with, still mapped: allocating,
+    /// mapping, unmapping and flushing the IOMMU for every frame (every
+    /// acknowledgement) costs more than sending it. Kestrel's alone:
+    /// Linux maps the frame's own pages, which Kestrel's devices may not
+    /// reach.
+    free: Vec<Coherent<[u8]>>,
     next: usize,
     /// The receive queue's average frame (`mrg_avg_pkt_len`).
     avg: EwmaPktLen,
@@ -142,6 +159,7 @@ impl Buffers {
     fn new() -> Buffers {
         Buffers {
             by_token: BTreeMap::new(),
+            free: Vec::new(),
             next: 0,
             avg: EwmaPktLen::default(),
         }
@@ -283,11 +301,16 @@ static DEVICES: SpinLock<BTreeMap<u32, Arc<VirtnetInfo>>> = SpinLock::__new(BTre
 
 /// Post a receive buffer (Linux's `add_recvbuf_small` and
 /// `add_recvbuf_mergeable`, the buffer made by the caller).
-fn add_recvbuf(rq: &ReceiveQueue, bufs: &mut Buffers, buffer: Coherent<[u8]>) -> Result {
+fn add_recvbuf(
+    rq: &ReceiveQueue,
+    bufs: &mut Buffers,
+    buffer: Coherent<[u8]>,
+    len: usize,
+) -> Result {
     let token = bufs.token();
-    let sg = Sg::whole(&buffer)?;
+    let sg = Sg::new(&buffer, 0, len)?;
     rq.vq.add_sgs(&[], &[sg], token)?;
-    bufs.by_token.insert(token, buffer);
+    bufs.by_token.insert(token, (buffer, len));
     Ok(())
 }
 
@@ -310,8 +333,11 @@ fn mergeable_min_buf_len(vq: &Virtqueue) -> usize {
     (min_buf_len.max(HDR_LEN) - HDR_LEN).max(GOOD_PACKET_LEN)
 }
 
-/// Fill the receive queue with buffers, reusing `spare` ones of the
-/// right size first (Linux's `try_fill_recv`); false if memory ran out.
+/// Fill the receive queue with buffers, reusing `spare` ones first
+/// (Linux's `try_fill_recv`); false if memory ran out. A buffer the device
+/// has had is used again, mapped, rather than freed: allocating, mapping,
+/// unmapping and flushing the IOMMU for each frame costs more than
+/// receiving it.
 /// The device is notified, after the queue's lock is let go.
 fn try_fill_recv(info: &VirtnetInfo, spare: Vec<Coherent<[u8]>>) -> bool {
     let rq = &info.rq;
@@ -325,9 +351,9 @@ fn try_fill_recv(info: &VirtnetInfo, spare: Vec<Coherent<[u8]>>) -> bool {
             } else {
                 HDR_LEN + GOOD_PACKET_LEN
             };
-            let buffer = match spare.find(|buffer| buffer.size() == len) {
+            let buffer = match spare.find(|buffer| buffer.size() >= len) {
                 Some(buffer) => buffer,
-                None => match info.vdev.dma().zeroed_slice::<u8>(len) {
+                None => match info.vdev.dma().zeroed_slice::<u8>(len.max(TX_BUFFER)) {
                     Ok(buffer) => buffer,
                     Err(_) => {
                         ok = false;
@@ -335,7 +361,7 @@ fn try_fill_recv(info: &VirtnetInfo, spare: Vec<Coherent<[u8]>>) -> bool {
                     }
                 },
             };
-            if add_recvbuf(rq, &mut bufs, buffer).is_err() {
+            if add_recvbuf(rq, &mut bufs, buffer, len).is_err() {
                 break;
             }
         }
@@ -360,7 +386,7 @@ fn used_bytes(buffer: &Coherent<[u8]>, from: usize, len: usize) -> Option<Vec<u8
 fn receive_mergeable(
     rq: &ReceiveQueue,
     bufs: &mut Buffers,
-    buffer: Coherent<[u8]>,
+    (buffer, truesize): (Coherent<[u8]>, usize),
     len: usize,
     spare: &mut Vec<Coherent<[u8]>>,
 ) -> Option<Vec<u8>> {
@@ -371,11 +397,11 @@ fn receive_mergeable(
     // buffers until there are no more.
     let mut num_buf = i32::from(num_buffers);
     // check_mergeable_len: no more than the buffer holds.
-    let mut frame = if len > buffer.size() {
+    let mut frame = if len > truesize {
         pr_debug!(
             "virtio_net: rx error: len {} exceeds truesize {}\n",
             len,
-            buffer.size()
+            truesize
         );
         None
     } else {
@@ -395,7 +421,7 @@ fn receive_mergeable(
             );
             return None;
         };
-        let Some(next) = bufs.by_token.remove(&token) else {
+        let Some((next, truesize)) = bufs.by_token.remove(&token) else {
             pr_err!("virtio_net: the device used unknown token {}\n", token);
             return None;
         };
@@ -403,11 +429,11 @@ fn receive_mergeable(
         // A frame already dropped still gives back the rest of its
         // buffers (`mergeable_buf_free`).
         if let Some(bytes) = frame.as_mut() {
-            if len > next.size() {
+            if len > truesize {
                 pr_debug!(
                     "virtio_net: rx error: len {} exceeds truesize {}\n",
                     len,
-                    next.size()
+                    truesize
                 );
                 frame = None;
             } else {
@@ -447,7 +473,7 @@ fn virtnet_receive(info: &VirtnetInfo, budget: usize) -> (Vec<Vec<u8>>, usize) {
             // Ethernet header is dropped.
             if len < HDR_LEN + ETH_HLEN {
                 pr_debug!("virtio_net: short packet {}\n", len);
-                spare.push(buffer);
+                spare.push(buffer.0);
             } else if info.mergeable_rx_bufs {
                 if let Some(frame) = receive_mergeable(rq, &mut bufs, buffer, len, &mut spare) {
                     frames.push(frame);
@@ -455,11 +481,11 @@ fn virtnet_receive(info: &VirtnetInfo, budget: usize) -> (Vec<Vec<u8>>, usize) {
             } else {
                 // receive_small: no more than a small buffer holds.
                 if len <= HDR_LEN + GOOD_PACKET_LEN
-                    && let Some(frame) = used_bytes(&buffer, HDR_LEN, len)
+                    && let Some(frame) = used_bytes(&buffer.0, HDR_LEN, len)
                 {
                     frames.push(frame);
                 }
-                spare.push(buffer);
+                spare.push(buffer.0);
             }
         }
     }
@@ -493,7 +519,12 @@ fn virtnet_poll(info: &VirtnetInfo, budget: usize) -> usize {
 /// Take back the buffers the device has sent (Linux's `free_old_xmit`).
 fn free_old_xmit(sq: &SendQueue, bufs: &mut Buffers) {
     while let Some((token, _len)) = sq.vq.get_buf() {
-        bufs.by_token.remove(&token);
+        if let Some((buffer, _)) = bufs.by_token.remove(&token)
+            && buffer.size() == TX_BUFFER
+            && bufs.free.len() < TX_KEEP
+        {
+            bufs.free.push(buffer);
+        }
     }
 }
 
@@ -505,21 +536,29 @@ impl NetDeviceOps for VirtnetInfo {
         let kick = {
             let mut bufs = sq.bufs.lock();
             free_old_xmit(sq, &mut bufs);
-            let Ok(buffer) = self.vdev.dma().zeroed_slice::<u8>(HDR_LEN + frame.len()) else {
-                return NetdevTx::Ok;
+            let len = HDR_LEN + frame.len();
+            let buffer = match bufs.free.pop() {
+                Some(buffer) if len <= buffer.size() => buffer,
+                _ => match self.vdev.dma().zeroed_slice::<u8>(len.max(TX_BUFFER)) {
+                    Ok(buffer) => buffer,
+                    Err(_) => return NetdevTx::Ok,
+                },
             };
-            // The header stays zero: no offloads, and no checksum to do.
-            if buffer.write_bytes(HDR_LEN, frame).is_err() {
+            // A zero header: no offloads, and no checksum to do. A kept
+            // buffer has the last frame's.
+            if buffer.write_bytes(0, &[0; HDR_LEN]).is_err()
+                || buffer.write_bytes(HDR_LEN, frame).is_err()
+            {
                 return NetdevTx::Ok;
             }
             let token = bufs.token();
-            let added = Sg::whole(&buffer).and_then(|sg| sq.vq.add_sgs(&[sg], &[], token));
+            let added = Sg::new(&buffer, 0, len).and_then(|sg| sq.vq.add_sgs(&[sg], &[], token));
             if let Err(err) = added {
                 // This should not happen: the queue stops before it fills.
                 pr_warn!("virtio_net: unexpected TXQ failure: {:?}\n", err);
                 return NetdevTx::Ok;
             }
-            bufs.by_token.insert(token, buffer);
+            bufs.by_token.insert(token, (buffer, len));
             // check_sq_full_and_disable: stop before the queue is full,
             // and have its interrupt say when there is room again.
             if sq.vq.num_free() < TX_ROOM

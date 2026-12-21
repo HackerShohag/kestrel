@@ -308,6 +308,17 @@ fn frames_go_out_and_come_in(ring: u64) {
         socket.recv_from(&mut buffer, false).err(),
         Some(kestrel_vfs::Errno::EAGAIN)
     );
+    // Buffers the card is done with are used again, not freed and made
+    // anew for every frame (each would cost an IOMMU flush).
+    let made = kernel::dma::fake::allocations();
+    for n in 0..100u8 {
+        socket.send_to(&[n; 40], Some(gateway), false).unwrap();
+        card.arrive(datagram_for_us(4000, &[n; 1000]));
+        assert_eq!(socket.recv_from(&mut buffer, false).unwrap().0, 16);
+    }
+    assert_eq!(card.sent().len(), 100);
+    let more = kernel::dma::fake::allocations() - made;
+    assert!(more <= 16, "{more} buffers made for 200 frames");
     // A frame shorter than an Ethernet header is dropped by the driver.
     let before = interface
         .stats
