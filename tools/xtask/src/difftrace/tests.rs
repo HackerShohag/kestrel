@@ -102,13 +102,24 @@ virtqueue_pop vq 0xb1 elem 0xe2 in_num 1 out_num 1
 virtqueue_pop vq 0xb1 elem 0xe3 in_num 1 out_num 2
 virtio_blk_handle_read vdev 0xa req 0xe1 sector 98760 nsectors 8
 virtio_blk_handle_write vdev 0xa req 0xe3 sector 1600 nsectors 8
+virtqueue_pop vq 0xc1 elem 0xea in_num 1 out_num 2
+virtqueue_pop vq 0xb1 elem 0xe4 in_num 1 out_num 2
+virtqueue_pop vq 0xb1 elem 0xe5 in_num 1 out_num 2
+bdrv_co_pwrite_zeroes bs 0x55 offset 1048576 bytes 4096 flags 0x4
 ";
     let trace = parse(text);
     // The network device's ring (no disk request on it) is left out; the
-    // request without a read or write is the flush.
+    // request without a read or write is the flush, and of the last two
+    // the block layer zeroed the later one (the other is a discard).
     assert_eq!(
         trace.disk_requests,
-        ["read 98760+8", "other in 1 out 1", "write 1600+8"]
+        [
+            "read 98760+8",
+            "other in 1 out 1",
+            "write 1600+8",
+            "other in 1 out 2",
+            "write-zeroes 2048+8 flags 0x4"
+        ]
     );
 }
 

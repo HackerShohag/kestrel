@@ -48,7 +48,8 @@ const MARKER_SECTOR: u64 = 12345 * 8;
 
 /// The workload, `/init` of the initramfs both kernels boot. Reads of
 /// different sizes (a direct read of 1 MiB is split by the queue's
-/// limits), a copy with writes and a flush, then ARP, ping and a TCP
+/// limits), a copy with writes and a flush, a discard and two zeroings
+/// (Kestrel's Linux test program, keeping the space and not), then ARP, ping and a TCP
 /// transfer, and the machine is switched off (which resets the devices).
 const SCRIPT: &str = "#!/bin/sh
 mount -t proc proc /proc
@@ -61,6 +62,10 @@ dd if=/dev/vda bs=65536 count=1 skip=32 iflag=direct 2>/tmp/dd | md5sum; head -2
 dd if=/dev/vda bs=1048576 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
 dd if=/dev/vda bs=2097152 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
 dd if=/dev/vda of=/dev/vda bs=4096 count=4 skip=64 seek=200 iflag=direct oflag=direct conv=fsync
+blkdiscard -o 1048576 -l 65536 /dev/vda && echo discarded
+/usr/test/linux zero /dev/vda 2097152 8192 zeroout
+/usr/test/linux zero /dev/vda 2162688 4096 punch
+dd if=/dev/vda bs=4096 count=17 skip=512 iflag=direct 2>/dev/null | md5sum
 ping -c 2 10.0.2.2
 wget -q -O - http://10.0.2.2:47815/big | md5sum
 echo DIFFTRACE-END
@@ -76,6 +81,7 @@ const EVENTS: &[&str] = &[
     "virtqueue_pop",
     "virtio_blk_handle_read",
     "virtio_blk_handle_write",
+    "bdrv_co_pwrite_zeroes",
 ];
 
 /// The guest's MAC address on QEMU's user network.
@@ -158,8 +164,9 @@ pub struct Trace {
     /// order.
     pub accesses: Vec<(String, Vec<Access>)>,
     /// The disk's requests in the order the device took them: `read
-    /// SECTOR+COUNT`, `write SECTOR+COUNT`, or `other in I out O` (a
-    /// flush, for one) with its buffer counts.
+    /// SECTOR+COUNT`, `write SECTOR+COUNT`, `write-zeroes SECTOR+COUNT
+    /// flags F` (QEMU's block layer flags), or `other in I out O` (a flush
+    /// or a discard, for two) with its buffer counts.
     pub disk_requests: Vec<String>,
 }
 
@@ -289,6 +296,26 @@ pub fn parse(text: &str) -> Trace {
                     popped.iter().rev().find(|(v, e, _)| v == vdev && e == req)
                 {
                     trace.disk_requests[index] = format!("{op} {sector}+{count}");
+                }
+            }
+            // The block layer's, with no device: it belongs to the disk's
+            // latest request that is not a read, write or flush.
+            "bdrv_co_pwrite_zeroes" => {
+                let (Some(offset), Some(bytes), Some(flags)) = (
+                    field(line, "offset").and_then(number),
+                    field(line, "bytes").and_then(number),
+                    field(line, "flags"),
+                ) else {
+                    continue;
+                };
+                if let Some(&(_, _, index)) = popped.iter().rev().find(|(v, _, index)| {
+                    disks.contains(v) && trace.disk_requests[*index] == "other in 1 out 2"
+                }) {
+                    trace.disk_requests[index] = format!(
+                        "write-zeroes {}+{} flags {flags}",
+                        offset / 512,
+                        bytes / 512
+                    );
                 }
             }
             _ => {}
@@ -605,7 +632,8 @@ fn pattern_disk(path: &Path) -> Result<()> {
     fs::write(path, image).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The workload's initramfs: BusyBox and `/init`.
+/// The workload's initramfs: BusyBox, Kestrel's Linux test program (for
+/// `BLKZEROOUT` and `fallocate`, which BusyBox does not make) and `/init`.
 fn initramfs(root: &Path, arch: Arch, path: &Path) -> Result<()> {
     let (busybox, links) = crate::busybox::built(root, arch)?
         .ok_or("difftrace needs BusyBox: run `cargo xtask busybox` first")?;
@@ -624,6 +652,14 @@ fn initramfs(root: &Path, arch: Arch, path: &Path) -> Result<()> {
             archive.add(name, crate::cpio::Kind::Symlink("/bin/busybox"), 0o777);
         }
     }
+    crate::cargo_build("kestrel-usr-linux-test", arch.kernel_target(), false, None)?;
+    let test = root
+        .join("target")
+        .join(arch.kernel_target())
+        .join("debug/linux-test");
+    let test = fs::read(&test).map_err(|e| format!("{}: {e}", test.display()))?;
+    archive.add("usr/test", crate::cpio::Kind::Directory, 0o755);
+    archive.add("usr/test/linux", crate::cpio::Kind::File(&test), 0o755);
     archive.add("init", crate::cpio::Kind::File(SCRIPT.as_bytes()), 0o755);
     fs::write(path, archive.finish()).map_err(|e| format!("{}: {e}", path.display()))
 }
