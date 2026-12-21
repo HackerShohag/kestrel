@@ -92,9 +92,14 @@ pub fn source(root: &Path) -> Result<()> {
 /// a serial console, an initramfs, and the network for `ip=`. No
 /// partition parsers: Kestrel's block layer reads no table on a virtio
 /// disk either, and their reads would only be noise before the workload.
+/// Built for speed, with the timers of a distribution's kernel, because
+/// `cargo xtask bench` measures this kernel too.
 const TRACE_CONFIG: &str = "\
 CONFIG_64BIT=y
 CONFIG_SMP=y
+CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_NO_HZ_IDLE=y
 CONFIG_NR_CPUS=64
 CONFIG_PRINTK=y
 CONFIG_PRINTK_TIME=y

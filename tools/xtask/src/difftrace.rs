@@ -693,7 +693,7 @@ fn pattern_disk(path: &Path) -> Result<()> {
 
 /// The workload's initramfs: BusyBox, Kestrel's Linux test program (for
 /// `BLKZEROOUT` and `fallocate`, which BusyBox does not make) and `/init`.
-fn initramfs(root: &Path, arch: Arch, path: &Path) -> Result<()> {
+pub(crate) fn initramfs(root: &Path, arch: Arch, path: &Path, script: &str) -> Result<()> {
     let (busybox, links) = crate::busybox::built(root, arch)?
         .ok_or("difftrace needs BusyBox: run `cargo xtask busybox` first")?;
     let mut archive = crate::cpio::Archive::default();
@@ -719,14 +719,14 @@ fn initramfs(root: &Path, arch: Arch, path: &Path) -> Result<()> {
     let test = fs::read(&test).map_err(|e| format!("{}: {e}", test.display()))?;
     archive.add("usr/test", crate::cpio::Kind::Directory, 0o755);
     archive.add("usr/test/linux", crate::cpio::Kind::File(&test), 0o755);
-    archive.add("init", crate::cpio::Kind::File(SCRIPT.as_bytes()), 0o755);
+    archive.add("init", crate::cpio::Kind::File(script.as_bytes()), 0o755);
     fs::write(path, archive.finish()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Ask QEMU's monitor at `socket` for the card's receive filter, which
 /// goes into `out`, then have the card ask its driver for an
 /// announcement (one round).
-fn qmp(socket: &Path, out: &Path) -> Result<()> {
+fn ask_qmp(socket: &Path, out: &Path) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     let failed = |e: std::io::Error| format!("QMP at {}: {e}", socket.display());
@@ -765,14 +765,15 @@ fn qmp(socket: &Path, out: &Path) -> Result<()> {
 }
 
 /// Boot `command` (a QEMU machine), its console into `console`, until it
-/// ends or `limit` passes; when the workload says so, ask QEMU's monitor
-/// at `socket`, the receive filter going into `filter`.
-fn boot(
+/// ends or `limit` passes, the workload having printed `end`; when it
+/// says so, ask QEMU's monitor at `qmp`'s socket, the receive filter
+/// going into its file.
+pub(crate) fn boot(
     mut command: Command,
     console: &Path,
     limit: Duration,
-    socket: &Path,
-    filter: &Path,
+    end: &str,
+    qmp: Option<(&Path, &Path)>,
 ) -> Result<String> {
     let file = fs::File::create(console).map_err(|e| e.to_string())?;
     let mut child = command
@@ -782,8 +783,10 @@ fn boot(
         .spawn()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
     let start = Instant::now();
-    let _ = fs::remove_file(filter);
-    let mut asked = false;
+    if let Some((_, filter)) = qmp {
+        let _ = fs::remove_file(filter);
+    }
+    let mut asked = qmp.is_none();
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if start.elapsed() > limit {
             let _ = child.kill();
@@ -796,7 +799,8 @@ fn boot(
                 .contains(QMP_MARKER)
         {
             asked = true;
-            if let Err(error) = qmp(socket, filter) {
+            let (socket, filter) = qmp.expect("asked only with a monitor");
+            if let Err(error) = ask_qmp(socket, filter) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);
@@ -805,7 +809,7 @@ fn boot(
         thread::sleep(Duration::from_millis(100));
     }
     let text = fs::read_to_string(console).unwrap_or_default();
-    if !text.contains("DIFFTRACE-END") {
+    if !text.contains(end) {
         return Err(format!(
             "the workload did not finish; see {}",
             console.display()
@@ -837,6 +841,43 @@ fn recording(command: &mut Command, dir: &Path, name: &str) {
         ]);
 }
 
+/// Set `options` up to boot Linux 7.3.5 with `initrd`, whose `/init` is
+/// the workload, on the same machine Kestrel runs on; what QEMU boots.
+pub(crate) fn linux_machine(
+    root: &Path,
+    dir: &Path,
+    options: &mut Options,
+    initrd: &Path,
+) -> Result<PathBuf> {
+    let arch = options.arch;
+    let (console, cmdline) = match arch {
+        Arch::X86_64 => ("ttyS0", "intel_iommu=on"),
+        // Kestrel takes PCI interrupts by pin on arm64 (no ITS yet).
+        Arch::Aarch64 => ("ttyAMA0", "pci=nomsi"),
+    };
+    // Quiet, so that its messages do not run into the workload's.
+    let linux_cmdline = format!("console={console} quiet {cmdline} {IP_CONFIG} rdinit=/init");
+    let image = crate::linux::build_for_trace(
+        root,
+        arch,
+        (arch == Arch::X86_64).then_some((linux_cmdline.as_str(), initrd)),
+    )?;
+    options.initrd = Some(initrd.to_path_buf());
+    options.cmdline = Some(linux_cmdline);
+    Ok(match arch {
+        Arch::X86_64 => {
+            let esp = dir.join("linux-esp");
+            let _ = fs::remove_dir_all(&esp);
+            fs::create_dir_all(esp.join("EFI/BOOT")).map_err(|e| e.to_string())?;
+            fs::copy(&image, esp.join("EFI/BOOT/BOOTX64.EFI")).map_err(|e| e.to_string())?;
+            let esp_image = dir.join("linux-esp.img");
+            crate::fat::write_image(&esp, &esp_image)?;
+            esp_image
+        }
+        Arch::Aarch64 => image,
+    })
+}
+
 /// `cargo xtask difftrace`: run both kernels and compare them.
 pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     options.require_emulated("difftrace")?;
@@ -850,7 +891,7 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let dir = root.join("target/difftrace").join(name);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let initrd = dir.join("initramfs.cpio");
-    initramfs(root, arch, &initrd)?;
+    initramfs(root, arch, &initrd, SCRIPT)?;
     let disk = dir.join("disk.img");
     pattern_disk(&disk)?;
     crate::http::serve_on(PORT)
@@ -858,35 +899,10 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let limit = Duration::from_secs(if options.kvm { 120 } else { 600 });
 
     // Linux, on the same machine.
-    let (console, cmdline) = match arch {
-        Arch::X86_64 => ("ttyS0", "intel_iommu=on"),
-        // Kestrel takes PCI interrupts by pin on arm64 (no ITS yet).
-        Arch::Aarch64 => ("ttyAMA0", "pci=nomsi"),
-    };
-    // Quiet, so that its messages do not run into the workload's.
-    let linux_cmdline = format!("console={console} quiet {cmdline} {IP_CONFIG} rdinit=/init");
-    let image = crate::linux::build_for_trace(
-        root,
-        arch,
-        (arch == Arch::X86_64).then_some((linux_cmdline.as_str(), initrd.as_path())),
-    )?;
     let linux_disk = dir.join("disk-linux.img");
     fs::copy(&disk, &linux_disk).map_err(|e| e.to_string())?;
     options.virtio_disk = Some(linux_disk);
-    options.initrd = Some(initrd.clone());
-    options.cmdline = Some(linux_cmdline);
-    let boot_from = match arch {
-        Arch::X86_64 => {
-            let esp = dir.join("linux-esp");
-            let _ = fs::remove_dir_all(&esp);
-            fs::create_dir_all(esp.join("EFI/BOOT")).map_err(|e| e.to_string())?;
-            fs::copy(&image, esp.join("EFI/BOOT/BOOTX64.EFI")).map_err(|e| e.to_string())?;
-            let esp_image = dir.join("linux-esp.img");
-            crate::fat::write_image(&esp, &esp_image)?;
-            esp_image
-        }
-        Arch::Aarch64 => image,
-    };
+    let boot_from = linux_machine(root, &dir, options, &initrd)?;
     let mut command = crate::qemu(options, &boot_from)?;
     recording(&mut command, &dir, "linux");
     println!(
@@ -897,8 +913,8 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         command,
         &dir.join("linux.console"),
         limit,
-        &dir.join("linux.qmp"),
-        &dir.join("linux.rxfilter"),
+        "DIFFTRACE-END",
+        Some((&dir.join("linux.qmp"), &dir.join("linux.rxfilter"))),
     )?;
 
     // Kestrel.
@@ -915,8 +931,8 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         command,
         &dir.join("kestrel.console"),
         limit,
-        &dir.join("kestrel.qmp"),
-        &dir.join("kestrel.rxfilter"),
+        "DIFFTRACE-END",
+        Some((&dir.join("kestrel.qmp"), &dir.join("kestrel.rxfilter"))),
     )?;
     let filter = |name: &str| fs::read_to_string(dir.join(format!("{name}.rxfilter")));
     let (linux_filter, kestrel_filter) = (

@@ -8,7 +8,10 @@
 //! - `GET /hello`: a line of text;
 //! - `GET /big`: [`BIG`] bytes of a pattern;
 //! - `POST /check`: whether the body is that pattern, byte for byte
-//!   (`same` or `different`): the guest sends back what it fetched.
+//!   (`same` or `different`): the guest sends back what it fetched;
+//! - `GET /stream/N`: N MiB of the pattern, for `cargo xtask bench`;
+//! - `PUT /sink`: takes the body and says how many bytes came and how
+//!   many were missing (`copied left`), also for `cargo xtask bench`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -93,7 +96,30 @@ fn answer(stream: TcpStream, big: &[u8]) -> std::io::Result<()> {
     }
     let mut words = request.split_whitespace();
     let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    if method == "GET"
+        && let Some(mib) = path
+            .strip_prefix("/stream/")
+            .and_then(|n| n.parse::<usize>().ok())
+    {
+        let mut stream = stream;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+            mib * BIG
+        )?;
+        for _ in 0..mib {
+            stream.write_all(big)?;
+        }
+        return stream.flush();
+    }
     let (status, body): (&str, Vec<u8>) = match (method, path) {
+        ("PUT", "/sink") => {
+            // Taken in pieces: the body is as large as the sender likes.
+            let mut left = length as u64;
+            let copied = std::io::copy(&mut (&mut reader).take(left), &mut std::io::sink())?;
+            left -= copied;
+            ("200 OK", format!("{copied} {left}\n").into_bytes())
+        }
         ("GET", "/hello") => ("200 OK", HELLO.into()),
         ("GET", "/big") => ("200 OK", big.to_vec()),
         ("POST", "/check") => {
@@ -153,5 +179,11 @@ mod tests {
             fetch(port, b"GET /nothing HTTP/1.1\r\n\r\n"),
             b"not found\n"
         );
+        let stream = fetch(port, b"GET /stream/3 HTTP/1.1\r\n\r\n");
+        assert_eq!(stream.len(), 3 * BIG);
+        assert!(stream.chunks(BIG).all(|chunk| chunk == big));
+        let mut put = b"PUT /sink HTTP/1.1\r\nContent-Length: 300000\r\n\r\n".to_vec();
+        put.resize(put.len() + 300_000, 0);
+        assert_eq!(fetch(port, &put), b"300000 0\n");
     }
 }

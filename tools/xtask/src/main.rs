@@ -20,6 +20,7 @@
 //! - For QEMU: `--smp N`, `--mem MIB`, `--kvm`, `--cpu MODEL`.
 
 mod audit;
+mod bench;
 mod board;
 mod busybox;
 mod config;
@@ -172,7 +173,7 @@ fn main() -> ExitCode {
     };
     let result = options.and_then(|mut options| match command.as_str() {
         "build" | "run" | "test" | "crash" | "bootimg" | "busybox" | "ltp" | "ltp-build"
-        | "difftrace" => {
+        | "difftrace" | "bench" => {
             configure(&root, &mut options)?;
             match command.as_str() {
                 "build" => build(&options).map(|_| ()),
@@ -183,6 +184,7 @@ fn main() -> ExitCode {
                     ltp::run(&root, &mut options)
                 }
                 "difftrace" => difftrace::run(&root, &mut options),
+                "bench" => bench::run(&root, &mut options),
                 "run" => run(&options),
                 "test" => test(options),
                 "crash" => crash(options),
@@ -267,6 +269,8 @@ Building and running (they read .config):
   difftrace       - Boot Linux {linux_version} (built from target/linux/) and Kestrel in
                     QEMU with the same workload, trace what their virtio drivers
                     do to the devices and compare (target/difftrace/ARCH/)
+  bench           - Time the same disk and network tests on Linux {linux_version} and
+                    Kestrel in QEMU and compare (target/bench/ARCH/report.txt)
   linux-source    - Download and unpack Linux {linux_version}, the release drivers
                     are translated from (C, kept in target/linux/)
 
