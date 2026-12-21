@@ -17,8 +17,11 @@
 //! is copied in (writes) or out (reads); its tag is the token the queue
 //! gives back when the device is done.
 //!
-//! Left out: discard, write zeroes and secure erase (Kestrel's block
-//! layer has no such requests), zoned devices, polled queues, the serial
+//! A discard or write-zeroes request sends a range (sector, count,
+//! flags) where a write sends data; Kestrel's block layer never merges
+//! them, so there is one range per request.
+//!
+//! Left out: secure erase, zoned devices, polled queues, the serial
 //! number (`VIRTIO_BLK_T_GET_ID`), resizing on a configuration change,
 //! the sysfs attributes and freezing.
 
@@ -46,6 +49,8 @@ const VIRTIO_BLK_F_FLUSH: u32 = 9;
 const VIRTIO_BLK_F_TOPOLOGY: u32 = 10;
 const VIRTIO_BLK_F_CONFIG_WCE: u32 = 11;
 const VIRTIO_BLK_F_MQ: u32 = 12;
+const VIRTIO_BLK_F_DISCARD: u32 = 13;
+const VIRTIO_BLK_F_WRITE_ZEROES: u32 = 14;
 
 /// Offsets in `struct virtio_blk_config`.
 mod config {
@@ -59,11 +64,27 @@ mod config {
     pub const OPT_IO_SIZE: usize = 28;
     pub const WCE: usize = 32;
     pub const NUM_QUEUES: usize = 34;
+    pub const MAX_DISCARD_SECTORS: usize = 36;
+    pub const MAX_DISCARD_SEG: usize = 40;
+    pub const DISCARD_SECTOR_ALIGNMENT: usize = 44;
+    pub const MAX_WRITE_ZEROES_SECTORS: usize = 48;
 }
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
+const VIRTIO_BLK_T_WRITE_ZEROES: u32 = 13;
+
+/// The device may let go of the space it zeroes.
+const VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP: u32 = 1 << 0;
+
+/// The most ranges of a discard Linux sends (`MAX_DISCARD_SEGMENTS`).
+const MAX_DISCARD_SEGMENTS: u32 = 256;
+
+/// `struct virtio_blk_discard_write_zeroes`: sector, number of sectors,
+/// flags.
+const RANGE_LEN: usize = 16;
 
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
@@ -87,8 +108,10 @@ static VD_INDEX_IDA: SpinLock<BTreeSet<u32>> = SpinLock::__new(BTreeSet::new());
 /// A request the device has: its buffer, and the request to end.
 struct VirtblkReq {
     rq: ARef<Request<VirtioBlk>>,
-    /// Header, data and status, in that order.
+    /// Header, data (or a discard's range) and status, in that order.
     buffer: Coherent<[u8]>,
+    /// How long the data part is.
+    data_len: usize,
 }
 
 /// What a virtqueue's callback shares with the queue's users (Linux's
@@ -137,25 +160,64 @@ fn virtblk_result(status: u8) -> Result {
     }
 }
 
-/// Fill the out header and find where the data goes: returns the
-/// buffer's layout (data length) and whether the device reads the data.
+/// How long the data part of `req`'s buffer is: its data, or the ranges
+/// of a discard or write-zeroes request.
+fn virtblk_data_len(req: &Request<VirtioBlk>) -> usize {
+    match req.op() {
+        ReqOp::Discard | ReqOp::WriteZeroes => RANGE_LEN * usize::from(req.nr_discard_segments()),
+        _ => req.bytes() as usize,
+    }
+}
+
+/// The range of a discard or write-zeroes request (Linux's
+/// `virtblk_setup_discard_write_zeroes_erase`): one, from the request's
+/// position, as the block layer sends no merged ones.
+fn virtblk_setup_discard_write_zeroes(
+    req: &Request<VirtioBlk>,
+    buffer: &Coherent<[u8]>,
+    unmap: bool,
+) -> Result {
+    let flags = if unmap {
+        VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP
+    } else {
+        0
+    };
+    let mut range = [0u8; RANGE_LEN];
+    range[0..8].copy_from_slice(&req.sector().to_le_bytes());
+    range[8..12].copy_from_slice(&req.sectors().to_le_bytes());
+    range[12..16].copy_from_slice(&flags.to_le_bytes());
+    buffer.write_bytes(OUT_HDR_LEN, &range)
+}
+
+/// Fill the out header, and the data or range the device reads (Linux's
+/// `virtblk_setup_cmd`): whether the device reads the data part.
 fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Result<bool> {
+    let mut unmap = false;
     let (kind, sector, out) = match req.op() {
         ReqOp::Read => (VIRTIO_BLK_T_IN, req.sector(), false),
         ReqOp::Write => (VIRTIO_BLK_T_OUT, req.sector(), true),
         ReqOp::Flush => (VIRTIO_BLK_T_FLUSH, 0, false),
-        // Never sent: the disk is made without them.
-        ReqOp::Discard | ReqOp::WriteZeroes => return Err(EOPNOTSUPP),
+        ReqOp::Discard => (VIRTIO_BLK_T_DISCARD, 0, true),
+        ReqOp::WriteZeroes => {
+            unmap = !req.nounmap();
+            (VIRTIO_BLK_T_WRITE_ZEROES, 0, true)
+        }
     };
     let mut header = [0u8; OUT_HDR_LEN];
     header[0..4].copy_from_slice(&kind.to_le_bytes());
     // ioprio stays 0: Kestrel's requests have no priorities.
     header[8..16].copy_from_slice(&sector.to_le_bytes());
     buffer.write_bytes(0, &header)?;
-    if out {
-        let mut data = alloc::vec![0; req.bytes() as usize];
-        req.with_data(|bytes| data.copy_from_slice(bytes));
-        buffer.write_bytes(OUT_HDR_LEN, &data)?;
+    match req.op() {
+        ReqOp::Discard | ReqOp::WriteZeroes => {
+            virtblk_setup_discard_write_zeroes(req, buffer, unmap)?
+        }
+        ReqOp::Write => {
+            let mut data = alloc::vec![0; req.bytes() as usize];
+            req.with_data(|bytes| data.copy_from_slice(bytes));
+            buffer.write_bytes(OUT_HDR_LEN, &data)?;
+        }
+        ReqOp::Read | ReqOp::Flush => {}
     }
     Ok(out)
 }
@@ -189,9 +251,8 @@ fn virtblk_add_req(
     out: bool,
     tag: usize,
 ) -> Result {
-    let bytes = vbr.rq.bytes() as usize;
     let out_hdr = Sg::new(&vbr.buffer, 0, OUT_HDR_LEN)?;
-    let in_hdr = Sg::new(&vbr.buffer, OUT_HDR_LEN + bytes, 1)?;
+    let in_hdr = Sg::new(&vbr.buffer, OUT_HDR_LEN + vbr.data_len, 1)?;
     let (mut outs, mut ins) = (alloc::vec![out_hdr], Vec::new());
     if out {
         outs.extend(data);
@@ -205,7 +266,7 @@ fn virtblk_add_req(
 /// The device is done with `vbr`: copy what it read and end the request
 /// with its status.
 fn virtblk_request_done(vbr: VirtblkReq) {
-    let bytes = vbr.rq.bytes() as usize;
+    let bytes = vbr.data_len;
     let mut status = [0xff];
     let mut result = vbr
         .buffer
@@ -216,7 +277,7 @@ fn virtblk_request_done(vbr: VirtblkReq) {
         result = vbr.buffer.read_bytes(OUT_HDR_LEN, &mut data);
         vbr.rq.with_data(|into| into.copy_from_slice(&data));
     }
-    let VirtblkReq { rq, buffer } = vbr;
+    let VirtblkReq { rq, buffer, .. } = vbr;
     // The device has let go of the buffer.
     drop(buffer);
     if Request::end(rq, result).is_err() {
@@ -259,16 +320,20 @@ impl Operations for VirtioBlk {
     ) -> Result {
         let qid = rq.hw_queue() as usize;
         let vq = queues.vqs.get(qid).ok_or(EIO)?;
-        let bytes = rq.bytes() as usize;
+        let data_len = virtblk_data_len(&rq);
         let buffer = queues
             .vdev
             .dma()
-            .zeroed_slice::<u8>(OUT_HDR_LEN + bytes + 1)
+            .zeroed_slice::<u8>(OUT_HDR_LEN + data_len + 1)
             .map_err(|_| ENOMEM)?;
         let out = virtblk_setup_cmd(&rq, &buffer)?;
-        let data = virtblk_map_data(&queues, &buffer, bytes)?;
+        let data = virtblk_map_data(&queues, &buffer, data_len)?;
         let tag = rq.tag() as usize;
-        let vbr = VirtblkReq { rq, buffer };
+        let vbr = VirtblkReq {
+            rq,
+            buffer,
+            data_len,
+        };
 
         let notify = {
             let mut inflight = vq.state.inflight.lock();
@@ -398,6 +463,9 @@ struct Limits {
     max_segment_size: u32,
     logical_block_size: u32,
     physical_block_size: u32,
+    max_hw_discard_sectors: u32,
+    discard_granularity: u32,
+    max_write_zeroes_sectors: u32,
 }
 
 fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
@@ -431,12 +499,44 @@ fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
         let _min_io_size = vdev.cread16(config::MIN_IO_SIZE);
         let _opt_io_size = vdev.cread32(config::OPT_IO_SIZE);
     }
+    let (mut max_hw_discard_sectors, mut discard_granularity) = (0, 0);
+    let mut max_discard_segs = 0;
+    if vdev.has_feature(VIRTIO_BLK_F_DISCARD) {
+        discard_granularity = vdev.cread32(config::DISCARD_SECTOR_ALIGNMENT);
+        max_hw_discard_sectors = match vdev.cread32(config::MAX_DISCARD_SECTORS) {
+            0 => u32::MAX,
+            sectors => sectors,
+        };
+        max_discard_segs = vdev.cread32(config::MAX_DISCARD_SEG);
+    }
+    let mut max_write_zeroes_sectors = 0;
+    if vdev.has_feature(VIRTIO_BLK_F_WRITE_ZEROES) {
+        max_write_zeroes_sectors = match vdev.cread32(config::MAX_WRITE_ZEROES_SECTORS) {
+            0 => u32::MAX,
+            sectors => sectors,
+        };
+    }
+    if vdev.has_feature(VIRTIO_BLK_F_DISCARD) {
+        // Both are 0 only if the device says nothing: defaults then.
+        if max_discard_segs == 0 {
+            max_discard_segs = sg_elems;
+        }
+        // Kestrel sends one range a request, which any number allows.
+        let _max_discard_segments = max_discard_segs.min(MAX_DISCARD_SEGMENTS);
+        discard_granularity = match discard_granularity {
+            0 => logical_block_size,
+            sectors => sectors << SECTOR_SHIFT,
+        };
+    }
     Limits {
         max_segments: sg_elems,
         max_hw_sectors,
         max_segment_size: max_size,
         logical_block_size,
         physical_block_size,
+        max_hw_discard_sectors,
+        discard_granularity,
+        max_write_zeroes_sectors,
     }
 }
 
@@ -460,6 +560,8 @@ impl Driver for VirtioBlk {
         VIRTIO_BLK_F_TOPOLOGY,
         VIRTIO_BLK_F_CONFIG_WCE,
         VIRTIO_BLK_F_MQ,
+        VIRTIO_BLK_F_DISCARD,
+        VIRTIO_BLK_F_WRITE_ZEROES,
     ];
 
     fn probe<'bound>(
@@ -533,6 +635,9 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
         .max_segments(lim.max_segments)
         .max_hw_sectors(lim.max_hw_sectors)
         .max_segment_size(lim.max_segment_size)
+        .max_hw_discard_sectors(lim.max_hw_discard_sectors)
+        .discard_granularity(lim.discard_granularity)
+        .max_write_zeroes_sectors(lim.max_write_zeroes_sectors)
         .build(fmt!("{}", name), tag_set, queues)?;
     *data.disk.lock() = Some(disk);
     Ok(data)

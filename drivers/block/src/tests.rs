@@ -30,6 +30,8 @@ struct Image {
     requests: Vec<(u16, u32, u64, usize)>,
     /// Status to answer with instead of success.
     fail: Option<u8>,
+    /// Discard and write-zeroes ranges by (type, sector, sectors, flags).
+    ranges: Vec<(u32, u64, u32, u32)>,
 }
 
 const F_SIZE_MAX: u64 = 1 << 1;
@@ -38,6 +40,8 @@ const F_RO: u64 = 1 << 5;
 const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
 const F_MQ: u64 = 1 << 12;
+const F_DISCARD: u64 = 1 << 13;
+const F_WRITE_ZEROES: u64 = 1 << 14;
 
 /// A `sectors`-sector device with `features`, `queues` queues of 16
 /// entries and at most `seg_max` data segments.
@@ -62,6 +66,7 @@ fn device_with_rings(
         bytes: vec![0; sectors as usize * 512],
         requests: Vec::new(),
         fail: None,
+        ranges: Vec::new(),
     }));
     let mut config = vec![0u8; 64];
     config[0..8].copy_from_slice(&sectors.to_le_bytes());
@@ -70,6 +75,12 @@ fn device_with_rings(
     config[8..12].copy_from_slice(&4096u32.to_le_bytes());
     config[20..24].copy_from_slice(&512u32.to_le_bytes());
     config[34..36].copy_from_slice(&queues.to_le_bytes());
+    // Discard at most 64 sectors in one range, at any sector; zero at
+    // most 32.
+    config[36..40].copy_from_slice(&64u32.to_le_bytes());
+    config[40..44].copy_from_slice(&1u32.to_le_bytes());
+    config[44..48].copy_from_slice(&1u32.to_le_bytes());
+    config[48..52].copy_from_slice(&32u32.to_le_bytes());
     let served = image.clone();
     let fake = fake::add(fake::Description {
         device_type: virtio::id::BLOCK,
@@ -91,6 +102,17 @@ fn device_with_rings(
                     let data = &read[16..];
                     image.bytes[at..at + data.len()].copy_from_slice(data);
                     (Vec::new(), data.len())
+                }
+                11 | 13 => {
+                    let range = &read[16..];
+                    assert_eq!(range.len(), 16, "one range");
+                    let at = u64::from_le_bytes(range[0..8].try_into().unwrap());
+                    let sectors = u32::from_le_bytes(range[8..12].try_into().unwrap());
+                    let flags = u32::from_le_bytes(range[12..16].try_into().unwrap());
+                    let from = at as usize * 512;
+                    image.bytes[from..from + sectors as usize * 512].fill(0);
+                    image.ranges.push((kind, at, sectors, flags));
+                    (Vec::new(), 0)
                 }
                 _ => (Vec::new(), 0),
             };
@@ -380,4 +402,65 @@ fn rnull_makes_disks_through_configfs() {
         "the module ends, its disks go"
     );
     assert!(kernel::configfs::root().lookup("rnull").is_err());
+}
+
+#[test]
+fn discards_and_write_zeroes_go_to_the_device_as_ranges() {
+    let _serial = start();
+    let (fake, image) = device(
+        512,
+        F_SEG_MAX | F_BLK_SIZE | F_DISCARD | F_WRITE_ZEROES,
+        1,
+        8,
+    );
+    assert_eq!(
+        fake.accepted() & (F_DISCARD | F_WRITE_ZEROES),
+        F_DISCARD | F_WRITE_ZEROES
+    );
+    let vda = disk("vda");
+    assert_eq!(
+        (vda.max_discard_sectors(), vda.max_write_zeroes_sectors()),
+        (64, 32)
+    );
+    image.lock().bytes.fill(0x5a);
+    image.lock().requests.clear();
+    vda.issue_discard(8, 100).unwrap();
+    let flags = |nounmap| kestrel_blk::ZeroFlags {
+        nounmap,
+        nofallback: false,
+    };
+    vda.issue_zeroout(200, 40, flags(true)).unwrap();
+    vda.issue_zeroout(300, 8, flags(false)).unwrap();
+    let image = image.lock();
+    assert_eq!(
+        image.ranges,
+        [
+            (11, 8, 64, 0),
+            (11, 72, 36, 0),
+            (13, 200, 32, 0),
+            (13, 232, 8, 0),
+            (13, 300, 8, 1)
+        ],
+        "split to the device's limits, unmapping only when allowed"
+    );
+    // The header's sector is 0 for both, as Linux sends them.
+    assert!(image.requests.iter().all(|&(_, _, sector, _)| sector == 0));
+    assert!(image.bytes[8 * 512..108 * 512].iter().all(|&b| b == 0));
+    assert_eq!(image.bytes[108 * 512], 0x5a);
+    drop(image);
+    fake.remove();
+
+    // A device without them gets none: zeros are written instead.
+    let (fake, image) = device(512, F_SEG_MAX | F_BLK_SIZE, 1, 8);
+    let plain = disk("vda");
+    assert_eq!(plain.max_discard_sectors(), 0);
+    image.lock().bytes.fill(0x5a);
+    plain.issue_zeroout(16, 8, flags(false)).unwrap();
+    assert!(image.lock().ranges.is_empty());
+    assert!(
+        image.lock().bytes[16 * 512..24 * 512]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    fake.remove();
 }
