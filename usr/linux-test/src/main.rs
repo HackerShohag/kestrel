@@ -9,7 +9,10 @@
 //! `FAIL NAME: what`, and exits with the number of failures after a last
 //! line `linux-test: N failures` (or `all passed`). `segv` writes to an
 //! unmapped address; `exit N` exits with N; `read` reads a line from the
-//! terminal on standard input and prints it after `got: `. The checks fork
+//! terminal on standard input and prints it after `got: `. `zero DEVICE
+//! OFFSET LEN HOW` zeroes a range of a block device, with `BLKZEROOUT`
+//! (`zeroout`) or `fallocate` (`zero-range`, `punch`), and prints
+//! `zero: ok` or `zero: error N`. The checks fork
 //! children, and one runs this program again with `exit 7`.
 
 #![no_std]
@@ -50,6 +53,7 @@ mod nr {
     pub const GETDENTS64: u64 = 217;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const OPENAT: u64 = 257;
+    pub const FALLOCATE: u64 = 285;
     pub const MKDIRAT: u64 = 258;
     pub const UMOUNT2: u64 = 166;
     pub const MOUNT: u64 = 165;
@@ -191,6 +195,7 @@ mod nr {
     pub const GETDENTS64: u64 = 61;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const OPENAT: u64 = 56;
+    pub const FALLOCATE: u64 = 47;
     pub const MKDIRAT: u64 = 34;
     pub const UMOUNT2: u64 = 39;
     pub const MOUNT: u64 = 40;
@@ -351,6 +356,62 @@ fn print_number(mut value: u64) {
         }
     }
     write(1, &digits[at..]);
+}
+
+/// A decimal number.
+fn number(digits: &[u8]) -> u64 {
+    digits.iter().fold(0, |sum, &digit| {
+        sum * 10 + u64::from(digit.wrapping_sub(b'0'))
+    })
+}
+
+/// Zero `len` bytes from `offset` on of the block device `device`, as
+/// `how` says; the exit code is 0 if that worked.
+fn zero(device: &[u8], offset: u64, len: u64, how: &[u8]) -> u64 {
+    const O_RDWR: u64 = 2;
+    const BLKZEROOUT: u64 = 0x127f;
+    const FALLOC_FL_KEEP_SIZE: u64 = 0x01;
+    const FALLOC_FL_PUNCH_HOLE: u64 = 0x02;
+    const FALLOC_FL_ZERO_RANGE: u64 = 0x10;
+    let Ok(device) = core::str::from_utf8(device) else {
+        return 2;
+    };
+    let fd = open(device, O_RDWR, 0);
+    if fd < 0 {
+        print("zero: cannot open\n");
+        return 2;
+    }
+    let range = [offset, len];
+    let result = match how {
+        b"zeroout" => call(nr::IOCTL, fd as u64, BLKZEROOUT, range.as_ptr() as u64),
+        b"zero-range" => syscall(
+            nr::FALLOCATE,
+            [fd as u64, FALLOC_FL_ZERO_RANGE, offset, len, 0, 0],
+        ),
+        b"punch" => syscall(
+            nr::FALLOCATE,
+            [
+                fd as u64,
+                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+                0,
+                0,
+            ],
+        ),
+        _ => {
+            print("zero: zeroout, zero-range or punch\n");
+            return 2;
+        }
+    };
+    if result < 0 {
+        print("zero: error ");
+        print_number(result.unsigned_abs());
+        print("\n");
+        return 1;
+    }
+    print("zero: ok\n");
+    0
 }
 
 fn exit(code: u64) -> ! {
@@ -3898,6 +3959,14 @@ extern "C" fn program_main(stack: *const u64) -> ! {
         print("got: ");
         write(1, &line[..read as usize]);
         exit(0);
+    }
+    if argc >= 6 && argument(1) == b"zero" {
+        exit(zero(
+            argument(2),
+            number(argument(3)),
+            number(argument(4)),
+            argument(5),
+        ));
     }
     if argc >= 3 && argument(1) == b"exit" {
         let code = argument(2)

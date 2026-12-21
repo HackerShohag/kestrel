@@ -458,6 +458,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::busybox_runs_from_a_virtio_disk,
     ),
     (
+        "blk: disks discard and zero ranges for programs",
+        virtio_blk::disks_discard_and_zero,
+    ),
+    (
         "init: root= takes a disk's name, not a boot loader's PARTUUID=",
         virtio_blk::root_names_only_a_disk,
     ),

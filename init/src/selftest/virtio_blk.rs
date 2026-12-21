@@ -90,6 +90,63 @@ pub fn busybox_runs_from_a_virtio_disk() -> Result<(), String> {
     Ok(())
 }
 
+/// Fill 16 KiB at byte `$2` of disk `$1` with a pattern, zero its first
+/// three 4 KiB blocks each its own way (`BLKZEROOUT`, then `fallocate`'s
+/// `ZERO_RANGE` and `PUNCH_HOLE`), count what is left, discard all 16 KiB,
+/// and try a discard that does not start on a sector.
+const ZERO: &str = "fill() { yes | head -c 16384 | dd of=$1 bs=4096 seek=$(($2 / 4096)) \
+                    conv=notrunc 2>/dev/null; }; \
+                    left() { dd if=$1 bs=4096 skip=$(($2 / 4096)) count=4 2>/dev/null \
+                    | tr -d '\\000' | wc -c; }; \
+                    t() { fill $1 $2; \
+                    /usr/test/linux zero $1 $2 4096 zeroout; \
+                    /usr/test/linux zero $1 $(($2 + 4096)) 4096 zero-range; \
+                    /usr/test/linux zero $1 $(($2 + 8192)) 4096 punch; \
+                    left $1 $2; \
+                    blkdiscard -o $2 -l 16384 $1 && echo discarded; \
+                    blkdiscard -o $(($2 + 1)) -l 4096 $1 2>/dev/null || echo refused; }; ";
+
+/// The RAM disk zeroes by writing zeros, so it cannot zero without
+/// keeping the space (`PUNCH_HOLE` is `EOPNOTSUPP`), and frees what it
+/// discards, which then reads as zeros, as Linux's `brd`.
+const RAM: &str = "t /dev/ram0 314572800; left /dev/ram0 314572800";
+const RAM_EXPECTED: &str = "zero: ok\nzero: ok\nzero: error 95\n8192\ndiscarded\nrefused\n0\n";
+
+/// The virtio disk has write zeroes: all three ways zero. `xtask` leaves
+/// 1 MiB after the file system for this; zeroing past the disk's end is
+/// refused.
+const VDA: &str = "t /dev/vda 67108864; /usr/test/linux zero /dev/vda 68157440 4096 zeroout";
+const VDA_EXPECTED: &str =
+    "zero: ok\nzero: ok\nzero: ok\n4096\ndiscarded\nrefused\nzero: error 22\n";
+
+/// Disks discard and zero ranges for programs, as on Linux.
+pub fn disks_discard_and_zero() -> Result<(), String> {
+    if !busybox::present() {
+        return Ok(());
+    }
+    let vfs = rootfs::root();
+    if vfs.stat(&vfs.root(), "/usr/test/linux", true).is_err() {
+        kestrel_core::kprintln!("        (no /usr/test/linux in the initramfs; not exercised)");
+        return Ok(());
+    }
+    let mut cases = alloc::vec![("ram0", RAM, RAM_EXPECTED)];
+    if kestrel_blk::genhd::find("vda").is_some() {
+        cases.push(("vda", VDA, VDA_EXPECTED));
+    }
+    for (name, script, expected) in cases {
+        let script = alloc::format!("{ZERO}{script}; exit 5");
+        let arguments: [&[u8]; 3] = [b"sh", b"-c", script.as_bytes()];
+        let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
+        if exit != Exit::Code(5) || text != expected {
+            for line in text.lines() {
+                kestrel_core::kprintln!("        | {line}");
+            }
+            return Err(alloc::format!("{name}: the script ended with {exit:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// `root=` takes a disk's name; the forms a boot loader writes for its own
 /// system (the OnePlus 6's `root=PARTUUID=...`) are ignored, so that the
 /// kernel goes on to its own self-test there.

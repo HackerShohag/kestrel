@@ -15,8 +15,13 @@ use std::sync::{Arc, Mutex};
 use kestrel_blk::{BLOCK_SIZE, Completion, Device, Disk, Operation, Request};
 use kestrel_vfs::{FileType, OpenOptions, Vfs};
 
-/// 64 MiB.
+/// 64 MiB, the file system.
 const BLOCKS: u64 = 16_384;
+
+/// The image is 1 MiB longer than the file system: room the self-test
+/// discards and zeroes without touching it. The file system takes only
+/// what it was made on.
+const SCRATCH_BLOCKS: u64 = 256;
 
 /// What only this disk has, for telling it from the initramfs.
 pub const MARKER: &[u8] = b"KESTREL-DISK\n";
@@ -157,9 +162,11 @@ pub fn write(path: &Path, busybox: Option<&(Vec<u8>, Vec<String>)>) -> Result<()
     fs.sync().map_err(|e| error("sync", e))?;
     drop(vfs);
     drop(fs);
-    let image = memory
+    let mut image = memory
         .0
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fs::write(path, &*image).map_err(|e| format!("writing {}: {e}", path.display()))
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    image.resize((BLOCKS + SCRATCH_BLOCKS) as usize * BLOCK_SIZE, 0);
+    fs::write(path, &image).map_err(|e| format!("writing {}: {e}", path.display()))
 }
