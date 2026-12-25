@@ -172,6 +172,11 @@ fn tcp_option(
         (_, 3) => options.cork = value != 0,
         (_, 4) => options.keep_idle = seconds(value)?,
         (_, 5) => options.keep_interval = seconds(value)?,
+        // TCP_USER_TIMEOUT, in milliseconds.
+        (_, 18) => {
+            let ms = u64::try_from(value).map_err(|_| Errno::EINVAL)?;
+            options.user_timeout = Duration::from_millis(ms);
+        }
         _ => {
             if !(1..=127).contains(&value) {
                 return Err(Errno::EINVAL);
@@ -2764,7 +2769,7 @@ impl Process {
                     }
                     // SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, SO_SNDBUFFORCE,
                     // SO_RCVBUFFORCE; the TCP options of a stream.
-                    (1, 7 | 8 | 9 | 32 | 33) | (6, 1..=6) => {
+                    (1, 7 | 8 | 9 | 32 | 33) | (6, 1..=6 | 18) => {
                         // SO_SNDBUFFORCE and SO_RCVBUFFORCE are
                         // CAP_NET_ADMIN's.
                         if a[1] == 1 && a[2] >= 32 && self.shared.ids().euid != 0 {
@@ -5795,8 +5800,8 @@ impl Process {
                 i32::from(inet.is_some_and(|inet| inet.options.keepalive)),
             ),
             // TCP_NODELAY, TCP_MAXSEG, TCP_CORK, TCP_KEEPIDLE, TCP_KEEPINTVL,
-            // TCP_KEEPCNT
-            (6, 1..=6) if kind == Some(Kind::Stream) => {
+            // TCP_KEEPCNT, TCP_USER_TIMEOUT
+            (6, 1..=6 | 18) if kind == Some(Kind::Stream) => {
                 let inet = inet.expect("an Internet stream");
                 let options = inet.options;
                 int(
@@ -5807,7 +5812,8 @@ impl Process {
                         3 => i32::from(options.cork),
                         4 => options.keep_idle.as_secs() as i32,
                         5 => options.keep_interval.as_secs() as i32,
-                        _ => options.keep_count as i32,
+                        6 => options.keep_count as i32,
+                        _ => options.user_timeout.as_millis().min(i32::MAX as u128) as i32,
                     },
                 )
             }

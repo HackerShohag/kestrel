@@ -129,6 +129,10 @@ pub struct Options {
     pub rcv_buf_limit: usize,
     pub snd_buf_limit: usize,
     pub moderate_rcvbuf: bool,
+    /// `TCP_USER_TIMEOUT`: how long sent data may go unacknowledged, or
+    /// a closed window unopened, before the connection gives up; zero
+    /// leaves that to the retry counts.
+    pub user_timeout: Duration,
 }
 
 impl Default for Options {
@@ -150,6 +154,7 @@ impl Default for Options {
             rcv_buf_limit: RCVBUF_LIMIT,
             snd_buf_limit: SNDBUF_LIMIT,
             moderate_rcvbuf: true,
+            user_timeout: Duration::ZERO,
         }
     }
 }
@@ -337,6 +342,11 @@ pub struct Tcb {
     cwr_high: Option<u32>,
     /// Bytes the reader has taken, all told.
     copied: u64,
+    /// When the oldest data that had to go again first went (Linux's
+    /// `retrans_stamp`), and when probing a closed window began
+    /// (`icsk_probes_tstamp`): what `TCP_USER_TIMEOUT` counts from.
+    retrans_stamp: Option<Duration>,
+    probe_stamp: Option<Duration>,
     /// A short segment held back by a cork or `MSG_MORE`, with nothing in
     /// flight, goes anyway then: Linux's probe timer, which makes the
     /// cork's 200 ms ceiling.
@@ -453,6 +463,8 @@ impl Tcb {
             cwr_pending: false,
             cwr_high: None,
             copied: 0,
+            retrans_stamp: None,
+            probe_stamp: None,
             push_at: None,
             rcv_space: 0,
             rcv_space_copied: 0,
@@ -486,6 +498,7 @@ impl Tcb {
         tcb.state = State::SynSent;
         tcb.ecn_ok = options.ecn == 1;
         tcb.rto_at = Some(now + tcb.rto);
+        tcb.retrans_stamp = Some(now);
         let syn = tcb.syn(true, true);
         (tcb, syn)
     }
@@ -507,6 +520,7 @@ impl Tcb {
         // An ECN setup SYN has both flags (RFC 3168 6.1.1).
         tcb.ecn_ok = options.ecn != 0 && syn.has(ECE) && syn.has(CWR);
         tcb.rto_at = Some(now + tcb.rto);
+        tcb.retrans_stamp = Some(now);
         let syn_ack = tcb.syn(syn.window_scale.is_some(), syn.sack_permitted);
         (tcb, syn_ack)
     }
@@ -1040,6 +1054,7 @@ impl Tcb {
         // RACK times what went again; a segment the peer holds whole and
         // that a resend only overlaps keeps its first sending, or its
         // SACK would pass for the resend's arrival.
+        self.stamp_retransmission();
         let clock = self.clock;
         let order = self.next_sending();
         let held: Vec<bool> = self
@@ -1295,6 +1310,41 @@ impl Tcb {
         out
     }
 
+    /// Something goes again: from the first sending of the oldest data
+    /// out, unless that is counted already.
+    fn stamp_retransmission(&mut self) {
+        if self.retrans_stamp.is_none() {
+            let first = self.xmits.front().filter(|xmit| !xmit.again);
+            self.retrans_stamp = Some(first.map_or(self.clock, |xmit| xmit.sent));
+        }
+    }
+
+    /// `TCP_USER_TIMEOUT` has passed since `since`.
+    fn user_timed_out(&self, since: Option<Duration>, now: Duration) -> bool {
+        let timeout = self.options.user_timeout;
+        !timeout.is_zero() && since.is_some_and(|since| now.saturating_sub(since) >= timeout)
+    }
+
+    /// The timer's next run, no later than `TCP_USER_TIMEOUT` from
+    /// `since` (Linux's `tcp_clamp_rto_to_user_timeout`), and no sooner
+    /// than `least` from now.
+    fn clamped(
+        &self,
+        after: Duration,
+        since: Option<Duration>,
+        least: Duration,
+        now: Duration,
+    ) -> Duration {
+        let timeout = self.options.user_timeout;
+        match since {
+            Some(since) if !timeout.is_zero() => {
+                let remaining = (since + timeout).saturating_sub(now).max(least);
+                now + after.min(remaining)
+            }
+            _ => now + after,
+        }
+    }
+
     fn next_sending(&mut self) -> u64 {
         self.sendings += 1;
         self.sendings
@@ -1474,6 +1524,7 @@ impl Tcb {
             }
         }
         self.retries = 0;
+        self.retrans_stamp = None;
         self.rto = self.computed_rto();
         self.rto_at = (self.snd_una != self.snd_max).then(|| now + self.rto);
         self.scoreboard.retain_mut(|(start, end)| {
@@ -1862,6 +1913,7 @@ impl Tcb {
                     self.state = State::Established;
                     self.rto_at = None;
                     self.retries = 0;
+                    self.retrans_stamp = None;
                     self.last_heard = now;
                     out.push(self.ack());
                     out.extend(self.output(now));
@@ -1963,6 +2015,7 @@ impl Tcb {
             if self.snd_wnd == 0 && window != 0 && self.snd_una == self.snd_max {
                 // The window opened: probing is over, and its backoff with it.
                 self.retries = 0;
+                self.probe_stamp = None;
                 self.rto = self.computed_rto();
                 self.rto_at = None;
             }
@@ -2174,7 +2227,14 @@ impl Tcb {
             out.push(self.ack());
         }
         if self.keepalive_at().is_some_and(|at| now >= at) {
-            if self.probes >= self.options.keep_count {
+            // With `TCP_USER_TIMEOUT`, silence that long ends it, once a
+            // probe has gone; without, the count of probes.
+            let given_up = if self.options.user_timeout.is_zero() {
+                self.probes >= self.options.keep_count
+            } else {
+                self.probes > 0 && self.user_timed_out(Some(self.last_heard), now)
+            };
+            if given_up {
                 let seq = self.snd_nxt;
                 let reset = self.segment(seq, RST, Vec::new());
                 self.reset(Errno::ETIMEDOUT);
@@ -2211,28 +2271,48 @@ impl Tcb {
             // number, so that nothing the window has no room for is sent.
             // Probing goes on while the peer answers (each answer sets
             // `retries` back), backing off as retransmission does.
-            if self.retries > MAX_RETRIES {
+            // `TCP_USER_TIMEOUT` counts from the first probe, however
+            // the peer answers (Linux's `tcp_probe_timer`).
+            if self.probe_stamp.is_none() {
+                self.probe_stamp = Some(now);
+            }
+            let timed_out = if self.options.user_timeout.is_zero() {
+                self.retries > MAX_RETRIES
+            } else {
+                self.user_timed_out(self.probe_stamp, now)
+            };
+            if timed_out {
                 let seq = self.snd_nxt;
                 let reset = self.segment(seq, RST, Vec::new());
                 self.reset(Errno::ETIMEDOUT);
                 return alloc::vec![reset];
             }
             self.rto = (self.rto * 2).min(MAX_RTO);
-            self.rto_at = Some(now + self.rto);
+            self.rto_at = Some(self.clamped(self.rto, self.probe_stamp, MIN_PROBE, now));
             let seq = self.snd_una.wrapping_sub(1);
             out.push(self.segment(seq, ACK, Vec::new()));
             return out;
         }
+        // With `TCP_USER_TIMEOUT`, the time since the oldest data first
+        // went, once it has gone again; without, the count of retries
+        // (Linux's `retransmits_timed_out`).
         let limit = if handshake { SYN_RETRIES } else { MAX_RETRIES };
-        if self.retries > limit {
+        let timed_out = if self.options.user_timeout.is_zero() {
+            self.retries > limit
+        } else {
+            self.retries > 1 && self.user_timed_out(self.retrans_stamp, now)
+        };
+        if timed_out {
             let seq = self.snd_nxt;
             let reset = self.segment(seq, RST, Vec::new());
             self.reset(Errno::ETIMEDOUT);
             return alloc::vec![reset];
         }
+        self.stamp_retransmission();
         self.timeouts += 1;
         self.rto = (self.rto * 2).min(MAX_RTO);
-        self.rto_at = Some(now + self.rto);
+        self.rto_at =
+            Some(self.clamped(self.rto, self.retrans_stamp, Duration::from_millis(1), now));
         // Karn: nothing sent again is timed. Recovery starts over from a
         // window of one segment, and SACK news is forgotten, since the
         // peer may have dropped what it held (RFC 2018 8).
@@ -3216,6 +3296,118 @@ mod tests {
         }
         assert_eq!((probes, link.a.error), (3, Some(Errno::ETIMEDOUT)));
         assert_eq!(now, start + Duration::from_secs(26));
+    }
+
+    /// Run A's timer alone, B dead, until A gives up: when, from `start`.
+    fn gives_up(link: &mut Link, start: Duration) -> Duration {
+        let mut now = link.now;
+        while link.a.error.is_none() {
+            link.a.timer(now);
+            now = link.a.deadline().unwrap_or(now);
+        }
+        assert_eq!(link.a.error, Some(Errno::ETIMEDOUT));
+        now - start
+    }
+
+    #[test]
+    fn the_user_timeout_bounds_unanswered_data_and_handshakes() {
+        let options = Options {
+            user_timeout: Duration::from_secs(3),
+            ..Options::default()
+        };
+        // Data B never acknowledges: three seconds from its sending, not
+        // fifteen retries.
+        let mut link = connected_with(0, &options, &Options::default(), |_| {});
+        let start = link.now;
+        link.a.send(b"lost", false, start).unwrap();
+        assert_eq!(gives_up(&mut link, start), Duration::from_secs(3));
+        // A long silence before the loss does not count.
+        let mut link = connected_with(0, &options, &Options::default(), |_| {});
+        let start = link.now + Duration::from_secs(60);
+        link.now = start;
+        link.a.send(b"lost", false, start).unwrap();
+        assert_eq!(gives_up(&mut link, start), Duration::from_secs(3));
+        // Nor does a loss repaired before: the clock starts again.
+        let mut link = connected_with(0, &options, &Options::default(), |_| {});
+        link.drop.push(link.a.snd_nxt);
+        let data = pattern(100);
+        assert!(transfer(&mut link, &data, true) == data);
+        assert_eq!(link.a.retransmissions(), (1, 0));
+        let start = link.now + Duration::from_secs(60);
+        link.now = start;
+        link.a.send(b"lost", false, start).unwrap();
+        assert_eq!(gives_up(&mut link, start), Duration::from_secs(3));
+        // Shorter than the timer: the tail probe and one timeout send it
+        // again, as on Linux, and the end comes a moment after that.
+        let brief = Options {
+            user_timeout: Duration::from_millis(100),
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &brief, &Options::default(), |_| {});
+        let start = link.now;
+        link.a.send(b"lost", false, start).unwrap();
+        let rto = link.a.rto;
+        assert!(gives_up(&mut link, start) <= 2 * rto + Duration::from_millis(5));
+        assert_eq!(link.a.retransmissions(), (2, 1));
+        // Without it, the retries.
+        let mut link = connected(0);
+        let start = link.now;
+        link.a.send(b"lost", false, start).unwrap();
+        assert!(gives_up(&mut link, start) > Duration::from_secs(600));
+        // A SYN unanswered: three seconds, not six retries.
+        let (a, _) = Tcb::connect(40000, 80, 1, 1460, &options, Duration::ZERO);
+        let (placeholder, _) = Tcb::connect(1, 1, 0, 1460, &options, Duration::ZERO);
+        let mut link = super::tests::link(a, placeholder, Duration::ZERO);
+        assert_eq!(gives_up(&mut link, Duration::ZERO), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_user_timeout_ends_probing_a_window_that_stays_shut() {
+        let options = Options {
+            user_timeout: Duration::from_secs(20),
+            ..Options::default()
+        };
+        let small = Options {
+            rcv_buf: 16 * 1024,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &options, &small, |_| {});
+        let data = pattern(64 * 1024);
+        let mut offset = 0;
+        while !out_is_stuck(&link) {
+            let (taken, out) = link.a.send(&data[offset..], false, link.now).unwrap();
+            offset += taken;
+            link.run(out, Vec::new());
+        }
+        // B answers every probe and reads nothing: twenty seconds from
+        // the first probe (the link runs the probes as time passes).
+        for _ in 0..10 {
+            if link.a.error.is_some() {
+                break;
+            }
+            link.run(Vec::new(), Vec::new());
+        }
+        assert_eq!(link.a.error, Some(Errno::ETIMEDOUT));
+        let first = link.a.probe_stamp.unwrap();
+        assert_eq!(link.now - first, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn the_user_timeout_ends_keepalive_by_silence() {
+        let options = Options {
+            keepalive: true,
+            keep_idle: Duration::from_secs(10),
+            keep_interval: Duration::from_secs(2),
+            keep_count: 9,
+            user_timeout: Duration::from_secs(15),
+            ..Options::default()
+        };
+        // Probes at 10, 12, 14 and 16 seconds of silence: the last finds
+        // fifteen passed, before nine probes.
+        let mut link = connected_with(0, &options, &Options::default(), |_| {});
+        let start = link.now;
+        assert_eq!(gives_up(&mut link, start), Duration::from_secs(16));
+        assert_eq!(link.a.probes, 3);
     }
 
     #[test]

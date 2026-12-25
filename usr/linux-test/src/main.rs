@@ -1989,6 +1989,7 @@ fn socket_options(checks: &mut Checks) {
     const TCP_MAXSEG: u64 = 2;
     const TCP_KEEPIDLE: u64 = 4;
     const TCP_KEEPCNT: u64 = 6;
+    const TCP_USER_TIMEOUT: u64 = 18;
     const MSG_PEEK: u64 = 2;
     const EINVAL: i64 = -22;
     const EADDRINUSE: i64 = -98;
@@ -1998,10 +1999,12 @@ fn socket_options(checks: &mut Checks) {
         && set_int(socket, SOL_SOCKET, SO_KEEPALIVE, 1) == 0
         && set_int(socket, IPPROTO_TCP, TCP_NODELAY, 1) == 0
         && set_int(socket, IPPROTO_TCP, TCP_MAXSEG, 1000) == 0
-        && set_int(socket, IPPROTO_TCP, TCP_KEEPIDLE, 60) == 0;
+        && set_int(socket, IPPROTO_TCP, TCP_KEEPIDLE, 60) == 0
+        && set_int(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, 1500) == 0;
     let refused = set_int(socket, IPPROTO_TCP, TCP_KEEPIDLE, 0) == EINVAL
         && set_int(socket, IPPROTO_TCP, TCP_KEEPCNT, 128) == EINVAL
-        && set_int(socket, IPPROTO_TCP, TCP_MAXSEG, 10) == EINVAL;
+        && set_int(socket, IPPROTO_TCP, TCP_MAXSEG, 10) == EINVAL
+        && set_int(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, -1) == EINVAL;
     // Buffers come back doubled, the send buffer no smaller than Linux's
     // least.
     let read = get_int(socket, SOL_SOCKET, SO_RCVBUF) == Ok(20_000)
@@ -2010,6 +2013,7 @@ fn socket_options(checks: &mut Checks) {
         && get_int(socket, IPPROTO_TCP, TCP_NODELAY) == Ok(1)
         && get_int(socket, IPPROTO_TCP, TCP_MAXSEG) == Ok(1000)
         && get_int(socket, IPPROTO_TCP, TCP_KEEPIDLE) == Ok(60)
+        && get_int(socket, IPPROTO_TCP, TCP_USER_TIMEOUT) == Ok(1500)
         && get_int(socket, SOL_SOCKET, SO_REUSEADDR) == Ok(0);
     call(nr::CLOSE, socket, 0, 0);
     checks.check(
