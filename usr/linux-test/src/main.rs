@@ -2221,6 +2221,77 @@ fn tcp_info(checks: &mut Checks) {
     );
 }
 
+/// `/proc/sys/net/ipv4`: Linux's defaults, writes checked, and a new
+/// connection doing as the settings say (no timestamps once they are
+/// off, which `TCP_INFO` tells).
+fn tcp_settings(checks: &mut Checks) {
+    const O_WRONLY: u64 = 1;
+    const EINVAL: i64 = -22;
+    let put = |name: &str, text: &[u8]| {
+        let fd = open(name, O_WRONLY, 0);
+        let wrote = call(
+            nr::WRITE,
+            fd as u64,
+            text.as_ptr() as u64,
+            text.len() as u64,
+        );
+        call(nr::CLOSE, fd as u64, 0, 0);
+        wrote
+    };
+    let read = |name: &str| {
+        let mut text = [0u8; 64];
+        let len = slurp(name, &mut text);
+        (text, len)
+    };
+    let is = |name: &str, want: &[u8]| {
+        let (text, len) = read(name);
+        &text[..len] == want
+    };
+    // The options a connection over loopback agreed, as TCP_INFO has them.
+    let agreed = |port: u16| {
+        let address = loopback(port);
+        let server = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+        let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+        let mut info = [0u8; 8];
+        let mut len = 8u32;
+        let ok = call(nr::BIND, server, address.as_ptr() as u64, 16) == 0
+            && call(nr::LISTEN, server, 4, 0) == 0
+            && call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0
+            && syscall(
+                nr::GETSOCKOPT,
+                [
+                    client,
+                    6,
+                    11,
+                    info.as_mut_ptr() as u64,
+                    &raw mut len as u64,
+                    0,
+                ],
+            ) == 0;
+        let accepted = call(nr::ACCEPT4, server, 0, 0);
+        call(nr::CLOSE, accepted as u64, 0, 0);
+        call(nr::CLOSE, client, 0, 0);
+        call(nr::CLOSE, server, 0, 0);
+        ok.then_some(info[5])
+    };
+    let defaults = is("/proc/sys/net/ipv4/tcp_ecn", b"2\n")
+        && is("/proc/sys/net/ipv4/tcp_tw_reuse", b"2\n")
+        && is("/proc/sys/net/ipv4/tcp_timestamps", b"1\n")
+        && read("/proc/sys/net/ipv4/tcp_rmem").1 > 0;
+    let checked = put("/proc/sys/net/ipv4/tcp_ecn", b"9\n") == EINVAL
+        && is("/proc/sys/net/ipv4/tcp_ecn", b"2\n");
+    let before = agreed(7798).is_some_and(|options| options & 1 == 1);
+    let off = put("/proc/sys/net/ipv4/tcp_timestamps", b"0\n") == 2;
+    let without = agreed(7799).is_some_and(|options| options & 1 == 0);
+    let back = put("/proc/sys/net/ipv4/tcp_timestamps", b"1\n") == 2;
+    let again = agreed(7800).is_some_and(|options| options & 1 == 1);
+    checks.check(
+        "TCP settings",
+        defaults && checked && before && off && without && back && again,
+        "/proc/sys/net/ipv4 did not read, check its writes or reach new connections",
+    );
+}
+
 const AF_INET6: u64 = 10;
 
 /// A `struct sockaddr_in6` for `address` and `port`.
@@ -4365,6 +4436,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     socket_options(&mut checks);
     lingering(&mut checks);
     tcp_info(&mut checks);
+    tcp_settings(&mut checks);
     network6(&mut checks);
     ping_socket(&mut checks);
     leases(&mut checks);

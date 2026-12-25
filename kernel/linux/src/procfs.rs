@@ -23,6 +23,7 @@ use kestrel_core::{cpu, mm, time};
 use kestrel_vfs::{DirEntry, Errno, FileType, FsStats, Inode, Metadata, Result, Times, Vfs};
 
 use crate::family::{self, Shared};
+use crate::netsysctl::DEFAULTS as NET_IPV4;
 
 /// `PROC_SUPER_MAGIC`.
 pub const MAGIC: u64 = 0x9fa0;
@@ -64,8 +65,16 @@ const PER_PROCESS: [(&str, FileType); 19] = [
 /// `/proc/sys`: the settings programs and test suites read, as Kestrel
 /// has them. Read-only.
 /// Paths below `/proc/sys`, a subdirectory after its parent.
-const SYS_DIRECTORIES: [&str; 5] = ["fs", "fs/inotify", "fs/mqueue", "kernel", "vm"];
-const SYS: [(&str, &str, &str); 33] = [
+const SYS_DIRECTORIES: [&str; 7] = [
+    "fs",
+    "fs/inotify",
+    "fs/mqueue",
+    "kernel",
+    "net",
+    "net/ipv4",
+    "vm",
+];
+const SYS: [(&str, &str, &str); 39] = [
     ("fs", "aio-max-nr", "65536\n"),
     ("fs", "file-max", "1048576\n"),
     ("fs", "lease-break-time", "45\n"),
@@ -98,9 +107,25 @@ const SYS: [(&str, &str, &str); 33] = [
     ("kernel", "shmmni", "4096\n"),
     ("kernel", "tainted", "0\n"),
     ("kernel", "threads-max", "65536\n"),
+    ("net/ipv4", "tcp_ecn", NET_IPV4[0].1),
+    ("net/ipv4", "tcp_moderate_rcvbuf", NET_IPV4[1].1),
+    ("net/ipv4", "tcp_rmem", NET_IPV4[2].1),
+    ("net/ipv4", "tcp_timestamps", NET_IPV4[3].1),
+    ("net/ipv4", "tcp_tw_reuse", NET_IPV4[4].1),
+    ("net/ipv4", "tcp_wmem", NET_IPV4[5].1),
     ("vm", "max_map_count", "65530\n"),
     ("vm", "overcommit_memory", "0\n"),
 ];
+
+/// The TCP options a new socket starts with, from `/proc/sys/net/ipv4`.
+pub fn tcp_options() -> kestrel_net::tcp::Options {
+    crate::netsysctl::tcp_options(|name| {
+        let index = SYS
+            .iter()
+            .position(|&(within, entry, _)| within == "net/ipv4" && entry == name)?;
+        SYS_WRITTEN.lock().get(&index).cloned()
+    })
+}
 
 /// What has been written to `/proc/sys` files, by index in `SYS`: read
 /// back instead of the default. Writing takes root (the files are 0644).
@@ -740,6 +765,9 @@ impl Inode for ProcInode {
             return Ok(data.len());
         }
         let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+        if SYS[index].0 == "net/ipv4" && !crate::netsysctl::valid(SYS[index].1, text) {
+            return Err(Errno::EINVAL);
+        }
         let numeric = SYS[index]
             .2
             .split_whitespace()

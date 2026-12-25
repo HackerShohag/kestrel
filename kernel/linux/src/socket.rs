@@ -119,11 +119,14 @@ pub struct SocketFile {
 }
 
 impl SocketFile {
-    /// A socket on `stack`, its creator's network namespace's.
+    /// A socket on `stack`, its creator's network namespace's; a TCP one
+    /// starts with what `/proc/sys/net/ipv4` says.
     pub fn new(stack: Arc<Stack>, family: Family, kind: Kind) -> SocketFile {
-        SocketFile {
-            socket: Socket::new(stack, family, kind),
+        let socket = Socket::new(stack, family, kind);
+        if kind == Kind::Stream {
+            socket.set_options(crate::procfs::tcp_options());
         }
+        SocketFile { socket }
     }
 
     pub fn socket(&self) -> &Socket {
