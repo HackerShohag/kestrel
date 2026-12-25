@@ -29,8 +29,11 @@
 //! arrived and a round trip and a reordering window have passed, and a
 //! lost tail is probed for before the retransmission timer runs out.
 //!
-//! Left out: ECN, and growing the buffers by themselves (Linux's
-//! autotuning).
+//! ECN (RFC 3168), agreed to when the peer asks, as Linux's default has
+//! it, or asked for: congestion a router marks cuts the window as a loss
+//! would, once a window, with nothing lost.
+//!
+//! Left out: growing the buffers by themselves (Linux's autotuning).
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -38,7 +41,7 @@ use core::time::Duration;
 
 use kestrel_vfs::{Errno, Result};
 
-use crate::wire::{ACK, FIN, MAX_SACK_BLOCKS, PSH, RST, SYN, Segment};
+use crate::wire::{ACK, CE, CWR, ECE, ECT0, FIN, MAX_SACK_BLOCKS, PSH, RST, SYN, Segment};
 
 /// The send and receive buffers a socket starts with.
 pub const DEFAULT_BUFFER: usize = 256 * 1024;
@@ -107,6 +110,9 @@ pub struct Options {
     pub max_seg: Option<usize>,
     /// Offer and answer timestamps (Linux's `net.ipv4.tcp_timestamps`).
     pub timestamps: bool,
+    /// ECN (RFC 3168), as Linux's `net.ipv4.tcp_ecn`: 0 never, 1 asked
+    /// for on our connections and agreed to, 2 agreed to when asked.
+    pub ecn: u8,
 }
 
 impl Default for Options {
@@ -122,6 +128,7 @@ impl Default for Options {
             snd_buf: DEFAULT_BUFFER,
             max_seg: None,
             timestamps: true,
+            ecn: 2,
         }
     }
 }
@@ -297,6 +304,16 @@ pub struct Tcb {
     /// sent again (Linux's `tlp_high_seq` and `tlp_retrans`).
     pto_at: Option<Duration>,
     tlp_high: Option<(u32, bool)>,
+    /// ECN was agreed on the handshake (asked for, until the peer says).
+    ecn_ok: bool,
+    /// Congestion was experienced on the way here: every acknowledgement
+    /// says so (ECE) until the peer's CWR.
+    ece_pending: bool,
+    /// The window was cut: the next new data says so (CWR).
+    cwr_pending: bool,
+    /// After a cut for ECE, none again until this is acknowledged: one a
+    /// window (Linux's CWR state).
+    cwr_high: Option<u32>,
     /// Data received and not yet acknowledged, and when the delayed
     /// acknowledgement goes.
     unacked: usize,
@@ -392,6 +409,10 @@ impl Tcb {
             rack_at: None,
             pto_at: None,
             tlp_high: None,
+            ecn_ok: false,
+            ece_pending: false,
+            cwr_pending: false,
+            cwr_high: None,
             unacked: 0,
             ack_at: None,
             quick_acks: QUICK_ACKS,
@@ -416,6 +437,7 @@ impl Tcb {
     ) -> (Tcb, Segment) {
         let mut tcb = Tcb::new(local_port, remote_port, iss, mss, options, now);
         tcb.state = State::SynSent;
+        tcb.ecn_ok = options.ecn == 1;
         tcb.rto_at = Some(now + tcb.rto);
         let syn = tcb.syn(true, true);
         (tcb, syn)
@@ -435,6 +457,8 @@ impl Tcb {
         tcb.rcv_nxt = syn.seq.wrapping_add(1);
         tcb.rcv_wup = tcb.rcv_nxt;
         tcb.peer_options(syn);
+        // An ECN setup SYN has both flags (RFC 3168 6.1.1).
+        tcb.ecn_ok = options.ecn != 0 && syn.has(ECE) && syn.has(CWR);
         tcb.rto_at = Some(now + tcb.rto);
         let syn_ack = tcb.syn(syn.window_scale.is_some(), syn.sack_permitted);
         (tcb, syn_ack)
@@ -562,6 +586,9 @@ impl Tcb {
             ..Segment::default()
         };
         if flags & ACK != 0 {
+            if self.ece_pending {
+                segment.flags |= ECE;
+            }
             segment.ack = self.rcv_nxt;
             segment.sack = self.sack_blocks();
             self.dsack = None;
@@ -595,7 +622,54 @@ impl Tcb {
         if (self.state == State::SynSent && self.options.timestamps) || self.ts_ok {
             syn.timestamp = Some((self.ts_value(), self.ts_recent));
         }
+        // ECN is asked for on the first SYN only, in case a box on the way
+        // drops SYNs that ask (Linux's `tcp_ecn_fallback`), and agreed to
+        // with ECE alone.
+        if self.state == State::SynSent && self.retries > 0 {
+            self.ecn_ok = false;
+        }
+        if self.ecn_ok {
+            syn.flags |= if self.state == State::SynSent {
+                ECE | CWR
+            } else {
+                ECE
+            };
+        }
         syn
+    }
+
+    /// New data goes ECN-capable, with CWR if the window was cut since;
+    /// retransmissions, acknowledgements and probes never do (RFC 3168
+    /// 6.1.5 and 6.1.6, Linux's `tcp_ecn_send`).
+    fn mark_new_data(&mut self, segment: &mut Segment) {
+        if self.ecn_ok {
+            segment.ecn = ECT0;
+            if core::mem::take(&mut self.cwr_pending) {
+                segment.flags |= CWR;
+            }
+        }
+    }
+
+    /// The window is cut: with ECN, the peer hears of it.
+    fn queue_cwr(&mut self) {
+        self.cwr_pending = self.ecn_ok;
+    }
+
+    /// The peer saw congestion on the way (ECE): the window is cut as for
+    /// a loss, once a window, and never undone (Linux's `tcp_enter_cwr`).
+    fn congestion_echoed(&mut self) {
+        let cutting = self.recovery.is_none()
+            && self
+                .cwr_high
+                .is_none_or(|high| at_or_before(high, self.snd_una));
+        if !cutting {
+            return;
+        }
+        self.ssthresh = (self.cwnd / 2).max(2 * self.mss);
+        self.cwnd = self.ssthresh;
+        self.undo = None;
+        self.cwr_high = Some(self.snd_nxt);
+        self.queue_cwr();
     }
 
     fn ack(&mut self) -> Segment {
@@ -957,6 +1031,10 @@ impl Tcb {
                 self.undo_retrans += u32::from(self.undo.is_some());
             }
             if !before(seq, self.snd_max) {
+                if let Some(mut last) = out.pop() {
+                    self.mark_new_data(&mut last);
+                    out.push(last);
+                }
                 let order = self.next_sending();
                 self.xmits.push_back(Xmit {
                     start: seq,
@@ -1052,7 +1130,9 @@ impl Tcb {
                 .copied()
                 .collect();
             let seq = self.snd_nxt;
-            out.push(self.segment(seq, ACK | PSH, payload));
+            let mut segment = self.segment(seq, ACK | PSH, payload);
+            self.mark_new_data(&mut segment);
+            out.push(segment);
             self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
             self.snd_max = self.snd_nxt;
             let order = self.next_sending();
@@ -1318,6 +1398,7 @@ impl Tcb {
             self.ssthresh = (self.cwnd / 2).max(2 * self.mss);
             self.cwnd = self.ssthresh;
             self.tlp_high = None;
+            self.queue_cwr();
         }
     }
 
@@ -1427,6 +1508,7 @@ impl Tcb {
             return out;
         }
         self.start_undo();
+        self.queue_cwr();
         let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
         self.ssthresh = (in_flight / 2).max(2 * self.mss);
         self.recovery = Some(self.snd_max);
@@ -1636,6 +1718,9 @@ impl Tcb {
                     self.rcv_adv = self.rcv_nxt.wrapping_add(self.advertised_in_syn());
                     self.snd_una = segment.ack;
                     self.peer_options(segment);
+                    // Agreed with ECE alone; both is a peer that only
+                    // reflects the flags (RFC 3168 6.1.1).
+                    self.ecn_ok &= segment.has(ECE) && !segment.has(CWR);
                     if let Some((end, sent)) = self.timing.take()
                         && end == segment.ack
                         && self.retries == 0
@@ -1754,6 +1839,9 @@ impl Tcb {
             self.snd_wl2 = ack;
         }
         self.tlp_answered(ack, duplicate && !sack_news);
+        if self.ecn_ok && segment.has(ECE) && !segment.has(SYN) {
+            self.congestion_echoed();
+        }
         if duplicate || (sack_news && ack == self.snd_una) {
             out.extend(self.duplicate_ack());
         }
@@ -1772,6 +1860,18 @@ impl Tcb {
                     self.rto_at = None;
                 }
                 _ => {}
+            }
+        }
+        if self.ecn_ok && !segment.payload.is_empty() {
+            // The peer cut its window: the echo stops, unless this segment
+            // too met congestion (Linux's `tcp_ecn_accept_cwr` and
+            // `tcp_ecn_check_ce`), which is answered at once.
+            if segment.has(CWR) {
+                self.ece_pending = false;
+            }
+            if segment.ecn == CE && !self.ece_pending {
+                self.ece_pending = true;
+                self.quick_acks = self.quick_acks.max(2);
             }
         }
         let answer = self.receive(segment, now);
@@ -2001,6 +2101,8 @@ impl Tcb {
         let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
         self.ssthresh = (in_flight / 2).max(2 * self.mss);
         self.cwnd = self.mss;
+        self.queue_cwr();
+        self.cwr_high = None;
         self.recovery = None;
         self.recover = self.snd_max;
         self.dupacks = 0;
@@ -2068,6 +2170,9 @@ mod tests {
         reorder: bool,
         reorder_one_way: bool,
         strip_sack: bool,
+        /// A's ECN-capable data segments holding these sequence numbers
+        /// meet congestion once: a router marks them CE.
+        mark: Vec<u32>,
     }
 
     impl Link {
@@ -2124,6 +2229,15 @@ mod tests {
                         self.drop.remove(at);
                         lose = true;
                     }
+                    if segment.ecn == ECT0
+                        && let Some(at) = self
+                            .mark
+                            .iter()
+                            .position(|&seq| at_or_before(segment.seq, seq) && before(seq, end))
+                    {
+                        self.mark.remove(at);
+                        segment.ecn = CE;
+                    }
                 }
                 self.lost += usize::from(lose);
                 if self.strip_sack {
@@ -2156,6 +2270,7 @@ mod tests {
             reorder: false,
             reorder_one_way: false,
             strip_sack: false,
+            mark: Vec::new(),
         }
     }
 
@@ -2532,6 +2647,117 @@ mod tests {
         assert!(transfer(&mut link, &data, true) == data);
         assert!(link.a.tlp_high.is_none());
         assert!(link.a.ssthresh < cwnd, "{} {cwnd}", link.a.ssthresh);
+    }
+
+    #[test]
+    fn ecn_is_agreed_only_when_asked_for_and_answered() {
+        let asking = Options {
+            ecn: 1,
+            ..Options::default()
+        };
+        let never = Options {
+            ecn: 0,
+            ..Options::default()
+        };
+        let now = Duration::ZERO;
+        // (ours, theirs): whether it is agreed. Linux's default only
+        // agrees.
+        for (ours, theirs, agreed) in [
+            (&asking, &Options::default(), true),
+            (&asking, &asking, true),
+            (&Options::default(), &asking, false),
+            (&Options::default(), &Options::default(), false),
+            (&asking, &never, false),
+        ] {
+            let (mut a, syn) = Tcb::connect(40000, 80, 1000, 1460, ours, now);
+            assert_eq!(syn.has(ECE) && syn.has(CWR), ours.ecn == 1);
+            let (b, syn_ack) = Tcb::accept(80, &syn, 9000, 1460, theirs, now);
+            assert!(!syn_ack.has(CWR));
+            a.input(&syn_ack, now);
+            assert_eq!(
+                (a.ecn_ok, b.ecn_ok),
+                (agreed, agreed),
+                "{ours:?} {theirs:?}"
+            );
+            // New data says so; acknowledgements do not.
+            let (_, out) = a.send(b"data", false, now).unwrap();
+            assert_eq!(out[0].ecn == ECT0, agreed);
+            assert_eq!(a.ack().ecn, crate::wire::NOT_ECT);
+            // A probe's new data does too (Nagle holds it back till then);
+            // what goes again does not.
+            let (_, held) = a.send(b"more", false, now).unwrap();
+            assert!(held.is_empty());
+            let probe = a.probe(now);
+            assert_eq!((probe.len(), probe[0].ecn == ECT0), (1, agreed));
+            let again = a.timer(a.rto_at.unwrap());
+            assert!(!again.is_empty());
+            assert!(
+                again
+                    .iter()
+                    .all(|segment| segment.ecn == crate::wire::NOT_ECT)
+            );
+            let una = a.snd_una;
+            assert_eq!(a.resend(una, 4).unwrap().ecn, crate::wire::NOT_ECT);
+        }
+        // A SYN sent again does not ask, and a peer that only reflects
+        // the flags is no ECN peer.
+        let (mut a, _) = Tcb::connect(40000, 80, 1000, 1460, &asking, now);
+        let again = a.timer(a.deadline().unwrap());
+        assert!(again[0].has(SYN) && !again[0].has(ECE) && !again[0].has(CWR));
+        let (mut a, syn) = Tcb::connect(40000, 80, 1000, 1460, &asking, now);
+        let (_, mut syn_ack) = Tcb::accept(80, &syn, 9000, 1460, &asking, now);
+        syn_ack.flags |= CWR;
+        a.input(&syn_ack, now);
+        assert!(!a.ecn_ok);
+    }
+
+    /// A connection that asks for ECN, on a link with 20 ms each way;
+    /// after enough data to open the window, `segments` more, those at
+    /// these indexes marked CE once. A's slow-start threshold after.
+    fn marked(segments: usize, marks: &[usize]) -> Link {
+        let asking = Options {
+            ecn: 1,
+            ..Options::default()
+        };
+        let mut link = connected_with(0, &asking, &Options::default(), |link| {
+            link.delay = Duration::from_millis(20);
+        });
+        assert!(link.a.ecn_ok && link.b.ecn_ok);
+        let mss = link.a.mss();
+        let warm = pattern(100 * mss);
+        assert!(transfer(&mut link, &warm, true) == warm);
+        let base = link.a.snd_nxt;
+        link.mark = marks
+            .iter()
+            .map(|&index| base.wrapping_add((index * mss) as u32))
+            .collect();
+        let data = pattern(segments * mss);
+        assert!(transfer(&mut link, &data, true) == data);
+        assert!(link.mark.is_empty());
+        link
+    }
+
+    #[test]
+    fn congestion_marks_cut_the_window_once_a_window_and_lose_nothing() {
+        let unmarked = marked(100, &[]);
+        assert_eq!(unmarked.a.ssthresh, usize::MAX);
+        let once = marked(100, &[10]);
+        assert!(once.a.ssthresh < usize::MAX);
+        // Nothing went again, and the echo stopped at the peer's CWR.
+        assert_eq!(once.a.retransmissions(), (0, 0));
+        assert!(!once.b.ece_pending && !once.a.cwr_pending);
+        // Marks a few segments apart are one congestion event: one cut.
+        let near = marked(100, &[10, 11, 13]);
+        assert_eq!(near.a.ssthresh, once.a.ssthresh);
+        assert_eq!(near.a.retransmissions(), (0, 0));
+        // Marks a window apart are two.
+        let far = marked(200, &[10, 150]);
+        assert!(
+            far.a.ssthresh < once.a.ssthresh,
+            "{} {}",
+            far.a.ssthresh,
+            once.a.ssthresh
+        );
     }
 
     #[test]
