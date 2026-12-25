@@ -2070,6 +2070,78 @@ fn socket_options(checks: &mut Checks) {
     );
 }
 
+/// SO_LINGER: read back as set; on for no time, `close` resets the
+/// connection, after what was sent; on for a time, `close` waits for the
+/// goodbye to be acknowledged, at once on loopback.
+fn lingering(checks: &mut Checks) {
+    const SOL_SOCKET: u64 = 1;
+    const SO_LINGER: u64 = 13;
+    const EINVAL: i64 = -22;
+    const ECONNRESET: i64 = -104;
+    let linger = |fd: u64, on: i32, seconds: i32| {
+        let value = [on, seconds];
+        syscall(
+            nr::SETSOCKOPT,
+            [fd, SOL_SOCKET, SO_LINGER, value.as_ptr() as u64, 8, 0],
+        )
+    };
+    let read_back = |fd: u64| {
+        let mut value = [0i32; 2];
+        let mut len = 8u32;
+        let result = syscall(
+            nr::GETSOCKOPT,
+            [
+                fd,
+                SOL_SOCKET,
+                SO_LINGER,
+                value.as_mut_ptr() as u64,
+                &raw mut len as u64,
+                0,
+            ],
+        );
+        (result, value, len)
+    };
+    let address = loopback(7796);
+    let server = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let listening = call(nr::BIND, server, address.as_ptr() as u64, 16) == 0
+        && call(nr::LISTEN, server, 4, 0) == 0;
+    let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let short = [1i32];
+    let set = read_back(client) == (0, [0, 0], 8)
+        && syscall(
+            nr::SETSOCKOPT,
+            [client, SOL_SOCKET, SO_LINGER, short.as_ptr() as u64, 4, 0],
+        ) == EINVAL
+        && linger(client, 1, 0) == 0
+        && read_back(client) == (0, [1, 0], 8);
+    let connected = call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0;
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let sent = write(client, b"last") == 4;
+    call(nr::CLOSE, client, 0, 0);
+    let mut buffer = [0u8; 8];
+    let reset = accepted >= 0
+        && call(nr::READ, accepted as u64, buffer.as_mut_ptr() as u64, 8) == 4
+        && call(nr::READ, accepted as u64, buffer.as_mut_ptr() as u64, 8) == ECONNRESET;
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    // Each step runs whatever the last gave, so that a failure cannot
+    // leave `accept` waiting for a connection that never comes.
+    let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let waited = linger(client, 1, 5) == 0;
+    let waited = read_back(client) == (0, [1, 5], 8) && waited;
+    let waited = call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0 && waited;
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let closed = call(nr::CLOSE, client, 0, 0) == 0
+        && accepted >= 0
+        && call(nr::READ, accepted as u64, buffer.as_mut_ptr() as u64, 8) == 0;
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    call(nr::CLOSE, server, 0, 0);
+    checks.check(
+        "SO_LINGER",
+        listening && set && connected && sent && reset && waited && closed,
+        "SO_LINGER did not read back, reset the connection or let close finish",
+    );
+}
+
 const AF_INET6: u64 = 10;
 
 /// A `struct sockaddr_in6` for `address` and `port`.
@@ -4212,6 +4284,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     disk_files(&mut checks);
     network(&mut checks);
     socket_options(&mut checks);
+    lingering(&mut checks);
     network6(&mut checks);
     ping_socket(&mut checks);
     leases(&mut checks);

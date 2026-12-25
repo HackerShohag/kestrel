@@ -1321,6 +1321,14 @@ impl Socket {
         self.reuse.load(Ordering::Relaxed)
     }
 
+    /// The connection's `FIN` is out and not yet acknowledged.
+    pub fn closing(&self) -> bool {
+        match &*self.state.lock() {
+            SocketState::Connected(connection) => connection.tcb.lock().closing(),
+            _ => false,
+        }
+    }
+
     /// Set `SO_REUSEADDR`. It counts from the next `bind` (or `listen` or
     /// `connect` that picks a port); a port already taken keeps its claim,
     /// as on Linux, where the flag is read when the port is.
@@ -1532,7 +1540,12 @@ impl Drop for Socket {
                 let now = self.stack.now();
                 let (out, finished) = {
                     let mut tcb = connection.tcb.lock();
-                    let out = tcb.shutdown(now);
+                    // `SO_LINGER` for no time: a reset, not a goodbye.
+                    let out = if tcb.options().linger == Some(Duration::ZERO) {
+                        tcb.abort()
+                    } else {
+                        tcb.shutdown(now)
+                    };
                     tcb.release();
                     (out, tcb.finished())
                 };

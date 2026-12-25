@@ -133,6 +133,9 @@ pub struct Options {
     /// a closed window unopened, before the connection gives up; zero
     /// leaves that to the retry counts.
     pub user_timeout: Duration,
+    /// `SO_LINGER`: on, for how long `close` waits for what was sent to
+    /// be acknowledged; on for no time, `close` resets the connection.
+    pub linger: Option<Duration>,
 }
 
 impl Default for Options {
@@ -155,6 +158,7 @@ impl Default for Options {
             snd_buf_limit: SNDBUF_LIMIT,
             moderate_rcvbuf: true,
             user_timeout: Duration::ZERO,
+            linger: None,
         }
     }
 }
@@ -2367,6 +2371,15 @@ impl Tcb {
     pub fn finished(&self) -> bool {
         self.state == State::Closed
     }
+
+    /// Our `FIN` is out and not yet acknowledged: what a lingering
+    /// `close` waits for (Linux's `sk_stream_wait_close`).
+    pub fn closing(&self) -> bool {
+        matches!(
+            self.state,
+            State::FinWait1 | State::Closing | State::LastAck
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3408,6 +3421,33 @@ mod tests {
         let start = link.now;
         assert_eq!(gives_up(&mut link, start), Duration::from_secs(16));
         assert_eq!(link.a.probes, 3);
+    }
+
+    #[test]
+    fn closing_lasts_until_our_fin_is_acknowledged() {
+        let mut link = connected(0);
+        let now = link.now;
+        assert!(!link.a.closing());
+        // The FIN is lost once: FIN_WAIT_1 until it goes again and is
+        // acknowledged.
+        link.loss = 1;
+        let fin = link.a.shutdown(now);
+        assert!(link.a.closing());
+        link.run(fin, Vec::new());
+        link.loss = 0;
+        assert!(link.a.closing());
+        link.run(Vec::new(), Vec::new());
+        assert_eq!(link.a.state, State::FinWait2);
+        assert!(!link.a.closing());
+        // A peer that closes first leaves us closing in LAST_ACK.
+        let mut link = connected(0);
+        let fin = link.b.shutdown(link.now);
+        link.run(Vec::new(), fin);
+        link.loss = 1;
+        let fin = link.a.shutdown(link.now);
+        assert_eq!(link.a.state, State::LastAck);
+        assert!(link.a.closing());
+        drop(fin);
     }
 
     #[test]

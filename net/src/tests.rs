@@ -633,3 +633,53 @@ fn peeking_and_a_datagram_buffer() {
     assert_eq!(accepted.recv(&mut buffer, true), Ok(4));
     assert_eq!(read_all(&accepted, 4), b"peek");
 }
+
+#[test]
+fn a_close_lingering_for_no_time_resets() {
+    let stack = stack();
+    let server = listening(&stack, 7200, 4);
+    // Without SO_LINGER, the side that closes first waits in TIME_WAIT.
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(7200)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    drop(client);
+    drop(accepted);
+    assert_eq!(stack.connections().iter().sum::<usize>(), 1);
+    advance(Duration::from_secs(2));
+    stack.run_timers();
+    assert_eq!(stack.connections().iter().sum::<usize>(), 0);
+    // With it on for no time, a reset: the peer hears ECONNRESET and
+    // nothing waits. An accepted socket inherits it from the listener.
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(7200)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    let mut options = client.options();
+    options.linger = Some(Duration::ZERO);
+    client.set_options(options);
+    assert_eq!(client.send(b"lost"), Ok(4));
+    drop(client);
+    // What came before the reset is still read, as on Linux.
+    let mut buffer = [0u8; 8];
+    assert_eq!(accepted.recv(&mut buffer, false), Ok(4));
+    assert_eq!(accepted.recv(&mut buffer, false), Err(Errno::ECONNRESET));
+    drop(accepted);
+    assert_eq!(stack.connections().iter().sum::<usize>(), 0);
+    let mut options = server.options();
+    options.linger = Some(Duration::ZERO);
+    server.set_options(options);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(7200)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    assert_eq!(accepted.options().linger, Some(Duration::ZERO));
+    drop(accepted);
+    assert_eq!(client.recv(&mut buffer, false), Err(Errno::ECONNRESET));
+    // On for a while, `close` has something to wait for until the FIN is
+    // acknowledged, which on loopback it is at once.
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(7200)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    assert!(!client.closing());
+    client.shutdown(true).unwrap();
+    assert!(!client.closing());
+    drop(accepted);
+}

@@ -2321,6 +2321,26 @@ impl Process {
                             locks::Owner::Process(self.shared.pid),
                             Some((metadata.device, metadata.inode)),
                         );
+                        // The last close of a stream with `SO_LINGER` on
+                        // for a time says goodbye and waits, that long at
+                        // most, for the goodbye to be acknowledged, as
+                        // Linux's `inet_release` does; a signal ends the
+                        // wait. (For no time, the stack resets it.)
+                        let last = Arc::strong_count(&file) == 2;
+                        if let Some(socket) = file.socket().filter(|_| last)
+                            && let Some(time) = socket
+                                .socket()
+                                .options()
+                                .linger
+                                .filter(|time| !time.is_zero())
+                        {
+                            let socket = socket.socket();
+                            if socket.shutdown(true).is_ok() {
+                                poll::wait_for_change(Some(time), || {
+                                    !socket.closing() || family::interrupted()
+                                });
+                            }
+                        }
                     }
                 }
                 let mut len = u32::try_from(a[2]).unwrap_or(u32::MAX);
@@ -2764,6 +2784,21 @@ impl Process {
                     (1, 2) => {
                         self.with_socket(a[0], |socket| {
                             socket.socket().set_reuse_address(int != 0);
+                            Ok(())
+                        })?;
+                    }
+                    // SO_LINGER: a `struct linger`, the time in seconds; a
+                    // time too large for the scheduler is forever.
+                    (1, 13) => {
+                        if value.len() < 8 {
+                            return Err(Errno::EINVAL);
+                        }
+                        let seconds = u32::from_le_bytes(value[4..8].try_into().expect("4 bytes"));
+                        let mut options = inet.options;
+                        options.linger =
+                            (int != 0).then(|| Duration::from_secs(u64::from(seconds)));
+                        self.with_socket(a[0], |socket| {
+                            socket.socket().set_options(options);
                             Ok(())
                         })?;
                     }
@@ -5785,6 +5820,13 @@ impl Process {
             (SOL_SOCKET, 4) => int(&mut answer, error.unwrap_or(0)),
             // SO_REUSEADDR
             (SOL_SOCKET, 2) => int(&mut answer, i32::from(inet.is_some_and(|inet| inet.reuse))),
+            // SO_LINGER
+            (SOL_SOCKET, 13) => {
+                let linger = inet.and_then(|inet| inet.options.linger);
+                answer[..4].copy_from_slice(&i32::from(linger.is_some()).to_le_bytes());
+                let seconds = linger.map_or(0, |time| time.as_secs() as u32);
+                answer[4..8].copy_from_slice(&seconds.to_le_bytes());
+            }
             // SO_SNDBUF, SO_RCVBUF: a Unix socket's are Linux's defaults.
             (SOL_SOCKET, 7) => int(
                 &mut answer,
