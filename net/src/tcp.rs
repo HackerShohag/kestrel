@@ -337,6 +337,10 @@ pub struct Tcb {
     cwr_high: Option<u32>,
     /// Bytes the reader has taken, all told.
     copied: u64,
+    /// A short segment held back by a cork or `MSG_MORE`, with nothing in
+    /// flight, goes anyway then: Linux's probe timer, which makes the
+    /// cork's 200 ms ceiling.
+    push_at: Option<Duration>,
     /// Receive buffer autotuning (Linux's `rcvq_space`): what the reader
     /// took in the last round trip measured, and where and when the one
     /// being measured began.
@@ -449,6 +453,7 @@ impl Tcb {
             cwr_pending: false,
             cwr_high: None,
             copied: 0,
+            push_at: None,
             rcv_space: 0,
             rcv_space_copied: 0,
             rcv_space_time: now,
@@ -1131,9 +1136,15 @@ impl Tcb {
             let nagle = !self.options.nodelay
                 && before(self.snd_una, self.snd_sml)
                 && at_or_before(self.snd_sml, self.snd_nxt);
-            if short && (hold || self.options.cork || nagle) {
+            let pushed = self.push_at.is_some_and(|at| now >= at);
+            if short && (hold || self.options.cork || nagle) && !pushed {
+                if self.snd_una == self.snd_max && self.push_at.is_none() {
+                    // Linux's `tcp_check_probe_timer`.
+                    self.push_at = Some(now + self.rto.max(MIN_RTO));
+                }
                 break;
             }
+            self.push_at = None;
             let payload: Vec<u8> = self
                 .send
                 .range(data_sent..data_sent + len)
@@ -1189,8 +1200,8 @@ impl Tcb {
             }
         }
         // Something waits for an acknowledgement, or for a closed window to
-        // open: the timer runs. (Data held back by Nagle or a cork waits for
-        // an acknowledgement or the application, not for time.)
+        // open: the timer runs. (Data held back by Nagle waits for an
+        // acknowledgement; by a cork, for the application or `push_at`.)
         let unsent = self.send.len() > self.data_in_flight();
         let waiting = self.snd_una != self.snd_max || (unsent && self.snd_wnd == 0);
         if waiting && self.rto_at.is_none() {
@@ -2143,6 +2154,7 @@ impl Tcb {
             self.keepalive_at(),
             self.rack_at,
             self.pto_at,
+            self.push_at,
         ]
         .into_iter()
         .flatten()
@@ -2180,6 +2192,10 @@ impl Tcb {
         }
         if self.pto_at.is_some_and(|at| now >= at) {
             out.extend(self.probe(now));
+        }
+        if self.push_at.is_some_and(|at| now >= at) {
+            out.extend(self.output(now));
+            self.push_at = None;
         }
         let Some(at) = self.rto_at else {
             return out;
@@ -3146,18 +3162,28 @@ mod tests {
         link.a.set_options(options, now);
         let (_, held) = link.a.send(b"efg", false, now).unwrap();
         assert!(held.is_empty());
-        assert_eq!(link.a.deadline(), None);
-        // A full segment is not held.
+        // At most until the timer, with nothing in flight: the cork's
+        // 200 ms ceiling.
+        let ceiling = link.a.deadline().unwrap();
+        assert_eq!(ceiling, now + link.a.rto);
+        assert!(link.a.rto >= MIN_RTO);
+        let out = link.a.timer(ceiling);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, b"efg");
+        link.run(out, Vec::new());
+        assert_eq!(link.a.push_at, None);
+        let (_, held) = link.a.send(b"efg", false, link.now).unwrap();
+        assert!(held.is_empty());
+        // A full segment is not held; taking the cork off sends the rest.
         let (_, full) = link.a.send(&pattern(1460), false, now).unwrap();
         assert_eq!(full.len(), 1);
-        link.run(full, Vec::new());
         options.cork = false;
         let out = link.a.set_options(options, now);
         assert_eq!(out.len(), 1);
-        link.run(out, Vec::new());
+        link.run([full, out].concat(), Vec::new());
         let mut buffer = [0u8; 4096];
         let (len, _) = link.b.recv(&mut buffer, false).unwrap();
-        assert_eq!(len, 4 + 1460 + 3);
+        assert_eq!(len, 4 + 3 + 1460 + 3);
     }
 
     #[test]
