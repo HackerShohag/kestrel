@@ -499,10 +499,46 @@ const TESTS: &[(&str, Test)] = &[
     ),
 ];
 
-/// Run every test and return the number of failures.
-pub fn run() -> usize {
+/// Whether the `selftest=` option `wanted` picks the test called `name`: one
+/// of its comma-separated parts is in the name, with `_` for a space.
+fn picked(wanted: Option<&str>, name: &str) -> bool {
+    wanted.is_none_or(|wanted| {
+        wanted
+            .split(',')
+            .any(|part| name.contains(&part.replace('_', " ")))
+    })
+}
+
+/// Tests that also set up what every later one relies on: the scheduler,
+/// the memory policy, the executors of the futures, the drivers. They always
+/// run.
+const SETUP: [&str; 4] = [
+    "scheduling policy registers",
+    "memory policy registers",
+    "executors start",
+    "drivers: the built-in drivers start",
+];
+
+/// How a run went.
+pub struct Outcome {
+    pub failures: usize,
+    /// Tests that ran.
+    pub ran: usize,
+    /// Tests there are.
+    pub all: usize,
+}
+
+/// Run every test, or those `selftest=` on the command line picks.
+pub fn run() -> Outcome {
+    let wanted = crate::option("selftest=");
     let mut failures = 0;
+    let mut ran = 0;
     for (name, test) in TESTS {
+        if picked(wanted, name) {
+            ran += 1;
+        } else if !SETUP.contains(name) {
+            continue;
+        }
         match test() {
             Ok(()) => kprintln!("  ok    {}", name),
             Err(reason) => {
@@ -511,7 +547,11 @@ pub fn run() -> usize {
             }
         }
     }
-    failures
+    Outcome {
+        failures,
+        ran,
+        all: TESTS.len(),
+    }
 }
 
 macro_rules! check {

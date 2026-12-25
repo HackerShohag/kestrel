@@ -1020,6 +1020,10 @@ fn test(mut options: Options) -> Result<()> {
     );
     let image = build(&options)?;
     boot_until(&options, &image, PASS_MARKER)?;
+    if cmdline.split(' ').any(|word| word.starts_with("selftest=")) {
+        println!("xtask: the tests picked with `selftest=` passed; nothing else ran");
+        return Ok(());
+    }
     println!("xtask: self-test passed");
     // A second boot, as a machine whose root is on a disk boots: the
     // virtio disk `qemu` gives the machine holds BusyBox and a script

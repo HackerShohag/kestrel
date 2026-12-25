@@ -196,8 +196,14 @@ fn start_usb_console() {
 /// Run the self-test and say how it went.
 #[cfg(CONFIG_SELFTEST)]
 fn run_selftest() -> ExitCode {
-    let failures = selftest::run();
-    if failures == 0 {
+    let selftest::Outcome { failures, ran, all } = selftest::run();
+    if ran == 0 {
+        kprintln!("KESTREL-SELFTEST: FAIL (no test is called that)");
+        ExitCode::Failure
+    } else if failures == 0 && ran < all {
+        kprintln!("KESTREL-SELFTEST: PASS ({} of {} tests)", ran, all);
+        ExitCode::Success
+    } else if failures == 0 {
         kprintln!("KESTREL-SELFTEST: PASS");
         ExitCode::Success
     } else {
