@@ -33,7 +33,9 @@
 //! it, or asked for: congestion a router marks cuts the window as a loss
 //! would, once a window, with nothing lost.
 //!
-//! Left out: growing the buffers by themselves (Linux's autotuning).
+//! The buffers grow by themselves as Linux's do, unless a socket option
+//! set them: the receive buffer to twice what the reader takes in a round
+//! trip, the send buffer to twice the congestion window.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -51,7 +53,11 @@ pub const MAX_BUFFER: usize = 4 * 1024 * 1024;
 /// The smallest buffers Linux gives (`SOCK_MIN_RCVBUF`, `SOCK_MIN_SNDBUF`).
 pub const MIN_RCVBUF: usize = 2304;
 pub const MIN_SNDBUF: usize = 2 * MIN_RCVBUF;
-/// The window shift offered: enough for [`MAX_BUFFER`], 7 as on Linux.
+/// How far the buffers grow by themselves: Linux's `tcp_rmem[2]` and
+/// `tcp_wmem[2]`.
+pub const RCVBUF_LIMIT: usize = 6 * 1024 * 1024;
+pub const SNDBUF_LIMIT: usize = 4 * 1024 * 1024;
+/// The window shift offered: enough for [`RCVBUF_LIMIT`], 7 as on Linux.
 const WINDOW_SHIFT: u8 = 7;
 const INITIAL_RTO: Duration = Duration::from_secs(1);
 /// Linux's `TCP_RTO_MIN` and `TCP_RTO_MAX`.
@@ -113,6 +119,16 @@ pub struct Options {
     /// ECN (RFC 3168), as Linux's `net.ipv4.tcp_ecn`: 0 never, 1 asked
     /// for on our connections and agreed to, 2 agreed to when asked.
     pub ecn: u8,
+    /// `SO_RCVBUF` or `SO_SNDBUF` was set: that buffer stays as asked
+    /// (Linux's `SOCK_RCVBUF_LOCK` and `SOCK_SNDBUF_LOCK`).
+    pub rcv_locked: bool,
+    pub snd_locked: bool,
+    /// How far the buffers grow by themselves (`tcp_rmem[2]`,
+    /// `tcp_wmem[2]`), and whether the receive buffer does
+    /// (`tcp_moderate_rcvbuf`).
+    pub rcv_buf_limit: usize,
+    pub snd_buf_limit: usize,
+    pub moderate_rcvbuf: bool,
 }
 
 impl Default for Options {
@@ -129,6 +145,11 @@ impl Default for Options {
             max_seg: None,
             timestamps: true,
             ecn: 2,
+            rcv_locked: false,
+            snd_locked: false,
+            rcv_buf_limit: RCVBUF_LIMIT,
+            snd_buf_limit: SNDBUF_LIMIT,
+            moderate_rcvbuf: true,
         }
     }
 }
@@ -314,6 +335,20 @@ pub struct Tcb {
     /// After a cut for ECE, none again until this is acknowledged: one a
     /// window (Linux's CWR state).
     cwr_high: Option<u32>,
+    /// Bytes the reader has taken, all told.
+    copied: u64,
+    /// Receive buffer autotuning (Linux's `rcvq_space`): what the reader
+    /// took in the last round trip measured, and where and when the one
+    /// being measured began.
+    rcv_space: usize,
+    rcv_space_copied: u64,
+    rcv_space_time: Duration,
+    /// The round trip as the receiver sees it (Linux's `rcv_rtt_est`),
+    /// and, without timestamps, the sequence number a window from where
+    /// it was last measured and when that was.
+    rcv_rtt: Option<Duration>,
+    rcv_rtt_seq: u32,
+    rcv_rtt_time: Option<Duration>,
     /// Data received and not yet acknowledged, and when the delayed
     /// acknowledgement goes.
     unacked: usize,
@@ -413,6 +448,13 @@ impl Tcb {
             ece_pending: false,
             cwr_pending: false,
             cwr_high: None,
+            copied: 0,
+            rcv_space: 0,
+            rcv_space_copied: 0,
+            rcv_space_time: now,
+            rcv_rtt: None,
+            rcv_rtt_seq: 0,
+            rcv_rtt_time: None,
             unacked: 0,
             ack_at: None,
             quick_acks: QUICK_ACKS,
@@ -494,6 +536,84 @@ impl Tcb {
             self.rcv_mss = self.mss.min(DEFAULT_MSS);
             self.cwnd = 10 * self.mss;
         }
+        // What the reader is first expected to take in a round trip
+        // (Linux's `tcp_init_buffer_space`).
+        self.rcv_space = self.options.rcv_buf.min(10 * self.mss);
+        self.rcv_space_time = self.clock;
+    }
+
+    /// The receiver's round trip (Linux's `tcp_rcv_rtt_measure` and
+    /// `tcp_rcv_rtt_measure_ts`): with timestamps, from the echo on a
+    /// full segment, smoothed; without, the time a window takes to come,
+    /// at least one round trip, the least kept.
+    fn measure_rcv_rtt(&mut self, segment: &Segment, now: Duration) {
+        if self.ts_ok {
+            let Some((_, echo)) = self.peer_timestamp(segment) else {
+                return;
+            };
+            if segment.payload.len() < self.rcv_mss || echo == 0 {
+                return;
+            }
+            let ms = self.ts_value().wrapping_sub(echo);
+            if ms > 1 << 30 {
+                return;
+            }
+            let sample = Duration::from_millis(u64::from(ms.max(1)));
+            self.rcv_rtt = Some(match self.rcv_rtt {
+                Some(rtt) => (rtt * 7 + sample) / 8,
+                None => sample,
+            });
+            return;
+        }
+        if let Some(time) = self.rcv_rtt_time {
+            if before(self.rcv_nxt, self.rcv_rtt_seq) {
+                return;
+            }
+            let sample = now.saturating_sub(time);
+            if !sample.is_zero() {
+                self.rcv_rtt = Some(self.rcv_rtt.map_or(sample, |rtt| rtt.min(sample)));
+            }
+        }
+        self.rcv_rtt_seq = self.rcv_nxt.wrapping_add(self.advertised() as u32);
+        self.rcv_rtt_time = Some(now);
+    }
+
+    /// Once a round trip, grow the receive buffer to what the reader
+    /// took in it, twice over and more if that is growing (Linux's
+    /// `tcp_rcv_space_adjust`): enough for the sender to keep sending
+    /// while the reader catches up, and no more.
+    fn rcv_space_adjust(&mut self) {
+        let Some(rtt) = self.rcv_rtt else {
+            return;
+        };
+        if self.clock.saturating_sub(self.rcv_space_time) < rtt {
+            return;
+        }
+        let copied = (self.copied - self.rcv_space_copied) as usize;
+        let space = self.rcv_space.max(1);
+        if copied > space {
+            if self.options.moderate_rcvbuf && !self.options.rcv_locked {
+                let window = 2 * copied + 16 * self.mss;
+                let grow = window * (copied - space) / space;
+                let buffer = (window + 2 * grow).min(self.options.rcv_buf_limit);
+                self.options.rcv_buf = self.options.rcv_buf.max(buffer);
+            }
+            self.rcv_space = copied;
+        }
+        self.rcv_space_copied = self.copied;
+        self.rcv_space_time = self.clock;
+    }
+
+    /// The send buffer holds twice the congestion window, at least ten
+    /// segments' worth, while the window is not full (Linux's
+    /// `tcp_sndbuf_expand`): what recovery needs to keep sending.
+    fn expand_send_buffer(&mut self) {
+        if self.options.snd_locked || self.data_in_flight() >= self.cwnd {
+            return;
+        }
+        let want = 2 * self.cwnd.max(10 * self.mss);
+        let buffer = want.min(self.options.snd_buf_limit);
+        self.options.snd_buf = self.options.snd_buf.max(buffer);
     }
 
     /// Our clock as the timestamp option carries it: milliseconds.
@@ -1819,6 +1939,7 @@ impl Tcb {
         if before(self.snd_una, ack) {
             let echo = self.peer_timestamp(segment).map(|(_, echo)| echo);
             out.extend(self.acknowledge(ack, echo, now));
+            self.expand_send_buffer();
         } else if ack == self.snd_una && self.snd_una == self.snd_max {
             // The peer answers our probes of its closed window: it is
             // alive, so probing goes on for as long as it takes.
@@ -1875,6 +1996,9 @@ impl Tcb {
             }
         }
         let answer = self.receive(segment, now);
+        if !segment.payload.is_empty() {
+            self.measure_rcv_rtt(segment, now);
+        }
         out.extend(self.output(now));
         if answer && !out.iter().any(|segment| segment.has(ACK)) {
             out.push(self.ack());
@@ -1932,6 +2056,8 @@ impl Tcb {
                 return Ok((len, Vec::new()));
             }
             self.recv.drain(..len);
+            self.copied += len as u64;
+            self.rcv_space_adjust();
             // Linux's rule (tcp_cleanup_rbuf): tell the peer when the
             // window has at least doubled from half the buffer or less.
             let open = self.advertised();
@@ -2711,9 +2837,9 @@ mod tests {
         assert!(!a.ecn_ok);
     }
 
-    /// A connection that asks for ECN, on a link with 20 ms each way;
+    /// A connection that asks for ECN, on a link with a 20 ms round trip;
     /// after enough data to open the window, `segments` more, those at
-    /// these indexes marked CE once. A's slow-start threshold after.
+    /// these indexes marked CE once: the link after.
     fn marked(segments: usize, marks: &[usize]) -> Link {
         let asking = Options {
             ecn: 1,
@@ -2760,6 +2886,66 @@ mod tests {
         );
     }
 
+    /// Send 16 MiB over a link with a 10 ms round trip, B reading all it
+    /// has whenever the link is quiet: both sides' buffers after.
+    fn grown(a_options: &Options, b_options: &Options) -> (usize, usize) {
+        let mut link = connected_with(0, a_options, b_options, |link| {
+            link.delay = Duration::from_millis(10);
+        });
+        let data = pattern(16 << 20);
+        assert!(transfer(&mut link, &data, true) == data);
+        (link.a.options().snd_buf, link.b.options().rcv_buf)
+    }
+
+    #[test]
+    fn buffers_grow_with_the_flow_unless_set() {
+        // Both grow past where they start, and stop at the limits.
+        let (snd, rcv) = grown(&Options::default(), &Options::default());
+        assert!(snd > DEFAULT_BUFFER && snd <= SNDBUF_LIMIT, "{snd}");
+        assert!(rcv > DEFAULT_BUFFER && rcv <= RCVBUF_LIMIT, "{rcv}");
+        let small = Options {
+            rcv_buf_limit: 512 * 1024,
+            snd_buf_limit: 300 * 1024,
+            ..Options::default()
+        };
+        assert_eq!(grown(&small, &small), (300 * 1024, 512 * 1024));
+        // Set by `SO_SNDBUF` and `SO_RCVBUF`, or with the receive side's
+        // tuning off, they stay.
+        let locked = Options {
+            rcv_locked: true,
+            snd_locked: true,
+            ..Options::default()
+        };
+        assert_eq!(grown(&locked, &locked), (DEFAULT_BUFFER, DEFAULT_BUFFER));
+        let fixed = Options {
+            moderate_rcvbuf: false,
+            ..Options::default()
+        };
+        assert_eq!(grown(&fixed, &fixed).1, DEFAULT_BUFFER);
+    }
+
+    #[test]
+    fn the_receiver_measures_the_round_trip() {
+        // From the timestamps' echo, or from how long a window takes.
+        for timestamps in [true, false] {
+            let options = Options {
+                timestamps,
+                ..Options::default()
+            };
+            let mut link = connected_with(0, &options, &options, |link| {
+                link.delay = Duration::from_millis(10);
+            });
+            let data = pattern(2 << 20);
+            assert!(transfer(&mut link, &data, true) == data);
+            // A round trip is one delay on this link.
+            let rtt = link.b.rcv_rtt.unwrap();
+            assert!(
+                rtt >= Duration::from_millis(10) && rtt <= Duration::from_millis(30),
+                "{timestamps} {rtt:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_resend_times_only_what_the_peer_lacks() {
         let mut link = connected(0);
@@ -2776,7 +2962,7 @@ mod tests {
         assert!(!second_after.again && second_after.order == second.order);
     }
 
-    /// On a link with 20 ms each way, after enough data to measure the
+    /// On a link with a 20 ms round trip, after enough data to measure the
     /// round trip, send `segments` full segments and lose those at these
     /// indexes once: the retransmissions and timeouts that took.
     fn short_burst(segments: usize, lost: &[usize]) -> (u64, u64) {

@@ -145,8 +145,16 @@ fn tcp_option(
         }
     };
     match (level, name) {
-        (SOL_SOCKET, 7 | 32) => options.snd_buf = tcp::buffer_size(value, tcp::MIN_SNDBUF),
-        (SOL_SOCKET, 8 | 33) => options.rcv_buf = tcp::buffer_size(value, tcp::MIN_RCVBUF),
+        // A buffer set is a buffer kept: TCP no longer sizes it by itself
+        // (Linux's `SOCK_SNDBUF_LOCK` and `SOCK_RCVBUF_LOCK`).
+        (SOL_SOCKET, 7 | 32) => {
+            options.snd_buf = tcp::buffer_size(value, tcp::MIN_SNDBUF);
+            options.snd_locked = true;
+        }
+        (SOL_SOCKET, 8 | 33) => {
+            options.rcv_buf = tcp::buffer_size(value, tcp::MIN_RCVBUF);
+            options.rcv_locked = true;
+        }
         (SOL_SOCKET, 9) => options.keepalive = value != 0,
         _ if kind != Kind::Stream => return Err(Errno::ENOPROTOOPT),
         (_, 1) => options.nodelay = value != 0,
