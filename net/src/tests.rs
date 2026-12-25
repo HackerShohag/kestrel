@@ -683,3 +683,101 @@ fn a_close_lingering_for_no_time_resets() {
     assert!(!client.closing());
     drop(accepted);
 }
+
+/// A connected client to `port`, and its accepted end.
+fn connection_to(stack: &Arc<Stack>, server: &Socket, port: u16) -> (Socket, Socket) {
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(port)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    (client, accepted)
+}
+
+/// Close both ends, the client first: the client waits in `TIME_WAIT`.
+fn close_client_first(client: Socket, accepted: Socket) {
+    drop(client);
+    drop(accepted);
+}
+
+#[test]
+fn connections_share_ports_and_take_over_time_wait_as_linux_allows() {
+    let stack = stack();
+    assert_eq!(stack.set_local_port_range(5, 4), Err(Errno::EINVAL));
+    stack.set_local_port_range(50000, 50001).unwrap();
+    let one = listening(&stack, 8080, 8);
+    let other = listening(&stack, 8081, 8);
+    // Two ports for two connections to one server, and the same two again
+    // for another server: each quad is still unique.
+    let (a, a_end) = connection_to(&stack, &one, 8080);
+    let (b, b_end) = connection_to(&stack, &one, 8080);
+    let (c, c_end) = connection_to(&stack, &other, 8081);
+    let (d, _d_end) = connection_to(&stack, &other, 8081);
+    let ports = |sockets: &[&Socket]| {
+        let mut ports: Vec<u16> = sockets.iter().map(|socket| socket.local().port).collect();
+        ports.sort();
+        ports
+    };
+    assert_eq!(ports(&[&a, &b]), [50000, 50001]);
+    assert_eq!(ports(&[&c, &d]), [50000, 50001]);
+    let full = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(full.connect(at(8081)), Err(Errno::EADDRNOTAVAIL));
+    // A port `connect` picked cannot be bound, and one bound by hand is
+    // not shared.
+    assert_eq!(bound(&stack, 50000, false).err(), Some(Errno::EADDRINUSE));
+    let held = bound(&stack, 50002, false).unwrap();
+    stack.set_local_port_range(50002, 50002).unwrap();
+    let third = listening(&stack, 8082, 8);
+    let past = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(past.connect(at(8082)), Err(Errno::EADDRNOTAVAIL));
+    drop((held, third, past));
+    stack.set_local_port_range(50000, 50001).unwrap();
+
+    // `a` waits in TIME_WAIT: its quad is the only one left to 8080, and
+    // loopback lets a new connection take it after a second.
+    let port = a.local().port;
+    close_client_first(a, a_end);
+    let early = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(early.connect(at(8080)), Err(Errno::EADDRNOTAVAIL));
+    advance(Duration::from_millis(1500));
+    let never = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    let mut options = never.options();
+    options.tw_reuse = 0;
+    never.set_options(options);
+    assert_eq!(never.connect(at(8080)), Err(Errno::EADDRNOTAVAIL));
+    let connections = stack.connections().iter().sum::<usize>();
+    let (e, e_end) = connection_to(&stack, &one, 8080);
+    assert_eq!(e.local().port, port);
+    // The connection in TIME_WAIT gave way to the new one and its peer.
+    assert_eq!(stack.connections().iter().sum::<usize>(), connections + 1);
+    assert_eq!(e.send(b"new"), Ok(3));
+    assert_eq!(read_all(&e_end, 3), b"new");
+    drop((b, b_end, c, c_end, d, e, e_end));
+}
+
+#[test]
+fn a_bound_port_takes_over_its_quad_in_time_wait_with_timestamps() {
+    let stack = stack();
+    let server = listening(&stack, 8090, 8);
+    let first = bound(&stack, 41000, true).unwrap();
+    first.connect(at(8090)).unwrap();
+    let (first_end, _) = server.accept().unwrap();
+    close_client_first(first, first_end);
+    // At once, and whatever tw_reuse says: binding the port by hand asks
+    // for that quad.
+    let second = bound(&stack, 41000, true).unwrap();
+    let mut options = second.options();
+    options.tw_reuse = 0;
+    second.set_options(options);
+    assert_eq!(second.connect(at(8090)), Ok(()));
+    let (second_end, _) = server.accept().unwrap();
+    close_client_first(second, second_end);
+    // Without timestamps, nothing tells an old segment from a new one.
+    let third = bound(&stack, 41000, true).unwrap();
+    let mut options = third.options();
+    options.timestamps = false;
+    third.set_options(options);
+    assert_eq!(third.connect(at(8090)), Ok(()));
+    let (third_end, _) = server.accept().unwrap();
+    close_client_first(third, third_end);
+    let fourth = bound(&stack, 41000, true).unwrap();
+    assert_eq!(fourth.connect(at(8090)), Err(Errno::EADDRINUSE));
+}

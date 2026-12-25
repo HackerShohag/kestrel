@@ -88,6 +88,9 @@ pub const TIME_WAIT: Duration = Duration::from_secs(60);
 const TIMESTAMP_ROOM: usize = 12;
 /// How long a peer's timestamp stays the one later ones are held to
 /// (RFC 7323 5.5, Linux's `TCP_PAWS_24DAYS`).
+/// How long a connection stays in `TIME_WAIT` before `tw_reuse` lets a
+/// new one take its quad (Linux's `tcp_tw_reuse_delay`, in ms there).
+const TW_REUSE_DELAY: Duration = Duration::from_secs(1);
 const PAWS_IDLE: Duration = Duration::from_secs(24 * 24 * 3600);
 
 /// The segment size assumed when the peer does not say.
@@ -136,6 +139,10 @@ pub struct Options {
     /// `SO_LINGER`: on, for how long `close` waits for what was sent to
     /// be acknowledged; on for no time, `close` resets the connection.
     pub linger: Option<Duration>,
+    /// Whether a new connection may take over its quad from one in
+    /// `TIME_WAIT`, as Linux's `net.ipv4.tcp_tw_reuse`: 0 never, 1 yes,
+    /// 2 on loopback only. Timestamps must tell the two apart.
+    pub tw_reuse: u8,
 }
 
 impl Default for Options {
@@ -152,6 +159,7 @@ impl Default for Options {
             max_seg: None,
             timestamps: true,
             ecn: 2,
+            tw_reuse: 2,
             rcv_locked: false,
             snd_locked: false,
             rcv_buf_limit: RCVBUF_LIMIT,
@@ -1039,6 +1047,34 @@ impl Tcb {
     /// where nothing lingers in the network.
     pub fn set_time_wait(&mut self, time_wait: Duration) {
         self.time_wait = time_wait;
+    }
+
+    /// A new connection may take this one's quad: it is in `TIME_WAIT`
+    /// with timestamps, so the peer's PAWS tells an old duplicate from
+    /// the new connection's segments, and either the port was bound by
+    /// hand (`bound`) or `tw_reuse` allows it and `TIME_WAIT` has lasted
+    /// a second (Linux's `tcp_twsk_unique` and `tcp_tw_reuse_delay`).
+    /// The sequence number to start at, past anything this one sent and
+    /// a full window more.
+    pub fn time_wait_successor(
+        &self,
+        tw_reuse: u8,
+        loopback: bool,
+        bound: bool,
+        now: Duration,
+    ) -> Option<u32> {
+        let entered = self.time_wait_until?.checked_sub(self.time_wait)?;
+        let allowed = match tw_reuse {
+            1 => true,
+            2 => loopback,
+            _ => false,
+        };
+        let waited = now > entered + TW_REUSE_DELAY;
+        if self.state != State::TimeWait || !self.ts_ok || !(bound || allowed && waited) {
+            return None;
+        }
+        let iss = self.snd_nxt.wrapping_add(65535 + 2);
+        Some(if iss == 0 { 1 } else { iss })
     }
 
     fn enter_time_wait(&mut self, now: Duration) {
@@ -2999,6 +3035,35 @@ mod tests {
         // TIME_WAIT ends on its timer.
         assert!(link.a.finished() && link.b.finished());
         assert_eq!(link.a.send(b"x", false, link.now).err(), Some(Errno::EPIPE));
+    }
+
+    #[test]
+    fn a_connection_in_time_wait_gives_way_as_tw_reuse_says() {
+        let mut link = connected(0);
+        link.a.set_time_wait(TIME_WAIT);
+        let now = link.now;
+        let fin = link.a.shutdown(now);
+        link.run(fin, Vec::new());
+        let fin = link.b.shutdown(link.now);
+        link.run(Vec::new(), fin);
+        assert_eq!(link.a.state, State::TimeWait);
+        let entered = link.a.time_wait_until.unwrap() - TIME_WAIT;
+        let after = entered + TW_REUSE_DELAY + Duration::from_millis(1);
+        // Past all it sent and a window more.
+        let next = Some(link.a.snd_nxt.wrapping_add(65537));
+        let at = |tw_reuse, loopback, bound, now| {
+            link.a.time_wait_successor(tw_reuse, loopback, bound, now)
+        };
+        assert_eq!(at(2, true, false, after), next);
+        assert_eq!(at(1, false, false, after), next);
+        assert_eq!(at(2, false, false, after), None);
+        assert_eq!(at(0, true, false, after), None);
+        assert_eq!(at(1, true, false, entered + TW_REUSE_DELAY), None);
+        assert_eq!(at(0, false, true, entered), next);
+        // Without timestamps, never; nor from any other state.
+        link.a.ts_ok = false;
+        assert_eq!(link.a.time_wait_successor(1, true, true, after), None);
+        assert_eq!(link.b.time_wait_successor(1, true, true, after), None);
     }
 
     #[test]

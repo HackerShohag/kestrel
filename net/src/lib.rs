@@ -170,6 +170,10 @@ pub struct Hooks {
 /// Local address and port, remote address and port.
 type Quad = (Address, u16, Address, u16);
 
+/// A connection in `TIME_WAIT` a new one replaces, and the sequence
+/// number the new one starts at.
+type TakenOver = (Arc<Connection>, u32);
+
 struct Connection {
     quad: Quad,
     tcb: SpinLock<Tcb>,
@@ -184,6 +188,9 @@ struct Connection {
 #[derive(Clone, Copy, Debug)]
 struct Claim {
     id: u64,
+    /// A port `connect` picked, which connections to other peers may
+    /// share once no port is free (Linux's `__inet_hash_connect`).
+    connecting: bool,
     /// `SO_REUSEADDR`.
     reuse: bool,
     listening: bool,
@@ -262,6 +269,9 @@ pub struct Stack {
     /// IPv4 packets that arrived in pieces, being put together.
     reassembly: SpinLock<reassembly::Reassembly>,
     next_port: AtomicU32,
+    /// The ephemeral ports, `low << 16 | high` (Linux's
+    /// `net.ipv4.ip_local_port_range`).
+    port_range: AtomicU32,
     next_id: AtomicU32,
     hooks: Hooks,
 }
@@ -285,6 +295,9 @@ impl Stack {
             next_claim: AtomicU64::new(1),
             reassembly: SpinLock::new(reassembly::Reassembly::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
+            port_range: AtomicU32::new(
+                u32::from(*EPHEMERAL.start()) << 16 | u32::from(*EPHEMERAL.end()),
+            ),
             next_id: AtomicU32::new(0x1234_5678),
             hooks,
         })
@@ -324,12 +337,37 @@ impl Stack {
             .wrapping_add(now.wrapping_mul(4))
     }
 
+    /// The ephemeral ports `connect` and an unbound `listen` or `sendto`
+    /// pick from: Linux's `ip_local_port_range`, an inclusive range.
+    pub fn set_local_port_range(&self, low: u16, high: u16) -> Result<()> {
+        if low == 0 || low > high {
+            return Err(Errno::EINVAL);
+        }
+        self.port_range
+            .store(u32::from(low) << 16 | u32::from(high), Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn local_port_range(&self) -> (u16, u16) {
+        let range = self.port_range.load(Ordering::Relaxed);
+        ((range >> 16) as u16, range as u16)
+    }
+
+    /// The next ephemeral port to try, of `count`.
+    fn next_ephemeral(&self) -> (u16, u32) {
+        let (low, high) = self.local_port_range();
+        let count = u32::from(high - low) + 1;
+        let offset = self.next_port.fetch_add(1, Ordering::Relaxed) % count;
+        (low + offset as u16, count)
+    }
+
     /// Claim `port` for TCP, or a free ephemeral port when 0: the port and
     /// the claim.
     fn take_tcp_port(&self, port: u16, reuse: bool) -> Result<(u16, u64)> {
         let claim = Claim {
             id: self.next_claim.fetch_add(1, Ordering::Relaxed),
             reuse,
+            connecting: false,
             listening: false,
         };
         let mut ports = self.tcp_ports.lock();
@@ -341,14 +379,64 @@ impl Stack {
             users.push(claim);
             return Ok((port, claim.id));
         }
-        let count = u32::from(*EPHEMERAL.end() - *EPHEMERAL.start()) + 1;
+        let (_, count) = self.next_ephemeral();
         for _ in 0..count {
-            let offset = self.next_port.fetch_add(1, Ordering::Relaxed) % count;
-            let port = *EPHEMERAL.start() + offset as u16;
+            let (port, _) = self.next_ephemeral();
             if let alloc::collections::btree_map::Entry::Vacant(free) = ports.entry(port) {
                 free.insert(alloc::vec![claim]);
                 return Ok((port, claim.id));
             }
+        }
+        Err(Errno::EADDRNOTAVAIL)
+    }
+
+    /// A local port for a connection from `local` to `peer`: a free one,
+    /// else, as Linux does, one other connections picked whose quad with
+    /// `peer` is free, or held by a connection in `TIME_WAIT` that
+    /// `tw_reuse` lets this one take over. The port, the claim, and that
+    /// connection with the sequence number to start past it.
+    fn take_connect_port(
+        &self,
+        local: Address,
+        peer: Endpoint,
+        reuse: bool,
+        tw_reuse: u8,
+    ) -> Result<(u16, u64, Option<TakenOver>)> {
+        let claim = Claim {
+            id: self.next_claim.fetch_add(1, Ordering::Relaxed),
+            reuse,
+            connecting: true,
+            listening: false,
+        };
+        let now = self.now();
+        let mut ports = self.tcp_ports.lock();
+        let (_, count) = self.next_ephemeral();
+        for _ in 0..count {
+            let (port, _) = self.next_ephemeral();
+            if let alloc::collections::btree_map::Entry::Vacant(free) = ports.entry(port) {
+                free.insert(alloc::vec![claim]);
+                return Ok((port, claim.id, None));
+            }
+        }
+        for _ in 0..count {
+            let (port, _) = self.next_ephemeral();
+            let users = ports.get_mut(&port).expect("every port is taken");
+            if !users.iter().all(|other| other.connecting) {
+                continue;
+            }
+            let quad = (local, port, peer.address, peer.port);
+            let taken_over = match self.shard(&quad).lock().get(&quad) {
+                None => None,
+                Some(there) => {
+                    let tcb = there.tcb.lock();
+                    match tcb.time_wait_successor(tw_reuse, is_local(peer.address), false, now) {
+                        Some(iss) => Some((there.clone(), iss)),
+                        None => continue,
+                    }
+                }
+            };
+            users.push(claim);
+            return Ok((port, claim.id, taken_over));
         }
         Err(Errno::EADDRNOTAVAIL)
     }
@@ -360,6 +448,7 @@ impl Stack {
         self.tcp_ports.lock().entry(port).or_default().push(Claim {
             id,
             reuse,
+            connecting: false,
             listening: false,
         });
         id
@@ -941,12 +1030,9 @@ impl Socket {
             }
             endpoint.port
         } else {
-            let count = u32::from(*EPHEMERAL.end() - *EPHEMERAL.start()) + 1;
+            let (_, count) = self.stack.next_ephemeral();
             (0..count)
-                .map(|_| {
-                    *EPHEMERAL.start()
-                        + (self.stack.next_port.fetch_add(1, Ordering::Relaxed) % count) as u16
-                })
+                .map(|_| self.stack.next_ephemeral().0)
                 .find(|port| !table.contains_key(port))
                 .ok_or(Errno::EADDRNOTAVAIL)?
         };
@@ -1066,33 +1152,49 @@ impl Socket {
             SocketState::Fresh { bound } => bound,
             _ => None,
         };
-        let (local_port, claim) = match bound {
+        let local_address = self
+            .stack
+            .source_for(bound.map_or(ANY, |bound| bound.address), peer.address)?;
+        let options = *self.options.lock();
+        let (local_port, claim, mut taken_over) = match bound {
             Some(endpoint) => (
                 endpoint.port,
                 self.claim.lock().expect("a bound stream has a claim"),
+                None,
             ),
-            None => self
-                .stack
-                .take_tcp_port(0, self.reuse.load(Ordering::Relaxed))?,
-        };
-        let local_address = match self
-            .stack
-            .source_for(bound.map_or(ANY, |bound| bound.address), peer.address)
-        {
-            Ok(address) => address,
-            Err(error) => {
-                if bound.is_none() {
-                    self.stack.release_tcp_port(local_port, claim);
-                }
-                return Err(error);
-            }
+            None => self.stack.take_connect_port(
+                local_address,
+                peer,
+                self.reuse.load(Ordering::Relaxed),
+                options.tw_reuse,
+            )?,
         };
         let quad = (local_address, local_port, peer.address, peer.port);
         let now = self.stack.now();
+        if bound.is_some() {
+            // A port the socket was bound to takes the place of its own
+            // quad in `TIME_WAIT` whenever timestamps tell the connections
+            // apart (Linux's `tcp_twsk_unique` without `twp`).
+            let there = self.stack.shard(&quad).lock().get(&quad).cloned();
+            if let Some(there) = there {
+                let successor = there.tcb.lock().time_wait_successor(
+                    options.tw_reuse,
+                    is_local(peer.address),
+                    true,
+                    now,
+                );
+                taken_over = successor.map(|iss| (there, iss));
+            }
+        }
+        let iss = match taken_over {
+            Some((there, iss)) => {
+                self.stack.forget(&there);
+                iss
+            }
+            None => self.stack.id(),
+        };
         let mss = self.stack.mss_for(peer.address);
-        let options = *self.options.lock();
-        let (mut tcb, syn) =
-            Tcb::connect(local_port, peer.port, self.stack.id(), mss, &options, now);
+        let (mut tcb, syn) = Tcb::connect(local_port, peer.port, iss, mss, &options, now);
         tcb.set_time_wait(time_wait(peer.address));
         let connection = Arc::new(Connection {
             quad,
