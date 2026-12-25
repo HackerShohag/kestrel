@@ -16,8 +16,8 @@
 //! recovery (RFC 6582); selective acknowledgements (RFC 2018) both ways,
 //! with recovery guided by them as RFC 6675 has it, its rescue
 //! retransmission included; segments that arrive
-//! out of order are kept; acknowledgements are delayed (40 ms, or every
-//! second full segment, quick ones at first, as Linux does); Nagle's
+//! out of order are kept; acknowledgements are delayed (40 ms, or until
+//! more than a full segment came, quick ones at first, as Linux does); Nagle's
 //! algorithm, `TCP_CORK` and `MSG_MORE`; the receiver's silly window
 //! avoidance (RFC 1122); probes into a closed window; keepalive probes;
 //! orderly close with `FIN` and `TIME_WAIT`; resets; timestamps (RFC
@@ -1256,7 +1256,7 @@ impl Tcb {
                 self.quick_acks -= 1;
                 return true;
             }
-            if self.unacked >= 2 * self.rcv_mss {
+            if self.unacked > self.rcv_mss {
                 return true;
             }
             self.ack_at.get_or_insert(now + DELAYED_ACK);
@@ -2230,8 +2230,14 @@ mod tests {
         seq = seq.wrapping_add(full as u32);
         let out = link.b.input(&piece(seq, full), now);
         assert_eq!(out.len(), 1);
-        // Data going the other way carries the acknowledgement.
+        // More than one full segment's worth is enough (Linux's "more
+        // than one full frame received"): a full one and a small one.
         seq = seq.wrapping_add(full as u32);
+        assert!(link.b.input(&piece(seq, full), now).is_empty());
+        seq = seq.wrapping_add(full as u32);
+        assert_eq!(link.b.input(&piece(seq, 56), now).len(), 1);
+        seq = seq.wrapping_add(56);
+        // Data going the other way carries the acknowledgement.
         assert!(link.b.input(&piece(seq, 10), now).is_empty());
         let (_, out) = link.b.send(b"reply", false, now).unwrap();
         assert_eq!((out.len(), out[0].ack), (1, seq.wrapping_add(10)));
