@@ -254,13 +254,15 @@ impl BlockFile {
         let (first, last) = (offset / block, (offset + len as u64 - 1) / block);
         let count = (last - first + 1) as usize;
         let start = (offset - first * block) as usize;
-        // Whole blocks: those only partly covered are read first.
-        let mut blocks = if start == 0 && len.is_multiple_of(BLOCK_SIZE) {
-            alloc::vec![0; count * BLOCK_SIZE]
+        // Whole blocks: those only partly covered are read first; whole
+        // ones are taken as they come, without zeroes to overwrite.
+        let blocks = if start == 0 && len.is_multiple_of(BLOCK_SIZE) {
+            data[..len].to_vec()
         } else {
-            self.disk.read(first, count)?
+            let mut blocks = self.disk.read(first, count)?;
+            blocks[start..start + len].copy_from_slice(&data[..len]);
+            blocks
         };
-        blocks[start..start + len].copy_from_slice(&data[..len]);
         self.disk.write(first, blocks)?;
         Ok(len)
     }

@@ -588,13 +588,18 @@ impl Disk {
                 left: lengths.len(),
             }),
         });
+        // The pieces are cut off the buffer from its end, so that each
+        // byte is copied at most once and the first piece, the largest,
+        // not at all; they are submitted front first.
+        let mut rest = data;
+        let mut pieces = Vec::with_capacity(lengths.len());
+        for &len in lengths.iter().rev() {
+            let piece = rest.split_off(rest.len() - len);
+            pieces.push(piece);
+        }
         let mut at = 0;
-        for (index, &len) in lengths.iter().enumerate() {
-            // What a read fills needs no copy of the zeroes it starts as.
-            let piece = match operation {
-                Operation::Read => alloc::vec![0; len],
-                _ => data[at..at + len].to_vec(),
-            };
+        for (index, piece) in pieces.into_iter().rev().enumerate() {
+            let len = piece.len();
             self.submitted[queue].fetch_add(1, Ordering::Relaxed);
             let done = Completion::with(Some((split.clone(), index)));
             self.device.submit(
