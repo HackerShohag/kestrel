@@ -202,6 +202,7 @@ impl Stack {
                 source: ip.destination,
                 destination: ip.source,
                 protocol: ip.protocol,
+                ecn: crate::wire::NOT_ECT,
                 payload: answer,
             };
             return alloc::vec![packet.encode(self.id() as u16)];
@@ -270,6 +271,7 @@ impl Stack {
                 source,
                 destination: peer,
                 protocol: raw.protocol,
+                ecn: crate::wire::NOT_ECT,
                 payload,
             }
             .encode(self.id() as u16)
@@ -288,6 +290,7 @@ pub(crate) fn bare_header(protocol: u8, destination: [u8; 4], payload: &[u8]) ->
         source: mapped([0; 4]),
         destination: mapped(destination),
         protocol,
+        ecn: crate::wire::NOT_ECT,
         payload: payload.to_vec(),
     }
     .encode(0);

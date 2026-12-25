@@ -40,6 +40,9 @@ struct Partial {
     end: usize,
     cost: usize,
     deadline: Duration,
+    /// A piece came with congestion experienced, which the whole packet
+    /// then carries (RFC 3168 5.3).
+    congested: bool,
 }
 
 /// Packets being put together.
@@ -92,6 +95,7 @@ impl Reassembly {
                     end: 0,
                     cost: 0,
                     deadline: now + TIMEOUT,
+                    congested: false,
                 },
             );
         }
@@ -119,6 +123,7 @@ impl Reassembly {
         let mut payload = fragment.payload;
         payload.truncate(end - offset);
         partial.pieces.insert(offset, payload);
+        partial.congested |= fragment.header[1] & 3 == crate::wire::CE;
         partial.cost += cost;
         self.cost += cost;
         partial.end = partial.end.max(end);
@@ -145,6 +150,9 @@ impl Reassembly {
         self.cost -= partial.cost;
         let mut packet = partial.header.expect("checked above");
         let header_len = packet.len();
+        if partial.congested {
+            packet[1] |= crate::wire::CE;
+        }
         for piece in partial.pieces.into_values() {
             packet.extend_from_slice(&piece);
         }
@@ -205,6 +213,7 @@ mod tests {
             source: mapped(A),
             destination: mapped(B),
             protocol: 17,
+            ecn: crate::wire::NOT_ECT,
             payload: (0..len).map(|i| (i * 7 + i / 251) as u8).collect(),
         }
         .encode(0x4242)
@@ -242,6 +251,30 @@ mod tests {
         let sum = checksum(&[&packet[..20]]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet
+    }
+
+    #[test]
+    fn congestion_on_any_piece_marks_the_packet() {
+        let original = packet(4000);
+        let now = Duration::from_secs(1);
+        for marked in [None, Some(0), Some(2)] {
+            let mut pieces = cut(&original, 1500);
+            if let Some(index) = marked {
+                pieces[index].header[1] |= crate::wire::CE;
+            }
+            let mut reassembly = Reassembly::new();
+            let done = pieces
+                .into_iter()
+                .find_map(|piece| reassembly.insert(piece, now))
+                .unwrap();
+            let ecn = Packet::decode(&done).unwrap().ecn;
+            let expected = if marked.is_some() {
+                crate::wire::CE
+            } else {
+                crate::wire::NOT_ECT
+            };
+            assert_eq!(ecn, expected, "{marked:?}");
+        }
     }
 
     #[test]

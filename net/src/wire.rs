@@ -25,6 +25,15 @@ pub const SYN: u8 = 0x02;
 pub const RST: u8 = 0x04;
 pub const PSH: u8 = 0x08;
 pub const ACK: u8 = 0x10;
+/// ECN-Echo and Congestion Window Reduced (RFC 3168).
+pub const ECE: u8 = 0x40;
+pub const CWR: u8 = 0x80;
+
+/// The ECN field of the IP header (RFC 3168 5): not ECN-capable, ECT(1),
+/// ECT(0), and congestion experienced.
+pub const NOT_ECT: u8 = 0;
+pub const ECT0: u8 = 2;
+pub const CE: u8 = 3;
 
 /// An address: IPv6's, or IPv4's mapped into it.
 pub type Address = [u8; 16];
@@ -104,6 +113,9 @@ pub struct Packet {
     pub source: Address,
     pub destination: Address,
     pub protocol: u8,
+    /// The ECN field: the low two bits of IPv4's type of service and of
+    /// IPv6's traffic class.
+    pub ecn: u8,
     pub payload: Vec<u8>,
 }
 
@@ -121,7 +133,7 @@ impl Packet {
             (Some(source), Some(destination)) => {
                 let len = 20 + self.payload.len();
                 let mut packet = Vec::with_capacity(len);
-                packet.extend_from_slice(&[0x45, 0]);
+                packet.extend_from_slice(&[0x45, self.ecn & 3]);
                 packet.extend_from_slice(&(len as u16).to_be_bytes());
                 packet.extend_from_slice(&identification.to_be_bytes());
                 // Don't fragment, and no fragments.
@@ -135,7 +147,7 @@ impl Packet {
             }
             _ => {
                 let mut packet = Vec::with_capacity(40 + self.payload.len());
-                packet.extend_from_slice(&[0x60, 0, 0, 0]);
+                packet.extend_from_slice(&[0x60, (self.ecn & 3) << 4, 0, 0]);
                 packet.extend_from_slice(&(self.payload.len() as u16).to_be_bytes());
                 packet.extend_from_slice(&[self.protocol, 64]);
                 packet.extend_from_slice(&self.source);
@@ -189,6 +201,7 @@ impl Packet {
             source: mapped(packet[12..16].try_into().ok()?),
             destination: mapped(packet[16..20].try_into().ok()?),
             protocol: packet[9],
+            ecn: packet[1] & 3,
             payload: packet[header_len..total].to_vec(),
         })
     }
@@ -211,6 +224,7 @@ impl Packet {
             source,
             destination,
             protocol: packet[6],
+            ecn: (packet[1] >> 4) & 3,
             payload: packet[40..40 + len].to_vec(),
         })
     }
@@ -276,6 +290,8 @@ pub struct Segment {
     /// The timestamp option (RFC 7323): the sender's clock (TSval) and
     /// the latest the sender had from us (TSecr).
     pub timestamp: Option<(u32, u32)>,
+    /// The ECN field of the IP packet it travels in.
+    pub ecn: u8,
     pub payload: Vec<u8>,
 }
 
@@ -368,7 +384,7 @@ impl Segment {
         let word =
             |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("in the header"));
         let half = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
-        let flags = bytes[13] & 0x3f;
+        let flags = bytes[13];
         let syn = flags & SYN != 0;
         let (mut mss, mut window_scale, mut sack_permitted) = (None, None, false);
         let mut timestamp = None;
@@ -414,6 +430,7 @@ impl Segment {
             sack_permitted,
             sack,
             timestamp,
+            ecn: NOT_ECT,
             payload: bytes[header_len..].to_vec(),
         })
     }
@@ -499,12 +516,14 @@ mod tests {
             sack_permitted: true,
             sack: Vec::new(),
             timestamp: Some((0x1234_5678, 0)),
+            ecn: NOT_ECT,
             payload: b"hello".to_vec(),
         };
         let packet = Packet {
             source: A,
             destination: B,
             protocol: PROTOCOL_TCP,
+            ecn: NOT_ECT,
             payload: segment.encode(A, B),
         }
         .encode(1);
@@ -633,6 +652,7 @@ mod tests {
             source: C,
             destination: C,
             protocol: PROTOCOL_UDP,
+            ecn: NOT_ECT,
             payload: datagram.encode(C, C),
         };
         let bytes = packet.encode(1);
@@ -651,9 +671,42 @@ mod tests {
             source: A,
             destination: B,
             protocol: PROTOCOL_UDP,
+            ecn: NOT_ECT,
             payload: Vec::new(),
         };
         assert_eq!(v4.encode(1)[0], 0x45);
         assert_eq!(Packet::decode(&bytes[..39]), None);
+    }
+
+    #[test]
+    fn the_ecn_field_and_flags_go_through() {
+        // In the type of service and the traffic class, beside nothing
+        // else, for every codepoint.
+        for ecn in [NOT_ECT, 1, ECT0, CE] {
+            for (source, destination) in [(A, B), (C, C)] {
+                let packet = Packet {
+                    source,
+                    destination,
+                    protocol: PROTOCOL_TCP,
+                    ecn,
+                    payload: b"x".to_vec(),
+                };
+                let bytes = packet.encode(1);
+                if packet.is_v4() {
+                    assert_eq!(bytes[1], ecn);
+                } else {
+                    assert_eq!((bytes[1], bytes[2], bytes[3]), (ecn << 4, 0, 0));
+                }
+                assert_eq!(Packet::decode(&bytes), Some(packet));
+            }
+        }
+        let segment = Segment {
+            source_port: 1,
+            destination_port: 2,
+            flags: SYN | ECE | CWR,
+            ..Segment::default()
+        };
+        let decoded = Segment::decode(&segment.encode(A, B), A, B).unwrap();
+        assert!(decoded.has(ECE) && decoded.has(CWR) && decoded.has(SYN));
     }
 }

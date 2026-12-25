@@ -460,6 +460,7 @@ fn a_host_takes_only_frames_and_requests_for_itself() {
         source: mapped(A),
         destination: mapped(B),
         protocol: PROTOCOL_UDP,
+        ecn: crate::wire::NOT_ECT,
         payload: datagram.encode(mapped(A), mapped(B)),
     }
     .encode(1);

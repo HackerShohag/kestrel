@@ -1061,6 +1061,7 @@ mod tests {
             source: mapped([10, 0, 2, 15]),
             destination: mapped([10, 0, 2, 2]),
             protocol: crate::wire::PROTOCOL_UDP,
+            ecn: crate::wire::NOT_ECT,
             payload: payload.clone(),
         }
         .encode(7);

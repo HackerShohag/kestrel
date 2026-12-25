@@ -237,6 +237,7 @@ fn datagram_for_us(port: u16, payload: &[u8]) -> Vec<u8> {
         source: mapped(GATEWAY),
         destination: mapped(ADDRESS),
         protocol: kestrel_net::wire::PROTOCOL_UDP,
+        ecn: kestrel_net::wire::NOT_ECT,
         payload: datagram.encode(mapped(GATEWAY), mapped(ADDRESS)),
     }
     .encode(1);

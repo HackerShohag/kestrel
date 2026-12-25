@@ -405,6 +405,7 @@ impl Stack {
                     source: quad.0,
                     destination: quad.2,
                     protocol: PROTOCOL_TCP,
+                    ecn: segment.ecn,
                     payload: segment.encode(quad.0, quad.2),
                 }
                 .encode(self.id() as u16)
@@ -487,6 +488,7 @@ impl Stack {
                     source,
                     destination,
                     protocol: PROTOCOL_ICMP,
+                    ecn: crate::wire::NOT_ECT,
                     payload: message,
                 }
                 .encode(self.id() as u16)
@@ -495,9 +497,10 @@ impl Stack {
     }
 
     fn tcp_input(&self, ip: &Packet) -> Vec<Vec<u8>> {
-        let Some(segment) = Segment::decode(&ip.payload, ip.source, ip.destination) else {
+        let Some(mut segment) = Segment::decode(&ip.payload, ip.source, ip.destination) else {
             return Vec::new();
         };
+        segment.ecn = ip.ecn;
         let now = self.now();
         let quad = (
             ip.destination,
@@ -1262,6 +1265,7 @@ impl Socket {
             source,
             destination: peer.address,
             protocol,
+            ecn: crate::wire::NOT_ECT,
             payload,
         }
         .encode(self.stack.id() as u16);
