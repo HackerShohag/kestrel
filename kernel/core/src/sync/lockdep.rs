@@ -305,7 +305,8 @@ mod checker {
         let Some(id) = id_of(class) else {
             return;
         };
-        // Interrupts are masked already: the caller holds a spin lock.
+        // The caller holds a spin lock, so it stays on this CPU; for a lock
+        // in a domain's heap interrupts are still on, though.
         let irq = IrqGuard::new();
         let stack = &cpu::local(&irq).lock_stack;
         record(stack, id, true);

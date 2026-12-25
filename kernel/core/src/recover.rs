@@ -25,9 +25,11 @@
 //!   `RwLock`). A guard on the abandoned stack is never dropped, so the
 //!   data stays locked: nobody gets to see it half-updated.
 //! - A panic with interrupts masked is not recovered. That covers every
-//!   spin-lock critical section, every `IrqGuard` section and every
-//!   interrupt handler, where being abandoned would leave core state
-//!   inconsistent.
+//!   critical section of a spin lock in kernel memory, every `IrqGuard`
+//!   section and every interrupt handler, where being abandoned would leave
+//!   core state inconsistent. A spin lock in a domain's heap leaves
+//!   interrupts on, and a call that panics while holding one is recovered:
+//!   the lock stays taken, and the heap goes with the domain.
 //! - The addresses of the abandoned stack are never used again. Its memory
 //!   is unmapped and freed, so whatever still points into it faults
 //!   instead of reading what is left there.
@@ -42,7 +44,8 @@ use core::panic::PanicInfo;
 use core::str;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
 
 use crate::arch::context::{gate_abort, gate_enter};
 use crate::cpu;
@@ -144,6 +147,9 @@ pub(crate) struct Gate {
     report: Option<Report>,
     /// For a call made with [`catch_abortable`]: how it is stopped.
     abort: Option<Arc<TokenState>>,
+    /// Set while the call is in [`outside`]: neither it nor a call it is
+    /// inside of may be stopped now.
+    shielded: bool,
     /// The gate this one is inside of, or null. The gates of a task form
     /// a chain through its stacks, innermost first.
     previous: *mut Gate,
@@ -164,15 +170,40 @@ pub struct AbortToken(Arc<TokenState>);
 
 struct TokenState {
     requested: AtomicBool,
+    /// When the call began, in `time::now`'s nanoseconds plus one; 0 before.
+    /// Time spent in [`outside`] is added to it afterwards, so that `now`
+    /// minus this is how long the call's own code has been running.
+    began: AtomicU64,
+    /// When the call went [`outside`], if it is there now; 0 otherwise.
+    outside_since: AtomicU64,
+    /// How long the call may run, in nanoseconds; 0 for as long as it wants.
+    limit: u64,
     /// The task running the call, while it runs.
     task: SpinLock<Option<Arc<Task>>>,
 }
 
 impl AbortToken {
     pub fn new() -> AbortToken {
+        Self::with_limit(Duration::ZERO)
+    }
+
+    /// A token for a call that is stopped when it has been running for
+    /// longer than `limit` ([`running_for`](AbortToken::running_for)),
+    /// without anybody asking. Zero is no limit.
+    ///
+    /// The task running the call notices this itself, at the interrupts its
+    /// CPU takes. That is what stops a call which hangs with preemption off
+    /// on the only CPU, where no other task gets to run and ask. It is no
+    /// substitute for a watchdog that looks regularly: a call that waits for
+    /// something takes no interrupts, and a CPU that nothing else wants has
+    /// no tick. The watchdog's own timer is the interrupt.
+    pub fn with_limit(limit: Duration) -> AbortToken {
         crate::mm::in_kernel_heap(|| {
             AbortToken(Arc::new(TokenState {
                 requested: AtomicBool::new(false),
+                began: AtomicU64::new(0),
+                outside_since: AtomicU64::new(0),
+                limit: limit.as_nanos() as u64,
                 task: SpinLock::new(None),
             }))
         })
@@ -193,9 +224,37 @@ impl AbortToken {
         }
     }
 
+    /// How long the call has been running, without the time it spent in
+    /// [`outside`]. Zero before it begins.
+    pub fn running_for(&self) -> Duration {
+        Duration::from_nanos(self.0.running_for())
+    }
+
     /// Whether [`abort`](AbortToken::abort) was called.
     pub fn is_requested(&self) -> bool {
         self.0.requested.load(Ordering::SeqCst)
+    }
+}
+
+impl TokenState {
+    fn running_for(&self) -> u64 {
+        let began = self.began.load(Ordering::SeqCst);
+        if began == 0 {
+            return 0;
+        }
+        // The call may come back in between, which makes this too short for
+        // one reading: whoever asks looks again later.
+        let until = match self.outside_since.load(Ordering::SeqCst) {
+            0 => clock(),
+            since => since,
+        };
+        until.saturating_sub(began)
+    }
+
+    /// Whether the call is to end.
+    fn wants_stop(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+            || (self.limit != 0 && self.running_for() > self.limit)
     }
 }
 
@@ -203,6 +262,67 @@ impl Default for AbortToken {
     fn default() -> AbortToken {
         AbortToken::new()
     }
+}
+
+/// The time in nanoseconds, never 0.
+fn clock() -> u64 {
+    crate::time::now().as_nanos() as u64 + 1
+}
+
+/// Run `action` as the kernel's code, from inside a call into a domain:
+/// for services of the kernel that domain code calls.
+///
+/// Until `action` returns, the task allocates from the kernel heap, has
+/// access to every domain's memory, and is not stopped by the token of the
+/// call it is in: what it works on is the kernel's, and must not be left
+/// half-done. A stop that is asked for in the meantime happens when it
+/// returns, and the time does not count as the call's
+/// ([`AbortToken::running_for`]). Calls into domains that `action` makes
+/// can be stopped as usual.
+///
+/// A panic in `action` still ends the call, as anywhere else.
+///
+/// Outside any call this only runs `action`.
+pub fn outside<R>(action: impl FnOnce() -> R) -> R {
+    let gate = task::current_gate();
+    // SAFETY: a non-null gate of the running task belongs to a `catch` call
+    // further up its stacks that has not returned, so it is alive; only this
+    // task touches it, and no reference to it is kept across `action`.
+    let shielded = !gate.is_null() && unsafe { (*gate).shielded };
+    let token = if gate.is_null() || shielded {
+        None
+    } else {
+        // SAFETY: as above.
+        unsafe {
+            (*gate).shielded = true;
+            // Borrowed from the gate's own reference, which stays in place
+            // as long as the gate does; `action` returns before that ends.
+            (*gate).abort.as_ref().map(Arc::as_ptr)
+        }
+    };
+    if let Some(token) = token {
+        // SAFETY: as above.
+        unsafe { (*token).outside_since.store(clock(), Ordering::SeqCst) };
+    }
+    let heap = task::swap_heap(core::ptr::null());
+    let rights = task::swap_key_rights(0);
+    let result = action();
+    task::swap_key_rights(rights);
+    task::swap_heap(heap);
+    if let Some(token) = token {
+        // SAFETY: as above.
+        let token = unsafe { &*token };
+        let since = token.outside_since.load(Ordering::SeqCst);
+        let away = clock().saturating_sub(since);
+        token.began.fetch_add(away, Ordering::SeqCst);
+        token.outside_since.store(0, Ordering::SeqCst);
+    }
+    if !gate.is_null() && !shielded {
+        // SAFETY: as above.
+        unsafe { (*gate).shielded = false };
+        check_abort();
+    }
+    result
 }
 
 extern "C" fn trampoline<B: FnMut()>(body: *mut u8) {
@@ -252,7 +372,8 @@ pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
 /// it is `Send`, so whatever it shares with code outside the call is
 /// `Sync`, which in this kernel means atomics, or data behind a lock.
 /// Spin-lock sections run with interrupts masked and are never stopped
-/// in; a blocking lock held by the stopped call stays locked, as after a
+/// in, except those of locks in a domain's heap, which goes away with what
+/// the lock guards if the domain is what is being stopped; a blocking lock held by the stopped call stays locked, as after a
 /// panic. Without `Send`, an `Rc<Cell<T>>` shared with the caller could
 /// be left half-written.
 pub fn catch_abortable<R>(
@@ -274,6 +395,7 @@ fn run_gated<R>(
         aborting: false,
         report: None,
         abort,
+        shielded: false,
         previous: core::ptr::null_mut(),
     };
     let mut result = None;
@@ -292,6 +414,7 @@ fn run_gated<R>(
     gate.previous = state.previous();
     if let Some(abort) = &gate.abort {
         *abort.task.lock() = Some(Task::current());
+        abort.began.store(clock(), Ordering::SeqCst);
     }
     // SAFETY: the stack was just created for this call. If the call is
     // abandoned the stack is forgotten below and so never reused. `action`
@@ -370,10 +493,11 @@ extern "C" fn fault_landing(address: usize) -> ! {
 }
 
 /// Whether the running task is inside a call that has been asked to stop,
-/// at a point where it may be stopped: no preemption guard held, and no
-/// panic already on its way out.
+/// at a point where it may be stopped: no preemption guard held except
+/// those of spin locks in domain heaps, no panic already on its way out,
+/// and not in [`outside`].
 fn abort_wanted() -> bool {
-    if task::preempt_guards() > 0 {
+    if task::firm_preempt_guards() > 0 {
         return false;
     }
     let mut gate = task::current_gate();
@@ -382,13 +506,13 @@ fn abort_wanted() -> bool {
         // further up its stacks that have not returned, so they are
         // alive; only this task touches them.
         let current = unsafe { &*gate };
-        if current.aborting {
+        if current.aborting || current.shielded {
             return false;
         }
         if current
             .abort
             .as_ref()
-            .is_some_and(|token| token.requested.load(Ordering::SeqCst))
+            .is_some_and(|token| token.wants_stop())
         {
             return true;
         }

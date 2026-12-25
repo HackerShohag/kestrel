@@ -270,6 +270,16 @@ pub(crate) fn current_owner() -> u64 {
     unsafe { task::current_heap().as_ref() }.map_or(0, |heap| heap.id)
 }
 
+/// The identifier ([`DomainHeap::id`]) of the domain heap the calling task
+/// allocates from; `None` for the kernel's. No two heaps have the same,
+/// also over time.
+pub fn current_heap_id() -> Option<u64> {
+    match current_owner() {
+        0 => None,
+        id => Some(id),
+    }
+}
+
 /// Whether `pointer` lies in the area domain heaps take addresses from.
 pub(crate) fn contains(pointer: *mut u8) -> bool {
     (DOMAIN_AREA_BASE..DOMAIN_AREA_END).contains(&(pointer as usize))
@@ -350,6 +360,11 @@ impl DomainHeap {
         task::swap_key_rights(rights);
         task::swap_heap(previous);
         result
+    }
+
+    /// The heap's identifier, see [`current_heap_id`].
+    pub fn id(&self) -> u64 {
+        self.inner.id
     }
 
     /// The protection key of the heap's pages; 0 where the CPU has none.

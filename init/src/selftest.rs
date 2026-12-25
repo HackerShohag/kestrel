@@ -119,6 +119,14 @@ const TESTS: &[(&str, Test)] = &[
         "recovery: what a fault leaves behind",
         domains::what_a_fault_leaves_behind,
     ),
+    (
+        "recovery: a fault under a domain's spin lock",
+        isolation::a_fault_under_a_domains_spin_lock_is_recovered,
+    ),
+    (
+        "recovery: kernel work inside a domain is finished",
+        isolation::kernel_work_inside_a_domain_is_finished,
+    ),
     ("domains contain faults", domains::domains_contain_faults),
     (
         "domains: a fault gives the memory back",
@@ -580,6 +588,7 @@ mod i2c;
 mod input;
 mod interfaces;
 mod ipc;
+mod isolation;
 mod keys;
 mod linux;
 mod memory;

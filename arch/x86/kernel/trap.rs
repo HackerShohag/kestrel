@@ -351,8 +351,9 @@ extern "sysv64" fn trap_dispatch(frame: &mut TrapFrame) {
         vector => {
             crate::irq::handle(vector as u32);
             // The interrupted code ran with interrupts enabled, so it holds
-            // no spin lock and may be switched away from here. It resumes
-            // by returning from this function.
+            // no spin lock of the kernel's (one in a domain's heap comes
+            // with a preemption guard) and may be switched away from here.
+            // It resumes by returning from this function.
             crate::task::preempt_if_needed();
             // If a call it is in has been stopped meanwhile, it resumes in
             // a function that panics there instead (see

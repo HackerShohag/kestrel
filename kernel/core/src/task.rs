@@ -87,6 +87,9 @@ pub struct Task {
     /// neither preempted nor allowed to block, so it stays on its CPU.
     /// Written by the task itself, read by interrupt handlers on its CPU.
     no_preempt: AtomicUsize,
+    /// How many of those are [`SectionGuard`]s: sections a call may be
+    /// abandoned in. Only touched by the task itself.
+    sections: AtomicUsize,
     /// The innermost `recover::catch` the task is inside, or null. Only
     /// touched by the task itself.
     gate: AtomicPtr<Gate>,
@@ -283,6 +286,7 @@ impl Task {
             on_cpu_since: AtomicU64::new(0),
             running_on: AtomicUsize::new(0),
             no_preempt: AtomicUsize::new(0),
+            sections: AtomicUsize::new(0),
             gate: AtomicPtr::new(core::ptr::null_mut()),
             heap: AtomicPtr::new(core::ptr::null_mut()),
             keys: AtomicU32::new(0),
@@ -689,6 +693,8 @@ pub(crate) struct GateState {
     previous: *mut Gate,
     /// Preemption guards held when the gate was entered.
     no_preempt: usize,
+    /// Those of them that were [`SectionGuard`]s.
+    sections: usize,
     /// The heap the task allocated from when the gate was entered.
     heap: *mut DomainHeapInner,
     /// Its rights to protection keys then.
@@ -698,6 +704,9 @@ pub(crate) struct GateState {
     /// Blocking locks held when the gate was entered.
     #[cfg(debug_assertions)]
     locks: usize,
+    /// Spin locks the CPU held then.
+    #[cfg(debug_assertions)]
+    spin_locks: usize,
 }
 
 impl GateState {
@@ -707,16 +716,17 @@ impl GateState {
     }
 }
 
-/// Number of preemption guards the running task holds; 0 before tasking
-/// starts.
-pub(crate) fn preempt_guards() -> usize {
+/// Number of preemption guards the running task holds, not counting those
+/// of sections that may be abandoned; 0 before tasking starts.
+pub(crate) fn firm_preempt_guards() -> usize {
     let irq = IrqGuard::new();
     let current = cpu::local(&irq).current.get();
     if current.is_null() {
         return 0;
     }
     // SAFETY: the slot holds a strong reference to the running task.
-    unsafe { (*current).no_preempt.load(Ordering::Relaxed) }
+    let task = unsafe { &*current };
+    task.no_preempt.load(Ordering::Relaxed) - task.sections.load(Ordering::Relaxed)
 }
 
 /// Make `gate` the innermost recovery gate of the calling task. Returns
@@ -732,11 +742,14 @@ pub(crate) fn enter_gate(gate: *mut Gate) -> Option<GateState> {
     Some(GateState {
         previous: task.gate.swap(gate, Ordering::Relaxed),
         no_preempt: task.no_preempt.load(Ordering::Relaxed),
+        sections: task.sections.load(Ordering::Relaxed),
         heap: task.heap.load(Ordering::Relaxed),
         keys: task.keys.load(Ordering::Relaxed),
         pins: task.pins.load(Ordering::Relaxed),
         #[cfg(debug_assertions)]
         locks: task.lock_stack.len(),
+        #[cfg(debug_assertions)]
+        spin_locks: cpu::local(&irq).lock_stack.len(),
     })
 }
 
@@ -756,6 +769,11 @@ pub(crate) fn leave_gate(state: GateState, faulted: bool) -> (*const PinFrame, *
     if !faulted {
         return (core::ptr::null(), core::ptr::null());
     }
+    // The spin locks of the abandoned frames were taken on this CPU: they
+    // kept the task on it until here.
+    #[cfg(debug_assertions)]
+    cpu::local(&irq).lock_stack.truncate(state.spin_locks);
+    task.sections.store(state.sections, Ordering::Relaxed);
     task.no_preempt.store(state.no_preempt, Ordering::SeqCst);
     // The frames that had switched heaps are gone; whoever keeps the
     // heap of that moment alive is further down the stack.
@@ -915,6 +933,41 @@ impl Drop for PreemptGuard {
         if last && irq::enabled() {
             preempt_if_needed();
         }
+    }
+}
+
+/// A [`PreemptGuard`] for a section in which the calling task may be
+/// abandoned by the recovery gate it is in: what the section works on goes
+/// away with the call's domain. For the spin locks in domain heaps.
+pub(crate) struct SectionGuard {
+    // Dropped after the count of sections was put back.
+    _preempt: PreemptGuard,
+}
+
+impl SectionGuard {
+    pub(crate) fn new() -> SectionGuard {
+        let preempt = PreemptGuard::new();
+        Self::count(1);
+        SectionGuard { _preempt: preempt }
+    }
+
+    fn count(by: isize) {
+        let irq = IrqGuard::new();
+        let current = cpu::local(&irq).current.get();
+        if !current.is_null() {
+            // SAFETY: the slot holds a strong reference to the running task.
+            unsafe {
+                (*current)
+                    .sections
+                    .fetch_add(by as usize, Ordering::Relaxed)
+            };
+        }
+    }
+}
+
+impl Drop for SectionGuard {
+    fn drop(&mut self) {
+        Self::count(-1);
     }
 }
 

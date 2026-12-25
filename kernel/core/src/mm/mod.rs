@@ -23,7 +23,7 @@ pub mod kspace;
 pub mod vm;
 
 #[cfg(target_os = "none")]
-pub use domain_heap::{DomainHeap, DomainHeapStats, in_kernel_heap};
+pub use domain_heap::{DomainHeap, DomainHeapStats, current_heap_id, in_kernel_heap};
 #[cfg(target_os = "none")]
 pub use heap::{HEAP_CACHE_MAX, HeapStats, MemoryPolicy, heap_stats, set_memory_policy};
 

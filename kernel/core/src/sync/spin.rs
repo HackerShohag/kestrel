@@ -3,9 +3,17 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Spin lock that masks interrupts while held.
+//!
+//! One that lives in a domain's heap (`mm::DomainHeap`) masks only
+//! preemption. The reason is recovery: a panic with interrupts masked is
+//! fatal, because the section it cuts short may belong to the kernel. A lock
+//! in a domain's heap guards that domain's data and nothing else, and both
+//! go when the domain does, so a call may be abandoned in the middle of
+//! such a section: the lock stays taken, and nobody sees the data again.
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +22,10 @@ use super::irq::{self, IrqState};
 /// A spin lock for short critical sections.
 ///
 /// Interrupts are disabled on the local CPU for as long as the guard lives, so
-/// the lock may be taken from interrupt handlers without self-deadlock.
+/// the lock may be taken from interrupt handlers without self-deadlock. The
+/// exception is a lock in a domain's heap: it disables preemption only, and
+/// must not be taken by interrupt handlers (domains have none: their
+/// interrupts are handled by tasks).
 pub struct SpinLock<T: ?Sized> {
     locked: AtomicBool,
     /// Where the lock was created, for the lock-order checker.
@@ -47,9 +58,63 @@ impl<T> SpinLock<T> {
     }
 }
 
+/// What keeps the holder of a lock on its CPU.
+enum Hold {
+    /// Interrupts are masked; how they were before.
+    Interrupts(IrqState),
+    /// Preemption is off: the lock is in a domain's heap.
+    #[cfg(target_os = "none")]
+    Preemption(#[allow(dead_code)] crate::task::SectionGuard),
+}
+
 impl<T: ?Sized> SpinLock<T> {
+    /// Whether the lock is in a domain's heap.
+    #[cfg(target_os = "none")]
+    fn in_domain(&self) -> bool {
+        crate::mm::domain_heap::contains(core::ptr::from_ref(&self.locked).cast_mut().cast())
+    }
+
+    fn guard(&self, hold: Hold) -> SpinLockGuard<'_, T> {
+        #[cfg(target_os = "none")]
+        super::lockdep::spin_acquired(&self.class);
+        SpinLockGuard {
+            lock: self,
+            hold: ManuallyDrop::new(hold),
+            _not_send: PhantomData,
+        }
+    }
+
+    fn take(&self) -> bool {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Acquire a lock in a domain's heap. While it is taken this spins with
+    /// preemption on: the holder may have been abandoned, and then the only
+    /// way out is that this call is stopped as well.
+    #[cfg(target_os = "none")]
+    fn lock_in_domain(&self) -> SpinLockGuard<'_, T> {
+        loop {
+            let section = crate::task::SectionGuard::new();
+            if self.take() {
+                return self.guard(Hold::Preemption(section));
+            }
+            drop(section);
+            while self.locked.load(Ordering::Relaxed) {
+                // The caller may have interrupts masked for its own reasons.
+                crate::mm::vm::serve_flush_while_spinning();
+                core::hint::spin_loop();
+            }
+        }
+    }
+
     /// Acquire the lock, spinning until it is free.
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        #[cfg(target_os = "none")]
+        if self.in_domain() {
+            return self.lock_in_domain();
+        }
         let irq = irq::disable_save();
         while self
             .locked
@@ -64,30 +129,19 @@ impl<T: ?Sized> SpinLock<T> {
                 core::hint::spin_loop();
             }
         }
-        #[cfg(target_os = "none")]
-        super::lockdep::spin_acquired(&self.class);
-        SpinLockGuard {
-            lock: self,
-            irq,
-            _not_send: PhantomData,
-        }
+        self.guard(Hold::Interrupts(irq))
     }
 
     /// Acquire the lock only if it is free right now.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+        #[cfg(target_os = "none")]
+        if self.in_domain() {
+            let section = crate::task::SectionGuard::new();
+            return self.take().then(|| self.guard(Hold::Preemption(section)));
+        }
         let irq = irq::disable_save();
-        if self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            #[cfg(target_os = "none")]
-            super::lockdep::spin_acquired(&self.class);
-            Some(SpinLockGuard {
-                lock: self,
-                irq,
-                _not_send: PhantomData,
-            })
+        if self.take() {
+            Some(self.guard(Hold::Interrupts(irq)))
         } else {
             irq::restore(irq);
             None
@@ -101,10 +155,10 @@ impl<T: ?Sized> SpinLock<T> {
 }
 
 /// Exclusive access to the value of a [`SpinLock`]. Dropping it releases the
-/// lock and restores the interrupt state.
+/// lock and restores the interrupt (or preemption) state.
 pub struct SpinLockGuard<'a, T: ?Sized> {
     lock: &'a SpinLock<T>,
-    irq: IrqState,
+    hold: ManuallyDrop<Hold>,
     // The saved interrupt state belongs to the CPU that took the lock.
     _not_send: PhantomData<*mut ()>,
 }
@@ -133,7 +187,13 @@ impl<T: ?Sized> Drop for SpinLockGuard<'_, T> {
         #[cfg(target_os = "none")]
         super::lockdep::spin_released(&self.lock.class);
         self.lock.locked.store(false, Ordering::Release);
-        irq::restore(self.irq);
+        // SAFETY: the guard is being dropped, so this is the only time the
+        // hold is taken out.
+        match unsafe { ManuallyDrop::take(&mut self.hold) } {
+            Hold::Interrupts(irq) => irq::restore(irq),
+            #[cfg(target_os = "none")]
+            Hold::Preemption(section) => drop(section),
+        }
     }
 }
 
