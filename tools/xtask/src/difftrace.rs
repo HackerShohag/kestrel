@@ -48,7 +48,7 @@ const MARKER_SECTOR: u64 = 12345 * 8;
 
 /// The workload, `/init` of the initramfs both kernels boot. Reads of
 /// different sizes (a direct read of 1 MiB is split by the queue's
-/// limits), a copy with writes and a flush, a discard and two zeroings
+/// limits), copies with direct writes of 4 KiB and 1 MiB and a flush, a discard and two zeroings
 /// (Kestrel's Linux test program, keeping the space and not), then ARP, ping and a TCP
 /// transfer, and the machine is switched off (which resets the devices).
 const SCRIPT: &str = "#!/bin/sh
@@ -62,6 +62,7 @@ dd if=/dev/vda bs=65536 count=1 skip=32 iflag=direct 2>/tmp/dd | md5sum; head -2
 dd if=/dev/vda bs=1048576 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
 dd if=/dev/vda bs=2097152 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
 dd if=/dev/vda of=/dev/vda bs=4096 count=4 skip=64 seek=200 iflag=direct oflag=direct conv=fsync
+dd if=/dev/vda of=/dev/vda bs=1048576 count=1 skip=2 seek=8 iflag=direct oflag=direct conv=fsync
 blkdiscard -o 1048576 -l 65536 /dev/vda && echo discarded
 /usr/test/linux zero /dev/vda 2097152 8192 zeroout
 /usr/test/linux zero /dev/vda 2162688 4096 punch
