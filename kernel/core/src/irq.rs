@@ -372,20 +372,34 @@ impl IrqLine {
     /// number of interrupts since the last call, or pending with the
     /// context's waker registered to be called on the next interrupt.
     pub fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u64> {
-        self.check();
-        let count = self.take();
+        self.poll_next(context).map(|count| {
+            count.expect("this interrupt line was revoked when the domain that claimed it ended")
+        })
+    }
+
+    /// Like [`poll_wait`](IrqLine::poll_wait), for a task of the kernel's
+    /// that waits on behalf of a domain: `None` once the line was taken
+    /// away because the domain that claimed it ended.
+    pub fn poll_next(&self, context: &mut Context<'_>) -> Poll<Option<u64>> {
+        if self.line.revoked.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        let count = self.line.pending.swap(0, Ordering::AcqRel);
         if count > 0 {
-            return Poll::Ready(count);
+            return Poll::Ready(Some(count));
         }
         if self.line.level_triggered {
             self.line.set_masked(false);
         }
         *self.line.waiter.lock() = Some(Waiter::Waker(context.waker().clone()));
         // An interrupt between the check above and the registration found
-        // no waiter; look again.
-        match self.take() {
+        // no waiter, and neither did a revocation; look again.
+        if self.line.revoked.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        match self.line.pending.swap(0, Ordering::AcqRel) {
             0 => Poll::Pending,
-            count => Poll::Ready(count),
+            count => Poll::Ready(Some(count)),
         }
     }
 }
