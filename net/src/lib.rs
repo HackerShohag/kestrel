@@ -1369,6 +1369,31 @@ impl Socket {
         }
     }
 
+    /// `TCP_INFO`: the connection's state and counts, or what Linux says
+    /// of a listening socket (connections waiting and the most it holds)
+    /// or one with no connection yet. `None` for other kinds.
+    pub fn tcp_info(&self) -> Option<tcp::Info> {
+        if !self.kind.is_stream() {
+            return None;
+        }
+        match &*self.state.lock() {
+            SocketState::Connected(connection) => {
+                let mut info = connection.tcb.lock().info(self.stack.now());
+                // The route's MTU, as the segment size came from it.
+                info.pmtu = (self.stack.mss_for(connection.quad.2) + 40) as u32;
+                Some(info)
+            }
+            SocketState::Listening(listener) => {
+                let waiting = listener.queue.lock().len();
+                Some(tcp::Info::unconnected(Some((
+                    waiting as u32,
+                    listener.backlog as u32,
+                ))))
+            }
+            _ => Some(tcp::Info::unconnected(None)),
+        }
+    }
+
     /// `TCP_MAXSEG`: the segment size of the connection, or what the
     /// socket asked for before it had one (Linux's 536 if nothing).
     pub fn max_segment(&self) -> usize {

@@ -43,7 +43,7 @@ use core::time::Duration;
 
 use kestrel_vfs::{Errno, Result};
 
-use crate::wire::{ACK, CE, CWR, ECE, ECT0, FIN, MAX_SACK_BLOCKS, PSH, RST, SYN, Segment};
+use crate::wire::{ACK, CE, CWR, ECE, ECT0, FIN, MAX_SACK_BLOCKS, NOT_ECT, PSH, RST, SYN, Segment};
 
 /// The send and receive buffers a socket starts with.
 pub const DEFAULT_BUFFER: usize = 256 * 1024;
@@ -203,6 +203,106 @@ fn latest(a: u32, b: u32) -> u32 {
     if before(a, b) { b } else { a }
 }
 
+/// A connection as `TCP_INFO` tells it (Linux's `struct tcp_info`, by
+/// its field names): times in microseconds, the windows and thresholds
+/// in segments, as Linux gives them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Info {
+    /// Linux's numbering of the states (`TCP_ESTABLISHED` is 1).
+    pub state: u8,
+    /// Open, disorder, CWR, recovery or loss: 0 to 4.
+    pub ca_state: u8,
+    pub retransmits: u8,
+    pub probes: u8,
+    pub backoff: u8,
+    /// `TCPI_OPT_*`: timestamps 1, SACK 2, window scaling 4, ECN 8, ECT
+    /// seen 16.
+    pub options: u8,
+    pub snd_wscale: u8,
+    pub rcv_wscale: u8,
+    pub rto: u32,
+    pub ato: u32,
+    pub snd_mss: u32,
+    pub rcv_mss: u32,
+    pub unacked: u32,
+    pub sacked: u32,
+    pub lost: u32,
+    pub retrans: u32,
+    /// Milliseconds since.
+    pub last_data_sent: u32,
+    pub last_data_recv: u32,
+    pub last_ack_recv: u32,
+    pub pmtu: u32,
+    pub rcv_ssthresh: u32,
+    pub rtt: u32,
+    pub rttvar: u32,
+    pub snd_ssthresh: u32,
+    pub snd_cwnd: u32,
+    pub advmss: u32,
+    pub reordering: u32,
+    pub rcv_rtt: u32,
+    pub rcv_space: u32,
+    pub total_retrans: u32,
+    /// Bytes a second.
+    pub pacing_rate: u64,
+    pub max_pacing_rate: u64,
+    pub bytes_acked: u64,
+    pub bytes_received: u64,
+    pub segs_out: u32,
+    pub segs_in: u32,
+    pub notsent_bytes: u32,
+    pub min_rtt: u32,
+    pub data_segs_in: u32,
+    pub data_segs_out: u32,
+    pub delivered: u32,
+    pub delivered_ce: u32,
+    pub bytes_sent: u64,
+    pub bytes_retrans: u64,
+    pub dsack_dups: u32,
+    pub reord_seen: u32,
+    pub rcv_ooopack: u32,
+    pub snd_wnd: u32,
+    pub rcv_wnd: u32,
+    pub total_rto: u16,
+    pub total_rto_recoveries: u16,
+    /// Milliseconds.
+    pub total_rto_time: u32,
+    pub received_ce: u32,
+    /// `TCPI_ECN_MODE_*`: none 0, RFC 3168 1, being agreed 3.
+    pub ecn_mode: u8,
+}
+
+/// Linux's `TCP_INFINITE_SSTHRESH`, and its `~0U` for a minimum round
+/// trip not yet measured.
+pub const INFINITE_SSTHRESH: u32 = 0x7fff_ffff;
+const NO_RTT: u32 = u32::MAX;
+
+impl Info {
+    /// A TCP socket with no connection: what Linux's fresh socket says,
+    /// in `state` (`TCP_CLOSE`, or `TCP_LISTEN` with `backlog` waiting
+    /// of `most`).
+    pub fn unconnected(listening: Option<(u32, u32)>) -> Info {
+        let mut info = Info {
+            state: if listening.is_some() { 10 } else { 7 },
+            reordering: DUP_THRESHOLD,
+            snd_cwnd: 10,
+            pacing_rate: u64::MAX,
+            max_pacing_rate: u64::MAX,
+            ..Info::default()
+        };
+        if let Some((waiting, most)) = listening {
+            info.unacked = waiting;
+            info.sacked = most;
+            return info;
+        }
+        info.rto = INITIAL_RTO.as_micros() as u32;
+        info.snd_mss = DEFAULT_MSS as u32;
+        info.snd_ssthresh = INFINITE_SSTHRESH;
+        info.min_rtt = NO_RTT;
+        info
+    }
+}
+
 /// A segment in flight, for RACK.
 #[derive(Clone, Copy, Debug)]
 struct Xmit {
@@ -215,6 +315,35 @@ struct Xmit {
     /// never does.
     order: u64,
     again: bool,
+}
+
+/// Counts and times for `TCP_INFO`, as Linux keeps them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stats {
+    segs_in: u32,
+    segs_out: u32,
+    data_segs_in: u32,
+    data_segs_out: u32,
+    bytes_sent: u64,
+    bytes_retrans: u64,
+    bytes_acked: u64,
+    bytes_received: u64,
+    delivered: u32,
+    delivered_ce: u32,
+    received_ce: u32,
+    dsack_dups: u32,
+    reord_seen: u32,
+    rcv_ooopack: u32,
+    rto_recoveries: u16,
+    rto_time: Duration,
+    /// A recovery by the retransmission timer under way since then.
+    rto_since: Option<Duration>,
+    ect_seen: bool,
+    /// The segment size our `SYN` announced.
+    advmss: u32,
+    last_data_sent: Duration,
+    last_data_recv: Duration,
+    last_ack_recv: Duration,
 }
 
 pub struct Tcb {
@@ -346,6 +475,8 @@ pub struct Tcb {
     cwr_high: Option<u32>,
     /// Bytes the reader has taken, all told.
     copied: u64,
+    /// What `TCP_INFO` counts.
+    stats: Stats,
     /// When the oldest data that had to go again first went (Linux's
     /// `retrans_stamp`), and when probing a closed window began
     /// (`icsk_probes_tstamp`): what `TCP_USER_TIMEOUT` counts from.
@@ -467,6 +598,7 @@ impl Tcb {
             cwr_pending: false,
             cwr_high: None,
             copied: 0,
+            stats: Stats::default(),
             retrans_stamp: None,
             probe_stamp: None,
             push_at: None,
@@ -717,6 +849,12 @@ impl Tcb {
     /// window and SACK blocks, and takes the place of any acknowledgement
     /// that was waiting.
     fn segment(&mut self, seq: u32, flags: u8, payload: Vec<u8>) -> Segment {
+        self.stats.segs_out = self.stats.segs_out.wrapping_add(1);
+        if !payload.is_empty() {
+            self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(1);
+            self.stats.bytes_sent += payload.len() as u64;
+            self.stats.last_data_sent = self.clock;
+        }
         let (window, edge) = self.window();
         let mut segment = Segment {
             source_port: self.local_port,
@@ -759,6 +897,7 @@ impl Tcb {
         // timestamp's room is not the peer's business.
         let advertised = self.mss + if self.ts_ok { TIMESTAMP_ROOM } else { 0 };
         syn.mss = Some(advertised.min(usize::from(u16::MAX)) as u16);
+        self.stats.advmss = advertised.min(usize::from(u16::MAX)) as u32;
         syn.window_scale = scale.then_some(WINDOW_SHIFT);
         syn.sack_permitted = sack;
         // Offered on our SYN, answered on a SYN-ACK when offered.
@@ -1077,6 +1216,7 @@ impl Tcb {
         }
         if offset < self.send.len() {
             let len = len.min(self.send.len() - offset);
+            self.stats.bytes_retrans += len as u64;
             let payload: Vec<u8> = self.send.range(offset..offset + len).copied().collect();
             let end = seq.wrapping_add(len as u32);
             let fin = if fin_out == Some(end) { FIN } else { 0 };
@@ -1177,6 +1317,7 @@ impl Tcb {
             }
             // Below `snd_max` it went before: after a timeout, going back.
             if before(seq, self.snd_max) {
+                self.stats.bytes_retrans += len as u64;
                 self.retransmitted += 1;
                 self.undo_retrans += u32::from(self.undo.is_some());
             }
@@ -1384,6 +1525,7 @@ impl Tcb {
         }
         self.rack = newest;
         self.reordering_seen |= reordered;
+        self.stats.reord_seen = self.stats.reord_seen.wrapping_add(u32::from(reordered));
     }
 
     /// RACK's reordering window (RFC 8985 6.2 step 4): none before any
@@ -1490,6 +1632,47 @@ impl Tcb {
     }
 
     /// Everything up to `ack` arrived: what to send again for it.
+    /// `TCP_INFO`'s counts of what came in.
+    fn count_in(&mut self, segment: &Segment, now: Duration) {
+        let stats = &mut self.stats;
+        stats.segs_in = stats.segs_in.wrapping_add(1);
+        if !segment.payload.is_empty() {
+            stats.data_segs_in = stats.data_segs_in.wrapping_add(1);
+            stats.last_data_recv = now;
+        }
+        if segment.has(ACK) {
+            stats.last_ack_recv = now;
+        }
+        if segment.ecn != NOT_ECT {
+            stats.ect_seen = true;
+        }
+        if segment.ecn == CE {
+            stats.received_ce = stats.received_ce.wrapping_add(1);
+        }
+    }
+
+    /// `TCP_INFO`'s counts of what the peer took: Linux counts segments
+    /// delivered, here the acknowledged bytes in segments of the current
+    /// size, at least one. The end of a recovery by the timer adds its
+    /// time (Linux's `tcp_update_rto_time`).
+    fn count_delivered(&mut self, bytes: usize, ack: u32, now: Duration) {
+        let stats = &mut self.stats;
+        stats.bytes_acked += bytes as u64;
+        if bytes > 0 {
+            let segments = bytes.div_ceil(self.mss.max(1)) as u32;
+            stats.delivered = stats.delivered.wrapping_add(segments);
+            if self.ecn_ok && self.cwr_high.is_some() {
+                stats.delivered_ce = stats.delivered_ce.wrapping_add(segments);
+            }
+        }
+        if let Some(since) = stats.rto_since
+            && at_or_before(self.recover, ack)
+        {
+            stats.rto_time += now.saturating_sub(since);
+            stats.rto_since = None;
+        }
+    }
+
     fn acknowledge(&mut self, ack: u32, echo: Option<u32>, now: Duration) -> Vec<Segment> {
         let mut bytes = ack.wrapping_sub(self.snd_una) as usize;
         if self.snd_una == self.iss {
@@ -1500,6 +1683,7 @@ impl Tcb {
         }
         let bytes = bytes.min(self.send.len());
         self.send.drain(..bytes);
+        self.count_delivered(bytes, ack, now);
         self.snd_una = ack;
         while self
             .xmits
@@ -1603,6 +1787,7 @@ impl Tcb {
     fn take_dsack(&mut self, start: u32, end: u32) {
         // Something arrived twice: the network reorders, or we were too
         // quick (RFC 8985 6.2 step 4).
+        self.stats.dsack_dups = self.stats.dsack_dups.wrapping_add(1);
         self.reordering_seen = true;
         self.reo_wnd_mult = (self.reo_wnd_mult + 1).min(16);
         if let Some((high, true)) = self.tlp_high
@@ -1772,6 +1957,12 @@ impl Tcb {
     /// Data now in order joins the buffer, and kept blocks it reaches
     /// follow it.
     fn take_in_order(&mut self, data: &[u8]) {
+        let from = self.rcv_nxt;
+        self.take_in_order_from(data);
+        self.stats.bytes_received += u64::from(self.rcv_nxt.wrapping_sub(from));
+    }
+
+    fn take_in_order_from(&mut self, data: &[u8]) {
         self.recv.extend(data);
         self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
         while let Some((block, _)) = self.out_of_order.first() {
@@ -1869,6 +2060,7 @@ impl Tcb {
             false
         } else {
             // Out of order: keep what fits, and say what we hold at once.
+            self.stats.rcv_ooopack = self.stats.rcv_ooopack.wrapping_add(1);
             if before(segment.seq, edge) {
                 let fits = (edge.wrapping_sub(segment.seq) as usize).min(payload.len());
                 self.keep(segment.seq, &payload[..fits]);
@@ -1883,6 +2075,7 @@ impl Tcb {
     /// A segment for this connection arrived.
     pub fn input(&mut self, segment: &Segment, now: Duration) -> Vec<Segment> {
         self.clock = latest_time(self.clock, now);
+        self.count_in(segment, now);
         let mut out = Vec::new();
         match self.state {
             State::Closed => return out,
@@ -2314,6 +2507,10 @@ impl Tcb {
         }
         self.stamp_retransmission();
         self.timeouts += 1;
+        if self.stats.rto_since.is_none() {
+            self.stats.rto_since = Some(now);
+            self.stats.rto_recoveries = self.stats.rto_recoveries.wrapping_add(1);
+        }
         self.rto = (self.rto * 2).min(MAX_RTO);
         self.rto_at =
             Some(self.clamped(self.rto, self.retrans_stamp, Duration::from_millis(1), now));
@@ -2351,6 +2548,173 @@ impl Tcb {
             }
         }
         out
+    }
+
+    /// What `TCP_INFO` says of this connection now; the path MTU is the
+    /// caller's, which knows the route.
+    pub fn info(&self, now: Duration) -> Info {
+        let micros = |time: Duration| time.as_micros().min(u128::from(u32::MAX)) as u32;
+        let millis = |since: Duration| {
+            now.saturating_sub(since)
+                .as_millis()
+                .min(u128::from(u32::MAX)) as u32
+        };
+        let mss = self.mss.max(1);
+        let segments = |bytes: usize| bytes.div_ceil(mss) as u32;
+        let stats = &self.stats;
+        let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
+        let sacked: usize = self
+            .scoreboard
+            .iter()
+            .map(|&(start, end)| end.wrapping_sub(start) as usize)
+            .sum();
+        let lost = if stats.rto_since.is_some() {
+            in_flight.saturating_sub(sacked)
+        } else if before(self.snd_una, self.rack_lost) {
+            (self.rack_lost.wrapping_sub(self.snd_una) as usize).saturating_sub(sacked)
+        } else {
+            0
+        };
+        let ca_state = if stats.rto_since.is_some() {
+            4
+        } else if self.recovery.is_some() {
+            3
+        } else if self.cwr_high.is_some() {
+            2
+        } else if self.dupacks > 0 || !self.scoreboard.is_empty() {
+            1
+        } else {
+            0
+        };
+        let mut options = 0;
+        if self.ts_ok {
+            options |= 1;
+        }
+        if self.sack_ok {
+            options |= 2;
+        }
+        if self.rcv_shift != 0 {
+            options |= 4;
+        }
+        // Asked for and not yet answered, ECN is pending, not on.
+        let asking = self.ecn_ok && self.state == State::SynSent;
+        if self.ecn_ok && !asking {
+            options |= 8;
+        }
+        if stats.ect_seen {
+            options |= 16;
+        }
+        let ssthresh = if self.ssthresh >= usize::MAX / 2 {
+            INFINITE_SSTHRESH
+        } else {
+            segments(self.ssthresh).min(INFINITE_SSTHRESH)
+        };
+        // Linux paces at twice the window a round trip in slow start and
+        // at 1.2 times after (`tcp_update_pacing_rate`); nothing paces
+        // here, but the figure says the same.
+        let pacing_rate = self
+            .srtt
+            .filter(|srtt| !srtt.is_zero())
+            .map_or(u64::MAX, |srtt| {
+                let percent = if self.cwnd < self.ssthresh / 2 {
+                    200
+                } else {
+                    120
+                };
+                let per_second = self.cwnd as u128 * percent * 10_000 / srtt.as_micros().max(1);
+                per_second.min(u128::from(u64::MAX)) as u64
+            });
+        let data_out = (self.snd_nxt.wrapping_sub(self.snd_una) as usize).min(self.send.len());
+        let advmss = if self.ts_ok {
+            stats.advmss.saturating_sub(TIMESTAMP_ROOM as u32)
+        } else {
+            stats.advmss
+        };
+        let rto_time = stats.rto_time
+            + stats
+                .rto_since
+                .map_or(Duration::ZERO, |since| now.saturating_sub(since));
+        Info {
+            state: match self.state {
+                State::Established => 1,
+                State::SynSent => 2,
+                State::SynReceived => 3,
+                State::FinWait1 => 4,
+                State::FinWait2 => 5,
+                State::TimeWait => 6,
+                State::Closed => 7,
+                State::CloseWait => 8,
+                State::LastAck => 9,
+                State::Closing => 11,
+            },
+            ca_state,
+            retransmits: self.retries.min(255) as u8,
+            probes: self.probes.min(255) as u8,
+            backoff: self.retries.min(255) as u8,
+            options,
+            snd_wscale: if self.rcv_shift != 0 {
+                self.snd_shift
+            } else {
+                0
+            },
+            rcv_wscale: self.rcv_shift,
+            rto: micros(self.rto),
+            ato: if self.state == State::Established {
+                micros(DELAYED_ACK)
+            } else {
+                0
+            },
+            snd_mss: self.mss as u32,
+            rcv_mss: self.rcv_mss as u32,
+            unacked: segments(in_flight),
+            sacked: segments(sacked),
+            lost: segments(lost),
+            retrans: self.xmits.iter().filter(|xmit| xmit.again).count() as u32,
+            last_data_sent: millis(stats.last_data_sent),
+            last_data_recv: millis(stats.last_data_recv),
+            last_ack_recv: millis(stats.last_ack_recv),
+            pmtu: 0,
+            rcv_ssthresh: self.free().min(u32::MAX as usize) as u32,
+            rtt: self.srtt.map_or(0, micros),
+            rttvar: self.srtt.map_or(0, |_| micros(self.rttvar)),
+            snd_ssthresh: ssthresh,
+            snd_cwnd: segments(self.cwnd),
+            advmss,
+            reordering: DUP_THRESHOLD + u32::from(self.reordering_seen),
+            rcv_rtt: self.rcv_rtt.map_or(0, micros),
+            rcv_space: self.rcv_space as u32,
+            total_retrans: self.retransmitted.min(u64::from(u32::MAX)) as u32,
+            pacing_rate,
+            max_pacing_rate: u64::MAX,
+            bytes_acked: stats.bytes_acked,
+            bytes_received: stats.bytes_received,
+            segs_out: stats.segs_out,
+            segs_in: stats.segs_in,
+            notsent_bytes: (self.send.len() - data_out).min(u32::MAX as usize) as u32,
+            min_rtt: self.min_rtt.map_or(NO_RTT, micros),
+            data_segs_in: stats.data_segs_in,
+            data_segs_out: stats.data_segs_out,
+            delivered: stats.delivered,
+            delivered_ce: stats.delivered_ce,
+            bytes_sent: stats.bytes_sent,
+            bytes_retrans: stats.bytes_retrans,
+            dsack_dups: stats.dsack_dups,
+            reord_seen: stats.reord_seen,
+            rcv_ooopack: stats.rcv_ooopack,
+            snd_wnd: self.snd_wnd,
+            rcv_wnd: self.rcv_adv.wrapping_sub(self.rcv_nxt),
+            total_rto: self.timeouts.min(u64::from(u16::MAX)) as u16,
+            total_rto_recoveries: stats.rto_recoveries,
+            total_rto_time: rto_time.as_millis().min(u128::from(u32::MAX)) as u32,
+            received_ce: stats.received_ce,
+            ecn_mode: if asking {
+                3
+            } else if self.ecn_ok {
+                1
+            } else {
+                0
+            },
+        }
     }
 
     pub fn readable(&self) -> bool {
@@ -2993,6 +3357,108 @@ mod tests {
             far.a.ssthresh,
             once.a.ssthresh
         );
+    }
+
+    #[test]
+    fn the_info_counts_what_went_and_came() {
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.delay = Duration::from_millis(10);
+        });
+        let mss = link.a.mss();
+        link.drop = alloc::vec![link.a.snd_nxt.wrapping_add(5 * mss as u32)];
+        let data = pattern(100 * mss);
+        assert!(transfer(&mut link, &data, true) == data);
+        let a = link.a.info(link.now);
+        assert_eq!((a.state, a.ca_state, a.options), (1, 0, 1 | 2 | 4));
+        assert_eq!((a.snd_mss, a.unacked, a.notsent_bytes), (mss as u32, 0, 0));
+        assert_eq!(a.bytes_acked, data.len() as u64);
+        assert!(
+            a.bytes_retrans >= mss as u64 && a.total_retrans >= 1,
+            "{a:?}"
+        );
+        assert_eq!(a.bytes_sent, data.len() as u64 + a.bytes_retrans);
+        assert!(
+            a.data_segs_out >= 100 + a.total_retrans && a.segs_in > 0,
+            "{a:?}"
+        );
+        assert!(a.delivered >= 100, "{a:?}");
+        // A 10 ms round trip, in microseconds.
+        assert!((10_000..20_000).contains(&a.rtt), "{a:?}");
+        assert_eq!(a.min_rtt, 10_000);
+        assert_eq!(a.snd_cwnd, link.a.cwnd.div_ceil(mss) as u32);
+        assert_eq!(a.snd_ssthresh, link.a.ssthresh.div_ceil(mss) as u32);
+        assert_eq!(a.advmss, 1460 - TIMESTAMP_ROOM as u32);
+        let b = link.b.info(link.now);
+        assert_eq!(b.bytes_received, data.len() as u64);
+        assert!(b.data_segs_in >= 100 && b.rcv_ooopack >= 1, "{b:?}");
+        assert_eq!((b.received_ce, b.options & 16, b.ecn_mode), (0, 0, 0));
+        assert!(b.rcv_wnd > 0 && b.rcv_space > 0, "{b:?}");
+        // Quiet since the last of it.
+        let later = link.now + Duration::from_millis(250);
+        let a = link.a.info(later);
+        assert!(a.last_data_sent >= 250 && a.last_ack_recv >= 250, "{a:?}");
+        assert!(link.b.info(later).last_data_recv >= a.last_ack_recv);
+    }
+
+    #[test]
+    fn the_info_tells_congestion_marks_and_timeouts() {
+        let link = marked(100, &[10]);
+        let (a, b) = (link.a.info(link.now), link.b.info(link.now));
+        assert_eq!((a.ecn_mode, a.options & 8), (1, 8));
+        assert!(a.delivered_ce > 0, "{a:?}");
+        assert_eq!((b.received_ce, b.options & (8 | 16)), (1, 8 | 16));
+        // A timeout: everything out is lost until the link comes back.
+        let mut link = connected(0);
+        let now = link.now;
+        let (_, out) = link.a.send(&pattern(4000), false, now).unwrap();
+        link.loss = 1;
+        link.run(out, Vec::new());
+        let a = link.a.info(link.now);
+        assert_eq!((a.ca_state, a.total_rto_recoveries), (4, 1));
+        assert!(
+            a.total_rto >= 2 && a.backoff >= 2 && a.retransmits == a.backoff,
+            "{a:?}"
+        );
+        assert_eq!(a.lost, a.unacked);
+        assert!(a.total_rto_time >= 1000, "{a:?}");
+        link.loss = 0;
+        let (lost, at) = (a.total_rto_time, link.now);
+        let deadline = link.a.deadline().unwrap();
+        link.now = deadline;
+        let out = link.a.timer(deadline);
+        link.run(out, Vec::new());
+        let a = link.a.info(link.now);
+        assert_eq!(
+            (a.ca_state, a.lost, a.unacked, a.total_rto_recoveries),
+            (0, 0, 0, 1)
+        );
+        let spent = (deadline - at).as_millis() as u32;
+        assert!(a.total_rto_time >= lost + spent, "{a:?}");
+        assert_eq!(a.bytes_acked, 4000);
+    }
+
+    #[test]
+    fn the_info_of_a_socket_without_a_connection_is_linuxs() {
+        let fresh = Info::unconnected(None);
+        assert_eq!((fresh.state, fresh.rto, fresh.snd_mss), (7, 1_000_000, 536));
+        assert_eq!(
+            (fresh.snd_cwnd, fresh.snd_ssthresh),
+            (10, INFINITE_SSTHRESH)
+        );
+        assert_eq!((fresh.reordering, fresh.min_rtt), (3, u32::MAX));
+        let listening = Info::unconnected(Some((2, 128)));
+        assert_eq!(
+            (listening.state, listening.unacked, listening.sacked),
+            (10, 2, 128)
+        );
+        // Asked for, ECN is pending until the SYN-ACK answers.
+        let asking = Options {
+            ecn: 1,
+            ..Options::default()
+        };
+        let (a, _) = Tcb::connect(40000, 80, 1000, 1460, &asking, Duration::ZERO);
+        let info = a.info(Duration::ZERO);
+        assert_eq!((info.state, info.ecn_mode, info.options & 8), (2, 3, 0));
     }
 
     /// Send 16 MiB over a link with a 10 ms round trip, B reading all it
