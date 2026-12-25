@@ -47,6 +47,7 @@ pub mod limits;
 pub mod netdev;
 pub mod signal;
 pub mod stack;
+pub mod tcpinfo;
 pub mod tty;
 
 #[cfg(target_os = "none")]

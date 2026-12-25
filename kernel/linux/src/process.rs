@@ -106,6 +106,7 @@ struct Inet {
     reuse: bool,
     options: kestrel_net::tcp::Options,
     max_segment: usize,
+    tcp_info: Option<kestrel_net::tcp::Info>,
 }
 
 impl Inet {
@@ -120,6 +121,7 @@ impl Inet {
             reuse: socket.reuse_address(),
             options: socket.options(),
             max_segment: socket.max_segment(),
+            tcp_info: socket.tcp_info(),
         }
     }
 }
@@ -221,6 +223,8 @@ fn socket_option(level: u64, name: u64, inet: Option<Inet>, set: bool) -> Result
         (IPPROTO_IPV6, Some(_)) if inet.is_some_and(|inet| inet.family == Family::V6) => {
             known(1..=80)
         }
+        // TCP_INFO
+        (IPPROTO_TCP, Some(Kind::Stream)) if name == 11 => Ok(crate::tcpinfo::SIZE),
         (IPPROTO_TCP, Some(Kind::Stream)) => known(1..=40),
         (IPPROTO_UDP, Some(Kind::Datagram)) => known(1..=110),
         // ICMP_FILTER, IPV6_CHECKSUM
@@ -5858,6 +5862,12 @@ impl Process {
                         _ => options.user_timeout.as_millis().min(i32::MAX as u128) as i32,
                     },
                 )
+            }
+            // TCP_INFO
+            (6, 11) => {
+                if let Some(info) = inet.and_then(|inet| inet.tcp_info) {
+                    answer.copy_from_slice(&crate::tcpinfo::encode(&info));
+                }
             }
             // SO_PEERCRED: who is at the other end of a Unix connection.
             (SOL_SOCKET, 17) => {

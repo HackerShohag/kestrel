@@ -2142,6 +2142,85 @@ fn lingering(checks: &mut Checks) {
     );
 }
 
+/// `TCP_INFO` in Linux 7.3.5's 280-byte layout: the state, a connection's
+/// segment size and bytes, a listener's backlog, and a shorter buffer
+/// cut to fit.
+fn tcp_info(checks: &mut Checks) {
+    const IPPROTO_TCP: u64 = 6;
+    const TCP_INFO: u64 = 11;
+    let info = |fd: u64, len: u32| {
+        let mut value = [0u8; 300];
+        let mut len = len;
+        let result = syscall(
+            nr::GETSOCKOPT,
+            [
+                fd,
+                IPPROTO_TCP,
+                TCP_INFO,
+                value.as_mut_ptr() as u64,
+                &raw mut len as u64,
+                0,
+            ],
+        );
+        (result, value, len)
+    };
+    let u32_at = |value: &[u8; 300], at: usize| {
+        u32::from_le_bytes([value[at], value[at + 1], value[at + 2], value[at + 3]])
+    };
+    let u64_at = |value: &[u8; 300], at: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&value[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    let address = loopback(7797);
+    let server = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    // A fresh socket: closed, with Linux's first timeout and segment size.
+    let (result, fresh, len) = info(server, 300);
+    let fresh = result == 0
+        && len == 280
+        && fresh[0] == 7
+        && u32_at(&fresh, 8) == 1_000_000
+        && u32_at(&fresh, 16) == 536;
+    let listening = call(nr::BIND, server, address.as_ptr() as u64, 16) == 0
+        && call(nr::LISTEN, server, 4, 0) == 0;
+    let client = call(nr::SOCKET, AF_INET, SOCK_STREAM, 0) as u64;
+    let connected = call(nr::CONNECT, client, address.as_ptr() as u64, 16) == 0;
+    // One connection waits in the queue of at most four.
+    let (result, queued, _) = info(server, 280);
+    let queued =
+        result == 0 && queued[0] == 10 && u32_at(&queued, 24) == 1 && u32_at(&queued, 28) == 4;
+    let accepted = call(nr::ACCEPT4, server, 0, 0);
+    let sent = write(client, b"twelve bytes") == 12;
+    let mut buffer = [0u8; 16];
+    let read =
+        accepted >= 0 && call(nr::READ, accepted as u64, buffer.as_mut_ptr() as u64, 16) == 12;
+    // The bytes and the segment size of both ends; timestamps, SACK and
+    // window scaling agreed. A short buffer gets the start.
+    let (result, ours, _) = info(client, 280);
+    let ours = result == 0
+        && ours[0] == 1
+        && ours[5] & 7 == 7
+        && u32_at(&ours, 16) > 536
+        && u64_at(&ours, 200) == 12
+        && u64_at(&ours, 120) == 12;
+    let (result, theirs, len) = info(accepted as u64, 104);
+    let theirs = result == 0
+        && len == 104
+        && theirs[0] == 1
+        && u32_at(&theirs, 100) == 0
+        && theirs[104..].iter().all(|&byte| byte == 0);
+    let (result, all, _) = info(accepted as u64, 280);
+    let received = result == 0 && u64_at(&all, 128) == 12 && u32_at(&all, 152) == 1;
+    call(nr::CLOSE, client, 0, 0);
+    call(nr::CLOSE, accepted as u64, 0, 0);
+    call(nr::CLOSE, server, 0, 0);
+    checks.check(
+        "TCP_INFO",
+        fresh && listening && connected && queued && sent && read && ours && theirs && received,
+        "TCP_INFO did not give Linux's layout of the state, the queue or the bytes",
+    );
+}
+
 const AF_INET6: u64 = 10;
 
 /// A `struct sockaddr_in6` for `address` and `port`.
@@ -4285,6 +4364,7 @@ extern "C" fn program_main(stack: *const u64) -> ! {
     network(&mut checks);
     socket_options(&mut checks);
     lingering(&mut checks);
+    tcp_info(&mut checks);
     network6(&mut checks);
     ping_socket(&mut checks);
     leases(&mut checks);
