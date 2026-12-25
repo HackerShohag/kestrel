@@ -3,7 +3,8 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Self-tests for what lets whole drivers run in domains: faults inside
-//! spin-lock sections and kernel services called from a domain.
+//! spin-lock sections, kernel services called from a domain, and values
+//! lent across the boundary.
 //! The panics in this file are deliberate.
 
 use alloc::string::String;
@@ -12,8 +13,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::cpu;
+use kestrel_core::exchange::{Loaned, View};
 use kestrel_core::mm::current_heap_id;
-use kestrel_core::recover::{AbortToken, catch_abortable, outside};
+use kestrel_core::recover::{AbortToken, catch, catch_abortable, outside};
 use kestrel_core::sync::{SpinLock, irq};
 use kestrel_core::task::{PreemptGuard, Task};
 use kestrel_core::time;
@@ -260,6 +262,102 @@ pub fn kernel_work_inside_a_domain_is_finished() -> Result<(), String> {
         matches!(outcome, Ok(7)),
         "a call was stopped for time it spent in the kernel: {:?}",
         outcome
+    );
+    Ok(())
+}
+
+/// Counts its drops.
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub fn a_loan_ends_with_its_owner() -> Result<(), String> {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let live = kestrel_core::exchange::stats().live;
+    let lend = || {
+        Loaned::try_new((Counted(drops.clone()), 42u64))
+            .map_err(|_| String::from("no memory for a loan"))
+    };
+
+    let loan = lend()?;
+    let view = loan.view();
+    check!(
+        view.try_with(|value| value.1) == Some(42),
+        "the view is wrong"
+    );
+    drop(loan);
+    check!(
+        drops.load(Ordering::Acquire) == 1 && view.try_with(|_| ()).is_none(),
+        "a view outlived the loan"
+    );
+
+    // Ended while somebody looks: the value stays until they are done, and
+    // nobody new gets to see it.
+    let loan = lend()?;
+    let view = loan.view();
+    let during = view.try_with(|value| {
+        drop(loan);
+        (
+            drops.load(Ordering::Acquire),
+            view.try_with(|_| ()).is_none(),
+            value.1,
+        )
+    });
+    check!(
+        during == Some((1, true, 42)) && drops.load(Ordering::Acquire) == 2,
+        "a loan that ended under a reader: {:?}, {} drops",
+        during,
+        drops.load(Ordering::Acquire)
+    );
+
+    // The reader is a call that faults: the gate lets go for it.
+    let loan = lend()?;
+    let view = loan.view();
+    let outcome = catch(move || {
+        view.try_with(|_| panic!("while looking at a loan"));
+    });
+    check!(outcome.is_err(), "the reader did not fault");
+    drop(loan);
+    check!(
+        drops.load(Ordering::Acquire) == 3,
+        "a dead reader kept the value"
+    );
+
+    // Forgotten: gone, without its destructor.
+    let loan = lend()?;
+    let view: View<_> = loan.view();
+    loan.forget();
+    check!(
+        drops.load(Ordering::Acquire) == 3 && view.try_with(|_| ()).is_none(),
+        "a forgotten loan is still there, or was dropped"
+    );
+
+    // What a domain lends dies with it, without a destructor.
+    let domain = Domain::new("lender");
+    let counter = drops.clone();
+    let view = domain
+        .call(move || {
+            let loan = Loaned::try_new(Counted(counter)).ok()?;
+            let view = loan.view();
+            core::mem::forget(loan);
+            Some(view)
+        })
+        .ok()
+        .flatten()
+        .ok_or("no loan")?;
+    check!(view.try_with(|_| ()).is_some(), "the loan is not there");
+    domain.stop();
+    check!(
+        view.try_with(|_| ()).is_none() && drops.load(Ordering::Acquire) == 3,
+        "a loan outlived the domain that made it"
+    );
+    check!(
+        kestrel_core::exchange::stats().live == live,
+        "loans were leaked"
     );
     Ok(())
 }

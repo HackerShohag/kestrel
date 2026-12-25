@@ -169,6 +169,10 @@ const TESTS: &[(&str, Test)] = &[
         exchange::a_value_in_use_is_not_pulled_away,
     ),
     (
+        "exchange heap: a loan ends with its owner",
+        isolation::a_loan_ends_with_its_owner,
+    ),
+    (
         "exchange heap: all CPUs at once",
         exchange::exchange_values_from_every_cpu,
     ),

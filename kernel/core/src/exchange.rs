@@ -32,6 +32,11 @@
 //!
 //! So the owner only decides what is reclaimed together with what. It never
 //! decides what is safe.
+//!
+//! A value can also be lent instead of moved: its owner keeps it as a
+//! [`Loaned`] and hands out [`View`]s, names through which others look at
+//! it. A view owns nothing, so one that is lost with a domain's heap leaks
+//! nothing, and one that outlives the value finds it gone.
 
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
@@ -69,6 +74,13 @@ struct SlotState {
     /// The owner is gone, but the value was pinned at the time: it is freed
     /// when the last pin is released.
     orphaned: bool,
+    /// For an orphaned value whose owner let go of it in good order (a
+    /// [`Loaned`]): what drops it then. A value that goes with its owner's
+    /// heap has no destructor run.
+    ///
+    /// # Safety
+    /// As for [`destroy_value`].
+    destroy: Option<unsafe fn(NonNull<Header>)>,
 }
 
 #[repr(C, align(16))]
@@ -194,6 +206,7 @@ fn grow(class: usize, list: &mut Class) -> bool {
                     class: class as u8,
                     allocated: false,
                     orphaned: false,
+                    destroy: None,
                 }),
                 next_free: UnsafeCell::new(list.free),
             });
@@ -230,6 +243,7 @@ fn give_slot(list: &mut Class, header: NonNull<Header>) {
 fn retire(state: &mut SlotState) -> usize {
     state.allocated = false;
     state.orphaned = false;
+    state.destroy = None;
     state.generation += 1;
     state.class as usize
 }
@@ -248,9 +262,18 @@ fn unpin(header: NonNull<Header>) {
     // SAFETY: a pinned slot is a live header.
     let freed = locked(unsafe { header.as_ref() }, |state| {
         state.pins -= 1;
-        (state.pins == 0 && state.orphaned).then(|| retire(state))
+        (state.pins == 0 && state.orphaned).then(|| {
+            let destroy = state.destroy;
+            (retire(state), destroy)
+        })
     });
-    if let Some(class) = freed {
+    if let Some((class, destroy)) = freed {
+        if let Some(destroy) = destroy {
+            // SAFETY: the slot holds a value its owner has given up and
+            // nobody looks at any more; it is retired but not on the free
+            // list yet, so this is the only access there will be to it.
+            domain_heap::in_kernel_heap(|| unsafe { destroy(header) });
+        }
         give_slot(&mut CLASS_TABLE[class].lock(), header);
         LIVE.fetch_sub(1, Ordering::Relaxed);
         RECLAIMED.fetch_add(1, Ordering::Relaxed);
@@ -297,6 +320,7 @@ pub(crate) fn reclaim(owner: u64) {
                     }
                     if state.pins > 0 {
                         state.orphaned = true;
+                        state.destroy = None;
                         return false;
                     }
                     retire(state);
@@ -391,16 +415,7 @@ impl<T: Send + 'static> RRef<T> {
 
     /// Pin the value if the handle is still good.
     fn pin(&self) -> Option<Pinned> {
-        // SAFETY: a handle's slot is a live header, even if the value it
-        // referred to is gone.
-        let good = locked(unsafe { self.slot.as_ref() }, |state| {
-            let good = state.allocated && state.generation == self.generation;
-            if good {
-                state.pins += 1;
-            }
-            good
-        });
-        good.then(|| Pinned::new(self.slot))
+        pin(self.slot, self.generation)
     }
 
     /// Look at the value. `None` if the handle is stale: the value's owner
@@ -501,6 +516,126 @@ impl<T: Send + 'static> Drop for RRef<T> {
     fn drop(&mut self) {
         // The value's own destructor runs outside every lock.
         drop(self.take());
+    }
+}
+
+/// Pin the value of `slot` if it is still that of `generation`.
+fn pin(slot: NonNull<Header>, generation: u64) -> Option<Pinned> {
+    // SAFETY: a handle's slot is a live header, even if the value it
+    // referred to is gone.
+    let good = locked(unsafe { slot.as_ref() }, |state| {
+        let good = state.allocated && state.generation == generation && !state.orphaned;
+        if good {
+            state.pins += 1;
+        }
+        good
+    });
+    good.then(|| Pinned::new(slot))
+}
+
+/// A value on the exchange heap that others may look at while its owner
+/// keeps it. See [`View`].
+///
+/// Dropping it ends the loan: from then on every view is refused, and the
+/// value is dropped at once, or, if somebody is looking at it right then,
+/// when they are done, by them.
+pub struct Loaned<T: Send + Sync + 'static>(RRef<T>);
+
+/// The name of a [`Loaned`] value: a way to look at it for as long as its
+/// owner keeps it. It can be copied and lost freely.
+pub struct View<T: Send + Sync + 'static> {
+    slot: NonNull<Header>,
+    generation: u64,
+    marker: PhantomData<fn() -> T>,
+}
+
+// SAFETY: a view gives out `&T` only, to a value that is `Sync`; the last
+// one to look may drop it, which needs `Send`. Both are bounds of the type.
+unsafe impl<T: Send + Sync + 'static> Send for View<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send + Sync + 'static> Sync for View<T> {}
+
+impl<T: Send + Sync + 'static> Clone for View<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Send + Sync + 'static> Copy for View<T> {}
+
+impl<T: Send + Sync + 'static> Loaned<T> {
+    /// Move `value` to the exchange heap, owned by the calling context as
+    /// with [`RRef::try_new`]. Gives it back if there is no memory.
+    pub fn try_new(value: T) -> Result<Loaned<T>, T> {
+        RRef::try_new(value).map(Loaned)
+    }
+
+    /// End the loan without running the value's destructor: for a value
+    /// that points into the heap of a domain that is gone.
+    pub fn forget(self) {
+        // SAFETY: the handle's slot is a live header.
+        let freed = locked(unsafe { self.0.slot.as_ref() }, |state| {
+            if !state.allocated || state.generation != self.0.generation {
+                return None;
+            }
+            if state.pins > 0 {
+                state.orphaned = true;
+                state.destroy = None;
+                return None;
+            }
+            Some(retire(state))
+        });
+        if let Some(class) = freed {
+            give_slot(&mut CLASS_TABLE[class].lock(), self.0.slot);
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+        core::mem::forget(self);
+    }
+
+    /// A view of the value.
+    pub fn view(&self) -> View<T> {
+        View {
+            slot: self.0.slot,
+            generation: self.0.generation,
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Drop the value in `slot`, which held a `T`.
+///
+/// # Safety
+/// The slot must hold a `T` that nobody uses any more, and must not be
+/// reused before this returns.
+unsafe fn destroy_value<T: Send + 'static>(slot: NonNull<Header>) {
+    // SAFETY: forwarded from the caller.
+    unsafe { RRef::<T>::value_of(slot).drop_in_place() };
+}
+
+impl<T: Send + Sync + 'static> Drop for Loaned<T> {
+    fn drop(&mut self) {
+        // SAFETY: the handle's slot is a live header.
+        locked(unsafe { self.0.slot.as_ref() }, |state| {
+            if state.allocated && state.generation == self.0.generation {
+                // No view is good from here on.
+                state.orphaned = true;
+                state.destroy = Some(destroy_value::<T>);
+            }
+        });
+        // The handle inside is dropped next. It takes the value if nobody
+        // is looking at it, and otherwise leaves it to the last who is.
+    }
+}
+
+impl<T: Send + Sync + 'static> View<T> {
+    /// Look at the value. `None` if its owner does not keep it any more.
+    pub fn try_with<R>(&self, action: impl FnOnce(&T) -> R) -> Option<R> {
+        let pinned = pin(self.slot, self.generation)?;
+        let _linked = Linked::new(&pinned.frame);
+        // SAFETY: the slot holds a `T` (generation checked) and is pinned,
+        // so it is not dropped while the closure runs. Nobody writes to a
+        // loaned value: there is no way to get a `&mut` to it.
+        Some(action(unsafe { &*RRef::<T>::value_of(self.slot) }))
     }
 }
 
