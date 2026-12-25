@@ -3,18 +3,20 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Self-tests for what lets whole drivers run in domains: faults inside
-//! spin-lock sections, kernel services called from a domain, and values
-//! lent across the boundary.
+//! spin-lock sections, kernel services called from a domain, values lent
+//! across the boundary, and DMA memory that outlives its device's space.
 //! The panics in this file are deliberate.
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::cpu;
+use kestrel_core::dma::{self, DmaSpace};
 use kestrel_core::exchange::{Loaned, View};
-use kestrel_core::mm::current_heap_id;
+use kestrel_core::mm::{current_heap_id, in_kernel_heap};
 use kestrel_core::recover::{AbortToken, catch, catch_abortable, outside};
 use kestrel_core::sync::{SpinLock, irq};
 use kestrel_core::task::{PreemptGuard, Task};
@@ -359,5 +361,73 @@ pub fn a_loan_ends_with_its_owner() -> Result<(), String> {
         kestrel_core::exchange::stats().live == live,
         "loans were leaked"
     );
+    Ok(())
+}
+
+pub fn a_dma_lease_outlives_its_space() -> Result<(), String> {
+    if !dma::available() {
+        kestrel_core::kprintln!("        (not exercised: no IOMMU)");
+        return Ok(());
+    }
+    const LEN: usize = 10_000;
+    let error = |error| alloc::format!("{error:?}");
+    let domain = Domain::new("dma-lender");
+    let pattern: Arc<Vec<u8>> = Arc::new((0..LEN).map(|i| (i * 7 / 3) as u8).collect());
+    let bytes = pattern.clone();
+    let made = domain
+        .call(move || {
+            let space = DmaSpace::new()?;
+            let buffer = space.allocate(LEN, true)?;
+            buffer.write(0, &bytes);
+            let before = buffer.is_leased();
+            let lease = in_kernel_heap(|| buffer.lease());
+            let during = buffer.is_leased();
+            Ok((
+                alloc::boxed::Box::new((space, buffer)),
+                lease,
+                before,
+                during,
+            ))
+        })
+        .map_err(|error| alloc::format!("{error:?}"))?
+        .map_err(error)?;
+    let (kept, lease, before, during) = made;
+    let lease = lease.ok_or("no lease")?;
+    check!(
+        !before && during,
+        "is_leased says {} then {}",
+        before,
+        during
+    );
+
+    // A copy that starts inside a page and runs over its end, before and
+    // after the space is gone.
+    let mut out = alloc::vec![0; 5000];
+    lease.read(3000, &mut out);
+    check!(out == pattern[3000..8000], "the lease reads something else");
+    // Its heap goes with the domain.
+    core::mem::forget(kept);
+    domain.stop();
+    out.fill(0);
+    lease.read(3000, &mut out);
+    check!(
+        out == pattern[3000..8000] && lease.len() == LEN,
+        "the memory changed when the space went"
+    );
+    drop(lease);
+
+    // A buffer used after its space is a fault of the call, not the end of
+    // the kernel: small and large copies alike.
+    for len in [4usize, 4096] {
+        let space = DmaSpace::new().map_err(error)?;
+        let buffer = space.allocate(LEN, true).map_err(error)?;
+        drop(space);
+        let outcome = catch(move || buffer.write(0, &alloc::vec![0; len]));
+        check!(
+            outcome.is_err_and(|fault| fault.message().contains("freed with its space")),
+            "{} bytes went into a buffer that is gone",
+            len
+        );
+    }
     Ok(())
 }

@@ -13,12 +13,16 @@
 //! object, a page table or another domain's memory. A request for an
 //! address the space does not map is blocked and recorded ([`faults`]).
 //!
-//! The handles are names. Spaces and buffers live in a table of the core's,
+//! The handles are names. Spaces and buffers live in tables of the core's,
 //! and a handle that outlives what it names panics on use. Destroying a
 //! space (dropping its handle, or the end of the domain that made it) first
 //! stops every function attached to it from mastering the bus and detaches
 //! it, then unmaps and frees everything. That is what makes a space safe to
 //! keep in a domain whose heap is thrown away without destructors.
+//!
+//! What a device wrote can outlive the device's access to it: a
+//! [`DmaLease`] keeps a buffer's memory for the CPU to read after the
+//! buffer is gone.
 //!
 //! Devices that are not PCI functions (a phone's controllers) reach the
 //! IOMMU through *streams*: the device tree's `iommus` names them. Such a
@@ -33,6 +37,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::iommu;
+use crate::exchange::{Loaned, View};
 use crate::io::{Claim, IoError};
 use crate::mm::iova::Ranges;
 use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, kspace, phys_to_virt};
@@ -155,7 +160,68 @@ impl IoTable {
 struct Buffer {
     generation: u64,
     address: u64,
-    pages: Vec<Page>,
+    /// How many pages it has.
+    count: usize,
+    /// The handle looks at the memory through a view of this, so it needs
+    /// no lock of the space's, and finds the memory gone when this is.
+    memory: Loaned<Arc<Pages>>,
+}
+
+/// The memory of a buffer. It is freed when the buffer, everybody copying
+/// to or from it and every [`DmaLease`] are gone. The buffer lets go of it
+/// only when no device reaches it any more.
+struct Pages(Vec<Page>);
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        for &page in &self.0 {
+            if page.vaddr == phys_to_virt(page.paddr) {
+                // SAFETY: the frame belonged to the buffer alone. No device
+                // reaches it: the page was unmapped and the space flushed,
+                // or the space was detached from every function, before the
+                // buffer let go of it. No handle does: this is the last
+                // reference.
+                unsafe { frame::free(page.paddr, 0) };
+            } else {
+                in_kernel_heap(|| UNCACHED.lock().push(page));
+            }
+        }
+    }
+}
+
+impl Pages {
+    /// Call `each` with the address, the position in the whole and the
+    /// length of each piece of the `len` bytes at `offset`, which must be
+    /// inside.
+    fn pieces(&self, offset: usize, len: usize, mut each: impl FnMut(usize, usize, usize)) {
+        let mut done = 0;
+        while done < len {
+            let at = offset + done;
+            let within = at % PAGE_SIZE;
+            let chunk = (PAGE_SIZE - within).min(len - done);
+            each(self.0[at / PAGE_SIZE].vaddr + within, done, chunk);
+            done += chunk;
+        }
+    }
+
+    fn read(&self, offset: usize, bytes: &mut [u8]) {
+        let target = bytes.as_mut_ptr();
+        self.pieces(offset, bytes.len(), |source, done, len| {
+            // SAFETY: the source is inside the buffer's frame, which `self`
+            // keeps; the target is inside `bytes`. The copy is opaque, so a
+            // device writing at the same time is not a data race in Rust's
+            // sense.
+            unsafe { crate::arch::copy_bytes(target.add(done), source as *const u8, len) }
+        });
+    }
+
+    fn write(&self, offset: usize, bytes: &[u8]) {
+        let source = bytes.as_ptr();
+        self.pieces(offset, bytes.len(), |target, done, len| {
+            // SAFETY: as in `read`, the other way round.
+            unsafe { crate::arch::copy_bytes(target as *mut u8, source.add(done), len) }
+        });
+    }
 }
 
 /// A frame of a buffer, and where the CPU reaches it.
@@ -302,11 +368,39 @@ pub fn masters() -> Vec<String> {
     })
 }
 
-/// The requests the IOMMU blocked since the last call, oldest first.
+/// Faults kept for whoever asks. A device that floods the IOMMU with bad
+/// requests does not get to use up memory with them.
+const MAX_FAULTS: usize = 256;
+
+/// Collect what the IOMMU recorded, dropping the oldest beyond
+/// [`MAX_FAULTS`].
+fn collect_faults(faults: &mut Vec<DmaFault>) {
+    in_kernel_heap(|| iommu::take_faults(faults));
+    let excess = faults.len().saturating_sub(MAX_FAULTS);
+    faults.drain(..excess);
+}
+
+/// The requests the IOMMU blocked since the last call, oldest first,
+/// without those [`faults_of`] handed out.
 pub fn faults() -> Vec<DmaFault> {
     let mut faults = FAULTS.lock();
-    in_kernel_heap(|| iommu::take_faults(&mut faults));
+    collect_faults(&mut faults);
     core::mem::take(&mut *faults)
+}
+
+/// The blocked requests of the device with requester identifier
+/// `requester` since the last call, oldest first: for whoever watches over
+/// one device. Everybody else's stay for [`faults`].
+pub fn faults_of(requester: u16) -> Vec<DmaFault> {
+    let mut faults = FAULTS.lock();
+    collect_faults(&mut faults);
+    in_kernel_heap(|| {
+        let (of_it, others) = core::mem::take(&mut *faults)
+            .into_iter()
+            .partition(|fault| fault.requester == requester);
+        *faults = others;
+        of_it
+    })
 }
 
 /// An address space for devices. Dropping the handle destroys it.
@@ -324,6 +418,50 @@ pub struct DmaBuffer {
     generation: u64,
     address: u64,
     len: usize,
+    memory: View<Arc<Pages>>,
+}
+
+/// The memory of a [`DmaBuffer`], for the CPU to read, for as long as
+/// this exists: also after the buffer or its whole space is gone, which
+/// ends the device's access at once either way.
+///
+/// It can be handed to whoever reads what the device wrote, with no copy
+/// and with no tie to the device's driver. Until the driver sees that the
+/// lease has ended ([`DmaBuffer::is_leased`]) it should not let the device
+/// write the buffer again; if it does, the reader gets a mixture.
+pub struct DmaLease {
+    memory: Arc<Pages>,
+    len: usize,
+}
+
+impl DmaLease {
+    /// Length in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there is nothing in it. There always is.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Read `bytes.len()` bytes at `offset`. Panics if they are not all
+    /// inside.
+    pub fn read(&self, offset: usize, bytes: &mut [u8]) {
+        check_range(offset, bytes.len(), self.len);
+        self.memory.read(offset, bytes);
+    }
+}
+
+/// Copies of at most this many bytes (ring indices, descriptors) go
+/// through the stack, see [`DmaBuffer::read`].
+const SMALL: usize = 64;
+
+fn check_range(offset: usize, len: usize, size: usize) {
+    assert!(
+        offset.checked_add(len).is_some_and(|end| end <= size),
+        "DMA buffer access outside the buffer"
+    );
 }
 
 fn space(spaces: &mut [Option<Space>], slot: usize, generation: u64) -> Option<&mut Space> {
@@ -395,33 +533,36 @@ impl DmaSpace {
             // runs past its end.
             let size = (pages as u64 + 1) * PAGE_SIZE as u64;
             let address = space.free.take(size).ok_or(IoError::OutOfMemory)?;
-            let mut taken = Vec::with_capacity(pages);
+            let mut taken = Pages(Vec::with_capacity(pages));
             for page in 0..pages {
                 let mapped = alloc_page().and_then(|got| {
-                    taken.push(got);
+                    taken.0.push(got);
                     space
                         .table
                         .map(address + (page * PAGE_SIZE) as u64, got.paddr, writable)
                 });
                 if mapped.is_none() {
-                    for page in 0..taken.len() {
-                        space.table.unmap(address + (page * PAGE_SIZE) as u64);
-                    }
-                    iommu::flush(space.hardware);
+                    unmap(space, address, taken.0.len());
                     space.free.give(address, size);
-                    release(&Buffer {
-                        generation: 0,
-                        address,
-                        pages: taken,
-                    });
                     return Err(IoError::OutOfMemory);
                 }
             }
+            let memory = match Loaned::try_new(Arc::new(taken)) {
+                Ok(memory) => memory,
+                Err(taken) => {
+                    unmap(space, address, pages);
+                    space.free.give(address, size);
+                    drop(taken);
+                    return Err(IoError::OutOfMemory);
+                }
+            };
+            let view = memory.view();
             let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
             let buffer = Buffer {
                 generation,
                 address,
-                pages: taken,
+                count: pages,
+                memory,
             };
             let slot = match space.buffers.iter().position(Option::is_none) {
                 Some(slot) => {
@@ -440,6 +581,7 @@ impl DmaSpace {
                 generation,
                 address,
                 len,
+                memory: view,
             })
         })
     }
@@ -514,25 +656,17 @@ fn destroy(slot: usize, generation: u64) {
     }
     iommu::flush(space.hardware);
     iommu::destroy(space.hardware);
-    for buffer in space.buffers.iter().flatten() {
-        release(buffer);
-    }
+    drop(space.buffers);
     space.table.free();
 }
 
-/// Free a buffer's frames, or put its uncached pages back in the pool. No
-/// device may reach them any more: the space is detached from every
-/// function and flushed, or the pages were unmapped and the space flushed.
-fn release(buffer: &Buffer) {
-    for &page in &buffer.pages {
-        if page.vaddr == phys_to_virt(page.paddr) {
-            // SAFETY: the frame belongs to the buffer alone, and by the
-            // caller's contract no device reaches it.
-            unsafe { frame::free(page.paddr, 0) };
-        } else {
-            in_kernel_heap(|| UNCACHED.lock().push(page));
-        }
+/// Unmap the `pages` pages at `address`. When this returns, no device
+/// reaches them.
+fn unmap(space: &mut Space, address: u64, pages: usize) {
+    for page in 0..pages {
+        space.table.unmap(address + (page * PAGE_SIZE) as u64);
     }
+    iommu::flush(space.hardware);
 }
 
 /// Destroy the spaces domain heap `owner` made, and let go of the masters
@@ -584,47 +718,59 @@ impl DmaBuffer {
         false
     }
 
-    /// Copy between the buffer at `offset` and `bytes`, one page at a time.
-    /// Panics if the range is outside the buffer or the buffer is gone.
-    fn copy(&self, offset: usize, len: usize, mut each: impl FnMut(usize, usize, usize)) {
-        assert!(
-            offset.checked_add(len).is_some_and(|end| end <= self.len),
-            "DMA buffer access outside the buffer"
-        );
-        let mut spaces = SPACES.lock();
-        let buffer = space(&mut spaces, self.space, self.space_generation)
-            .and_then(|space| space.buffers.get(self.slot)?.as_ref())
-            .filter(|buffer| buffer.generation == self.generation)
-            .expect("this DMA buffer was freed with its space");
-        let mut done = 0;
-        while done < len {
-            let at = offset + done;
-            let within = at % PAGE_SIZE;
-            let chunk = (PAGE_SIZE - within).min(len - done);
-            each(buffer.pages[at / PAGE_SIZE].vaddr + within, done, chunk);
-            done += chunk;
-        }
+    /// Run `action` on the memory. Panics if the buffer is gone.
+    fn with_pages<R>(&self, action: impl FnOnce(&Pages) -> R) -> R {
+        self.memory
+            .try_with(|pages| action(pages))
+            .expect("this DMA buffer was freed with its space")
     }
 
-    /// Read `bytes.len()` bytes at `offset`.
+    /// Read `bytes.len()` bytes at `offset`. Panics if they are not all
+    /// inside the buffer or the buffer is gone.
     pub fn read(&self, offset: usize, bytes: &mut [u8]) {
-        let target = bytes.as_mut_ptr();
-        self.copy(offset, bytes.len(), |source, done, len| {
-            // SAFETY: the source is inside the buffer's frame, which is held
-            // while the lock is; the target is inside `bytes`. The copy is
-            // opaque, so a device writing at the same time is not a data
-            // race in Rust's sense.
-            unsafe { crate::arch::copy_bytes(target.add(done), source as *const u8, len) }
-        });
+        check_range(offset, bytes.len(), self.len);
+        let len = bytes.len();
+        if len > SMALL {
+            return self.with_pages(|pages| pages.read(offset, bytes));
+        }
+        // `bytes` is touched outside the locked part: it may be in the heap
+        // of a domain that is gone, and that has to be an ordinary fault.
+        let mut small = [0; SMALL];
+        self.memory
+            .try_with_locked(|pages| pages.read(offset, &mut small[..len]))
+            .expect("this DMA buffer was freed with its space");
+        bytes.copy_from_slice(&small[..len]);
     }
 
-    /// Write `bytes` at `offset`.
+    /// Write `bytes` at `offset`. Panics if they do not all fit or the
+    /// buffer is gone.
     pub fn write(&self, offset: usize, bytes: &[u8]) {
-        let source = bytes.as_ptr();
-        self.copy(offset, bytes.len(), |target, done, len| {
-            // SAFETY: as in `read`, the other way round.
-            unsafe { crate::arch::copy_bytes(target as *mut u8, source.add(done), len) }
-        });
+        check_range(offset, bytes.len(), self.len);
+        let len = bytes.len();
+        if len > SMALL {
+            return self.with_pages(|pages| pages.write(offset, bytes));
+        }
+        let mut small = [0; SMALL];
+        small[..len].copy_from_slice(bytes);
+        self.memory
+            .try_with_locked(|pages| pages.write(offset, &small[..len]))
+            .expect("this DMA buffer was freed with its space");
+    }
+
+    /// Keep the memory for reading, whatever happens to the buffer. `None`
+    /// if the buffer is gone.
+    pub fn lease(&self) -> Option<DmaLease> {
+        Some(DmaLease {
+            memory: self.memory.try_with(Arc::clone)?,
+            len: self.len,
+        })
+    }
+
+    /// Whether a lease of the memory still exists.
+    pub fn is_leased(&self) -> bool {
+        self.memory
+            .try_with_locked(|pages| Arc::strong_count(pages) > 1)
+            .unwrap_or(false)
     }
 }
 
@@ -644,18 +790,14 @@ impl Drop for DmaBuffer {
             return;
         }
         let buffer = entry.take().expect("checked above");
-        for page in 0..buffer.pages.len() {
-            space
-                .table
-                .unmap(buffer.address + (page * PAGE_SIZE) as u64);
-        }
-        // Once the flush is done no device reaches the frames, nor the
+        // Once this is done no device reaches the frames, nor the
         // addresses, which another buffer may have from now on. The free
         // ranges are the kernel's, whoever drops the buffer.
-        iommu::flush(space.hardware);
-        let size = (buffer.pages.len() as u64 + 1) * PAGE_SIZE as u64;
+        unmap(space, buffer.address, buffer.count);
+        let size = (buffer.count as u64 + 1) * PAGE_SIZE as u64;
         in_kernel_heap(|| space.free.give(buffer.address, size));
-        release(&buffer);
+        drop(spaces);
+        drop(buffer.memory);
     }
 }
 

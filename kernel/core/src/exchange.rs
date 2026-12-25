@@ -637,6 +637,20 @@ impl<T: Send + Sync + 'static> View<T> {
         // loaned value: there is no way to get a `&mut` to it.
         Some(action(unsafe { &*RRef::<T>::value_of(self.slot) }))
     }
+
+    /// Like [`try_with`](View::try_with), for a few instructions that
+    /// neither panic nor block nor touch another exchange value: they run
+    /// with interrupts masked and the slot locked, which costs less than a
+    /// pin.
+    pub(crate) fn try_with_locked<R>(&self, action: impl FnOnce(&T) -> R) -> Option<R> {
+        // SAFETY: a view's slot is a live header.
+        locked(unsafe { self.slot.as_ref() }, |state| {
+            let good = state.allocated && state.generation == self.generation && !state.orphaned;
+            // SAFETY: as in `try_with`; what keeps the value is that
+            // dropping it takes the lock which is held here.
+            good.then(|| action(unsafe { &*RRef::<T>::value_of(self.slot) }))
+        })
+    }
 }
 
 /// A pin, released when it goes out of scope.

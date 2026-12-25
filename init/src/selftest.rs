@@ -173,6 +173,10 @@ const TESTS: &[(&str, Test)] = &[
         isolation::a_loan_ends_with_its_owner,
     ),
     (
+        "DMA: a lease outlives its space",
+        isolation::a_dma_lease_outlives_its_space,
+    ),
+    (
         "exchange heap: all CPUs at once",
         exchange::exchange_values_from_every_cpu,
     ),
