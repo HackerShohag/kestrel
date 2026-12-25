@@ -95,6 +95,24 @@ const VIRTIO_BLK_MAX_SG_ELEMS: u32 = 32768;
 /// `struct virtio_blk_outhdr`: type, priority and sector, little-endian.
 const OUT_HDR_LEN: usize = 16;
 
+// A request's buffer holds its data first, then the out header, then the
+// status byte: the data starts on a page, as the block layer's buffers
+// do, so that copying it in or out moves whole pages. With the header in
+// front, every copy ran 16 bytes off the page of its source or target
+// (4K aliasing): a 1 MiB copy then ran at about 2.7 GB/s and made direct
+// 1 MiB writes slower than Linux's. The device sees the same chain either
+// way: header, data, status.
+
+/// Where the out header is in a request's buffer.
+fn header_at(data_len: usize) -> usize {
+    data_len
+}
+
+/// Where the status byte is in a request's buffer.
+fn status_at(data_len: usize) -> usize {
+    data_len + OUT_HDR_LEN
+}
+
 /// The queue names Linux makes with `snprintf("req.%u")`; Kestrel's
 /// queue names are static, so there are this many queues at most.
 const VQ_NAMES: [&CStr; 16] = [
@@ -267,7 +285,7 @@ fn virtblk_setup_discard_write_zeroes(
     range[0..8].copy_from_slice(&req.sector().to_le_bytes());
     range[8..12].copy_from_slice(&req.sectors().to_le_bytes());
     range[12..16].copy_from_slice(&flags.to_le_bytes());
-    buffer.write_bytes(OUT_HDR_LEN, &range)
+    buffer.write_bytes(0, &range)
 }
 
 /// Fill the out header, and the data or range the device reads (Linux's
@@ -288,12 +306,12 @@ fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Resul
     header[0..4].copy_from_slice(&kind.to_le_bytes());
     // ioprio stays 0: Kestrel's requests have no priorities.
     header[8..16].copy_from_slice(&sector.to_le_bytes());
-    buffer.write_bytes(0, &header)?;
+    buffer.write_bytes(header_at(virtblk_data_len(req)), &header)?;
     match req.op() {
         ReqOp::Discard | ReqOp::WriteZeroes => {
             virtblk_setup_discard_write_zeroes(req, buffer, unmap)?
         }
-        ReqOp::Write => req.with_data(|bytes| buffer.write_bytes(OUT_HDR_LEN, bytes))?,
+        ReqOp::Write => req.with_data(|bytes| buffer.write_bytes(0, bytes))?,
         ReqOp::Read | ReqOp::Flush => {}
     }
     Ok(out)
@@ -309,7 +327,7 @@ fn virtblk_map_data(
     let mut at = 0;
     while at < bytes {
         let len = (bytes - at).min(queues.max_segment_size as usize);
-        sgs.push(Sg::new(buffer, OUT_HDR_LEN + at, len)?);
+        sgs.push(Sg::new(buffer, at, len)?);
         at += len;
     }
     if sgs.len() > queues.max_segments as usize {
@@ -328,8 +346,8 @@ fn virtblk_add_req(
     out: bool,
     tag: usize,
 ) -> Result {
-    let out_hdr = Sg::new(&vbr.buffer, 0, OUT_HDR_LEN)?;
-    let in_hdr = Sg::new(&vbr.buffer, OUT_HDR_LEN + vbr.data_len, 1)?;
+    let out_hdr = Sg::new(&vbr.buffer, header_at(vbr.data_len), OUT_HDR_LEN)?;
+    let in_hdr = Sg::new(&vbr.buffer, status_at(vbr.data_len), 1)?;
     let (mut outs, mut ins) = (alloc::vec![out_hdr], Vec::new());
     if out {
         outs.extend(data);
@@ -347,13 +365,13 @@ fn virtblk_request_done(vbr: VirtblkReq) {
     let mut status = [0xff];
     let mut result = vbr
         .buffer
-        .read_bytes(OUT_HDR_LEN + bytes, &mut status)
+        .read_bytes(status_at(bytes), &mut status)
         .and_then(|()| virtblk_result(status[0]));
     let VirtblkReq { rq, buffer, .. } = vbr;
     if result.is_ok() && rq.op() == ReqOp::Read {
         // The data stays where the device put it, and goes to the reader
         // with the buffer.
-        result = rq.lend_data(alloc::sync::Arc::new(buffer), OUT_HDR_LEN);
+        result = rq.lend_data(alloc::sync::Arc::new(buffer), 0);
     } else {
         // The device has let go of the buffer.
         drop(buffer);
@@ -403,7 +421,7 @@ impl Operations for VirtioBlk {
         let buffer = BufferPool::get(&queues.pool, &queues.vdev, size)?;
         // A kept buffer has the last request's status: the device writes
         // this one's, and until it does the request has failed.
-        buffer.write_bytes(OUT_HDR_LEN + data_len, &[0xff])?;
+        buffer.write_bytes(status_at(data_len), &[0xff])?;
         let out = virtblk_setup_cmd(&rq, &buffer)?;
         let data = virtblk_map_data(&queues, &buffer, data_len)?;
         let tag = rq.tag() as usize;
