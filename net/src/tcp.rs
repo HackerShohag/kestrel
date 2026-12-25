@@ -25,8 +25,12 @@
 //! D-SACK (RFC 2883) both ways, undoing a window cut that a D-SACK shows
 //! was for nothing, as Linux does.
 //!
-//! Left out: RACK, ECN, and growing the buffers by
-//! themselves (Linux's autotuning).
+//! RACK-TLP (RFC 8985): a segment is lost once one sent after it has
+//! arrived and a round trip and a reordering window have passed, and a
+//! lost tail is probed for before the retransmission timer runs out.
+//!
+//! Left out: ECN, and growing the buffers by themselves (Linux's
+//! autotuning).
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -56,6 +60,12 @@ const MAX_RETRIES: u32 = 15;
 const SYN_RETRIES: u32 = 6;
 /// Duplicate acknowledgements that start fast retransmit.
 const DUP_THRESHOLD: u32 = 3;
+/// The longest a receiver may delay an acknowledgement, which a probe
+/// waits for when one segment is in flight (RFC 8985's WCDelAckT, Linux's
+/// `TCP_RTO_MIN` there).
+const WORST_DELAYED_ACK: Duration = Duration::from_millis(200);
+/// The least time before a probe (Linux's `TCP_TIMEOUT_MIN`, 2 ms).
+const MIN_PROBE: Duration = Duration::from_millis(2);
 /// Linux's `TCP_DELACK_MIN`.
 const DELAYED_ACK: Duration = Duration::from_millis(40);
 /// Acknowledgements sent at once when data starts to flow (Linux's
@@ -156,6 +166,20 @@ fn latest(a: u32, b: u32) -> u32 {
     if before(a, b) { b } else { a }
 }
 
+/// A segment in flight, for RACK.
+#[derive(Clone, Copy, Debug)]
+struct Xmit {
+    start: u32,
+    end: u32,
+    sent: Duration,
+    /// When it was sent, among all sendings: Linux tells them apart by a
+    /// microsecond clock and the end sequence number, which puts a
+    /// retransmission before data sent earlier in the same tick; a count
+    /// never does.
+    order: u64,
+    again: bool,
+}
+
 pub struct Tcb {
     pub state: State,
     pub local_port: u16,
@@ -250,6 +274,29 @@ pub struct Tcb {
     /// The recovery point of the recovery whose rescue retransmission was
     /// sent (RFC 6675's RescueRxt).
     rescue_rxt: Option<u32>,
+    /// RACK (RFC 8985): the segments in flight, in order, each with when
+    /// it last went and whether it went more than once.
+    xmits: VecDeque<Xmit>,
+    /// The send time and order of the most recently sent segment the
+    /// peer has, and the round trip it took (RACK.xmit_ts, RACK.end_seq,
+    /// RACK.rtt).
+    rack: Option<(Duration, u64)>,
+    sendings: u64,
+    rack_rtt: Duration,
+    min_rtt: Option<Duration>,
+    /// Segments arrived out of the order they were sent in, and how far
+    /// D-SACKs have widened the reordering window.
+    reordering_seen: bool,
+    reo_wnd_mult: u32,
+    /// Data sent once below this is lost, by RACK.
+    rack_lost: u32,
+    /// When RACK's reordering timer runs out.
+    rack_at: Option<Duration>,
+    /// Tail loss probe (RFC 8985 7): when the probe goes, and while one is
+    /// unanswered, the end of what was sent with it and whether it was
+    /// sent again (Linux's `tlp_high_seq` and `tlp_retrans`).
+    pto_at: Option<Duration>,
+    tlp_high: Option<(u32, bool)>,
     /// Data received and not yet acknowledged, and when the delayed
     /// acknowledgement goes.
     unacked: usize,
@@ -334,6 +381,17 @@ impl Tcb {
             recover: iss,
             high_rxt: iss,
             rescue_rxt: None,
+            xmits: VecDeque::new(),
+            rack: None,
+            sendings: 0,
+            rack_rtt: Duration::ZERO,
+            min_rtt: None,
+            reordering_seen: false,
+            reo_wnd_mult: 1,
+            rack_lost: iss,
+            rack_at: None,
+            pto_at: None,
+            tlp_high: None,
             unacked: 0,
             ack_at: None,
             quick_acks: QUICK_ACKS,
@@ -682,14 +740,21 @@ impl Tcb {
     /// `DUP_THRESHOLD - 1` segments' worth arrived beyond it (RFC 6675's
     /// IsLost).
     fn lost_below(&self) -> u32 {
+        // And below what RACK found lost.
+        let rack =
+            if before(self.snd_una, self.rack_lost) && at_or_before(self.rack_lost, self.snd_max) {
+                self.rack_lost
+            } else {
+                self.snd_una
+            };
         let mut above = 0;
         for &(start, end) in self.scoreboard.iter().rev() {
             above += end.wrapping_sub(start) as usize;
             if above > (DUP_THRESHOLD as usize - 1) * self.mss {
-                return start;
+                return latest(start, rack);
             }
         }
-        self.snd_una
+        rack
     }
 
     /// RFC 6675's pipe: bytes thought to be in the network. Those the peer
@@ -748,8 +813,21 @@ impl Tcb {
         if !before(self.high_rxt, top) || !before(self.snd_una, top) {
             return None;
         }
-        let len = (top.wrapping_sub(self.snd_una) as usize).min(self.mss);
-        Some((top.wrapping_sub(len as u32), len))
+        // The last segment as it went, as Linux sends its last skb again;
+        // a full segment back from the top could reach into the one
+        // before it.
+        let start = self
+            .xmits
+            .iter()
+            .rev()
+            .find(|xmit| before(xmit.start, top) && at_or_before(top, xmit.end))
+            .map_or(top.wrapping_sub(self.mss as u32), |xmit| xmit.start);
+        let start = latest(
+            start,
+            latest(self.snd_una, top.wrapping_sub(self.mss as u32)),
+        );
+        let len = top.wrapping_sub(start) as usize;
+        Some((start, len))
     }
 
     /// The segment that sends again what lies at `seq`, at most `len`
@@ -759,6 +837,26 @@ impl Tcb {
         let fin_out = self.fin_seq.filter(|&fin| before(fin, self.snd_max));
         self.retransmitted += 1;
         self.undo_retrans += u32::from(self.undo.is_some());
+        let end = seq.wrapping_add(len as u32);
+        // RACK times what went again; a segment the peer holds whole and
+        // that a resend only overlaps keeps its first sending, or its
+        // SACK would pass for the resend's arrival.
+        let clock = self.clock;
+        let order = self.next_sending();
+        let held: Vec<bool> = self
+            .xmits
+            .iter()
+            .map(|xmit| {
+                self.sacked(xmit.start, xmit.end) >= xmit.end.wrapping_sub(xmit.start) as usize
+            })
+            .collect();
+        for (xmit, held) in self.xmits.iter_mut().zip(held) {
+            if before(xmit.start, end) && before(seq, xmit.end) && !held {
+                xmit.sent = clock;
+                xmit.order = order;
+                xmit.again = true;
+            }
+        }
         if offset < self.send.len() {
             let len = len.min(self.send.len() - offset);
             let payload: Vec<u8> = self.send.range(offset..offset + len).copied().collect();
@@ -858,6 +956,16 @@ impl Tcb {
                 self.retransmitted += 1;
                 self.undo_retrans += u32::from(self.undo.is_some());
             }
+            if !before(seq, self.snd_max) {
+                let order = self.next_sending();
+                self.xmits.push_back(Xmit {
+                    start: seq,
+                    end: self.snd_nxt,
+                    sent: now,
+                    order,
+                    again: false,
+                });
+            }
             if before(self.snd_max, self.snd_nxt) {
                 // New data: time it if nothing else is timed.
                 self.snd_max = self.snd_nxt;
@@ -890,12 +998,195 @@ impl Tcb {
         if waiting && self.rto_at.is_none() {
             self.rto_at = Some(now + self.rto);
         }
+        self.arm_probe(now);
         out
+    }
+
+    /// Arm the tail loss probe (RFC 8985 7.2, Linux's
+    /// `tcp_schedule_loss_probe`): with data in flight, outside recovery
+    /// and with no probe unanswered, two round trips from now (and the
+    /// longest delayed acknowledgement more for a single segment), at the
+    /// latest when the retransmission timer runs out.
+    fn arm_probe(&mut self, now: Duration) {
+        let in_flight = self.data_in_flight();
+        let eligible = self.sack_ok
+            && self.recovery.is_none()
+            && self.tlp_high.is_none()
+            && self.retries == 0
+            && in_flight > 0
+            && matches!(self.state, State::Established | State::CloseWait);
+        let (Some(srtt), true) = (self.srtt, eligible) else {
+            self.pto_at = None;
+            return;
+        };
+        let mut pto = srtt * 2 + MIN_PROBE;
+        if in_flight <= self.mss {
+            pto += WORST_DELAYED_ACK;
+        }
+        let at = now + pto;
+        // No later than the retransmission timer: the probe goes then in
+        // its place, and does not back the timer off.
+        self.pto_at = Some(self.rto_at.map_or(at, |rto| rto.min(at)));
+    }
+
+    /// The probe timeout ran out (Linux's `tcp_send_loss_probe`): one new
+    /// segment if the window has room for one, or else the last segment
+    /// again, so that a lost tail is reported without waiting for the
+    /// retransmission timer.
+    fn probe(&mut self, now: Duration) -> Vec<Segment> {
+        self.pto_at = None;
+        let data_sent = self.data_in_flight();
+        let unsent = self.send.len().saturating_sub(data_sent);
+        let window_end = self.snd_una.wrapping_add(self.snd_wnd);
+        let room = if before(self.snd_nxt, window_end) {
+            window_end.wrapping_sub(self.snd_nxt) as usize
+        } else {
+            0
+        };
+        let mut out = Vec::new();
+        let len = self.mss.min(unsent).min(room);
+        let again = if len > 0 && self.snd_nxt == self.snd_max {
+            let payload: Vec<u8> = self
+                .send
+                .range(data_sent..data_sent + len)
+                .copied()
+                .collect();
+            let seq = self.snd_nxt;
+            out.push(self.segment(seq, ACK | PSH, payload));
+            self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
+            self.snd_max = self.snd_nxt;
+            let order = self.next_sending();
+            self.xmits.push_back(Xmit {
+                start: seq,
+                end: self.snd_nxt,
+                sent: now,
+                order,
+                again: false,
+            });
+            false
+        } else {
+            let top = match self.fin_seq {
+                Some(fin) if self.snd_max == fin.wrapping_add(1) => fin,
+                _ => self.snd_max,
+            };
+            let len = (top.wrapping_sub(self.snd_una) as usize).min(self.mss);
+            if len > 0 {
+                out.extend(self.resend(top.wrapping_sub(len as u32), len));
+            } else {
+                out.extend(self.resend(top, 0));
+            }
+            true
+        };
+        if !out.is_empty() {
+            self.tlp_high = Some((self.snd_max, again));
+            self.rto_at = Some(now + self.rto);
+        }
+        out
+    }
+
+    fn next_sending(&mut self) -> u64 {
+        self.sendings += 1;
+        self.sendings
+    }
+
+    /// RACK (RFC 8985 6.2): what the peer now has tells which segment sent
+    /// latest it holds, and how long that took. `fack` is the end of the
+    /// highest block it reported before.
+    fn rack_update(&mut self, ack: u32, fack: Option<u32>, now: Duration) {
+        let mut newest: Option<(Duration, u64)> = self.rack;
+        let mut reordered = false;
+        for xmit in &self.xmits {
+            let acked = at_or_before(xmit.end, ack);
+            if !acked
+                && self.sacked(xmit.start, xmit.end) < xmit.end.wrapping_sub(xmit.start) as usize
+            {
+                continue;
+            }
+            // A segment sent again may be answered for its first sending:
+            // one that came back sooner than any round trip was (RFC 8985
+            // 6.2 step 1).
+            let rtt = now.saturating_sub(xmit.sent);
+            if xmit.again && self.min_rtt.is_some_and(|min| rtt < min) {
+                continue;
+            }
+            if !xmit.again && fack.is_some_and(|fack| before(xmit.end, fack)) && acked {
+                reordered = true;
+            }
+            if newest.is_none_or(|(_, order)| xmit.order > order) {
+                newest = Some((xmit.sent, xmit.order));
+                self.rack_rtt = rtt;
+            }
+        }
+        self.rack = newest;
+        self.reordering_seen |= reordered;
+    }
+
+    /// RACK's reordering window (RFC 8985 6.2 step 4): none before any
+    /// reordering was seen once loss is clear, else a quarter of the least
+    /// round trip, widened by D-SACKs, at most a smoothed round trip.
+    fn reo_wnd(&self) -> Duration {
+        let sacked = self.sacked(self.snd_una, self.snd_max);
+        if !self.reordering_seen
+            && (self.recovery.is_some() || sacked >= DUP_THRESHOLD as usize * self.mss)
+        {
+            return Duration::ZERO;
+        }
+        let window = self.min_rtt.unwrap_or(Duration::ZERO) / 4 * self.reo_wnd_mult;
+        self.srtt.map_or(window, |srtt| window.min(srtt))
+    }
+
+    /// RACK's loss detection (RFC 8985 6.2 step 5): a segment sent before
+    /// the latest the peer has, and not answered within a round trip and
+    /// the reordering window since, is lost. Whether any newly was; the
+    /// reordering timer runs for those that may yet be.
+    fn rack_detect(&mut self, now: Duration) -> bool {
+        self.rack_at = None;
+        let Some((_, newest)) = self.rack else {
+            return false;
+        };
+        let reo_wnd = self.reo_wnd();
+        let mut lost = false;
+        let mut wait: Option<Duration> = None;
+        let mut lost_again: Option<u32> = None;
+        for xmit in &self.xmits {
+            if xmit.order >= newest
+                || self.sacked(xmit.start, xmit.end) >= xmit.end.wrapping_sub(xmit.start) as usize
+            {
+                continue;
+            }
+            let deadline = xmit.sent + self.rack_rtt + reo_wnd;
+            if deadline > now {
+                wait = Some(wait.map_or(deadline, |wait: Duration| wait.max(deadline)));
+                continue;
+            }
+            if xmit.again {
+                // A retransmission lost too: it goes again.
+                if self.recovery.is_some() && before(xmit.start, self.high_rxt) {
+                    lost_again = Some(lost_again.map_or(xmit.start, |at| {
+                        if before(xmit.start, at) {
+                            xmit.start
+                        } else {
+                            at
+                        }
+                    }));
+                }
+            } else if before(self.rack_lost, xmit.end) {
+                self.rack_lost = xmit.end;
+                lost = true;
+            }
+        }
+        if let Some(start) = lost_again {
+            self.high_rxt = latest(start, self.snd_una);
+            lost = true;
+        }
+        self.rack_at = wait;
+        lost
     }
 
     /// RFC 6298: fold a round-trip sample into the estimate, and the
     /// timeout from it, no shorter than Linux's floor.
     fn sample_rtt(&mut self, rtt: Duration) {
+        self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
         match self.srtt {
             None => {
                 self.srtt = Some(rtt);
@@ -945,6 +1236,13 @@ impl Tcb {
         let bytes = bytes.min(self.send.len());
         self.send.drain(..bytes);
         self.snd_una = ack;
+        while self
+            .xmits
+            .front()
+            .is_some_and(|xmit| at_or_before(xmit.end, ack))
+        {
+            self.xmits.pop_front();
+        }
         if before(self.snd_nxt, ack) {
             self.snd_nxt = ack;
         }
@@ -1002,6 +1300,27 @@ impl Tcb {
         out
     }
 
+    /// What an acknowledgement says of an unanswered probe (Linux's
+    /// `tcp_process_tlp_ack`): new data probed, or the probe's copy
+    /// reported twice, or a bare duplicate acknowledgement, was no loss;
+    /// an acknowledgement beyond a probe sent again means the probe
+    /// repaired a loss, and the window is cut once for it.
+    fn tlp_answered(&mut self, ack: u32, bare_duplicate: bool) {
+        let Some((high, again)) = self.tlp_high else {
+            return;
+        };
+        if before(ack, high) {
+            return;
+        }
+        if !again || bare_duplicate {
+            self.tlp_high = None;
+        } else if before(high, ack) {
+            self.ssthresh = (self.cwnd / 2).max(2 * self.mss);
+            self.cwnd = self.ssthresh;
+            self.tlp_high = None;
+        }
+    }
+
     /// The window is about to be cut: remember it, in case the cut turns
     /// out to be for nothing (Linux's `tcp_init_undo`).
     fn start_undo(&mut self) {
@@ -1015,6 +1334,16 @@ impl Tcb {
     /// was needed; once none was, the cut was for nothing and is undone
     /// (Linux's `tcp_try_undo_dsack`, RFC 3708).
     fn take_dsack(&mut self, start: u32, end: u32) {
+        // Something arrived twice: the network reorders, or we were too
+        // quick (RFC 8985 6.2 step 4).
+        self.reordering_seen = true;
+        self.reo_wnd_mult = (self.reo_wnd_mult + 1).min(16);
+        if let Some((high, true)) = self.tlp_high
+            && at_or_before(end, high)
+        {
+            // The probe's copy arrived as well as the original: no loss.
+            self.tlp_high = None;
+        }
         let Some((marker, cwnd, ssthresh)) = self.undo else {
             return;
         };
@@ -1082,25 +1411,34 @@ impl Tcb {
             }
             None => {
                 let lost = self.sack_ok && self.lost_below() != self.snd_una;
-                if (self.dupacks >= DUP_THRESHOLD || lost)
-                    && before(self.recover, self.snd_una.wrapping_add(1))
-                {
-                    // Fast retransmit (RFC 5681 3.2, RFC 6675 5).
-                    self.start_undo();
-                    let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
-                    self.ssthresh = (in_flight / 2).max(2 * self.mss);
-                    self.recovery = Some(self.snd_max);
-                    self.recover = self.snd_max;
-                    self.timing = None;
-                    self.high_rxt = self.snd_una;
-                    if self.sack_ok {
-                        self.cwnd = self.ssthresh;
-                    } else {
-                        self.cwnd = self.ssthresh + DUP_THRESHOLD as usize * self.mss;
-                        out.extend(self.resend(self.snd_una, self.mss));
-                    }
+                if self.dupacks >= DUP_THRESHOLD || lost {
+                    out.extend(self.enter_recovery());
                 }
             }
+        }
+        out
+    }
+
+    /// Fast retransmit (RFC 5681 3.2, RFC 6675 5), unless this recovery
+    /// already happened for the data in flight.
+    fn enter_recovery(&mut self) -> Vec<Segment> {
+        let mut out = Vec::new();
+        if self.recovery.is_some() || !before(self.recover, self.snd_una.wrapping_add(1)) {
+            return out;
+        }
+        self.start_undo();
+        let in_flight = self.snd_max.wrapping_sub(self.snd_una) as usize;
+        self.ssthresh = (in_flight / 2).max(2 * self.mss);
+        self.recovery = Some(self.snd_max);
+        self.recover = self.snd_max;
+        self.timing = None;
+        self.high_rxt = self.snd_una;
+        self.pto_at = None;
+        if self.sack_ok {
+            self.cwnd = self.ssthresh;
+        } else {
+            self.cwnd = self.ssthresh + DUP_THRESHOLD as usize * self.mss;
+            out.extend(self.resend(self.snd_una, self.mss));
         }
         out
     }
@@ -1373,6 +1711,7 @@ impl Tcb {
             && self.snd_una != self.snd_max
             && self.state != State::SynReceived;
         let sacked_before = self.sacked(self.snd_una, self.snd_max);
+        let fack = self.scoreboard.last().map(|&(_, end)| end);
         // A first block below the acknowledgement, or inside the second,
         // reports a duplicate (RFC 2883 4).
         if self.sack_ok
@@ -1389,6 +1728,9 @@ impl Tcb {
             self.take_sack(&segment.sack);
         }
         let sack_news = self.sacked(self.snd_una, self.snd_max) > sacked_before;
+        if self.sack_ok && (sack_news || before(self.snd_una, ack)) {
+            self.rack_update(ack, fack, now);
+        }
         if before(self.snd_una, ack) {
             let echo = self.peer_timestamp(segment).map(|(_, echo)| echo);
             out.extend(self.acknowledge(ack, echo, now));
@@ -1411,8 +1753,12 @@ impl Tcb {
             self.snd_wl1 = segment.seq;
             self.snd_wl2 = ack;
         }
+        self.tlp_answered(ack, duplicate && !sack_news);
         if duplicate || (sack_news && ack == self.snd_una) {
             out.extend(self.duplicate_ack());
+        }
+        if self.sack_ok && self.rack_detect(now) && self.recovery.is_none() {
+            out.extend(self.enter_recovery());
         }
         if self.state == State::SynReceived && self.snd_una != self.iss {
             self.state = State::Established;
@@ -1569,6 +1915,8 @@ impl Tcb {
             self.time_wait_until,
             self.ack_at,
             self.keepalive_at(),
+            self.rack_at,
+            self.pto_at,
         ]
         .into_iter()
         .flatten()
@@ -1599,6 +1947,13 @@ impl Tcb {
             self.probes += 1;
             let seq = self.snd_una.wrapping_sub(1);
             out.push(self.segment(seq, ACK, Vec::new()));
+        }
+        if self.rack_at.is_some_and(|at| now >= at) && self.rack_detect(now) {
+            out.extend(self.enter_recovery());
+            out.extend(self.output(now));
+        }
+        if self.pto_at.is_some_and(|at| now >= at) {
+            out.extend(self.probe(now));
         }
         let Some(at) = self.rto_at else {
             return out;
@@ -1651,6 +2006,13 @@ impl Tcb {
         self.dupacks = 0;
         self.scoreboard.clear();
         self.high_rxt = self.snd_una;
+        // Everything goes again from here, untimed by RACK; no probe.
+        self.xmits.clear();
+        self.rack = None;
+        self.rack_lost = self.snd_una;
+        self.rack_at = None;
+        self.pto_at = None;
+        self.tlp_high = None;
         match self.state {
             State::SynSent => out.push(self.syn(true, true)),
             State::SynReceived => out.push(self.syn(self.rcv_shift != 0, self.sack_ok)),
@@ -1691,8 +2053,9 @@ mod tests {
     /// Two connections and the link between them. Every `loss`-th segment
     /// is lost (0: none), and A's data segments holding the sequence
     /// numbers in `drop` are lost once. Each way takes `delay`. With
-    /// `reorder`, segments sent together arrive in pairs swapped; with
-    /// `strip_sack`, the link takes out SACK, as from a peer without it.
+    /// `reorder`, segments sent together arrive in pairs swapped (only A's
+    /// with `reorder_one_way`); with `strip_sack`, the link takes out
+    /// SACK, as from a peer without it.
     struct Link {
         a: Tcb,
         b: Tcb,
@@ -1703,6 +2066,7 @@ mod tests {
         drop: Vec<u32>,
         delay: Duration,
         reorder: bool,
+        reorder_one_way: bool,
         strip_sack: bool,
     }
 
@@ -1770,7 +2134,7 @@ mod tests {
                     arrive.push(segment);
                 }
             }
-            if self.reorder {
+            if self.reorder && (from_a || !self.reorder_one_way) {
                 for pair in arrive.chunks_mut(2) {
                     pair.reverse();
                 }
@@ -1790,6 +2154,7 @@ mod tests {
             drop: Vec::new(),
             delay: Duration::ZERO,
             reorder: false,
+            reorder_one_way: false,
             strip_sack: false,
         }
     }
@@ -2133,6 +2498,96 @@ mod tests {
         assert!(transfer(&mut link, &data[..100_000], false) == data[..100_000]);
         assert_eq!(link.a.retransmissions(), (0, 0));
         assert_eq!(link.b.retransmissions(), (0, 0));
+
+        // The sender sees the swap; with a round trip, RACK's window
+        // waits it out.
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.reorder = true;
+            link.reorder_one_way = true;
+            link.delay = Duration::from_millis(10);
+        });
+        assert!(transfer(&mut link, &data, true) == data);
+        assert_eq!(link.a.retransmissions(), (0, 0));
+    }
+
+    #[test]
+    fn a_probe_that_repaired_a_loss_cuts_the_window_once() {
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.delay = Duration::from_millis(20);
+        });
+        let mss = link.a.mss();
+        let warm = pattern(20 * mss);
+        assert!(transfer(&mut link, &warm, true) == warm);
+        let ssthresh = link.a.ssthresh;
+        link.drop = alloc::vec![link.a.snd_nxt.wrapping_add(2 * mss as u32)];
+        let data = pattern(3 * mss);
+        assert!(transfer(&mut link, &data, true) == data);
+        assert_eq!(link.a.retransmissions(), (1, 0));
+        // The probe went again and is answered to its end: the loss is
+        // known once data beyond it is acknowledged (Linux's
+        // `tcp_process_tlp_ack`).
+        assert!(link.a.tlp_high.is_some_and(|(_, again)| again));
+        assert_eq!(link.a.ssthresh, ssthresh);
+        let cwnd = link.a.cwnd;
+        assert!(transfer(&mut link, &data, true) == data);
+        assert!(link.a.tlp_high.is_none());
+        assert!(link.a.ssthresh < cwnd, "{} {cwnd}", link.a.ssthresh);
+    }
+
+    #[test]
+    fn a_resend_times_only_what_the_peer_lacks() {
+        let mut link = connected(0);
+        let now = link.now;
+        let mss = link.a.mss();
+        let (_, out) = link.a.send(&pattern(2 * mss), false, now).unwrap();
+        assert_eq!((out.len(), link.a.xmits.len()), (2, 2));
+        let (first, second) = (link.a.xmits[0], link.a.xmits[1]);
+        link.a.scoreboard.push((second.start, second.end));
+        // A resend reaching into the second segment, which the peer holds.
+        assert!(link.a.resend(first.start, mss + 10).is_some());
+        let (first_after, second_after) = (link.a.xmits[0], link.a.xmits[1]);
+        assert!(first_after.again && first_after.order > second.order);
+        assert!(!second_after.again && second_after.order == second.order);
+    }
+
+    /// On a link with 20 ms each way, after enough data to measure the
+    /// round trip, send `segments` full segments and lose those at these
+    /// indexes once: the retransmissions and timeouts that took.
+    fn short_burst(segments: usize, lost: &[usize]) -> (u64, u64) {
+        let mut link = connected_with(0, &Options::default(), &Options::default(), |link| {
+            link.delay = Duration::from_millis(20);
+        });
+        let mss = link.a.mss();
+        let warm = pattern(20 * mss);
+        assert!(transfer(&mut link, &warm, true) == warm);
+        let (sent, timeouts) = link.a.retransmissions();
+        let base = link.a.snd_nxt;
+        link.drop = lost
+            .iter()
+            .map(|&index| base.wrapping_add((index * mss) as u32))
+            .collect();
+        let data = pattern(segments * mss);
+        assert!(transfer(&mut link, &data, true) == data);
+        assert!(link.drop.is_empty());
+        let (sent_after, timeouts_after) = link.a.retransmissions();
+        (sent_after - sent, timeouts_after - timeouts)
+    }
+
+    #[test]
+    fn rack_finds_a_loss_too_few_duplicates_show() {
+        // Two duplicate acknowledgements are one short of fast retransmit;
+        // the later segments' arrival says the first is lost.
+        assert_eq!(short_burst(3, &[0]), (1, 0));
+        assert_eq!(short_burst(4, &[1]), (1, 0));
+    }
+
+    #[test]
+    fn a_lost_tail_is_probed_for_before_the_timer() {
+        // Nothing after the lost segment arrives to tell of it: the probe
+        // sends it again, in place of the retransmission timer.
+        assert_eq!(short_burst(3, &[2]), (1, 0));
+        assert_eq!(short_burst(1, &[0]), (1, 0));
+        assert_eq!(short_burst(6, &[4, 5]), (2, 0));
     }
 
     #[test]
@@ -2597,6 +3052,9 @@ mod tests {
         let again = link.a.timer(at);
         assert!(link.a.scoreboard.is_empty());
         assert_eq!(again[0].seq, out[0].seq);
+        // And RACK's record: what goes again now is not timed by it.
+        assert!(link.a.xmits.is_empty() && link.a.rack.is_none());
+        assert_eq!(link.a.lost_below(), link.a.snd_una);
         // Its acknowledgement, much later, says nothing of the round trip.
         let late = at + Duration::from_secs(5);
         let acks: Vec<Segment> = again.iter().flat_map(|s| link.b.input(s, late)).collect();
