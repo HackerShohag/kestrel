@@ -702,13 +702,15 @@ impl Vfs {
 
     /// Make a symbolic link at `path` that points at `target`.
     pub fn symlink(&self, start: &Arc<Location>, target: &str, path: &str) -> Result<()> {
-        self.symlink_as(&ROOT, start, target, path)
+        self.symlink_as(&ROOT, start, start, target, path)
     }
 
-    /// [`symlink`](Vfs::symlink) as `creds`.
+    /// [`symlink`](Vfs::symlink) as `creds`. Where a link's target has to
+    /// exist, it is looked up from `cwd`.
     pub fn symlink_as(
         &self,
         creds: &Credentials,
+        cwd: &Arc<Location>,
         start: &Arc<Location>,
         target: &str,
         path: &str,
@@ -717,6 +719,14 @@ impl Vfs {
         let parent = directory.inode.metadata();
         self.writable(parent.device)?;
         creds.check(&parent, WRITE | EXECUTE)?;
+        let find = || {
+            self.resolve_as(creds, cwd, target, true)
+                .map(|found| found.inode.clone())
+        };
+        let object = directory.inode.symlink_object(name, &find);
+        if let Some(linked) = object {
+            return linked.map(|_| ());
+        }
         let inode = directory.inode.symlink(name, target)?;
         let (uid, gid, _) = creds.new_owner(&parent);
         Self::own(&inode, uid, gid)

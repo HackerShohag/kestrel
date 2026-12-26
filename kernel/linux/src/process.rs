@@ -4657,15 +4657,16 @@ impl Process {
             }
             Call::Symlink => {
                 let (target, path) = (self.path(a[0])?, self.path(a[1])?);
+                let cwd = self.cwd();
                 self.vfs
-                    .symlink_as(&self.creds(), &self.cwd(), &target, &path)
+                    .symlink_as(&self.creds(), &cwd, &cwd, &target, &path)
                     .map(|()| 0)
             }
             Call::Symlinkat => {
                 let (target, path) = (self.path(a[0])?, self.path(a[2])?);
                 let base = self.base(a[1], &path)?;
                 self.vfs
-                    .symlink_as(&self.creds(), &base, &target, &path)
+                    .symlink_as(&self.creds(), &self.cwd(), &base, &target, &path)
                     .map(|()| 0)
             }
             Call::Link => {

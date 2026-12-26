@@ -270,6 +270,17 @@ pub trait Inode: Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// In a directory whose links stand for a relation between objects
+    /// (configfs): make a link `name` to what `target` finds. `None` in all
+    /// others, where a link is a text ([`symlink`](Inode::symlink)).
+    fn symlink_object(
+        &self,
+        _name: &str,
+        _target: &dyn Fn() -> Result<Arc<dyn Inode>>,
+    ) -> Option<Result<Arc<dyn Inode>>> {
+        None
+    }
+
     /// Give `inode`, which must be of the same file system, a new name.
     fn link(&self, _name: &str, _inode: &Arc<dyn Inode>) -> Result<()> {
         Err(Errno::ENOTDIR)
