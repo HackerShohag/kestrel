@@ -34,6 +34,16 @@ use crate::tty::{ONLCR, OPOST, Termios};
 /// The device major of serial terminals.
 pub const TTY_MAJOR: u32 = 253;
 
+/// With more unread input than this the port is asked to pause
+/// (`N_TTY_BUF_SIZE` less `TTY_THRESHOLD_THROTTLE`), and with no more than
+/// that threshold to go on.
+const THROTTLE_ABOVE: usize = 4096 - 128;
+const UNTHROTTLE_BELOW: usize = 128;
+
+/// How long closing waits for the output to be sent (Linux's
+/// `closing_wait`).
+const CLOSING_WAIT: kernel::time::Delta = kernel::time::Delta::from_secs(30);
+
 /// What a terminal keeps of its port.
 struct Device {
     port: SpinLock<Option<Arc<UartPort>>>,
@@ -66,6 +76,34 @@ impl Device {
             out.push(byte);
         }
         out
+    }
+}
+
+impl Device {
+    /// How much input waits for readers.
+    fn unread(&self, terminal: &Terminal) -> usize {
+        self.received.lock().len() + terminal.pending()
+    }
+
+    /// Input came: make the port pause if there is enough.
+    fn hold_back(&self, terminal: &Terminal) {
+        if self.unread(terminal) > THROTTLE_ABOVE
+            && let Some(port) = self.port()
+        {
+            port.set_throttled(true);
+            // It may all have been read just before.
+            self.go_on(terminal);
+        }
+    }
+
+    /// Input was read: let the port go on if there is room.
+    fn go_on(&self, terminal: &Terminal) {
+        if let Some(port) = self.port()
+            && port.throttled()
+            && self.unread(terminal) <= UNTHROTTLE_BELOW
+        {
+            port.set_throttled(false);
+        }
     }
 }
 
@@ -146,6 +184,9 @@ fn tty_for(port: &Arc<UartPort>) -> &'static SerialTty {
                 (!received.is_empty()).then(|| received.drain(..).collect())
             });
             terminal.type_bytes(&bytes);
+            // An unfinished line, or one that was thrown away, does not
+            // count: nobody could read it to make room.
+            device.go_on(terminal);
         }
     });
     ttys.push(tty);
@@ -163,10 +204,11 @@ pub fn open(minor: u32) -> Result<Arc<dyn File>> {
     let port = kernel::serial::get(minor).ok_or(Errno::ENXIO)?;
     let tty = tty_for(&port);
     *tty.device.port.lock() = Some(port.clone());
-    let device = tty.device.clone();
+    let (device, terminal) = (tty.device.clone(), tty.terminal);
     port.open(Arc::new(move |bytes: &[u8]| {
         device.received.lock().extend(bytes);
         device.arrived.wake_all();
+        device.hold_back(terminal);
     }))
     .map_err(|error| Errno((-error.to_errno()) as u16))?;
     // Room to write wakes pollers too, not only blocked writers.
@@ -212,17 +254,23 @@ impl SerialFile {
 
 impl Drop for SerialFile {
     fn drop(&mut self) {
+        self.port
+            .wait_until_sent(CLOSING_WAIT, crate::family::interrupted);
         self.port.close();
     }
 }
 
 impl File for SerialFile {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.tty.terminal.read(buffer)
+        let count = self.tty.terminal.read(buffer)?;
+        self.tty.device.go_on(self.tty.terminal);
+        Ok(count)
     }
 
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.tty.terminal.try_read(buffer).ok_or(Errno::EAGAIN)
+        let count = self.tty.terminal.try_read(buffer).ok_or(Errno::EAGAIN)?;
+        self.tty.device.go_on(self.tty.terminal);
+        Ok(count)
     }
 
     /// Wait for room as needed; a signal ends the wait with what was

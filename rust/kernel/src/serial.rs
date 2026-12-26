@@ -20,7 +20,7 @@
 //! Unlike Linux's, the core holds no lock across a call into the driver:
 //! a driver serialises its operations and its interrupt handler itself.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use rust_alloc::collections::VecDeque;
 use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
@@ -29,6 +29,7 @@ use kestrel_core::sync::SpinLock;
 
 use crate::error::{EBUSY, EINVAL, ENODEV, Result};
 use crate::sync::WaitQueue;
+use crate::time::Delta;
 
 /// The transmit buffer's size, Linux's `UART_XMIT_SIZE`.
 pub const UART_XMIT_SIZE: usize = 4096;
@@ -162,6 +163,16 @@ pub trait UartOps: Send + Sync + 'static {
     fn shutdown(&self, port: &UartPort);
     /// New settings; the driver writes back what it could do.
     fn set_termios(&self, port: &UartPort, termios: &mut Ktermios);
+    /// The terminal has room again ([`UartPort::throttled`]); more may be
+    /// handed on.
+    fn unthrottle(&self, port: &UartPort) {
+        let _ = port;
+    }
+    /// Whether what is in the buffer will be sent: not if the other end is
+    /// gone. Closing waits for it only then.
+    fn drains(&self) -> bool {
+        true
+    }
     /// The port's kind, for messages.
     fn port_type(&self) -> &'static str {
         "unknown"
@@ -205,6 +216,8 @@ pub struct UartPort {
     room: WaitQueue,
     rx_count: AtomicU32,
     tx_count: AtomicU32,
+    /// The terminal has more input than it wants.
+    throttled: AtomicBool,
 }
 
 /// The registered ports, and every name a port ever had with its minor.
@@ -261,6 +274,52 @@ impl UartPort {
         let notify = self.state.lock().room_notify.clone();
         if let Some(notify) = notify {
             notify();
+        }
+    }
+
+    /// Whether the terminal asked for a pause. A driver that can make its
+    /// sender wait holds back what it has until
+    /// [`UartOps::unthrottle`]; others need not look.
+    pub fn throttled(&self) -> bool {
+        self.throttled.load(Ordering::Acquire)
+    }
+
+    /// Ask for a pause, or end it: Linux's `tty_throttle` and
+    /// `tty_unthrottle`.
+    pub fn set_throttled(&self, throttled: bool) {
+        let before = self.throttled.swap(throttled, Ordering::AcqRel);
+        if before
+            && !throttled
+            && let Some(ops) = self.ops()
+        {
+            ops.unthrottle(self);
+        }
+    }
+
+    /// Whether this is port `line` of `driver`.
+    pub fn is_of(&self, driver: &'static UartDriver, line: u32) -> bool {
+        core::ptr::eq(self.driver, driver) && self.line == line
+    }
+
+    /// Before the last close: wait until everything is sent, `timeout`
+    /// passes or `give_up` says so (`tty_wait_until_sent`). Returns at once
+    /// while others have the port open.
+    pub fn wait_until_sent(&self, timeout: Delta, mut give_up: impl FnMut() -> bool) {
+        // Not all drivers say when the last byte is out: look often.
+        const STEP_MS: i64 = 10;
+        for _ in 0..timeout.as_millis() / STEP_MS {
+            let done = self.state.lock().opens != 1
+                || self.tx_empty()
+                || !self.ops().is_some_and(|ops| ops.drains())
+                || give_up();
+            if done {
+                return;
+            }
+            let _ = self
+                .room
+                .wait_until_timeout(Delta::from_millis(STEP_MS), || {
+                    self.tx_empty().then_some(())
+                });
         }
     }
 
@@ -338,6 +397,7 @@ impl UartPort {
         }
         self.write_wakeup();
         if last {
+            self.throttled.store(false, Ordering::Release);
             self.state.lock().room_notify = None;
         }
     }
@@ -488,6 +548,7 @@ pub fn add_one_port(
         room: WaitQueue::new(),
         rx_count: AtomicU32::new(0),
         tx_count: AtomicU32::new(0),
+        throttled: AtomicBool::new(false),
     });
     registry.ports.push(port.clone());
     Ok(PortRegistration { port })

@@ -250,6 +250,11 @@ impl LineDiscipline {
         !self.ready.is_empty()
     }
 
+    /// How many bytes readers could have.
+    pub fn pending(&self) -> usize {
+        self.ready.iter().map(Vec::len).sum()
+    }
+
     /// Read into `buffer`: `None` if there is nothing yet (the reader
     /// waits), otherwise how many bytes (0 is end-of-file). Canonical
     /// mode returns at most one line.
@@ -305,6 +310,7 @@ mod tests {
         // Nothing until a line is complete.
         typed(&mut discipline, b"partial");
         assert!(!discipline.readable());
+        assert_eq!(discipline.pending(), 0);
         typed(&mut discipline, b"\x15again\n");
         assert_eq!(read_all(&mut discipline), [b"again\n".to_vec()]);
         typed(&mut discipline, b"two words\x17x\n");
@@ -325,9 +331,11 @@ mod tests {
         assert_eq!(read_all(&mut discipline), [b"\n".to_vec()]);
         // A short buffer takes a line in pieces.
         typed(&mut discipline, b"0123456789\n");
+        assert_eq!(discipline.pending(), 11);
         let mut small = [0; 4];
         assert_eq!(discipline.read(&mut small), Some(4));
         assert_eq!(&small, b"0123");
+        assert_eq!(discipline.pending(), 7);
         assert_eq!(read_all(&mut discipline), [b"456789\n".to_vec()]);
     }
 

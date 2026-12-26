@@ -178,6 +178,11 @@ impl Terminal {
         Ok(())
     }
 
+    /// How many bytes readers could have.
+    pub fn pending(&self) -> usize {
+        self.discipline.lock().pending()
+    }
+
     /// Whether a read would return at once.
     pub fn readable(&self) -> bool {
         self.discipline.lock().readable()

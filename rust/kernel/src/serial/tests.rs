@@ -179,3 +179,93 @@ fn baud_codes_follow_linuxs_table() {
     assert_eq!(tty_get_char_size(CS5), 5);
     assert_eq!(tty_get_char_size(CS8 | PARENB), 8);
 }
+
+/// A port to a host that takes nothing until it is told to, as over USB.
+#[derive(Default)]
+struct Hosted {
+    taking: AtomicBool,
+    there: AtomicBool,
+    unthrottled: AtomicU32,
+}
+
+impl UartOps for Hosted {
+    fn tx_empty(&self, _port: &UartPort) -> bool {
+        true
+    }
+    fn set_mctrl(&self, _port: &UartPort, _mctrl: u32) {}
+    fn get_mctrl(&self, _port: &UartPort) -> u32 {
+        TIOCM_CAR
+    }
+    fn start_tx(&self, port: &UartPort) {
+        let mut data = [0; 64];
+        while self.taking.load(Ordering::Acquire) && port.fifo_out(&mut data) > 0 {}
+    }
+    fn stop_tx(&self, _port: &UartPort) {}
+    fn stop_rx(&self, _port: &UartPort) {}
+    fn startup(&self, _port: &UartPort) -> Result {
+        Ok(())
+    }
+    fn shutdown(&self, _port: &UartPort) {}
+    fn set_termios(&self, _port: &UartPort, _termios: &mut Ktermios) {}
+    fn unthrottle(&self, port: &UartPort) {
+        assert!(!port.throttled(), "told after the change");
+        self.unthrottled.fetch_add(1, Ordering::Relaxed);
+    }
+    fn drains(&self) -> bool {
+        self.there.load(Ordering::Acquire)
+    }
+}
+
+static HOSTED_UART: UartDriver = UartDriver {
+    driver_name: "hosted_uart",
+    dev_name: "ttyHOSTED",
+    nr: 1,
+};
+
+#[test]
+fn a_pause_is_asked_for_and_ended_once() {
+    let ops = Arc::new(Hosted::default());
+    let registration = add_one_port(&HOSTED_UART, 0, ops.clone()).unwrap();
+    let port = registration.port().clone();
+    assert!(port.is_of(&HOSTED_UART, 0) && !port.is_of(&TEST_UART, 0));
+    port.open(Arc::new(|_: &[u8]| {})).unwrap();
+    // The end of a pause nobody asked for says nothing to the driver.
+    port.set_throttled(false);
+    assert_eq!(ops.unthrottled.load(Ordering::Relaxed), 0);
+    port.set_throttled(true);
+    port.set_throttled(true);
+    assert!(port.throttled());
+    port.set_throttled(false);
+    port.set_throttled(false);
+    assert_eq!(ops.unthrottled.load(Ordering::Relaxed), 1);
+    // The next user of the port does not find it paused.
+    port.set_throttled(true);
+    port.close();
+    assert!(!port.throttled());
+
+    // Before the last close: no wait for a host that is gone, or once the
+    // caller gives up; else until the data is out.
+    port.open(Arc::new(|_: &[u8]| {})).unwrap();
+    port.write(b"last words").unwrap();
+    let asked = AtomicU32::new(0);
+    let never = || {
+        asked.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    port.wait_until_sent(Delta::from_secs(30), never);
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "nobody to wait for");
+    ops.there.store(true, Ordering::Release);
+    port.wait_until_sent(Delta::from_secs(30), || {
+        asked.fetch_add(1, Ordering::Relaxed) == 0
+    });
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    assert!(!port.tx_empty());
+    port.wait_until_sent(Delta::from_secs(30), || {
+        // The host begins to take data while the close waits.
+        ops.taking.store(true, Ordering::Release);
+        ops.start_tx(&port);
+        false
+    });
+    assert!(port.tx_empty());
+    port.close();
+}
