@@ -542,7 +542,7 @@ fn pin(slot: NonNull<Header>, generation: u64) -> Option<Pinned> {
 pub struct Loaned<T: Send + Sync + 'static>(RRef<T>);
 
 /// The name of a [`Loaned`] value: a way to look at it for as long as its
-/// owner keeps it. It can be copied and lost freely.
+/// owner keeps it. It can be cloned and lost freely.
 pub struct View<T: Send + Sync + 'static> {
     slot: NonNull<Header>,
     generation: u64,
@@ -557,17 +557,44 @@ unsafe impl<T: Send + Sync + 'static> Sync for View<T> {}
 
 impl<T: Send + Sync + 'static> Clone for View<T> {
     fn clone(&self) -> Self {
-        *self
+        View {
+            slot: self.slot,
+            generation: self.generation,
+            marker: PhantomData,
+        }
     }
 }
-
-impl<T: Send + Sync + 'static> Copy for View<T> {}
 
 impl<T: Send + Sync + 'static> Loaned<T> {
     /// Move `value` to the exchange heap, owned by the calling context as
     /// with [`RRef::try_new`]. Gives it back if there is no memory.
     pub fn try_new(value: T) -> Result<Loaned<T>, T> {
         RRef::try_new(value).map(Loaned)
+    }
+
+    /// Look at the value, as its owner. Panics if the loan has ended with
+    /// the domain it was made in.
+    pub fn with<R>(&self, action: impl FnOnce(&T) -> R) -> R {
+        self.0.with(action)
+    }
+
+    /// End the loan and get the value back. `None` if somebody is looking
+    /// at it right now, who then drops it, or if it is gone.
+    pub fn into_inner(mut self) -> Option<T> {
+        self.close();
+        self.0.take()
+    }
+
+    /// Refuse views from here on, and have the last one that is looking
+    /// drop the value if it is given up meanwhile.
+    fn close(&self) {
+        // SAFETY: the handle's slot is a live header.
+        locked(unsafe { self.0.slot.as_ref() }, |state| {
+            if state.allocated && state.generation == self.0.generation {
+                state.orphaned = true;
+                state.destroy = Some(destroy_value::<T>);
+            }
+        });
     }
 
     /// End the loan without running the value's destructor: for a value
@@ -614,14 +641,7 @@ unsafe fn destroy_value<T: Send + 'static>(slot: NonNull<Header>) {
 
 impl<T: Send + Sync + 'static> Drop for Loaned<T> {
     fn drop(&mut self) {
-        // SAFETY: the handle's slot is a live header.
-        locked(unsafe { self.0.slot.as_ref() }, |state| {
-            if state.allocated && state.generation == self.0.generation {
-                // No view is good from here on.
-                state.orphaned = true;
-                state.destroy = Some(destroy_value::<T>);
-            }
-        });
+        self.close();
         // The handle inside is dropped next. It takes the value if nobody
         // is looking at it, and otherwise leaves it to the last who is.
     }

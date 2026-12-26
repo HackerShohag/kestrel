@@ -40,7 +40,7 @@ pub mod console;
 pub mod cpu;
 #[cfg(target_os = "none")]
 pub mod dma;
-#[cfg(target_os = "none")]
+#[cfg_attr(not(target_os = "none"), path = "exchange_host.rs")]
 pub mod exchange;
 #[cfg(target_os = "none")]
 pub mod io;
