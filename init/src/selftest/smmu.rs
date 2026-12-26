@@ -2,11 +2,11 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! Self-tests of the phone's SMMU (Arm's MMU-500). The core keeps two
-//! devices running behind it with their addresses chosen before it was on:
-//! its USB console and the display the boot loader left scanning out of
-//! the framebuffer. Each reaches its memory, and only that, through a
-//! space of the core's; neither may fault. Elsewhere there is no MMU-500
+//! Self-tests of the phone's SMMU (Arm's MMU-500). Two devices run behind
+//! it all the time: the display, which the boot loader left scanning out
+//! of the framebuffer and which reaches that, and only that, through a
+//! space of the core's, and the USB controller, through its driver's
+//! space; neither may fault. Elsewhere there is no MMU-500
 //! and those tests say so. The buffer test runs wherever DMA does; on the
 //! phone, whose SMMU does not snoop the caches, it goes through the
 //! uncached pages. The last test makes a serial engine read memory it
@@ -27,10 +27,11 @@ use kestrel_qcom_soc::qcom_geni_se::{
     TX_RESET_DONE, TX_SBE, XferMode,
 };
 
-/// The phone's streams for the core's devices (`iommus` in sdm845.dtsi):
-/// the first USB controller, and the display controller's two.
-const CORE_DEVICES: [(&str, Stream); 3] = [
-    ("the USB console", Stream { id: 0x740, mask: 0 }),
+/// Streams of the phone that are in use all the time (`iommus` in
+/// sdm845.dtsi): the first USB controller's, which carries the console, and
+/// the display controller's two, which the core keeps.
+const BUSY_DEVICES: [(&str, Stream); 3] = [
+    ("the USB controller", Stream { id: 0x740, mask: 0 }),
     (
         "the display",
         Stream {
@@ -58,10 +59,10 @@ fn have_smmu() -> bool {
     true
 }
 
-/// The SMMU recorded no fault from the core's own devices since boot; any
+/// The SMMU recorded no fault from the devices in use since boot; any
 /// other fault (a device the boot loader left running, now blocked) is
 /// listed.
-pub fn core_devices_do_not_fault() -> Result<(), String> {
+pub fn busy_devices_do_not_fault() -> Result<(), String> {
     if !have_smmu() {
         return Ok(());
     }
@@ -79,7 +80,7 @@ pub fn core_devices_do_not_fault() -> Result<(), String> {
             id: fault.requester,
             mask: 0,
         };
-        if let Some((device, _)) = CORE_DEVICES.iter().find(|(_, held)| held.overlaps(stream)) {
+        if let Some((device, _)) = BUSY_DEVICES.iter().find(|(_, held)| held.overlaps(stream)) {
             return Err(alloc::format!(
                 "{device} faulted at {:#x} (stream {:#x})",
                 fault.address,

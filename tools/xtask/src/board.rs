@@ -33,9 +33,6 @@ pub struct Board {
     /// Device tree sources of Kestrel's own included after it, under the
     /// same directory: what Kestrel needs that Linux's tree does not say.
     dtsi: &'static [&'static str],
-    /// One more, last, when the USB debug console is built in
-    /// (`CONFIG_USB_CONSOLE`).
-    usb_console_dtsi: Option<&'static str>,
     /// What the root of its device tree must be compatible with.
     compatible: &'static str,
     cpus: usize,
@@ -57,7 +54,6 @@ pub const BOARDS: &[Board] = &[Board {
     name: "oneplus-enchilada",
     dts: "qcom/sdm845-oneplus-enchilada",
     dtsi: &["qcom/sdm845-oneplus-enchilada-kestrel.dtsi"],
-    usb_console_dtsi: Some("qcom/sdm845-oneplus-enchilada-usbcon.dtsi"),
     compatible: "oneplus,enchilada",
     cpus: 8,
     ram_base: 0x8000_0000,
@@ -384,7 +380,6 @@ pub fn package(
     kernel: &Path,
     cmdline: &str,
     initramfs: &Path,
-    usb_console: bool,
 ) -> Result<PathBuf> {
     let base = root.join("arch/arm64/boot/dts").join(board.dts);
     let source = base.with_extension("dts");
@@ -396,8 +391,6 @@ pub fn package(
     let extra: Vec<PathBuf> = board
         .dtsi
         .iter()
-        .copied()
-        .chain(board.usb_console_dtsi.filter(|_| usb_console))
         .map(|dtsi| root.join("arch/arm64/boot/dts").join(dtsi))
         .collect();
     let mut text = preprocess(root, &source, &extra)?;

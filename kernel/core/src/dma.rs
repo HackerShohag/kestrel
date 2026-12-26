@@ -926,9 +926,8 @@ impl Drop for DmaBuffer {
 }
 
 /// A space of the core's own whose IO addresses are physical addresses,
-/// for devices whose addresses were chosen without the IOMMU: the core's
-/// USB console, which hands its controller the frames it allocated, and a
-/// display the boot loader left scanning out of the framebuffer. It maps
+/// for a device whose addresses were chosen without the IOMMU: a display
+/// the boot loader left scanning out of the framebuffer. It maps
 /// only what the core maps in it, and its streams are the core's: no
 /// [`DmaMaster`] can claim them. Dropping it blocks them and destroys the
 /// space.
@@ -961,24 +960,6 @@ impl IdentitySpace {
             generation,
             streams,
         })
-    }
-
-    /// The space for the streams of device tree node `node` on the IOMMU
-    /// the core drives: `Ok(None)` if the IOMMU does not see the device (its
-    /// requests need no mapping), `Err` if they would but there is no
-    /// space for them. For the USB console, which only AArch64 has.
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn for_node(node: &crate::fdt::Node) -> Result<Option<IdentitySpace>, IoError> {
-        let (Some(iommu), Some(tree)) = (iommu::phandle(), crate::boot::device_tree()) else {
-            return Ok(None);
-        };
-        let streams = streams_of(&tree, node, iommu).ok_or(IoError::BadRange)?;
-        if streams.is_empty() {
-            return Ok(None);
-        }
-        IdentitySpace::new(streams)
-            .map(Some)
-            .ok_or(IoError::OutOfMemory)
     }
 
     /// Let the streams reach the `len` bytes at physical address `paddr`

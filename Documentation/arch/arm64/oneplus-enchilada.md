@@ -41,10 +41,10 @@ Value 1 is a press, 0 a release; the alert slider reports its position (`ABS_SND
 
 ## A shell
 
-With `usbcon rdinit=/bin/sh` on the command line the kernel starts BusyBox's shell on the USB console (below) instead of running the self-test:
+With `console=ttyGS0 rdinit=/bin/sh` on the command line the kernel starts BusyBox's shell on the USB console (below) instead of running the self-test:
 
 ```
-cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=30,bootloader usbcon rdinit=/bin/sh"
+cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=30,bootloader console=ttyGS0 rdinit=/bin/sh"
 fastboot boot target/boards/oneplus-enchilada/boot.img
 picocom /dev/ttyACM0
 ```
@@ -110,21 +110,29 @@ Once (2026-11-30) the boot loader answered `fastboot boot` with `FAILED (remote:
 
 ## No serial console
 
-The phone has a debug UART (GENI, `uart9` in the device tree). Its driver (milestone 5.7) makes it a terminal for programs, but the kernel console does not use it: the core's own serial console only drives PL011s, and this one's clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen and the USB console are the consoles. It scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen.
+The phone has a debug UART (GENI, `uart9` in the device tree). Its driver (milestone 5.7) makes it a terminal for programs, and `console=ttyMSM0,115200n8` puts the kernel console on it once the drivers have started. Before that nothing uses it: the core's own serial console only drives PL011s, and this one's clock may be off when the boot loader hands over, and on this chip touching the registers of a peripheral without a clock hangs the bus. The screen and the USB console are the consoles. The screen scrolls like a terminal: when the text reaches the bottom, every line moves up and the new line is written at the bottom. The framebuffer is mapped write-combining and the console keeps a copy of the screen in ordinary memory, so a scroll costs one write of the screen. Whoever prints waits for that: about 7 ms a line once the screen is full.
 
-## Console over USB serial (temporary)
+## Console over USB serial
 
-`CONFIG_USB_CONSOLE` (on in this board's defconfig) makes the phone a USB serial device (CDC-ACM, `1209:0001`): plugged into a computer, the kernel console appears on `/dev/ttyACM0` (`cat /dev/ttyACM0`, or `screen /dev/ttyACM0`; the user needs to be in the `uucp` or `dialout` group). Everything printed since boot is kept until the computer opens the device, up to 64 KiB. On the computer it shows up with the device tree's model as its product, manufacturer "Kestrel", and the phone's own serial number, the one `fastboot devices` lists, from the boot loader's `androidboot.serialno`. All are read at boot, as the kernel finds them. While the phone's `dtbo` partition holds OnePlus's overlay, the boot loader overwrites the tree's model "OnePlus 6" with the overlay's, so the product reads "Qualcomm Technologies, Inc. SDM845 v2.1 MTP PVT", as it would under Linux; without that overlay it reads "OnePlus 6".
+`CONFIG_USB_G_SERIAL` (on in this board's defconfig) makes the phone a USB serial device, as Linux's `g_serial` does (CDC-ACM, `0525:a4a7`): `/dev/ttyGS0` on the phone is `/dev/ttyACM0` on the computer it is plugged into (`ttyACM1` if another program still holds `ttyACM0`). With `console=ttyGS0` on the command line the kernel console is on that port:
 
-What is typed on the computer reaches the kernel's console as input, so a shell runs on it ("A shell" above).
+```
+cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300,bootloader console=ttyGS0"
+fastboot boot target/boards/oneplus-enchilada/boot.img
+picocom /dev/ttyACM0
+```
 
-It is a debugging aid, in the trusted core (`kernel/core/src/usbcon.rs`) by exception: the USB controller does DMA, and the kernel does not drive this phone's IOMMU yet. It goes once real drivers exist.
+The user needs to be in the `uucp` or `dialout` group. Lines end in carriage return and line feed, as a terminal program wants them; `cat` shows an empty line after each. What was printed before the computer opens the device is kept for it, the last 64 KiB; if more was printed, the console says how many bytes are lost. What is typed reaches the kernel's console as input, so a shell runs on it ("A shell" above). A program on the phone may open `/dev/ttyGS0` too; what is typed goes to it until it closes the port.
 
-What the boot loader leaves behind, as read on one phone: the USB power domain and the controller's clocks on (the USB 3 PHY's `com_aux` clock off), the DWC3 core (version 3.00a) configured for device mode but stopped, with its event buffer still pointing into ordinary RAM. The console resets it and runs at high speed only.
+On the computer the phone shows up with the device tree's model as its product, manufacturer "Kestrel", and the phone's own serial number, the one `fastboot devices` lists, from the boot loader's `androidboot.serialno`. All are read at boot, as the kernel finds them. While the phone's `dtbo` partition holds OnePlus's overlay, the boot loader overwrites the tree's model "OnePlus 6" with the overlay's, so the product reads "Qualcomm Technologies, Inc. SDM845 v2.1 MTP PVT", as it would under Linux; without that overlay it reads "OnePlus 6".
 
-What it takes, as found on one phone: the USB 2 PHY is left powered down (the console powers it up, trusting the boot loader's tuning and supplies), and the SMMU faults every stream it has no entry for, which the firmware treats as fatal: the first try took the phone into Qualcomm's crash-dump mode (`05c6:900e`; hold power and volume down to leave it). The console gives the USB stream (`0x740`) an entry; the hypervisor turns a written bypass into fault, so, as Linux does, it goes through a spare context bank with translation off. Because a mistake here takes the phone down, the controller only starts with `usbcon` on the command line: `cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300 usbcon"`.
+Three things to know when it stays silent:
 
-State: works. The phone enumerates as a USB serial device (`1209:0001`), and the whole run, from the first line to `KESTREL-SELFTEST: PASS`, arrives on `/dev/ttyACM0`; everything printed before the computer opens the device is kept for it (64 KiB). Open the device that appears, which may be `ttyACM1` if another program still holds `ttyACM0`. The console waits on the controller's interrupt and needs no timer, so it leaves idle CPUs idle.
+- The port works once the drivers have started. A kernel that stops before that shows why on the screen only.
+- A panic's message goes to the screen only: sending over USB takes a task, and none runs after a panic. `panic=30` restarts the phone then.
+- When a program on the computer opens the port, Linux echoes what arrives until the program turns that off, so a few words of the log can come back as if typed. A shell answers them with "not found".
+
+It is made of safe drivers, translated from Linux: the QUSB2 PHY with its calibration fuse (`qfprom`), Qualcomm's glue and the DWC3 controller (version 3.00a) at high speed, and the serial gadget. The boot loader leaves the controller configured for device mode but stopped, and the PHY powered down; the drivers reset both and take nothing over. The controller's DMA goes through the SMMU (stream `0x740`), into its driver's buffers and nothing else. On one phone, 20 MiB written to `/dev/ttyGS0` arrive at 24.8 MB/s.
 
 ## Where the numbers come from
 
@@ -137,7 +145,6 @@ State: works. The phone enumerates as a USB serial device (`1209:0001`), and the
 - `sdm845-oneplus-enchilada.dts` and the files it includes (`sdm845-oneplus-common.dtsi`, `sdm845.dtsi`, `sdm845-wcd9340.dtsi`, `pm8998.dtsi`, `pmi8998.dtsi`, and the headers under `include/dt-bindings/`): Linux 7.3.5's own files, unchanged (listed in `FROM-LINUX`), so that every device of the phone is described as Linux describes it. `cargo xtask bootimg` runs them through `cpp` and `dtc`, as Linux's build does, and adds the overlay sink.
 - `sdm845-oneplus-enchilada.overlay-labels`: the labels the phone's overlays refer to.
 - `sdm845-oneplus-enchilada-kestrel.dtsi`: Kestrel's own, always included. It names the panel's supplies (`vreg_l14a_1p88`, `panel_vci_3v3`, `panel_vddi_poc_1p8`) on the `simple-framebuffer` node, whose driver then holds them on: the panel has no driver, and the late regulator cleanup would otherwise turn them off 30 s after boot and blank the screen.
-- `sdm845-oneplus-enchilada-usbcon.dtsi`: Kestrel's own, included last and only when `CONFIG_USB_CONSOLE` is set. It adds the USB controller's two shared root clock generators to the clock controller's `protected-clocks`, so that its driver does not park them on the crystal under the running USB console, and the controller's and its USB 2 PHY's clocks, which no driver holds, so that the late clock cleanup leaves them on. It goes with the console.
 - `arch/arm64/configs/oneplus-enchilada_defconfig`: the phone's configuration.
 - `tools/xtask/src/board.rs`: packaging, the overlay sink, the device tree check.
 - `drivers/fbcon`: the console on the framebuffer.

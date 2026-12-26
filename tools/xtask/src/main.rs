@@ -146,8 +146,6 @@ struct Options {
     /// Where the kernel's build script reads the configuration.
     config_file: Option<PathBuf>,
     selftest: bool,
-    /// Whether the USB debug console is built in (`CONFIG_USB_CONSOLE`).
-    usb_console: bool,
     /// Features of the kernel's crates that the configuration turns on.
     features: Vec<&'static str>,
     smp: u32,
@@ -318,7 +316,6 @@ impl Default for Options {
             machine: None,
             config_file: None,
             selftest: true,
-            usb_console: false,
             features: Vec::new(),
             smp: 4,
             timeout: TEST_TIMEOUT,
@@ -382,7 +379,6 @@ fn configure(root: &Path, options: &mut Options) -> Result<()> {
     }
     options.release = !setup.config.enabled("DEBUG_KERNEL");
     options.selftest = setup.config.enabled("SELFTEST");
-    options.usb_console = setup.config.enabled("USB_CONSOLE");
     options.features = FEATURES
         .iter()
         .filter(|(option, _)| setup.config.enabled(option))
@@ -525,7 +521,7 @@ fn build(options: &Options) -> Result<PathBuf> {
             return Ok(flat);
         };
         let cmdline = options.cmdline.as_deref().unwrap_or("");
-        let image = board::package(&root, board, &flat, cmdline, &initrd, options.usb_console)?;
+        let image = board::package(&root, board, &flat, cmdline, &initrd)?;
         println!("xtask: boot image for {}: {}", board.name, image.display());
         println!("xtask: command line: {cmdline:?}");
         println!("xtask: to try it: fastboot boot {}", image.display());

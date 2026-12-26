@@ -456,8 +456,8 @@ const TESTS: &[(&str, Test)] = &[
         usb::the_serial_gadget_is_on_the_controller,
     ),
     (
-        "dma: the core's devices reach their memory through the SMMU",
-        smmu::core_devices_do_not_fault,
+        "dma: the display and USB reach their memory through the SMMU",
+        smmu::busy_devices_do_not_fault,
     ),
     (
         "dma: buffers read back, and come back zeroed",

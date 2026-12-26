@@ -68,8 +68,6 @@ fn main() {
         Err(error) => kestrel_core::warn!("no console on the framebuffer: {error:?}"),
     }
     report_memory();
-    #[cfg(CONFIG_USB_CONSOLE)]
-    start_usb_console();
     // Files get their times from the wall clock.
     kestrel_vfs::inode::set_clock(kestrel_linux::process::wall_clock);
     rootfs::mount();
@@ -133,75 +131,6 @@ fn main() {
         }
     }
     power::exit(code)
-}
-
-/// Make the phone a USB serial device and keep it answering (temporary,
-/// see `CONFIG_USB_CONSOLE`).
-#[cfg(CONFIG_USB_CONSOLE)]
-fn start_usb_console() {
-    use kestrel_core::usbcon;
-    // A mistake here takes the phone down (its first DMA without an SMMU
-    // entry did): only when asked on the command line.
-    if option("usbcon").is_none() {
-        return;
-    }
-    // Behind an SMMU the core drives, the controller gets a space of its
-    // own (`usbcon::init`); otherwise it is let through untranslated.
-    let opened = if kestrel_core::dma::available() {
-        Ok(())
-    } else {
-        usbcon::open_stream().map(drop)
-    };
-    // Kestrel's device on the machine the device tree names, as the kernel
-    // finds it, with the serial number the boot loader passes (Android's
-    // do, as `androidboot.serialno`).
-    let model = boot::device_tree()
-        .and_then(|tree| tree.root())
-        .and_then(|root| root.string("model"));
-    let names = usbcon::Names {
-        manufacturer: NAME,
-        product: model,
-        serial: option("androidboot.serialno="),
-    };
-    if let Err(why) = opened.and_then(|()| usbcon::init(&names)) {
-        kestrel_core::warn!("no console over USB serial: {why}");
-        return;
-    }
-    info!("console over USB serial: plug the phone in, use /dev/ttyACM0");
-    let poller = kestrel_sched::spawn("usb console", || {
-        // The controller interrupts when it has events, and whoever prints
-        // starts sending (`usbcon::feed`): no timer, so an idle console
-        // leaves the CPUs idle.
-        let line = usbcon::interrupt()
-            .and_then(|(number, level)| kestrel_core::irq::IrqLine::spi(number, level).ok());
-        if line.is_some() {
-            usbcon::unmask_interrupt();
-        }
-        let mut typed = [0u8; 64];
-        loop {
-            let busy = usbcon::poll();
-            // What the host typed goes to the console's terminal, as the
-            // serial console's input does (`kestrel_linux::console`).
-            loop {
-                let count = usbcon::read_input(&mut typed);
-                if count == 0 {
-                    break;
-                }
-                kestrel_linux::console::console().type_bytes(&typed[..count]);
-            }
-            match &line {
-                Some(line) => {
-                    line.wait();
-                }
-                // Without the line: often while there is work, seldom
-                // while there is none.
-                None => kestrel_sched::sleep(Duration::from_millis(if busy { 2 } else { 100 })),
-            }
-        }
-    });
-    if poller.is_none() {
-        kestrel_core::warn!("console over USB serial: no task to run it");
-    }
 }
 
 /// Run the self-test and say how it went.
