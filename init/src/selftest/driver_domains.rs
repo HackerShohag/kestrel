@@ -15,7 +15,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use kernel::isolation::domains;
-use kestrel_blk::{BLOCK_SIZE, Disk, Operation, Request};
+use kestrel_blk::{BLOCK_SIZE, Disk, Operation, Request, Span};
+use kestrel_core::mm::pinned::PinnedPages;
+use kestrel_core::mm::vm::UFrame;
 use kestrel_core::sync::SpinLock;
 use kestrel_domain::inject::{self, Injected, Stale};
 use kestrel_domain::{Domain, Policy};
@@ -141,8 +143,57 @@ fn pattern(round: u32, block: u64) -> u8 {
     (round as u8).wrapping_mul(31).wrapping_add(block as u8) | 1
 }
 
+/// Whether the blocks of `bytes` are what `round` wrote to the area.
+fn check_blocks(bytes: &[u8], round: u32) -> Result<(), String> {
+    for (block, bytes) in (0..).zip(bytes.chunks(BLOCK_SIZE)) {
+        let expected = pattern(round, block);
+        check!(
+            bytes.iter().all(|&byte| byte == expected),
+            "round {}: block {} reads as {:#x}, not {:#x}",
+            round,
+            block,
+            bytes[0],
+            expected
+        );
+    }
+    Ok(())
+}
+
+/// Read the first `area` blocks of the area, which `round` wrote, into a
+/// program's pages in place, and write another pattern from there.
+fn use_disk_in_place(disk: &Disk, round: u32, area: u64) -> Result<(), String> {
+    if disk.max_blocks_in_place() == 0 {
+        return Ok(());
+    }
+    let error = |what: &'static str| move |error| alloc::format!("{what} in place: {error:?}");
+    let len = area as usize * BLOCK_SIZE;
+    // Not from the start of a page.
+    let frames = (0..=area)
+        .map(|_| UFrame::alloc_zeroed())
+        .collect::<Option<Vec<_>>>()
+        .ok_or("out of memory")?;
+    let pages = PinnedPages::new(frames, true);
+    let span = Span::new(pages, 512, len).map_err(error("a span"))?;
+    disk.transfer(false, AREA_START, &span)
+        .map_err(error("a read"))?;
+    let mut bytes = alloc::vec![0; len];
+    span.read(0, &mut bytes);
+    check_blocks(&bytes, round)?;
+    let other = round + 100;
+    for (block, bytes) in (0..).zip(bytes.chunks_mut(BLOCK_SIZE)) {
+        bytes.fill(pattern(other, block));
+    }
+    span.write(0, &bytes);
+    disk.transfer(true, AREA_START, &span)
+        .map_err(error("a write"))?;
+    let bytes = disk
+        .read(AREA_START, area as usize)
+        .map_err(error("a read"))?;
+    check_blocks(&bytes, other)
+}
+
 /// Write the first `area` blocks of the area by `round`'s pattern, in
-/// requests of several sizes, and read them back.
+/// requests of several sizes, and read them back; then in place.
 fn use_disk(disk: &Disk, round: u32, area: u64) -> Result<(), String> {
     let error = |what: &'static str| move |error| alloc::format!("{what}: {error:?}");
     let mut pending = Vec::new();
@@ -167,18 +218,8 @@ fn use_disk(disk: &Disk, round: u32, area: u64) -> Result<(), String> {
     let bytes = disk
         .read(AREA_START, area as usize)
         .map_err(error("a read"))?;
-    for (block, bytes) in (0..area).zip(bytes.chunks(BLOCK_SIZE)) {
-        let expected = pattern(round, block);
-        check!(
-            bytes.iter().all(|&byte| byte == expected),
-            "round {}: block {} reads as {:#x}, not {:#x}",
-            round,
-            block,
-            bytes[0],
-            expected
-        );
-    }
-    Ok(())
+    check_blocks(&bytes, round)?;
+    use_disk_in_place(disk, round, area)
 }
 
 /// The disk's driver fails in every way there is while a task writes

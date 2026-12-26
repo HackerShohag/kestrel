@@ -18,5 +18,6 @@ doctest = false
 kernel.workspace = true
 
 [dev-dependencies]
+kestrel-core.workspace = true
 kestrel-blk.workspace = true
 kestrel-vfs.workspace = true

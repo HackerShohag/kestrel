@@ -32,7 +32,7 @@ use kernel::block::SECTOR_SHIFT;
 use kernel::block::mq::gen_disk::{GenDisk, GenDiskBuilder};
 use kernel::block::mq::{Operations, ReqOp, Request, TagSet};
 use kernel::device::Core;
-use kernel::dma::Coherent;
+use kernel::dma::{self, Coherent, Mapped};
 use kernel::error::code::{EBUSY, EINVAL, EIO, ENOMEM, ENOSPC, EOPNOTSUPP};
 use kernel::ida::Ida;
 use kernel::prelude::*;
@@ -102,6 +102,9 @@ const OUT_HDR_LEN: usize = 16;
 // (4K aliasing): a 1 MiB copy then ran at about 2.7 GB/s and made direct
 // 1 MiB writes slower than Linux's. The device sees the same chain either
 // way: header, data, status.
+//
+// The data of a direct I/O is not in the buffer: the device has it where the
+// program keeps it.
 
 /// Where the out header is in a request's buffer.
 fn header_at(data_len: usize) -> usize {
@@ -127,12 +130,18 @@ static VD_INDEX_IDA: Ida = Ida::new();
 /// next ones.
 const POOL_BYTES: usize = 8 << 20;
 
+/// Data shorter than this is copied even if the device could have it where
+/// it is: having the IOMMU forget a mapping costs more. It is the short end
+/// of a transfer that was split to the queue's limits.
+const MIN_MAPPED: usize = 64 << 10;
+
 /// DMA buffers of finished requests, still mapped for the device, kept
 /// for the next requests of the same size: allocating, zeroing, mapping
 /// and, after the request, unmapping and flushing the IOMMU for each one
 /// costs more than the transfer of a small one. Kestrel's alone: Linux
-/// maps the request's own pages instead, which Kestrel's devices may not
-/// reach. A buffer the device has had holds only this disk's data.
+/// maps the request's own pages instead, which Kestrel's devices reach
+/// only if they are a program's ([`Request::map_data`]). A buffer the
+/// device has had holds only this disk's data.
 struct BufferPool {
     free: SpinLock<(Vec<Coherent<[u8]>>, usize)>,
 }
@@ -213,9 +222,10 @@ impl kernel::block::Memory for Buffer {
 /// A request the device has: its buffer, and the request to end.
 struct VirtblkReq {
     rq: ARef<Request<VirtioBlk>>,
-    /// Header, data (or a discard's range) and status, in that order.
+    /// The data (or a discard's range) unless the device has that where
+    /// the request keeps it, then header and status.
     buffer: Buffer,
-    /// How long the data part is.
+    /// How long the data part of the buffer is.
     data_len: usize,
 }
 
@@ -297,7 +307,14 @@ fn virtblk_setup_discard_write_zeroes(
 
 /// Fill the out header, and the data or range the device reads (Linux's
 /// `virtblk_setup_cmd`): whether the device reads the data part.
-fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Result<bool> {
+///
+/// `data_len` is how long the data part of `buffer` is: 0 if the device has
+/// the data where it is.
+fn virtblk_setup_cmd(
+    req: &Request<VirtioBlk>,
+    buffer: &Coherent<[u8]>,
+    data_len: usize,
+) -> Result<bool> {
     let mut unmap = false;
     let (kind, sector, out) = match req.op() {
         ReqOp::Read => (VIRTIO_BLK_T_IN, req.sector(), false),
@@ -313,28 +330,34 @@ fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Resul
     header[0..4].copy_from_slice(&kind.to_le_bytes());
     // ioprio stays 0: Kestrel's requests have no priorities.
     header[8..16].copy_from_slice(&sector.to_le_bytes());
-    buffer.write_bytes(header_at(virtblk_data_len(req)), &header)?;
+    buffer.write_bytes(header_at(data_len), &header)?;
     match req.op() {
         ReqOp::Discard | ReqOp::WriteZeroes => {
             virtblk_setup_discard_write_zeroes(req, buffer, unmap)?
         }
+        ReqOp::Write if data_len == 0 => {}
         ReqOp::Write => req.with_data(|bytes| buffer.write_bytes(0, bytes))??,
         ReqOp::Read | ReqOp::Flush => {}
     }
     Ok(out)
 }
 
-/// The data of a request as segments of at most `max_segment_size`.
+/// The `bytes` bytes of a request's data as segments of at most
+/// `max_segment_size`: in `buffer`, or where the request has them.
 fn virtblk_map_data(
     queues: &VirtioBlkQueues,
     buffer: &Coherent<[u8]>,
+    mapped: Option<Mapped>,
     bytes: usize,
 ) -> Result<Vec<Sg>> {
     let mut sgs = Vec::new();
     let mut at = 0;
     while at < bytes {
         let len = (bytes - at).min(queues.max_segment_size as usize);
-        sgs.push(Sg::new(buffer, at, len)?);
+        sgs.push(match &mapped {
+            Some(data) => Sg::mapped(data, at, len)?,
+            None => Sg::new(buffer, at, len)?,
+        });
         at += len;
     }
     if sgs.len() > queues.max_segments as usize {
@@ -375,7 +398,7 @@ fn virtblk_request_done(vbr: VirtblkReq) {
         .read_bytes(status_at(bytes), &mut status)
         .and_then(|()| virtblk_result(status[0]));
     let VirtblkReq { rq, buffer, .. } = vbr;
-    if result.is_ok() && rq.op() == ReqOp::Read {
+    if result.is_ok() && rq.op() == ReqOp::Read && bytes > 0 {
         // The data stays where the device put it, and goes to the reader
         // with the buffer.
         result = rq.lend_data(alloc::sync::Arc::new(buffer), 0);
@@ -423,14 +446,20 @@ impl Operations for VirtioBlk {
     ) -> Result {
         let qid = rq.hw_queue() as usize;
         let vq = queues.vqs.get(qid).ok_or(EIO)?;
-        let data_len = virtblk_data_len(&rq);
+        let bytes = virtblk_data_len(&rq);
+        let mapped = if bytes >= MIN_MAPPED {
+            rq.map_data(queues.vdev.dma())
+        } else {
+            None
+        };
+        let data_len = if mapped.is_some() { 0 } else { bytes };
         let size = (OUT_HDR_LEN + data_len + 1).next_multiple_of(4096);
         let buffer = BufferPool::get(&queues.pool, &queues.vdev, size)?;
         // A kept buffer has the last request's status: the device writes
         // this one's, and until it does the request has failed.
         buffer.write_bytes(status_at(data_len), &[0xff])?;
-        let out = virtblk_setup_cmd(&rq, &buffer)?;
-        let data = virtblk_map_data(&queues, &buffer, data_len)?;
+        let out = virtblk_setup_cmd(&rq, &buffer, data_len)?;
+        let data = virtblk_map_data(&queues, &buffer, mapped, bytes)?;
         let tag = rq.tag() as usize;
         let vbr = VirtblkReq {
             rq,
@@ -564,6 +593,10 @@ struct Limits {
     max_segments: u32,
     max_hw_sectors: u32,
     max_segment_size: u32,
+    /// Of data the device has where the program keeps it: no longer than
+    /// one mapping. Data that is copied shares its buffer with the header
+    /// and the status, so there is less of it (`max_hw_sectors`).
+    max_mapped_size: usize,
     logical_block_size: u32,
     physical_block_size: u32,
     max_hw_discard_sectors: u32,
@@ -635,6 +668,11 @@ fn virtblk_read_limits(vdev: &Device<Core<'_>>) -> Limits {
         max_segments: sg_elems,
         max_hw_sectors,
         max_segment_size: max_size,
+        max_mapped_size: if dma::maps_in_place() {
+            max_dma_size.min((max_size as usize).saturating_mul(sg_elems as usize))
+        } else {
+            0
+        },
         logical_block_size,
         physical_block_size,
         max_hw_discard_sectors,
@@ -736,6 +774,7 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
         .max_segments(lim.max_segments)
         .max_hw_sectors(lim.max_hw_sectors)
         .max_segment_size(lim.max_segment_size)
+        .max_mapped_size(lim.max_mapped_size)
         .max_hw_discard_sectors(lim.max_hw_discard_sectors)
         .discard_granularity(lim.discard_granularity)
         .max_write_zeroes_sectors(lim.max_write_zeroes_sectors)

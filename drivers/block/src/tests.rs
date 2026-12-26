@@ -8,9 +8,11 @@
 
 use std::sync::{Arc, Mutex, Once};
 
+use kernel::dma;
 use kernel::sync::SpinLock;
 use kernel::virtio::{self, fake};
-use kestrel_blk::{BLOCK_SIZE, Disk, genhd};
+use kestrel_blk::{BLOCK_SIZE, Disk, Span, genhd};
+use kestrel_core::mm::pinned::PinnedPages;
 
 /// The simulated devices and disk names are shared: one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -485,5 +487,122 @@ fn discards_and_write_zeroes_go_to_the_device_as_ranges() {
             .iter()
             .all(|&b| b == 0)
     );
+    fake.remove();
+}
+
+/// Pages of a program's, filled with `byte`, that a device may write if
+/// `written`.
+fn program(pages: usize, byte: u8, written: bool) -> Arc<PinnedPages> {
+    PinnedPages::from_bytes(vec![byte; pages * BLOCK_SIZE], written)
+}
+
+fn bytes_of(pages: &PinnedPages) -> Vec<u8> {
+    let mut bytes = vec![0; pages.len()];
+    pages.read(0, &mut bytes);
+    bytes
+}
+
+#[test]
+fn a_transfer_in_place_moves_a_programs_memory_itself() {
+    let _serial = start();
+    let (fake, image) = device(2048, F_SEG_MAX | F_BLK_SIZE, 1, 40);
+    let disk = disk("vda");
+    assert_eq!(disk.max_blocks_in_place(), 40, "a page a segment");
+    image.lock().requests.clear();
+    const LEN: usize = 16 * BLOCK_SIZE;
+
+    // Unaligned within its pages, as a program's buffer may be.
+    let source = program(17, 0x11, false);
+    let from = Span::new(source.clone(), 512, LEN).unwrap();
+    let (made, before) = (dma::fake::allocations(), dma::fake::mapped_in_place());
+    disk.transfer(true, 2, &from).unwrap();
+    assert!(
+        image.lock().bytes[2 * BLOCK_SIZE..18 * BLOCK_SIZE]
+            .iter()
+            .all(|&byte| byte == 0x11)
+    );
+    let target = program(17, 0xee, true);
+    let to = Span::new(target.clone(), 1024, LEN).unwrap();
+    disk.transfer(false, 3, &to).unwrap();
+    let got = bytes_of(&target);
+    let is = |range: core::ops::Range<usize>, value| got[range].iter().all(|&b| b == value);
+    assert!(is(0..1024, 0xee), "before it");
+    assert!(is(1024..1024 + 15 * BLOCK_SIZE, 0x11));
+    assert!(is(1024 + 15 * BLOCK_SIZE..1024 + LEN, 0), "never written");
+    assert!(is(1024 + LEN..17 * BLOCK_SIZE, 0xee), "after it");
+    assert_eq!(
+        image.lock().requests,
+        [(0, 1, 16, LEN), (0, 0, 24, LEN)],
+        "each in one request"
+    );
+    assert!(dma::fake::allocations() >= made + 2, "both were mapped");
+    assert_eq!(
+        dma::fake::mapped_in_place(),
+        before,
+        "and no mapping is left"
+    );
+
+    // A failure is the submitter's to hear of, and leaves no mapping.
+    image.lock().fail = Some(1);
+    assert_eq!(disk.transfer(false, 0, &to), Err(kestrel_vfs::Errno::EIO));
+    image.lock().fail = None;
+    assert_eq!(dma::fake::mapped_in_place(), before);
+
+    // Less than is worth a mapping is copied, and comes to the same.
+    let little = Span::new(target.clone(), 100, 2 * BLOCK_SIZE).unwrap();
+    disk.transfer(false, 17, &little).unwrap();
+    let got = bytes_of(&target);
+    let is = |range: core::ops::Range<usize>, value| got[range].iter().all(|&b| b == value);
+    assert!(is(100..100 + BLOCK_SIZE, 0x11));
+    assert!(is(100 + BLOCK_SIZE..100 + 2 * BLOCK_SIZE, 0));
+    let little = Span::new(source.clone(), 100, BLOCK_SIZE).unwrap();
+    disk.transfer(true, 40, &little).unwrap();
+    assert!(
+        image.lock().bytes[40 * BLOCK_SIZE..41 * BLOCK_SIZE]
+            .iter()
+            .all(|&byte| byte == 0x11)
+    );
+
+    // Memory not held for writing takes no read; what is outside the disk
+    // is refused.
+    assert_eq!(
+        disk.transfer(false, 0, &from),
+        Err(kestrel_vfs::Errno::EINVAL)
+    );
+    assert_eq!(
+        disk.transfer(false, disk.blocks() - 3, &to),
+        Err(kestrel_vfs::Errno::EIO)
+    );
+    fake.remove();
+}
+
+#[test]
+fn a_transfer_in_place_is_split_to_the_segments_the_device_takes() {
+    let _serial = start();
+    // Segments of a page, two of them.
+    let (fake, image) = device(64, F_SEG_MAX | F_SIZE_MAX, 1, 2);
+    let name = genhd::disks()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.name.starts_with("vd") && entry.parent.is_none())
+        .unwrap()
+        .name;
+    let disk = disk(&name);
+    for (block, chunk) in image.lock().bytes.chunks_mut(BLOCK_SIZE).enumerate() {
+        chunk.fill(block as u8 + 1);
+    }
+    image.lock().requests.clear();
+    let target = program(5, 0, true);
+    disk.transfer(
+        false,
+        1,
+        &Span::new(target.clone(), 0, 5 * BLOCK_SIZE).unwrap(),
+    )
+    .unwrap();
+    let pieces: Vec<(u64, usize)> = image.lock().requests.iter().map(|r| (r.2, r.3)).collect();
+    assert_eq!(pieces, [(8, 2 * 4096), (24, 2 * 4096), (40, 4096)]);
+    for (page, bytes) in bytes_of(&target).chunks(BLOCK_SIZE).enumerate() {
+        assert!(bytes.iter().all(|&byte| byte == page as u8 + 2));
+    }
     fake.remove();
 }
