@@ -54,11 +54,11 @@ impl RamDisk {
         let mut image = ram.image.lock();
         match rq.op() {
             ReqOp::Read => {
-                rq.with_data(|data| data.copy_from_slice(&image[start..start + data.len()]))
+                rq.fill_data(|data| data.copy_from_slice(&image[start..start + data.len()]))
             }
-            ReqOp::Write => {
-                rq.with_data(|data| image[start..start + data.len()].copy_from_slice(data))
-            }
+            ReqOp::Write => rq
+                .with_data(|data| image[start..start + data.len()].copy_from_slice(data))
+                .expect("a write has data"),
             ReqOp::Flush => {}
             ReqOp::Discard | ReqOp::WriteZeroes => {
                 ram.unmaps.lock().push(!rq.nounmap());

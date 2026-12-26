@@ -276,6 +276,38 @@ impl kestrel_blk::Memory for Coherent<[u8]> {
         self.read_bytes(offset, bytes)
             .expect("kestrel_blk::Data reads only inside the memory");
     }
+
+    #[cfg(target_os = "none")]
+    fn lease(&self) -> Option<Arc<dyn kestrel_blk::Memory>> {
+        Some(Arc::new(Lease(self.buffer.lease()?)))
+    }
+}
+
+/// A buffer's memory for a reader that may outlive the buffer.
+#[cfg(target_os = "none")]
+struct Lease(kestrel_core::dma::DmaLease);
+
+#[cfg(target_os = "none")]
+impl kestrel_blk::Memory for Lease {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn read(&self, offset: usize, bytes: &mut [u8]) {
+        self.0.read(offset, bytes);
+    }
+}
+
+impl<T: ?Sized> Coherent<T> {
+    /// Whether a reader still has a lease of it
+    /// ([`kestrel_blk::Memory::lease`]): the device should not write it
+    /// again until that has ended. Kestrel's alone.
+    pub fn is_leased(&self) -> bool {
+        #[cfg(target_os = "none")]
+        return self.buffer.is_leased();
+        #[cfg(not(target_os = "none"))]
+        false
+    }
 }
 
 impl<T: AsBytes + FromBytes> Coherent<T> {
@@ -653,6 +685,14 @@ mod backend {
 
         pub(super) fn write(&self, offset: usize, bytes: &[u8]) {
             self.buffer.write(offset, bytes);
+        }
+
+        pub(super) fn lease(&self) -> Option<kestrel_core::dma::DmaLease> {
+            self.buffer.lease()
+        }
+
+        pub(super) fn is_leased(&self) -> bool {
+            self.buffer.is_leased()
         }
     }
 }

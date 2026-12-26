@@ -11,7 +11,8 @@
 //! the driver ([`Life::home`]).
 //!
 //! The supervisor stops a domain whose device asks for memory it has no
-//! business with, or in which a call hangs. When a life is over, for these
+//! business with, in which a call hangs, or whose disk does not finish a
+//! request. When a life is over, for these
 //! or for a fault, it waits until the last call has left, which takes the
 //! device's registers, interrupts and DMA memory away, and offers the
 //! function to its driver again, whose probe resets the device.
@@ -36,6 +37,10 @@ const MEMORY_LIMIT: usize = 16 << 20;
 /// How often the supervisor looks for what nobody tells it of: calls that
 /// hang and blocked DMA.
 const PERIOD: Duration = Duration::from_millis(100);
+
+/// How long a disk may work on one request before its driver is taken to
+/// have lost it (Linux's default for a request's timeout).
+const STUCK: Duration = Duration::from_secs(30);
 
 /// How long the calls of a life that is over get to leave, and a probe
 /// that is running already to end.
@@ -196,6 +201,14 @@ impl Supervised for DriverDomain {
             self.domain.stop();
             stopped += 1;
         }
+        if self.domain.is_alive() && kestrel_blk::shell::stuck(self.domain.id(), STUCK) {
+            kestrel_core::warn!(
+                "{}: a disk request does not end; stopping the driver",
+                self.domain.name()
+            );
+            self.domain.stop();
+            stopped += 1;
+        }
         stopped
     }
 
@@ -230,6 +243,7 @@ impl Supervised for DriverDomain {
     fn given_up(&self) {
         self.given_up.store(true, Ordering::SeqCst);
         crate::net::abandon(self.domain.id());
+        kestrel_blk::shell::abandon(self.domain.id());
     }
 }
 

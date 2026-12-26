@@ -108,6 +108,15 @@ pub use host::{Life, outside};
 #[cfg(target_os = "none")]
 use kestrel_domain::Kept;
 
+/// Whether the calling code is a driver's in a domain of its own. Cheaper
+/// than asking for the [`Life`].
+pub fn is_isolated() -> bool {
+    #[cfg(target_os = "none")]
+    return kestrel_core::mm::current_heap_id().is_some();
+    #[cfg(not(target_os = "none"))]
+    false
+}
+
 /// Keeps what a life has while the kernel looks at it (`Life::hold`).
 #[cfg(target_os = "none")]
 pub(crate) type Hold = kestrel_domain::Hold;

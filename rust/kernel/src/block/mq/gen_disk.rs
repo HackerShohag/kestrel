@@ -6,19 +6,20 @@
 //! `kernel::block::mq::gen_disk`.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
 use rust_alloc::string::String;
 use rust_alloc::sync::Arc as StdArc;
 
-use kestrel_blk::genhd::{self, DiskHandle};
-use kestrel_blk::{BLOCK_SIZE, Completion, Operation};
+use kestrel_blk::shell::{self, Backend, Geometry, Issue, Parcel, Ticket};
+use kestrel_blk::{BLOCK_SIZE, Operation};
+use kestrel_core::exchange::Loaned;
 
 use super::request::Shared;
 use super::{Operations, ReqOp, Request, TagSet};
 use crate::block::SECTOR_SHIFT;
-use crate::error::code::{EAGAIN, EBUSY, EINVAL, ENOMEM, ENXIO};
+use crate::error::code::{EAGAIN, EBUSY, EINVAL, ENOMEM};
 use crate::error::{Error, Result};
 use crate::fmt;
+use crate::isolation::{Life, Visit, lend, outside};
 use crate::sync::Arc;
 use crate::types::ForeignOwnable;
 
@@ -193,7 +194,9 @@ impl GenDiskBuilder {
     }
 
     /// Make the disk and list it as `name` (`add_disk`), with the
-    /// partitions its table describes. `EEXIST` if the name is taken.
+    /// partitions its table describes. `EEXIST` if the name is taken. A
+    /// driver that is back after it failed gets the disk it had
+    /// ([`kestrel_blk::shell`]).
     pub fn build<T: Operations + 'static>(
         self,
         name: fmt::Arguments<'_>,
@@ -213,18 +216,18 @@ impl GenDiskBuilder {
         if text.is_empty() || text.contains('/') {
             return Err(EINVAL);
         }
-        let queue = StdArc::new(Queue {
-            tagset,
-            queue_data,
+        let geometry = Geometry {
             blocks: (self.capacity_sectors << SECTOR_SHIFT) / BLOCK_SIZE as u64,
-            logical_block_size: self.logical_block_size,
-            read_only: self.read_only,
-            write_cache: self.write_cache,
-            max_pages: max_pages(
+            queues: tagset.hw_queues(),
+            depth: tagset.depth(),
+            logical_block_size: self.logical_block_size as usize,
+            max_blocks: max_pages(
                 self.max_hw_sectors,
                 self.max_segments,
                 self.logical_block_size,
             ),
+            read_only: self.read_only,
+            write_cache: self.write_cache,
             max_discard_sectors: self.max_hw_discard_sectors,
             // `blk_validate_limits`.
             discard_granularity: self
@@ -232,31 +235,46 @@ impl GenDiskBuilder {
                 .max(self.physical_block_size)
                 .max(self.logical_block_size),
             max_write_zeroes_sectors: self.max_write_zeroes_sectors,
-            gone: AtomicBool::new(false),
-        });
-        let (handle, warnings) =
-            genhd::add_disk(&text, queue.clone()).map_err(crate::scsi::from_errno)?;
-        for warning in warnings {
-            crate::pr_warn!("{}: {}\n", text, warning);
-        }
+        };
         let _ = self.rotational;
+        let life = Life::current();
+        let home = life.as_ref().map(Life::home);
+        let queue = lend(StdArc::new(Queue { tagset, queue_data }))?;
+        let driver = Visit::to(&queue);
+        outside(|| {
+            let backend = StdArc::new(Driver(driver));
+            let warnings = shell::attach(home, &text, geometry, backend, |shell, epoch| {
+                if let Some(life) = &life {
+                    life.on_over(move || shell.detach(epoch));
+                }
+            })?;
+            for warning in warnings {
+                crate::pr_warn!("{}: {}\n", text, warning);
+            }
+            Ok(())
+        })
+        .map_err(crate::scsi::from_errno)?;
         Ok(GenDisk {
-            queue,
-            handle: Some(handle),
+            _queue: queue,
+            home,
+            name: text,
         })
     }
 }
 
-/// A disk of driver `T`, listed until it is dropped (`del_gendisk`).
+/// A disk of driver `T`, listed until it is dropped (`del_gendisk`). If its
+/// driver fails, it stays listed and waits for the driver to come back.
 pub struct GenDisk<T: Operations + 'static> {
-    queue: StdArc<Queue<T>>,
-    handle: Option<DiskHandle>,
+    /// What the block layer gives requests to.
+    _queue: Loaned<StdArc<Queue<T>>>,
+    home: Option<u64>,
+    name: String,
 }
 
 impl<T: Operations + 'static> GenDisk<T> {
     /// The name it is listed under.
     pub fn name(&self) -> &str {
-        self.handle.as_ref().map_or("", DiskHandle::name)
+        &self.name
     }
 }
 
@@ -264,8 +282,7 @@ impl<T: Operations + 'static> Drop for GenDisk<T> {
     fn drop(&mut self) {
         // New requests fail from here on; those in flight end as the
         // driver ends them.
-        self.queue.gone.store(true, Ordering::Release);
-        drop(self.handle.take());
+        outside(|| shell::unlist(self.home, &self.name));
     }
 }
 
@@ -273,16 +290,15 @@ impl<T: Operations + 'static> Drop for GenDisk<T> {
 struct Queue<T: Operations + 'static> {
     tagset: Arc<TagSet<T>>,
     queue_data: T::QueueData,
-    blocks: u64,
-    logical_block_size: u32,
-    read_only: bool,
-    write_cache: bool,
-    /// The most pages a request holds ([`max_pages`]).
-    max_pages: usize,
-    max_discard_sectors: u32,
-    discard_granularity: u32,
-    max_write_zeroes_sectors: u32,
-    gone: AtomicBool,
+}
+
+/// The driver as the block layer has it: entered in its domain.
+struct Driver<T: Operations + 'static>(Visit<StdArc<Queue<T>>>);
+
+impl<T: Operations + 'static> Backend for Driver<T> {
+    fn issue(&self, queue: usize, parcel: Parcel, ticket: Ticket) -> Option<Issue> {
+        self.0.visit(move |disk| disk.start(queue, parcel, ticket))
+    }
 }
 
 /// Whether `queue_rq` refused a request for now rather than for good.
@@ -290,53 +306,14 @@ fn retryable(error: Error) -> bool {
     error == ENOMEM || error == EBUSY || error == EAGAIN
 }
 
-impl<T: Operations + 'static> kestrel_blk::Device for Queue<T> {
-    fn blocks(&self) -> u64 {
-        self.blocks
-    }
-
-    fn queues(&self) -> usize {
-        self.tagset.hw_queues()
-    }
-
-    fn logical_block_size(&self) -> usize {
-        self.logical_block_size as usize
-    }
-
-    fn max_blocks(&self) -> usize {
-        self.max_pages
-    }
-
-    fn read_only(&self) -> bool {
-        self.read_only
-    }
-
-    fn max_discard_sectors(&self) -> u32 {
-        self.max_discard_sectors
-    }
-
-    fn discard_granularity(&self) -> u32 {
-        self.discard_granularity
-    }
-
-    fn max_write_zeroes_sectors(&self) -> u32 {
-        self.max_write_zeroes_sectors
-    }
-
-    fn submit(&self, queue: usize, request: kestrel_blk::Request, done: Completion) {
-        if self.gone.load(Ordering::Acquire) {
-            done.complete(Err(kestrel_vfs::Errno::ENXIO));
-            return;
-        }
-        let sector = request.block * (BLOCK_SIZE as u64 >> SECTOR_SHIFT);
-        let bytes = request.data.len() as u32;
-        let what = match request.operation {
+impl<T: Operations + 'static> Queue<T> {
+    /// Give a request to the driver.
+    fn start(&self, queue: usize, parcel: Parcel, ticket: Ticket) -> Issue {
+        let sector = parcel.block * (BLOCK_SIZE as u64 >> SECTOR_SHIFT);
+        let bytes = parcel.len as u32;
+        let what = match parcel.operation {
             Operation::Read => (ReqOp::Read, sector, bytes, false),
             Operation::Write => (ReqOp::Write, sector, bytes, false),
-            Operation::Flush if !self.write_cache => {
-                done.complete(Ok(request.data));
-                return;
-            }
             Operation::Flush => (ReqOp::Flush, sector, bytes, false),
             Operation::Discard { sector, sectors } => {
                 (ReqOp::Discard, sector, sectors << SECTOR_SHIFT, false)
@@ -347,30 +324,20 @@ impl<T: Operations + 'static> kestrel_blk::Device for Queue<T> {
                 unmap,
             } => (ReqOp::WriteZeroes, sector, sectors << SECTOR_SHIFT, !unmap),
         };
-        let hw_queue = queue % self.tagset.hw_queues();
-        let tags = self.tagset.tags(hw_queue).clone();
+        let tags = self.tagset.tags(queue).clone();
+        // There is one, unless another disk shares them: the block layer
+        // has no more requests on a queue than that has tags.
         let tag = tags.get();
-        let shared = Shared::new(what, request.data, hw_queue as u32, tags, tag, done);
-        loop {
-            let rq = Request::<T>::new(shared.clone());
-            match T::queue_rq(T::QueueData::borrow(&self.queue_data), rq, true) {
-                Ok(()) => {
-                    shared.dispatched();
-                    return;
-                }
-                Err(error) if retryable(error) && shared.requeue() => {
-                    // blk-mq would run the queue again after a while.
-                    crate::time::delay::msleep(1);
-                    if self.gone.load(Ordering::Acquire) {
-                        shared.finish(Err(ENXIO));
-                        return;
-                    }
-                }
-                Err(error) => {
-                    shared.finish(Err(error));
-                    return;
-                }
+        let shared = Shared::new(what, parcel.data, queue as u32, tags, tag, ticket);
+        let rq = Request::<T>::new(shared.clone());
+        match T::queue_rq(T::QueueData::borrow(&self.queue_data), rq, true) {
+            Ok(()) => {
+                shared.dispatched();
             }
+            // blk-mq would run the queue again after a while.
+            Err(error) if retryable(error) && shared.requeue() => return Issue::Again,
+            Err(error) => shared.finish(Err(error)),
         }
+        Issue::Taken
     }
 }

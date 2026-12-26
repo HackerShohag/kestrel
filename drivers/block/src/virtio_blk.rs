@@ -144,7 +144,10 @@ impl BufferPool {
         let kept = {
             let mut free = pool.free.lock();
             let (buffers, bytes) = &mut *free;
-            let found = buffers.iter().position(|buffer| buffer.size() == size);
+            // One that a reader still has a lease of is not free yet.
+            let found = buffers
+                .iter()
+                .position(|buffer| buffer.size() == size && !buffer.is_leased());
             found.map(|at| {
                 *bytes -= size;
                 buffers.swap_remove(at)
@@ -200,6 +203,10 @@ impl kernel::block::Memory for Buffer {
 
     fn read(&self, offset: usize, bytes: &mut [u8]) {
         kernel::block::Memory::read(&**self, offset, bytes);
+    }
+
+    fn lease(&self) -> Option<alloc::sync::Arc<dyn kernel::block::Memory>> {
+        kernel::block::Memory::lease(&**self)
     }
 }
 
@@ -311,7 +318,7 @@ fn virtblk_setup_cmd(req: &Request<VirtioBlk>, buffer: &Coherent<[u8]>) -> Resul
         ReqOp::Discard | ReqOp::WriteZeroes => {
             virtblk_setup_discard_write_zeroes(req, buffer, unmap)?
         }
-        ReqOp::Write => req.with_data(|bytes| buffer.write_bytes(0, bytes))?,
+        ReqOp::Write => req.with_data(|bytes| buffer.write_bytes(0, bytes))??,
         ReqOp::Read | ReqOp::Flush => {}
     }
     Ok(out)

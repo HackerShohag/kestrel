@@ -8,11 +8,15 @@ use core::marker::PhantomData;
 use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
 
-use kestrel_blk::{Completion, Data, Memory};
+use kestrel_blk::shell::Ticket;
+use kestrel_blk::{Data, Memory};
+use kestrel_core::exchange::View;
 
 use super::Operations;
 use super::tag_set::Tags;
 use crate::error::Result;
+use crate::error::code::{EINVAL, EIO};
+use crate::isolation::{is_isolated, outside};
 use crate::sync::SpinLock;
 use crate::sync::aref::{ARef, AlwaysRefCounted};
 
@@ -42,8 +46,9 @@ enum Stage {
     Ended,
 }
 
-/// What lives as long as the block layer has the request: the parts the
-/// driver's references share, and what a retry needs.
+/// What the driver's references to a request share. The request itself, and
+/// what it moves, is the kernel's ([`kestrel_blk::shell`]): this goes with
+/// the driver if that fails.
 pub(crate) struct Shared {
     op: ReqOp,
     sector: u64,
@@ -53,25 +58,26 @@ pub(crate) struct Shared {
     hw_queue: u32,
     tag: u32,
     tags: Arc<Tags>,
-    data: SpinLock<Vec<u8>>,
-    /// A read's data in memory the driver lent, which goes back to the
-    /// submitter in place of `data`.
-    lent: SpinLock<Option<Data>>,
-    done: Completion,
+    /// What to write.
+    write: Option<View<Vec<u8>>>,
+    /// What was read, if the driver copies it.
+    filled: SpinLock<Vec<u8>>,
+    /// What was read, if the driver lends it, and where it starts.
+    lent: SpinLock<Option<(Arc<dyn Memory>, usize)>>,
+    ticket: Ticket,
     stage: SpinLock<Stage>,
 }
 
 impl Shared {
     #[allow(clippy::too_many_arguments)]
-    /// A request of `bytes` bytes, moving `data` (which a discard or
-    /// write-zeroes request has none of).
+    /// A request of `bytes` bytes, moving `write` if it is a write.
     pub(crate) fn new(
         (op, sector, bytes, nounmap): (ReqOp, u64, u32, bool),
-        data: Vec<u8>,
+        write: Option<View<Vec<u8>>>,
         hw_queue: u32,
         tags: Arc<Tags>,
         tag: u32,
-        done: Completion,
+        ticket: Ticket,
     ) -> Arc<Shared> {
         Arc::new(Shared {
             op,
@@ -81,10 +87,39 @@ impl Shared {
             hw_queue,
             tag,
             tags,
-            data: SpinLock::__new(data),
+            write,
+            filled: SpinLock::__new(Vec::new()),
             lent: SpinLock::__new(None),
-            done,
+            ticket,
             stage: SpinLock::__new(Stage::Dispatching { dropped: false }),
+        })
+    }
+
+    /// What a read hands back, in memory of the kernel's.
+    fn take_data(&self) -> Option<Data> {
+        let len = self.bytes as usize;
+        let lent = self.lent.lock().take();
+        if let Some((memory, offset)) = lent {
+            if !is_isolated() {
+                return Data::lent(memory, offset, len).ok();
+            }
+            return outside(|| match memory.lease() {
+                Some(lease) => Data::lent(lease, offset, len).ok(),
+                None => {
+                    let mut bytes = rust_alloc::vec![0; len];
+                    memory.read(offset, &mut bytes);
+                    Some(Data::from(bytes))
+                }
+            });
+        }
+        let filled = core::mem::take(&mut *self.filled.lock());
+        if filled.is_empty() {
+            return None;
+        }
+        Some(if is_isolated() {
+            outside(|| Data::from(filled.as_slice().to_vec()))
+        } else {
+            Data::from(filled)
         })
     }
 
@@ -98,13 +133,13 @@ impl Shared {
             }
             *stage = Stage::Ended;
         }
-        let data = match self.lent.lock().take() {
-            Some(lent) => lent,
-            None => Data::from(core::mem::take(&mut *self.data.lock())),
-        };
+        // The tag first: the block layer counts on one being free when a
+        // request has ended.
         self.tags.put(self.tag);
-        self.done
-            .complete_data(result.map(|()| data).map_err(crate::scsi::to_errno));
+        let result = result
+            .map(|()| self.take_data())
+            .map_err(crate::scsi::to_errno);
+        outside(|| self.ticket.clone().complete(result));
     }
 
     /// `queue_rq` returned: the request is the driver's now, or, if its
@@ -123,20 +158,23 @@ impl Shared {
             }
         };
         if dropped {
-            self.finish(Err(crate::error::code::EIO));
+            self.finish(Err(EIO));
         }
         false
     }
 
-    /// `queue_rq` gave the request back to be tried again: whether it
-    /// still can be (the driver did not end it, or keep it).
+    /// `queue_rq` gave the request back to be tried again, as a new one:
+    /// whether it can be (the driver did not end it, or keep it).
     pub(crate) fn requeue(&self) -> bool {
-        let mut stage = self.stage.lock();
-        if *stage == (Stage::Dispatching { dropped: true }) {
-            *stage = Stage::Dispatching { dropped: false };
-            return true;
+        {
+            let mut stage = self.stage.lock();
+            if *stage != (Stage::Dispatching { dropped: true }) {
+                return false;
+            }
+            *stage = Stage::Ended;
         }
-        false
+        self.tags.put(self.tag);
+        true
     }
 
     /// The last reference to the request went.
@@ -154,7 +192,7 @@ impl Shared {
         };
         if issued {
             // Never ended: the submitter would wait for ever.
-            self.finish(Err(crate::error::code::EIO));
+            self.finish(Err(EIO));
         }
     }
 }
@@ -273,26 +311,36 @@ impl<T: Operations> Request<T> {
         self.shared().hw_queue
     }
 
-    /// Run `action` on the request's data, [`bytes`](Request::bytes)
-    /// long: what to write, or where to put what was read. Empty once
-    /// the request has ended. `action` runs under a spin lock.
-    pub fn with_data<R>(&self, action: impl FnOnce(&mut [u8]) -> R) -> R {
-        action(&mut self.shared().data.lock())
+    /// Run `action` on the data of a write, [`bytes`](Request::bytes)
+    /// long. `EIO` if the request has none, or has ended.
+    pub fn with_data<R>(&self, action: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let write = self.shared().write.as_ref().ok_or(EIO)?;
+        write.try_with(|data| action(data)).ok_or(EIO)
+    }
+
+    /// Have `action` fill the data of a read, [`bytes`](Request::bytes)
+    /// long. `action` runs under a spin lock.
+    pub fn fill_data<R>(&self, action: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut filled = self.shared().filled.lock();
+        if filled.is_empty() {
+            filled.resize(self.bytes() as usize, 0);
+        }
+        action(&mut filled)
     }
 
     /// Hand a read's data back in `memory` from `offset` on, instead of
-    /// in the request's own buffer: what the device read into a DMA
-    /// buffer goes to the submitter without a copy, and `memory` with
-    /// it, until the submitter lets go. Kestrel's alone; Linux's reads
+    /// in a buffer that is filled: what the device read into a DMA buffer
+    /// goes to the submitter without a copy, and `memory` with it, until
+    /// the submitter lets go; or, from a driver in a domain, a lease of it
+    /// ([`Memory::lease`]). Kestrel's alone; Linux's reads
     /// land in the submitter's pages to begin with. `EINVAL` unless the
     /// request is a read and `memory` holds all of its data there.
     pub fn lend_data(&self, memory: Arc<dyn Memory>, offset: usize) -> Result {
-        if self.op() != ReqOp::Read {
-            return Err(crate::error::code::EINVAL);
+        let end = offset.checked_add(self.bytes() as usize);
+        if self.op() != ReqOp::Read || end.is_none_or(|end| end > memory.len()) {
+            return Err(EINVAL);
         }
-        let data = Data::lent(memory, offset, self.bytes() as usize)
-            .map_err(|_| crate::error::code::EINVAL)?;
-        *self.shared().lent.lock() = Some(data);
+        *self.shared().lent.lock() = Some((memory, offset));
         Ok(())
     }
 }

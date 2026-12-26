@@ -51,6 +51,7 @@ impl Tags {
 /// The hardware queues and tags of the disks of driver `T`.
 pub struct TagSet<T: Operations> {
     queues: Vec<Arc<Tags>>,
+    depth: u32,
     _p: PhantomData<fn() -> T>,
 }
 
@@ -66,6 +67,7 @@ impl<T: Operations> TagSet<T> {
             queues: (0..nr_hw_queues)
                 .map(|_| Arc::new(Tags::new(num_tags)))
                 .collect(),
+            depth: num_tags,
             _p: PhantomData,
         })
     }
@@ -73,6 +75,11 @@ impl<T: Operations> TagSet<T> {
     /// The number of hardware queues.
     pub(crate) fn hw_queues(&self) -> usize {
         self.queues.len()
+    }
+
+    /// How many requests a queue holds.
+    pub(crate) fn depth(&self) -> usize {
+        self.depth as usize
     }
 
     /// The tags of hardware queue `index`.

@@ -17,8 +17,9 @@
 //! its drivers so far move no data (`rnull`), is Kestrel's, shaped like
 //! Linux's C helpers: [`Request::op`] (`req_op`), [`Request::sector`]
 //! (`blk_rq_pos`), [`Request::sectors`] (`blk_rq_sectors`),
-//! [`Request::tag`], [`Request::hw_queue`] and the data itself,
-//! [`Request::with_data`], one contiguous buffer.
+//! [`Request::tag`], [`Request::hw_queue`] and the data itself, one
+//! contiguous buffer: [`Request::with_data`] for a write's, and
+//! [`Request::fill_data`] or [`Request::lend_data`] for a read's.
 //!
 //! The block layer does not trust the driver: a request whose last
 //! reference goes without being ended fails with `EIO` instead of leaving
