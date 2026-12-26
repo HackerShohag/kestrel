@@ -153,6 +153,10 @@ const TESTS: &[(&str, Test)] = &[
         domains::what_the_kernel_owns_survives_a_domain,
     ),
     (
+        "domains: a call that comes too late is refused",
+        domains::a_call_too_late_is_refused,
+    ),
+    (
         "domains: calls in flight keep their heap",
         domains::calls_in_flight_keep_their_heap,
     ),

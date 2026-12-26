@@ -508,6 +508,52 @@ pub fn what_the_kernel_owns_survives_a_domain() -> Result<(), String> {
     Ok(())
 }
 
+pub fn a_call_too_late_is_refused() -> Result<(), String> {
+    // Calls that come in at the very moment another one faults have not
+    // begun: they are turned away, and are no faults of the domain's.
+    for round in 0..200 {
+        let domain = Domain::new("late");
+        let entered = Arc::new(AtomicUsize::new(0));
+        let faults = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for index in 0..cpu::online_count() {
+            let (domain, entered, faults) = (domain.clone(), entered.clone(), faults.clone());
+            let task = kestrel_sched::spawn_on(index, "late caller", move || {
+                loop {
+                    let counter = entered.clone();
+                    let outcome = domain.call(move || {
+                        if counter.fetch_add(1, Ordering::Relaxed) == 100 {
+                            panic!("one caller fails");
+                        }
+                    });
+                    match outcome {
+                        Ok(()) => {}
+                        Err(DomainError::Fault(_)) => {
+                            faults.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok_or_else(|| String::from("out of memory"))?;
+            tasks.push(task);
+        }
+        for task in &tasks {
+            task.join();
+        }
+        let seen = faults.load(Ordering::Relaxed);
+        check!(
+            seen == 1 && domain.fault_count() == 1,
+            "round {}: {} callers saw a fault, the domain counted {}",
+            round,
+            seen,
+            domain.fault_count()
+        );
+    }
+    Ok(())
+}
+
 pub fn calls_in_flight_keep_their_heap() -> Result<(), String> {
     // Every CPU works inside one domain, allocating all the time. One of
     // the calls faults. The others are in the middle of using the heap:

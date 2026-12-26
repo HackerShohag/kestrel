@@ -367,10 +367,14 @@ impl Life {
         let token = AbortToken::new();
         let id = record.next_call.fetch_add(1, Ordering::Relaxed);
         in_kernel_heap(|| record.running.lock().push((id, token.clone())));
-        // A life that is stopped looks at the list once: a call that was
-        // counted in but not on the list yet stops itself.
+        // The life may have got over since the call was counted in, and
+        // whoever ended it have looked at the list before the call was on
+        // it. It has not begun: it is refused, like one that came later.
         if record.over.load(Ordering::SeqCst) {
-            token.abort();
+            record.running.lock().retain(|(call, _)| *call != id);
+            record.leave();
+            core::mem::forget(action);
+            return Err(DomainError::Dead);
         }
         let outcome = recover::catch_in(&record.heap, &token, action);
         record.running.lock().retain(|(call, _)| *call != id);
