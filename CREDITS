@@ -301,3 +301,16 @@ D: (framekernel, all unsafe code in one small crate), RedLeaf (language
 D: domains, the exchange heap, restart of domains), Theseus, Arrakis and IX,
 D: Barrelfish, Shenango and Caladan, Demikernel, LXDs and Nooks, and seL4.
 D: Kestrel uses their ideas, not their code.
+
+N: Google, Inc. (Colin Cross), Marco Stornelli, Kees Cook and the other authors of Linux's ramoops
+E: keescook@chromium.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/fs/pstore/ram.c
+D: fs/pstore/src/ram.rs and ram_core.rs are translated from Linux 7.3.5's
+D: fs/pstore/ram.c (Copyright (C) 2010 Marco Stornelli, Copyright (C) 2011
+D: Kees Cook) and fs/pstore/ram_core.c (Copyright (C) 2012 Google, Inc.).
+
+N: Phil Karn, KA9Q, and Thomas Gleixner
+E: tglx@kernel.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/lib/reed_solomon
+D: fs/pstore/src/reed_solomon.rs is translated from Linux 7.3.5's
+D: lib/reed_solomon (Copyright 2002, Phil Karn, KA9Q).

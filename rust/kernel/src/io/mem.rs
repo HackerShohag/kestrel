@@ -38,6 +38,18 @@ impl<'a> IoRequest<'a> {
         self.iomap_sized::<0>()
     }
 
+    /// Map a range of memory (not registers) that the machine's memory map
+    /// reserves so that writes to it are gathered (`ioremap_wc`; Kestrel's,
+    /// Linux's Rust crate has none). `EINVAL` for anything else.
+    pub fn iomap_wc(self) -> Result<IoMem<'a>> {
+        let size = usize::try_from(self.resource.size())?;
+        Ok(IoMem {
+            raw: RawIo::claim_wc(self.resource.start(), size)?,
+            dev: (**self.device).clone(),
+            _bound: PhantomData,
+        })
+    }
+
     /// Map the range for this driver alone.
     pub fn iomap_exclusive(self) -> Result<ExclusiveIoMem<'a, 0>> {
         self.iomap_sized::<0>()

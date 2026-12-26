@@ -148,6 +148,26 @@ impl RawIo {
         }
     }
 
+    /// Claim `len` bytes of RAM at `start` that the memory map reserves,
+    /// mapped so that writes are gathered.
+    pub(crate) fn claim_wc(start: u64, len: usize) -> Result<RawIo> {
+        #[cfg(target_os = "none")]
+        {
+            use kestrel_core::io::IoError;
+            let start = usize::try_from(start)?;
+            let mem =
+                kestrel_core::io::IoMem::claim_write_combining(start, len).map_err(|error| {
+                    match error {
+                        IoError::Busy => crate::error::EBUSY,
+                        _ => crate::error::EINVAL,
+                    }
+                })?;
+            Ok(RawIo { mem })
+        }
+        #[cfg(not(target_os = "none"))]
+        Self::claim(start, len)
+    }
+
     /// Registers the core already claimed (a PCI function's BAR).
     #[cfg(target_os = "none")]
     pub(crate) fn from_core(mem: kestrel_core::io::IoMem) -> RawIo {

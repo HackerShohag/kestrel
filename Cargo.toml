@@ -33,6 +33,7 @@ members = [
     "fs",
     "fs/ext2",
     "fs/lfs",
+    "fs/pstore",
     "init",
     "kernel/async",
     "kernel/cap",
@@ -76,6 +77,7 @@ kestrel-net = { path = "net" }
 kernel = { package = "kestrel-rfl", path = "rust/kernel" }
 kestrel-fbcon = { path = "drivers/fbcon" }
 kestrel-rtc = { path = "drivers/rtc" }
+kestrel-pstore = { path = "fs/pstore" }
 kestrel-i2c = { path = "drivers/i2c" }
 kestrel-ufs = { path = "drivers/ufs" }
 kestrel-serial = { path = "drivers/tty/serial" }

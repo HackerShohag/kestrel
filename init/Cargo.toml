@@ -32,6 +32,7 @@ kestrel-domain.workspace = true
 kestrel-driver.workspace = true
 kernel.workspace = true
 kestrel-rtc.workspace = true
+kestrel-pstore.workspace = true
 kestrel-qcom-soc.workspace = true
 kestrel-i2c.workspace = true
 kestrel-ufs.workspace = true

@@ -155,6 +155,7 @@ dependencies = [
  "kestrel-net",
  "kestrel-net-drivers",
  "kestrel-power-reset",
+ "kestrel-pstore",
  "kestrel-qcom-clk",
  "kestrel-qcom-phy",
  "kestrel-qcom-pinctrl",
@@ -234,6 +235,14 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-mfd",
+ "kestrel-rfl",
+]
+
+[[package]]
+name = "kestrel-pstore"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
  "kestrel-rfl",
 ]
 

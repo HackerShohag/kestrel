@@ -43,6 +43,9 @@ pub fn start() {
         alloc::vec![kernel::io::Resource::ports(0x70, 2, None)],
         alloc::vec![kernel::irq::Source::Isa(8)],
     );
+    // The log of the boot before, and this one's for the next, before any
+    // driver that could bring the machine down.
+    kernel::module::init(kestrel_pstore::MODULES);
     // Pins first: most devices have a pin state to select before probe.
     kernel::module::init(kestrel_qcom_pinctrl::MODULES);
     kernel::module::init(kestrel_gpio::MODULES);

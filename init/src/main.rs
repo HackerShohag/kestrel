@@ -106,6 +106,7 @@ fn main() {
         disk
     });
     let code = match (option("rdinit="), root) {
+        _ if flag("pstore.show") => show_old_log(),
         (Some(path), _) => run_init(path, None),
         (None, Some(device)) => run_init(option("init=").unwrap_or("/sbin/init"), Some(device)),
         (None, None) => run_selftest(),
@@ -215,6 +216,29 @@ fn run_selftest() -> ExitCode {
         kprintln!("KESTREL-SELFTEST: FAIL ({} failed)", failures);
         ExitCode::Failure
     }
+}
+
+/// Print what the console showed before the restart, for a machine whose
+/// log could not be read then (`pstore.show`).
+fn show_old_log() -> ExitCode {
+    kestrel_sched::init();
+    kestrel_mem::init();
+    kestrel_async::init();
+    drivers::start();
+    let Some(old) = kestrel_pstore::ram::old_console() else {
+        kprintln!("KESTREL-PSTORE: no log");
+        return ExitCode::Failure;
+    };
+    // As much as a console that is read later keeps, and lines that no
+    // reader takes for this boot's.
+    let start = old.text.len().saturating_sub(40 * 1024);
+    let text = alloc::string::String::from_utf8_lossy(&old.text[start..]);
+    kprintln!("KESTREL-PSTORE: {} bytes", old.text.len());
+    for line in text.lines() {
+        kprintln!("| {line}");
+    }
+    kprintln!("KESTREL-PSTORE: END");
+    ExitCode::Success
 }
 
 /// Run the program `path` from the root file system on the console, and

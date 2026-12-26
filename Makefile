@@ -61,6 +61,7 @@ check:
 	cargo test -p kestrel-rfl
 	cargo test -p kestrel-samples
 	cargo test -p kestrel-rtc
+	cargo test -p kestrel-pstore
 	cargo test -p kestrel-qcom-soc
 	cargo test -p kestrel-qcom-clk
 	cargo test -p kestrel-qcom-phy
