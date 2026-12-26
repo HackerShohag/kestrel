@@ -46,6 +46,7 @@ pub mod kq;
 pub mod limits;
 pub mod netdev;
 pub mod netsysctl;
+pub mod packet;
 pub mod signal;
 pub mod stack;
 pub mod tcpinfo;

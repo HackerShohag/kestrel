@@ -190,6 +190,11 @@ pub trait File: Send + Sync {
         None
     }
 
+    /// The packet socket this is, for the socket calls.
+    fn packet(&self) -> Option<&crate::socket::PacketFile> {
+        None
+    }
+
     /// The `kq` queue this is, for `kq_enter`.
     fn kq(&self) -> Option<&crate::ring::Kq> {
         None

@@ -47,11 +47,12 @@ const EPOLL_EVENT: usize = 12;
 #[cfg(target_arch = "aarch64")]
 const EPOLL_EVENT: usize = 16;
 use crate::mountapi;
+use crate::packet;
 use crate::signal::{
     self, Action, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SIG_DFL, SIG_IGN,
     SIGPROF, SIGVTALRM,
 };
-use crate::socket::SocketFile;
+use crate::socket::{PacketFile, SocketFile};
 use crate::stack::{self, Start};
 use crate::unix::{self, UnixSocket};
 use kestrel_net::{Endpoint, Family, Kind};
@@ -104,6 +105,9 @@ struct Inet {
     header_included: Option<bool>,
     icmp_filter: Option<[u32; 8]>,
     reuse: bool,
+    broadcast: bool,
+    /// The interface it is bound to, or 0.
+    device: u32,
     options: kestrel_net::tcp::Options,
     max_segment: usize,
     tcp_info: Option<kestrel_net::tcp::Info>,
@@ -119,12 +123,18 @@ impl Inet {
             header_included: socket.header_included(),
             icmp_filter: socket.icmp_filter(),
             reuse: socket.reuse_address(),
+            broadcast: socket.broadcast(),
+            device: socket.device(),
             options: socket.options(),
             max_segment: socket.max_segment(),
             tcp_info: socket.tcp_info(),
         }
     }
 }
+
+/// Options of `SOL_SOCKET` that bind to an interface, by name or index.
+const SO_BINDTODEVICE: u64 = 25;
+const SO_BINDTOIFINDEX: u64 = 62;
 
 /// Apply `setsockopt` of `value` at `level`, `name` to `options`, as
 /// Linux checks it: buffers doubled within bounds, keepalive times in
@@ -2630,7 +2640,7 @@ impl Process {
                 self.memory().write(a[3], &out)?;
                 Ok(0)
             }
-            // A Unix domain socket answers these itself.
+            // Unix domain and packet sockets answer these themselves.
             Call::Bind
             | Call::Listen
             | Call::Accept
@@ -2645,9 +2655,13 @@ impl Process {
             | Call::Shutdown
             | Call::Setsockopt
             | Call::Getsockopt
-                if self.is_unix(a[0]) =>
+                if self.answers_itself(a[0]) =>
             {
-                self.unix_call(call, a)
+                if self.is_unix(a[0]) {
+                    self.unix_call(call, a)
+                } else {
+                    self.packet_call(call, a)
+                }
             }
             Call::Bind => {
                 let family = self.family_of(a[0])?;
@@ -2756,6 +2770,10 @@ impl Process {
                 const IPV6_ADDRFORM: u64 = 1;
                 const IPV6_V6ONLY: u64 = 26;
                 let inet = self.with_socket(a[0], |socket| Ok(Inet::of(socket)))?;
+                if (a[1], a[2]) == (1, SO_BINDTODEVICE) {
+                    let index = self.device_named(a[3], a[4])?;
+                    return self.bind_to_device(a[0], inet, index);
+                }
                 let value = self.setsockopt(Some(inet), a[1], a[2], a[3], a[4])?;
                 let int = value.get(..4).map_or(0, |bytes| {
                     i32::from_le_bytes(bytes.try_into().expect("4 bytes"))
@@ -2790,6 +2808,17 @@ impl Process {
                             socket.socket().set_reuse_address(int != 0);
                             Ok(())
                         })?;
+                    }
+                    // SO_BROADCAST
+                    (1, 6) => {
+                        self.with_socket(a[0], |socket| {
+                            socket.socket().set_broadcast(int != 0);
+                            Ok(())
+                        })?;
+                    }
+                    (1, SO_BINDTOIFINDEX) => {
+                        let index = u32::try_from(int).map_err(|_| Errno::EINVAL)?;
+                        return self.bind_to_device(a[0], inet, index);
                     }
                     // SO_LINGER: a `struct linger`, the time in seconds; a
                     // time too large for the scheduler is forever.
@@ -5158,6 +5187,12 @@ impl Process {
         file.is_ok_and(|file| file.unix().is_some())
     }
 
+    /// Whether the file at `fd` is a socket with calls of its own.
+    fn answers_itself(&self, fd: u64) -> bool {
+        let file = self.files().get(fd);
+        file.is_ok_and(|file| file.unix().is_some() || file.packet().is_some())
+    }
+
     /// A `struct sockaddr_un`: a path, or a NUL and an abstract name.
     fn read_sockaddr_un(&mut self, address: u64, len: u64) -> Result<unix::Name> {
         const AF_UNIX: u16 = 1;
@@ -5447,6 +5482,293 @@ impl Process {
         }
     }
 
+    /// An address of up to 128 bytes that a program passes to a packet
+    /// socket.
+    fn read_link_address(&mut self, address: u64, len: u64) -> Result<Vec<u8>> {
+        let len = len as u32 as usize;
+        if len > 128 {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = alloc::vec![0; len];
+        self.memory().read(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Write `name`, a socket's address, cut to the length at `len_at`,
+    /// which then says how long it is.
+    fn write_name(&mut self, address: u64, len_at: u64, name: &[u8]) -> Result<()> {
+        if address == 0 || len_at == 0 {
+            return Ok(());
+        }
+        let mut len = [0u8; 4];
+        self.memory().read(len_at, &mut len)?;
+        let room = (u32::from_le_bytes(len) as usize).min(name.len());
+        self.memory().write(address, &name[..room])?;
+        self.memory()
+            .write(len_at, &(name.len() as u32).to_le_bytes())
+    }
+
+    /// The bytes that a `struct msghdr` gathers.
+    fn gather(&mut self, message: u64) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        for (base, len) in self.iovecs(message)? {
+            let start = data.len();
+            data.resize((start + len).min(io::MAX_TRANSFER), 0);
+            let end = data.len();
+            self.memory().read(base, &mut data[start..end])?;
+        }
+        Ok(data)
+    }
+
+    /// The socket calls on a packet socket (Linux's `packet_ops`).
+    fn packet_call(&mut self, call: Call, a: [u64; 6]) -> Result<u64> {
+        const MSG_PEEK: u64 = 0x2;
+        const MSG_CTRUNC: u32 = 0x8;
+        const MSG_TRUNC: u64 = 0x20;
+        const MSG_DONTWAIT: u64 = 0x40;
+        const MSG_ERRQUEUE: u64 = 0x2000;
+        const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+        const TAKEN: u64 = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_ERRQUEUE | MSG_CMSG_CLOEXEC;
+        let file = self.files().get(a[0])?;
+        let socket = file.packet().ok_or(Errno::ENOTSOCK)?;
+        let nonblocking = self.files().nonblocking(a[0]);
+        let check = |flags: u64| {
+            if flags & !TAKEN != 0 {
+                Err(Errno::EINVAL)
+            } else if flags & MSG_ERRQUEUE != 0 {
+                Err(Errno::EAGAIN)
+            } else {
+                Ok((
+                    nonblocking || flags & MSG_DONTWAIT != 0,
+                    flags & MSG_PEEK != 0,
+                ))
+            }
+        };
+        match call {
+            Call::Bind => {
+                let address = self.read_link_address(a[1], a[2])?;
+                socket.bind(&address).map(|()| 0)
+            }
+            Call::Getsockname => {
+                self.name_room(a[1], a[2])?;
+                self.write_name(a[1], a[2], &socket.name()).map(|()| 0)
+            }
+            Call::Sendto => {
+                let to = match a[4] {
+                    0 => None,
+                    at => Some(self.read_link_address(at, a[5])?),
+                };
+                let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
+                self.memory().read(a[1], &mut data)?;
+                socket.send(&data, to.as_deref()).map(|len| len as u64)
+            }
+            Call::Sendmsg => {
+                let mut header = [0u8; 12];
+                self.memory().read(a[1], &mut header)?;
+                let name = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
+                let len = u32::from_le_bytes(header[8..].try_into().expect("4 bytes"));
+                let to = match name {
+                    0 => None,
+                    at => Some(self.read_link_address(at, len.into())?),
+                };
+                let data = self.gather(a[1])?;
+                socket.send(&data, to.as_deref()).map(|len| len as u64)
+            }
+            Call::Recvfrom => {
+                let (nonblocking, peek) = check(a[3])?;
+                if a[4] != 0 {
+                    self.name_room(a[4], a[5])?;
+                }
+                let mut data = alloc::vec![0; (a[2] as usize).min(io::MAX_TRANSFER)];
+                let received = socket.recv(&mut data, nonblocking, peek)?;
+                self.memory().write(a[1], &data[..received.len])?;
+                self.write_name(a[4], a[5], &socket.sender(&received))?;
+                let whole = a[3] & MSG_TRUNC != 0;
+                Ok(if whole { received.whole } else { received.len } as u64)
+            }
+            Call::Recvmsg => {
+                let (nonblocking, peek) = check(a[2])?;
+                let iovecs = self.iovecs(a[1])?;
+                let total = iovecs.iter().map(|&(_, len)| len).sum::<usize>();
+                let mut data = alloc::vec![0; total.min(io::MAX_TRANSFER)];
+                let received = socket.recv(&mut data, nonblocking, peek)?;
+                let mut left = &data[..received.len];
+                for (base, room) in iovecs {
+                    let (now, later) = left.split_at(room.min(left.len()));
+                    self.memory().write(base, now)?;
+                    left = later;
+                }
+                let mut header = [0u8; 48];
+                self.memory().read(a[1], &mut header)?;
+                let word =
+                    |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().expect("8 bytes"));
+                let (name, control, room) = (word(0), word(32), word(40) as usize);
+                if name != 0 {
+                    let sender = socket.sender(&received);
+                    self.write_name(name, user_address(a[1], 8)?, &sender)?;
+                }
+                let mut flags = 0;
+                if received.whole > received.len {
+                    flags |= MSG_TRUNC as u32;
+                }
+                let mut used = 0;
+                if socket.wants_auxdata() {
+                    // A control message: its length, SOL_PACKET and
+                    // PACKET_AUXDATA, and the data.
+                    let mut message = [0u8; 40];
+                    message[8..12].copy_from_slice(&(packet::SOL_PACKET as u32).to_le_bytes());
+                    message[12..16].copy_from_slice(&(packet::PACKET_AUXDATA as u32).to_le_bytes());
+                    message[16..36].copy_from_slice(&packet::auxdata(&received));
+                    let len = room.min(36);
+                    if len < 36 {
+                        flags |= MSG_CTRUNC;
+                    }
+                    if control != 0 && len >= 16 {
+                        message[..8].copy_from_slice(&(len as u64).to_le_bytes());
+                        self.memory().write(control, &message[..len])?;
+                        used = room.min(message.len());
+                    }
+                }
+                self.memory()
+                    .write(user_address(a[1], 40)?, &(used as u64).to_le_bytes())?;
+                self.memory()
+                    .write(user_address(a[1], 48)?, &flags.to_le_bytes())?;
+                let whole = a[2] & MSG_TRUNC != 0;
+                Ok(if whole { received.whole } else { received.len } as u64)
+            }
+            Call::Setsockopt => self.set_packet_option(socket, a),
+            Call::Getsockopt => self.packet_option(socket, a),
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
+    /// `setsockopt` on a packet socket.
+    fn set_packet_option(&mut self, file: &PacketFile, a: [u64; 6]) -> Result<u64> {
+        const SOL_SOCKET: u64 = 1;
+        let socket = file.socket();
+        match (a[1], a[2]) {
+            // SO_RCVBUF, SO_RCVBUFFORCE (CAP_NET_ADMIN's, as the socket).
+            (SOL_SOCKET, 8 | 33) => {
+                let size = self.read_int(a[3], a[4])?;
+                let least = kestrel_net::tcp::MIN_RCVBUF;
+                socket.set_receive_buffer(kestrel_net::tcp::buffer_size(size, least));
+                Ok(0)
+            }
+            // SO_ATTACH_FILTER, SO_ATTACH_BPF: libpcap filters by itself
+            // then.
+            (SOL_SOCKET, 26 | 50) => Err(Errno::ENOPROTOOPT),
+            // SO_DETACH_FILTER: there is none.
+            (SOL_SOCKET, 27) => Err(Errno::ENOENT),
+            (SOL_SOCKET, _) => self.setsockopt(None, a[1], a[2], a[3], a[4]).map(|_| 0),
+            (packet::SOL_PACKET, option) => {
+                match option {
+                    packet::PACKET_ADD_MEMBERSHIP | packet::PACKET_DROP_MEMBERSHIP => {
+                        let len = a[4] as i32;
+                        if len < 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        let mut bytes = alloc::vec![0; (len as usize).min(16)];
+                        self.memory().read(a[3], &mut bytes)?;
+                        let (interface, membership) = packet::decode_membership(&bytes)?;
+                        if option == packet::PACKET_ADD_MEMBERSHIP {
+                            socket.join(interface, membership)?;
+                        } else {
+                            socket.leave(interface, membership);
+                        }
+                    }
+                    packet::PACKET_AUXDATA => file.set_auxdata(self.read_int(a[3], a[4])? != 0),
+                    packet::PACKET_IGNORE_OUTGOING => match self.read_int(a[3], a[4])? {
+                        on @ (0 | 1) => socket.set_ignore_outgoing(on == 1),
+                        _ => return Err(Errno::EINVAL),
+                    },
+                    // Interfaces are not stacked, and there are no queues
+                    // to go around.
+                    packet::PACKET_ORIGDEV | packet::PACKET_QDISC_BYPASS => {
+                        self.read_int(a[3], a[4])?;
+                    }
+                    _ => return Err(Errno::ENOPROTOOPT),
+                }
+                Ok(0)
+            }
+            _ => Err(Errno::ENOPROTOOPT),
+        }
+    }
+
+    /// The `int` that a program sets an option to.
+    fn read_int(&mut self, value: u64, len: u64) -> Result<i32> {
+        if (len as i32) < 4 {
+            return Err(Errno::EINVAL);
+        }
+        let mut bytes = [0u8; 4];
+        self.memory().read(value, &mut bytes)?;
+        Ok(i32::from_le_bytes(bytes))
+    }
+
+    /// `getsockopt` on a packet socket.
+    fn packet_option(&mut self, file: &PacketFile, a: [u64; 6]) -> Result<u64> {
+        const SOL_SOCKET: u64 = 1;
+        let socket = file.socket();
+        let int = |value: i32| Vec::from(value.to_le_bytes());
+        let answer = match (a[1], a[2]) {
+            // SO_TYPE, SO_ERROR, SO_RCVBUF, SO_PROTOCOL, SO_DOMAIN
+            (SOL_SOCKET, 3) => int(packet::number_of(socket.style())),
+            (SOL_SOCKET, 4) => int(socket.take_error().map_or(0, |error| error.0.into())),
+            (SOL_SOCKET, 8) => int(socket.receive_buffer() as i32),
+            (SOL_SOCKET, 38) => int(socket.local().protocol.to_be().into()),
+            (SOL_SOCKET, 39) => int(packet::AF_PACKET as i32),
+            (SOL_SOCKET, _) => {
+                return self.getsockopt_answer(None, None, None, a[1], a[2], a[3], a[4]);
+            }
+            (packet::SOL_PACKET, packet::PACKET_STATISTICS) => {
+                let (packets, drops) = socket.take_statistics();
+                [packets.to_le_bytes(), drops.to_le_bytes()].concat()
+            }
+            (packet::SOL_PACKET, packet::PACKET_AUXDATA) => int(file.wants_auxdata().into()),
+            (packet::SOL_PACKET, packet::PACKET_IGNORE_OUTGOING) => {
+                int(socket.ignores_outgoing().into())
+            }
+            (packet::SOL_PACKET, packet::PACKET_ORIGDEV | packet::PACKET_QDISC_BYPASS) => int(0),
+            _ => return Err(Errno::ENOPROTOOPT),
+        };
+        self.write_option(a[3], a[4], &answer).map(|()| 0)
+    }
+
+    /// Write the value of an option, cut to the length at `len_at`, which
+    /// then says how much that was.
+    fn write_option(&mut self, value: u64, len_at: u64, answer: &[u8]) -> Result<()> {
+        let mut len = [0u8; 4];
+        self.memory().read(len_at, &mut len)?;
+        let len = usize::try_from(i32::from_le_bytes(len)).map_err(|_| Errno::EINVAL)?;
+        let len = len.min(answer.len());
+        self.memory().write(value, &answer[..len])?;
+        self.memory().write(len_at, &(len as u32).to_le_bytes())
+    }
+
+    /// `SO_BINDTODEVICE` and `SO_BINDTOIFINDEX`: bind the Internet socket
+    /// at `fd` to an interface. Only CAP_NET_RAW takes a binding back.
+    fn bind_to_device(&mut self, fd: u64, inet: Inet, index: u32) -> Result<u64> {
+        if inet.device != 0 && self.shared.ids().euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        self.with_socket(fd, |socket| socket.socket().set_device(index))
+            .map(|()| 0)
+    }
+
+    /// The interface that `SO_BINDTODEVICE` names, by its index; an empty
+    /// name is none, 0.
+    fn device_named(&mut self, value: u64, len: u64) -> Result<u32> {
+        let len = usize::try_from(len as i32).map_err(|_| Errno::EINVAL)?;
+        let mut name = [0u8; 16];
+        self.memory().read(value, &mut name[..len.min(15)])?;
+        let len = name.iter().position(|&byte| byte == 0).unwrap_or(15);
+        if len == 0 {
+            return Ok(0);
+        }
+        let name = core::str::from_utf8(&name[..len]).map_err(|_| Errno::ENODEV)?;
+        let stack = self.shared.namespaces().net.stack();
+        stack.index_of(name).ok_or(Errno::ENODEV)
+    }
+
     /// Run `action` on the socket at `fd`; `ENOTSOCK` if it is not one.
     /// An `O_PATH` descriptor is no file to a socket call: `EBADF`, as
     /// Linux's lookup skips those.
@@ -5456,7 +5778,7 @@ impl Process {
     }
 
     /// `socket`: IPv4 and IPv6 streams (TCP), datagrams (UDP), ping and
-    /// raw sockets.
+    /// raw sockets; Unix domain and packet sockets.
     fn socket(&mut self, domain: u64, kind: u64, protocol: u64) -> Result<u64> {
         const AF_UNIX: u64 = 1;
         const AF_INET: u64 = 2;
@@ -5473,6 +5795,17 @@ impl Process {
             }
             let socket = UnixSocket::new(unix_style(kind & 0xf));
             return self.add_file(Arc::new(socket), kind);
+        }
+        if domain == packet::AF_PACKET {
+            // CAP_NET_RAW's.
+            if self.shared.ids().euid != 0 {
+                return Err(Errno::EPERM);
+            }
+            let style = packet::style(kind & 0xf).ok_or(Errno::ESOCKTNOSUPPORT)?;
+            // The protocol is in the network's byte order.
+            let protocol = u16::from_be(protocol as u16);
+            let stack = self.shared.namespaces().net.stack();
+            return self.add_file(Arc::new(PacketFile::new(stack, style, protocol)), kind);
         }
         let family = match domain {
             AF_INET => Family::V4,
@@ -5661,7 +5994,7 @@ impl Process {
         let (fd, vector, count, mut flags) = (a[0], a[1], a[2].min(1024), a[3]);
         // The descriptor first, as Linux checks it.
         let file = self.files().get(fd)?;
-        if file.socket().is_none() && file.unix().is_none() {
+        if file.socket().is_none() && file.unix().is_none() && file.packet().is_none() {
             return Err(Errno::ENOTSOCK);
         }
         if receive && a[4] != 0 {
@@ -5671,13 +6004,18 @@ impl Process {
         let mut done = 0;
         while done < count {
             let header = user_address(vector, done * MMSGHDR)?;
-            let result = if self.is_unix(fd) {
+            let result = if self.answers_itself(fd) {
                 let call = if receive {
                     Call::Recvmsg
                 } else {
                     Call::Sendmsg
                 };
-                self.unix_call(call, [fd, header, flags & !MSG_WAITFORONE, 0, 0, 0])
+                let arguments = [fd, header, flags & !MSG_WAITFORONE, 0, 0, 0];
+                if self.is_unix(fd) {
+                    self.unix_call(call, arguments)
+                } else {
+                    self.packet_call(call, arguments)
+                }
             } else if receive {
                 self.recvmsg(fd, header, flags & !MSG_WAITFORONE)
             } else {
@@ -5824,6 +6162,29 @@ impl Process {
             (SOL_SOCKET, 4) => int(&mut answer, error.unwrap_or(0)),
             // SO_REUSEADDR
             (SOL_SOCKET, 2) => int(&mut answer, i32::from(inet.is_some_and(|inet| inet.reuse))),
+            // SO_BROADCAST
+            (SOL_SOCKET, 6) => int(
+                &mut answer,
+                i32::from(inet.is_some_and(|inet| inet.broadcast)),
+            ),
+            (SOL_SOCKET, SO_BINDTOIFINDEX) => {
+                int(&mut answer, inet.map_or(0, |inet| inet.device) as i32);
+            }
+            // The name with the zero that ends it, for which there has to
+            // be room for the longest one; nothing if there is none.
+            (SOL_SOCKET, SO_BINDTODEVICE) => {
+                let device = inet.map_or(0, |inet| inet.device);
+                let stack = self.shared.namespaces().net.stack();
+                let mut name = match stack.name_of(device) {
+                    Some(_) if len < 16 => return Err(Errno::EINVAL),
+                    Some(name) => name.into_bytes(),
+                    None => Vec::new(),
+                };
+                if !name.is_empty() {
+                    name.push(0);
+                }
+                return self.write_option(value, len_at, &name).map(|()| 0);
+            }
             // SO_LINGER
             (SOL_SOCKET, 13) => {
                 let linger = inet.and_then(|inet| inet.options.linger);
@@ -6136,6 +6497,7 @@ impl Process {
             file.pipe().is_some()
                 || file.socket().is_some()
                 || file.unix().is_some()
+                || file.packet().is_some()
                 || matches!(
                     file.metadata().kind,
                     FileType::Regular | FileType::CharDevice
@@ -9665,7 +10027,7 @@ impl Process {
                 let stream = file
                     .socket()
                     .is_none_or(|socket| socket.socket().kind().is_stream());
-                if !stream {
+                if !stream || file.packet().is_some() {
                     return Err(Errno::ENOTTY);
                 }
                 self.memory().write(argument, &0i32.to_le_bytes())?;
@@ -9840,7 +10202,7 @@ impl Process {
             self.memory().read(argument, &mut on)?;
             return self.files().set_nonblocking(fd, on != [0; 4]).map(|()| 0);
         }
-        if file.socket().is_some() || file.unix().is_some() {
+        if file.socket().is_some() || file.unix().is_some() || file.packet().is_some() {
             return self.socket_ioctl(&file, request as u32, argument);
         }
         if let Some(namespace) = file.namespace() {

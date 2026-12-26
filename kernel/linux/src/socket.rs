@@ -12,17 +12,22 @@
 //! sleeps until the earliest deadline, and not at all while there is none.
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::Once;
 use kestrel_core::{cpu, time};
+use kestrel_net::packet::{PacketSocket, Received, Style};
 use kestrel_net::{Endpoint, Family, Hooks, Kind, Socket, Stack};
 use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, FileType, Metadata, Result};
 
 use crate::family;
 use crate::file::{File, Readiness};
+use crate::packet::{
+    AF_PACKET, SLL_ADDR, SOCKADDR, decode_address, decode_old, encode_address, encode_old,
+};
 use crate::poll;
 use crate::signal::SIGPIPE;
 
@@ -268,6 +273,144 @@ impl File for SocketFile {
     }
 
     fn socket(&self) -> Option<&SocketFile> {
+        Some(self)
+    }
+}
+
+/// A packet socket as a file.
+pub struct PacketFile {
+    socket: PacketSocket,
+    /// `PACKET_AUXDATA`.
+    auxdata: AtomicBool,
+}
+
+impl PacketFile {
+    pub fn new(stack: Arc<Stack>, style: Style, protocol: u16) -> PacketFile {
+        PacketFile {
+            socket: PacketSocket::new(stack, style, protocol),
+            auxdata: AtomicBool::new(false),
+        }
+    }
+
+    pub fn socket(&self) -> &PacketSocket {
+        &self.socket
+    }
+
+    pub fn wants_auxdata(&self) -> bool {
+        self.auxdata.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auxdata(&self, on: bool) {
+        self.auxdata.store(on, Ordering::Relaxed);
+    }
+
+    /// `bind` to the address in `bytes`.
+    pub fn bind(&self, bytes: &[u8]) -> Result<()> {
+        if self.socket.style() == Style::Old {
+            if bytes.len() != SOCKADDR {
+                return Err(Errno::EINVAL);
+            }
+            return self.socket.bind_to(&decode_old(bytes)?);
+        }
+        let address = decode_address(bytes)?;
+        if bytes[..2] != (AF_PACKET as u16).to_le_bytes() {
+            return Err(Errno::EINVAL);
+        }
+        self.socket.bind(address.interface, address.protocol)
+    }
+
+    /// Send `data` to the address in `to`, or by what it is bound to.
+    pub fn send(&self, data: &[u8], to: Option<&[u8]>) -> Result<usize> {
+        if self.socket.style() == Style::Old {
+            let to = to.ok_or(Errno::ENOTCONN)?;
+            return self.socket.send_by(data, &decode_old(to)?);
+        }
+        let Some(bytes) = to else {
+            return self.socket.send(data, None);
+        };
+        let to = decode_address(bytes)?;
+        if bytes.len() < SLL_ADDR + usize::from(to.len) {
+            return Err(Errno::EINVAL);
+        }
+        self.socket.send(data, Some(&to))
+    }
+
+    pub fn recv(&self, buffer: &mut [u8], nonblocking: bool, peek: bool) -> Result<Received> {
+        wait(
+            !nonblocking,
+            || self.socket.readiness().readable,
+            || self.socket.recv(buffer, peek),
+        )
+    }
+
+    /// Where a frame came from, as `recvfrom` tells it.
+    pub fn sender(&self, received: &Received) -> Vec<u8> {
+        let from = &received.from;
+        if self.socket.style() == Style::Old {
+            let name = self.socket.name_of(from.interface).unwrap_or_default();
+            // The family is the hardware's type here.
+            return encode_old(from.hardware, &name, from.protocol).into();
+        }
+        encode_address(from).into()
+    }
+
+    /// `getsockname`: the address as long as it counts.
+    pub fn name(&self) -> Vec<u8> {
+        let own = self.socket.local();
+        if self.socket.style() == Style::Old {
+            let name = self.socket.name_of(own.interface).unwrap_or_default();
+            return encode_old(AF_PACKET as u16, &name, own.protocol).into();
+        }
+        encode_address(&own)[..SLL_ADDR + usize::from(own.len)].into()
+    }
+}
+
+impl File for PacketFile {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.recv(buffer, false, false).map(|received| received.len)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize> {
+        self.send(data, None)
+    }
+
+    fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
+        self.recv(buffer, true, false).map(|received| received.len)
+    }
+
+    fn try_write(&self, data: &[u8]) -> Result<usize> {
+        self.send(data, None)
+    }
+
+    fn readiness(&self) -> Readiness {
+        let ready = self.socket.readiness();
+        Readiness {
+            readable: ready.readable,
+            writable: ready.writable,
+            hangup: ready.hangup,
+        }
+    }
+
+    fn readable_bytes(&self) -> Option<usize> {
+        Some(self.socket.next_len())
+    }
+
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            device: 0,
+            inode: self as *const PacketFile as usize as u64,
+            kind: FileType::Socket,
+            permissions: 0o777,
+            links: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            rdev: (0, 0),
+            times: kestrel_vfs::Times::default(),
+        }
+    }
+
+    fn packet(&self) -> Option<&PacketFile> {
         Some(self)
     }
 }

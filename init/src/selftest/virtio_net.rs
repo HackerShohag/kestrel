@@ -99,3 +99,45 @@ pub fn the_card_takes_receive_modes_and_addresses() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The address goes, and BusyBox's DHCP client gets it again from QEMU's
+/// server: it asks through a packet socket, looks with ARP whether another
+/// host has the address, and tells the script what it was given. `arping`
+/// asks for the gateway through another, and a ping sent by the interface
+/// comes back.
+const DHCP: &str = "cat > /tmp/dhcp.sh <<'END'
+#!/bin/sh
+[ $1 = bound ] || exit 0
+echo $interface $ip $subnet $router $dns
+ifconfig $interface $ip netmask $subnet
+route add default gw $router
+END
+chmod +x /tmp/dhcp.sh
+ifconfig eth0 0.0.0.0
+ifconfig eth0 | grep -q 'inet addr' || echo no address
+udhcpc -f -q -n -a500 -i eth0 -s /tmp/dhcp.sh 2>/tmp/dhcp.log || cat /tmp/dhcp.log
+rm /tmp/dhcp.sh /tmp/dhcp.log
+arping -q -f -w 5 -I eth0 10.0.2.2 && echo gateway
+ping -q -c 1 -W 5 -I eth0 10.0.2.2 | grep -o '1 packets received'
+exit 8";
+
+pub fn a_dhcp_client_gets_an_address() -> Result<(), String> {
+    if kestrel_linux::socket::stack().interface("eth0").is_none() {
+        kestrel_core::kprintln!("        (no network card on this machine; not exercised)");
+        return Ok(());
+    }
+    if !busybox::present() {
+        return Ok(());
+    }
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", DHCP.as_bytes()];
+    let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    let expected = "no address\neth0 10.0.2.15 255.255.255.0 10.0.2.2 10.0.2.3\ngateway\n\
+                    1 packets received\n";
+    if exit != Exit::Code(8) || text != expected {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    Ok(())
+}

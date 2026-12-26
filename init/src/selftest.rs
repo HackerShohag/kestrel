@@ -524,6 +524,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_net::the_card_takes_receive_modes_and_addresses,
     ),
     (
+        "virtio-net: a DHCP client gets an address",
+        virtio_net::a_dhcp_client_gets_an_address,
+    ),
+    (
         "driver domains: a network driver that fails comes back",
         driver_domains::a_network_driver_that_fails_comes_back,
     ),
