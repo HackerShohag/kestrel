@@ -5,9 +5,10 @@
 //! What a request hands back: its data in pieces, each in the heap or in
 //! memory a driver lent ([`Memory`]), so that a read's data can stay in
 //! the DMA buffer the device filled until its reader copies it to where
-//! it goes. A device reaches only DMA memory the core allocated, never a
-//! Rust object, so this is as close as a read gets to Linux's DMA into
-//! the reader's pages: one copy, by the CPU, at the end.
+//! it goes. A device never reaches a Rust object, so a read into the
+//! kernel's own memory gets no closer to Linux's DMA than this: one copy,
+//! by the CPU, at the end. A program's pages it does reach
+//! ([`Disk::transfer`](crate::Disk::transfer)).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

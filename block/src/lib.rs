@@ -31,6 +31,7 @@ pub mod partitions;
 #[cfg(target_os = "none")]
 pub mod ramdisk;
 pub mod shell;
+mod span;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,6 +41,7 @@ use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 pub use data::{Data, Memory};
+pub use span::Span;
 
 /// The size of a block, the unit of every request. The same as a page, so
 /// that the page cache holds whole blocks.
@@ -108,6 +110,17 @@ pub struct Request {
     pub operation: Operation,
     pub block: u64,
     pub data: Vec<u8>,
+}
+
+/// A read or write whose data the device moves to or from where the
+/// submitter has it, a program's pages (Linux's direct I/O).
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    /// Whether it writes the device.
+    pub write: bool,
+    pub block: u64,
+    /// The bytes, whole blocks.
+    pub span: Span,
 }
 
 struct Done {
@@ -269,6 +282,13 @@ pub trait Device: Send + Sync {
         usize::MAX
     }
 
+    /// The most blocks one transfer in place may move
+    /// ([`submit_in_place`](Device::submit_in_place)); 0 if the driver
+    /// takes none.
+    fn max_blocks_in_place(&self) -> usize {
+        0
+    }
+
     /// The most sectors one discard may cover (`max_discard_sectors`); 0
     /// if the device does not discard, and is never asked to.
     fn max_discard_sectors(&self) -> u32 {
@@ -297,6 +317,17 @@ pub trait Device: Send + Sync {
     /// and complete `done` when it has finished, perhaps before returning.
     /// The block layer has checked the request against the device's size.
     fn submit(&self, queue: usize, request: Request, done: Completion);
+
+    /// Start `transfer`, of at most
+    /// [`max_blocks_in_place`](Device::max_blocks_in_place) blocks, as
+    /// [`submit`](Device::submit) does a request. It completes with no data
+    /// when the device has moved it all; what a read hands back instead was
+    /// not put in place, and the block layer copies it there. Nothing of
+    /// the driver's reaches the memory once it has completed.
+    fn submit_in_place(&self, queue: usize, transfer: Transfer, done: Completion) {
+        let _ = (queue, transfer);
+        done.complete(Err(Errno::EOPNOTSUPP));
+    }
 }
 
 /// A device as file systems use it.
@@ -652,6 +683,60 @@ impl Disk {
         })?
         .wait_data()
         .map(|_| ())
+    }
+
+    /// The most blocks the device takes in one transfer in place; 0 if
+    /// there is no [`transfer`](Disk::transfer).
+    pub fn max_blocks_in_place(&self) -> usize {
+        self.device.max_blocks_in_place()
+    }
+
+    /// Read into, or write from, `span` in place, whole blocks from `block`
+    /// on, in as many pieces as the device needs, and wait for all of
+    /// them: when this returns, the device is done with the memory. A read
+    /// that failed may have changed it.
+    pub fn transfer(&self, write: bool, block: u64, span: &Span) -> Result<()> {
+        let most = self.device.max_blocks_in_place().saturating_mul(BLOCK_SIZE);
+        if most == 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let count = (span.len() / BLOCK_SIZE) as u64;
+        if count == 0 || !span.len().is_multiple_of(BLOCK_SIZE) || !(write || span.is_written()) {
+            return Err(Errno::EINVAL);
+        }
+        if block.checked_add(count).is_none_or(|end| end > self.blocks) {
+            return Err(Errno::EIO);
+        }
+        if write && !self.device.writable(block, count) {
+            return Err(Errno::EROFS);
+        }
+        let queue = this_cpu() % self.submitted.len();
+        let mut pending = Vec::with_capacity(span.len().div_ceil(most));
+        for at in (0..span.len()).step_by(most) {
+            let piece = span.slice(at, most.min(span.len() - at))?;
+            let transfer = Transfer {
+                write,
+                block: block + (at / BLOCK_SIZE) as u64,
+                span: piece.clone(),
+            };
+            self.submitted[queue].fetch_add(1, Ordering::Relaxed);
+            let done = Completion::new();
+            self.device.submit_in_place(queue, transfer, done.clone());
+            pending.push((done, piece));
+        }
+        // Every piece, also after one failed: the device may still be
+        // moving the others.
+        let mut result = Ok(());
+        for (done, piece) in pending {
+            let outcome = done.wait_data().and_then(|data| {
+                if write || data.is_empty() {
+                    return Ok(());
+                }
+                piece.fill(&data)
+            });
+            result = result.and(outcome);
+        }
+        result
     }
 
     /// Make every completed write durable.

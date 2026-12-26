@@ -226,6 +226,7 @@ impl GenDiskBuilder {
                 self.max_segments,
                 self.logical_block_size,
             ),
+            max_blocks_in_place: 0,
             read_only: self.read_only,
             write_cache: self.write_cache,
             max_discard_sectors: self.max_hw_discard_sectors,

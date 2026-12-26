@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::{BLOCK_SIZE, Disk, genhd};
+use kestrel_core::mm::pinned::PinnedPages;
 
 /// The disk behind the driver, which survives it.
 type Image = Arc<SpinLock<Vec<u8>>>;
@@ -21,6 +22,8 @@ struct State {
     dead: bool,
     /// Keep requests for [`Driver::finish`] instead of doing them at once.
     hold: bool,
+    /// Hand back what is read in place instead of putting it there.
+    copy: bool,
     /// Refuse this many requests for now.
     busy: u32,
     held: Vec<(Parcel, Ticket)>,
@@ -39,6 +42,21 @@ impl Driver {
     fn perform(&self, parcel: &Parcel) -> Option<Data> {
         let at = parcel.block as usize * BLOCK_SIZE;
         let mut image = self.image.lock();
+        if let Some(span) = &parcel.span {
+            let bytes = &mut image[at..at + parcel.len];
+            let copy = self.state.lock().copy;
+            return span.try_with(|span| match parcel.operation {
+                Operation::Write => {
+                    span.read(0, bytes);
+                    None
+                }
+                _ if copy => Some(Data::from(bytes.to_vec())),
+                _ => {
+                    span.write(0, bytes);
+                    None
+                }
+            })?;
+        }
         match parcel.operation {
             Operation::Write => {
                 parcel
@@ -106,6 +124,7 @@ fn geometry() -> Geometry {
         depth: 8,
         logical_block_size: 512,
         max_blocks: 16,
+        max_blocks_in_place: 4,
         read_only: false,
         write_cache: true,
         max_discard_sectors: 0,
@@ -382,4 +401,67 @@ fn contents_survive_drivers_that_die_at_random() {
     }
     assert!(shell.replayed() > 500);
     unlist(Some(1008), "shell-h");
+}
+
+#[test]
+fn a_transfer_in_place_outlives_the_driver_and_keeps_its_memory() {
+    let image = image();
+    let first = Driver::new(&image);
+    let (shell, epoch) = attached(90, "place", &first).unwrap();
+    let whole = PinnedPages::from_bytes(alloc::vec![7; 2 * BLOCK_SIZE], true);
+    let span = Span::new(whole.clone(), 0, 2 * BLOCK_SIZE).unwrap();
+    first.state.lock().hold = true;
+    let done = Completion::new();
+    shell.submit_in_place(
+        0,
+        Transfer {
+            write: true,
+            block: 5,
+            span: span.clone(),
+        },
+        done.clone(),
+    );
+    let lost = first.die(&shell, epoch);
+    assert!(!done.is_done(), "it waits for the next driver");
+    let second = Driver::new(&image);
+    attached(90, "place", &second).unwrap();
+    assert!(done.is_done());
+    done.wait_data().unwrap();
+    assert!(
+        image.lock()[5 * BLOCK_SIZE..7 * BLOCK_SIZE]
+            .iter()
+            .all(|&byte| byte == 7)
+    );
+    // The dead driver's names for the memory are worth nothing.
+    let (parcel, _) = &lost[0];
+    assert!(
+        parcel
+            .span
+            .as_ref()
+            .is_some_and(|span| span.try_with(|_| ()).is_none())
+    );
+    drop(span);
+    assert_eq!(Arc::strong_count(&whole), 1, "nobody holds the pages");
+
+    // Longer than the driver takes at once, and handed back by it instead
+    // of put in place: the block layer does that.
+    second.state.lock().copy = true;
+    for block in 0..6u8 {
+        image.lock()[block as usize * BLOCK_SIZE..][..BLOCK_SIZE].fill(block);
+    }
+    let whole = PinnedPages::from_bytes(alloc::vec![0xff; 7 * BLOCK_SIZE], true);
+    let span = Span::new(whole.clone(), 100, 6 * BLOCK_SIZE).unwrap();
+    disk("place").transfer(false, 0, &span).unwrap();
+    let mut got = alloc::vec![0; 7 * BLOCK_SIZE];
+    whole.read(0, &mut got);
+    assert!(got[..100].iter().all(|&byte| byte == 0xff));
+    for block in 0..6 {
+        assert!(
+            got[100 + block * BLOCK_SIZE..][..BLOCK_SIZE]
+                .iter()
+                .all(|&byte| byte == block as u8)
+        );
+    }
+    assert!(got[100 + 6 * BLOCK_SIZE..].iter().all(|&byte| byte == 0xff));
+    unlist(Some(90), "place");
 }

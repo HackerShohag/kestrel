@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::{BLOCK_SIZE, Completion, Device, Disk, Operation, Request};
+use crate::{BLOCK_SIZE, Completion, Device, Disk, Operation, Request, Transfer};
 use kestrel_vfs::{Errno, Result};
 
 /// One entry of a partition table. Start and length are in the disk's
@@ -194,6 +194,10 @@ impl Device for PartitionDevice {
         self.disk.max_blocks()
     }
 
+    fn max_blocks_in_place(&self) -> usize {
+        self.disk.max_blocks_in_place()
+    }
+
     fn max_discard_sectors(&self) -> u32 {
         self.disk.max_discard_sectors()
     }
@@ -222,6 +226,11 @@ impl Device for PartitionDevice {
             _ => {}
         }
         self.disk.submit(queue, request, done);
+    }
+
+    fn submit_in_place(&self, queue: usize, mut transfer: Transfer, done: Completion) {
+        transfer.block += self.start;
+        self.disk.submit_in_place(queue, transfer, done);
     }
 }
 

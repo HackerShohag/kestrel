@@ -38,7 +38,7 @@ use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 use crate::genhd::{self, DiskHandle};
-use crate::{Completion, Data, Device, Operation, Request};
+use crate::{Completion, Data, Device, Operation, Request, Span, Transfer};
 
 /// How often a request is given to a driver that fails with it before the
 /// request is taken to be the reason, and fails.
@@ -55,6 +55,8 @@ pub struct Geometry {
     pub logical_block_size: usize,
     /// See [`Device::max_blocks`].
     pub max_blocks: usize,
+    /// See [`Device::max_blocks_in_place`].
+    pub max_blocks_in_place: usize,
     pub read_only: bool,
     /// Without one a write is durable when it completes, and no flush
     /// reaches the driver.
@@ -74,6 +76,9 @@ pub struct Parcel {
     pub len: usize,
     /// What to write.
     pub data: Option<View<Vec<u8>>>,
+    /// Where to read to or write from instead, if the request is one in
+    /// place ([`Device::submit_in_place`]).
+    pub span: Option<View<Span>>,
 }
 
 /// What became of a request that was given to the driver.
@@ -119,15 +124,22 @@ impl Ticket {
     }
 }
 
+/// A request's data.
+enum Payload {
+    /// What to write, lent to the driver.
+    Write(Loaned<Vec<u8>>),
+    /// The buffer that came with a read, or an empty one.
+    Read(Vec<u8>),
+    /// A program's memory, lent to the driver.
+    InPlace(Loaned<Span>),
+}
+
 /// A request the shell has.
 struct Pending {
     operation: Operation,
     block: u64,
     len: usize,
-    /// What to write, lent to the driver.
-    write: Option<Loaned<Vec<u8>>>,
-    /// The buffer that came with a read.
-    read: Vec<u8>,
+    payload: Payload,
     done: Completion,
     /// The attachment it was last given to; 0 for none.
     epoch: u64,
@@ -491,19 +503,26 @@ impl Pending {
             operation: self.operation,
             block: self.block,
             len: self.len,
-            data: self.write.as_ref().map(Loaned::view),
+            data: match &self.payload {
+                Payload::Write(data) => Some(data.view()),
+                _ => None,
+            },
+            span: match &self.payload {
+                Payload::InPlace(span) => Some(span.view()),
+                _ => None,
+            },
         }
     }
 
     fn complete(self, result: Result<Option<Data>>) {
-        let Pending {
-            write, read, done, ..
-        } = self;
+        let Pending { payload, done, .. } = self;
         // The buffer goes back to who made the request. If the driver is
         // looking at it at this moment, it goes when that is over.
-        let buffer = || match write {
-            Some(write) => write.into_inner().unwrap_or_default(),
-            None => read,
+        let buffer = || match payload {
+            Payload::Write(write) => write.into_inner().unwrap_or_default(),
+            Payload::Read(read) => read,
+            // The data is in its place.
+            Payload::InPlace(_) => Vec::new(),
         };
         done.complete_data(result.map(|data| data.unwrap_or_else(|| Data::from(buffer()))));
     }
@@ -530,6 +549,10 @@ impl Device for Arc<Shell> {
         self.geometry.max_blocks
     }
 
+    fn max_blocks_in_place(&self) -> usize {
+        self.geometry.max_blocks_in_place
+    }
+
     fn max_discard_sectors(&self) -> u32 {
         self.geometry.max_discard_sectors
     }
@@ -548,23 +571,54 @@ impl Device for Arc<Shell> {
             return;
         }
         let len = request.data.len();
-        let (write, read) = if request.operation == Operation::Write {
+        let payload = if request.operation == Operation::Write {
             match Loaned::try_new(request.data) {
-                Ok(data) => (Some(data), Vec::new()),
+                Ok(data) => Payload::Write(data),
                 Err(_) => {
                     done.complete(Err(Errno::ENOMEM));
                     return;
                 }
             }
         } else {
-            (None, request.data)
+            Payload::Read(request.data)
         };
+        self.enter(queue, request.operation, request.block, len, payload, done);
+    }
+
+    fn submit_in_place(&self, queue: usize, transfer: Transfer, done: Completion) {
+        let operation = if transfer.write {
+            Operation::Write
+        } else {
+            Operation::Read
+        };
+        let len = transfer.span.len();
+        match Loaned::try_new(transfer.span) {
+            Ok(span) => {
+                let payload = Payload::InPlace(span);
+                self.enter(queue, operation, transfer.block, len, payload, done);
+            }
+            Err(_) => done.complete(Err(Errno::ENOMEM)),
+        }
+    }
+}
+
+impl Shell {
+    /// Take a request in, when there is room for it on queue `queue`, and
+    /// give it to the driver.
+    fn enter(
+        self: &Arc<Self>,
+        queue: usize,
+        operation: Operation,
+        block: u64,
+        len: usize,
+        payload: Payload,
+        done: Completion,
+    ) {
         let mut pending = Some(Pending {
-            operation: request.operation,
-            block: request.block,
+            operation,
+            block,
             len,
-            write,
-            read,
+            payload,
             done,
             epoch: 0,
             since: Duration::ZERO,
