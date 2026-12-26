@@ -10,7 +10,8 @@
 //! tests use direct I/O on the virtio disk, so that they time the block
 //! layer and the driver rather than a cache; the network tests move data
 //! over TCP to and from the host's server ([`crate::http`]). The best run
-//! of each test counts. The report goes to `target/bench/ARCH/report.txt`.
+//! of each test counts. `--cmdline` adds words to Kestrel's command line.
+//! The report goes to `target/bench/ARCH/report.txt`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -148,6 +149,8 @@ fn disk(path: &Path) -> Result<()> {
 }
 
 /// `cargo xtask bench`: run the tests on both kernels and compare.
+/// `--cmdline` adds to Kestrel's command line (`driver_domains=off`, to see
+/// what the domains cost).
 pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     options.require_emulated("bench")?;
     let arch = options.arch;
@@ -177,7 +180,10 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     disk(&kestrel_disk)?;
     options.virtio_disk = Some(kestrel_disk);
     options.initrd = Some(initrd);
-    options.cmdline = Some(format!("{IP_CONFIG} rdinit=/init"));
+    let words = options.cmdline.take().unwrap_or_default();
+    options.cmdline = Some(format!("{IP_CONFIG} rdinit=/init {words}").trim().into());
+    // Linux has no fault points either.
+    options.features.clear();
     let boot_from = crate::build(options)?;
     let command = crate::qemu(options, &boot_from)?;
     println!("xtask: Kestrel: running the tests");
