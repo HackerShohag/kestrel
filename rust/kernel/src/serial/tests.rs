@@ -243,6 +243,24 @@ fn a_pause_is_asked_for_and_ended_once() {
     port.close();
     assert!(!port.throttled());
 
+    // The one before gets the bytes back, and none are held up.
+    let typed = Arc::new(AtomicU32::new(0));
+    let counter = typed.clone();
+    port.open(Arc::new(move |bytes: &[u8]| {
+        counter.fetch_add(bytes.len() as u32, Ordering::Relaxed);
+    }))
+    .unwrap();
+    port.push_rx(b"one");
+    port.open(Arc::new(|_: &[u8]| {})).unwrap();
+    port.push_rx(b"for the second");
+    port.set_throttled(true);
+    assert_eq!(ops.unthrottled.load(Ordering::Relaxed), 1);
+    port.close();
+    assert_eq!(ops.unthrottled.load(Ordering::Relaxed), 2);
+    port.push_rx(b"two");
+    assert_eq!(typed.load(Ordering::Relaxed), 6);
+    port.close();
+
     // Before the last close: no wait for a host that is gone, or once the
     // caller gives up; else until the data is out.
     port.open(Arc::new(|_: &[u8]| {})).unwrap();

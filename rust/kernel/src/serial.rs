@@ -197,7 +197,8 @@ pub type RoomNotify = Arc<dyn Fn() + Send + Sync>;
 struct PortState {
     xmit: VecDeque<u8>,
     ops: Option<Arc<dyn UartOps>>,
-    receiver: Option<Receiver>,
+    /// One for each open, the latest last: that one gets the bytes.
+    receivers: Vec<Receiver>,
     room_notify: Option<RoomNotify>,
     opens: u32,
     termios: Ktermios,
@@ -333,7 +334,7 @@ impl UartPort {
     /// `tty_flip_buffer_push`): given to the receiver, if the port is
     /// open, else dropped.
     pub fn push_rx(&self, bytes: &[u8]) {
-        let receiver = self.state.lock().receiver.clone();
+        let receiver = self.state.lock().receivers.last().cloned();
         if let Some(receiver) = receiver {
             self.rx_count
                 .fetch_add(bytes.len() as u32, Ordering::Relaxed);
@@ -351,12 +352,13 @@ impl UartPort {
 
     /// Open the port: set up and started the first time, with the current
     /// settings and the modem lines raised (`uart_startup`). Received
-    /// bytes go to `receiver`.
+    /// bytes go to `receiver`, until it is closed or somebody else opens
+    /// the port.
     pub fn open(&self, receiver: Receiver) -> Result {
         let ops = self.ops().ok_or(ENODEV)?;
         let first = {
             let mut state = self.state.lock();
-            state.receiver = Some(receiver);
+            state.receivers.push(receiver);
             state.opens += 1;
             state.opens == 1
         };
@@ -364,7 +366,7 @@ impl UartPort {
             if let Err(error) = ops.startup(self) {
                 let mut state = self.state.lock();
                 state.opens -= 1;
-                state.receiver = None;
+                state.receivers.pop();
                 return Err(error);
             }
             let mut termios = self.state.lock().termios;
@@ -381,13 +383,16 @@ impl UartPort {
     }
 
     /// Close the port once; the last close shuts it down
-    /// (`uart_shutdown`) and drops what was not sent.
+    /// (`uart_shutdown`) and drops what was not sent. After another one the
+    /// bytes go to who had them before the latest open: the console gets
+    /// its input back from a program.
     pub fn close(&self) {
         let last = {
             let mut state = self.state.lock();
             state.opens = state.opens.saturating_sub(1);
+            state.receivers.pop();
             if state.opens == 0 {
-                state.receiver = None;
+                state.receivers.clear();
                 state.xmit.clear();
             }
             state.opens == 0
@@ -399,6 +404,9 @@ impl UartPort {
         if last {
             self.throttled.store(false, Ordering::Release);
             self.state.lock().room_notify = None;
+        } else {
+            // A pause that the one who left asked for.
+            self.set_throttled(false);
         }
     }
 
@@ -492,7 +500,7 @@ impl Drop for PortRegistration {
             .retain(|port| !Arc::ptr_eq(port, &self.port));
         let (ops, open) = {
             let mut state = self.port.state.lock();
-            state.receiver = None;
+            state.receivers.clear();
             state.xmit.clear();
             (state.ops.take(), state.opens > 0)
         };
@@ -539,7 +547,7 @@ pub fn add_one_port(
         state: SpinLock::new(PortState {
             xmit: VecDeque::new(),
             ops: Some(ops),
-            receiver: None,
+            receivers: Vec::new(),
             room_notify: None,
             opens: 0,
             termios: Ktermios::default(),
