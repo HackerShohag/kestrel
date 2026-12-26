@@ -34,6 +34,18 @@ endmenu
 
 menu "USB support"
 
+config USB_CONFIGFS
+	bool "USB Gadget functions configurable through configfs"
+	help
+	  Programs can make what the machine is to the computer it is
+	  plugged into, with files in /sys/kernel/config/usb_gadget: a
+	  device, its strings and configurations, and which functions they
+	  have, a serial port (acm) or a network interface (ncm). It is
+	  Linux's libcomposite with the same files.
+
+	  The controller has one gadget at a time: one of the precomposed
+	  configurations below keeps it from those made with files.
+
 choice
 	prompt "USB Gadget precomposed configurations"
 	default USB_GADGET_NONE

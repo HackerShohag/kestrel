@@ -412,6 +412,7 @@ dependencies = [
  "kestrel-core",
  "kestrel-net",
  "kestrel-rfl",
+ "kestrel-vfs",
 ]
 
 [[package]]

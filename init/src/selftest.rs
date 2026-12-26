@@ -560,6 +560,10 @@ const TESTS: &[(&str, Test)] = &[
         busybox::rnull_makes_a_disk_through_configfs,
     ),
     (
+        "usb: BusyBox makes a gadget through configfs",
+        busybox::a_usb_gadget_is_made_through_configfs,
+    ),
+    (
         "busybox: a disk reads through /dev/sda",
         busybox::a_disk_reads_through_dev_sda,
     ),

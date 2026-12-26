@@ -6,12 +6,12 @@
 //! one of the gadgets Linux has as modules, as the configuration says. It
 //! is Kestrel's device on the machine the device tree names, with the
 //! serial number the boot loader passes (Android's do, as
-//! `androidboot.serialno`).
+//! `androidboot.serialno`). And the files that programs make others with.
 
 use alloc::string::String;
 
 use kestrel_core::boot;
-use kestrel_usb_gadget::{cdc2, serial};
+use kestrel_usb_gadget::{cdc2, configfs, serial};
 
 /// What stays loaded for good.
 enum Loaded {
@@ -19,8 +19,19 @@ enum Loaded {
     Cdc { _gadget: cdc2::Gadget },
 }
 
-/// Load the gadget the configuration names, if any.
+/// Load the gadget the configuration names, if any, and let programs make
+/// some.
 pub fn load() {
+    static MADE_WITH_FILES: kestrel_core::sync::Once<configfs::GadgetSubsystem> =
+        kestrel_core::sync::Once::new();
+    if cfg!(CONFIG_USB_CONFIGFS) {
+        match configfs::load() {
+            Ok(subsystem) => {
+                MADE_WITH_FILES.call_once(|| subsystem);
+            }
+            Err(error) => kestrel_core::warn!("no usb_gadget in configfs: {error:?}"),
+        }
+    }
     static GADGET: kestrel_core::sync::Once<Loaded> = kestrel_core::sync::Once::new();
     let manufacturer = Some(String::from(crate::NAME));
     let product = boot::device_tree()

@@ -238,14 +238,47 @@ const RNULL_SCRIPT: &str = "cd /sys/kernel/config/rnull && cat features && mkdir
 const RNULL_EXPECTED: &str = "blocksize,size,rotational,irqmode\n1\nlisted\n512\n16777216\n\
                               written\nread\nbusy\ngone\nremoved\n0\n";
 
+/// A USB gadget made as Linux's documentation says, up to its controller,
+/// whose name is that of none: what is linked stays, and all of it goes in
+/// the end.
+const GADGET_SCRIPT: &str = "cd /sys/kernel/config/usb_gadget && mkdir selftest && cd selftest && \
+                             echo 0x1d6b > idVendor && cat idVendor; \
+                             mkdir strings/0x409 && echo Kestrel > strings/0x409/manufacturer; \
+                             cat strings/0x409/manufacturer; \
+                             mkdir functions/ncm.a functions/acm.a configs/c.1 && \
+                             ln -s functions/ncm.a functions/acm.a configs/c.1 && ls configs/c.1; \
+                             readlink configs/c.1/acm.a; cat configs/c.1/acm.a/protocol; \
+                             (echo none > UDC) 2>/dev/null || echo busy; \
+                             rmdir functions/acm.a 2>/dev/null || echo linked; \
+                             rm configs/c.1/acm.a configs/c.1/ncm.a; \
+                             rmdir configs/c.1 functions/ncm.a functions/acm.a strings/0x409 && \
+                             cd .. && rmdir selftest && echo removed; ls; exit 6";
+const GADGET_EXPECTED: &str = "0x1d6b\nKestrel\nMaxPower\nacm.a\nbmAttributes\nncm.a\nstrings\n\
+                               ../../../../usb_gadget/selftest/functions/acm.a\n1\nbusy\nlinked\n\
+                               removed\n";
+
+/// BusyBox makes a USB gadget and takes it apart.
+pub fn a_usb_gadget_is_made_through_configfs() -> Result<(), String> {
+    if !cfg!(CONFIG_USB_CONFIGFS) {
+        kestrel_core::kprintln!("        (no gadgets in configfs; not exercised)");
+        return Ok(());
+    }
+    configfs_script(GADGET_SCRIPT, GADGET_EXPECTED)
+}
+
 /// BusyBox makes, uses and removes a disk of Linux's rnull.
 pub fn rnull_makes_a_disk_through_configfs() -> Result<(), String> {
+    configfs_script(RNULL_SCRIPT, RNULL_EXPECTED)
+}
+
+/// Run `script`, which ends with status 6 after printing `expected`.
+fn configfs_script(script: &str, expected: &str) -> Result<(), String> {
     if !present() {
         return Ok(());
     }
-    let arguments: [&[u8]; 3] = [b"sh", b"-c", RNULL_SCRIPT.as_bytes()];
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", script.as_bytes()];
     let (exit, text) = shell(&arguments, Arc::new(MemoryDevice::null()))?;
-    if exit != Exit::Code(6) || text != RNULL_EXPECTED {
+    if exit != Exit::Code(6) || text != expected {
         for line in text.lines() {
             kestrel_core::kprintln!("        | {line}");
         }

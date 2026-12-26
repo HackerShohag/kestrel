@@ -219,7 +219,7 @@ const OUT: u8 = 0x21;
 const IN: u8 = 0xa1;
 
 /// The stack that all devices join.
-fn home() -> Arc<Stack> {
+pub(super) fn home() -> Arc<Stack> {
     fn nothing() {}
     fn now() -> Duration {
         Duration::ZERO
