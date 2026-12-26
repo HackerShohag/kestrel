@@ -245,13 +245,17 @@ pub enum Owned<T: Send + Sync + 'static> {
 }
 
 impl<T: Send + Sync + 'static> Owned<T> {
-    /// Make the calling context the owner of `value`, which was made
-    /// [`outside`].
-    pub fn new(value: T) -> Result<Owned<T>> {
-        match Life::current() {
-            None => Ok(Owned::Direct(value)),
-            Some(life) => life.keep(value).map(Owned::Kept).ok_or(ENOMEM),
-        }
+    /// Have `make` make an object, as the kernel ([`outside`]), and make
+    /// the calling context its owner before that can fail.
+    pub fn make(make: impl FnOnce() -> Result<T>) -> Result<Owned<T>> {
+        let life = Life::current();
+        outside(|| {
+            let value = make()?;
+            match &life {
+                None => Ok(Owned::Direct(value)),
+                Some(life) => life.keep(value).map(Owned::Kept).ok_or(ENOMEM),
+            }
+        })
     }
 
     /// Run `action` on the object, as the kernel. `None` if it is gone,
@@ -288,7 +292,7 @@ mod tests {
         Held::new(value.clone(), None).forget();
         assert_eq!(Arc::strong_count(&value), 2);
 
-        let owned = Owned::new(value.clone()).unwrap();
+        let owned = Owned::make(|| Ok(value.clone())).unwrap();
         assert_eq!(owned.with(|v| v.load(Ordering::Relaxed)), Some(2));
         drop(owned);
         assert_eq!(Arc::strong_count(&value), 2);

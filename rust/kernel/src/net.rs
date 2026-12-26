@@ -50,8 +50,8 @@ use rust_alloc::string::String;
 use rust_alloc::sync::{Arc, Weak};
 use rust_alloc::vec::Vec;
 
-use crate::error::{EADDRNOTAVAIL, EBUSY, EEXIST, ENODEV, EOPNOTSUPP, Error, Result};
-use crate::isolation::{Life, Owned, Visit, lend, outside};
+use crate::error::{EADDRNOTAVAIL, EBUSY, EEXIST, EINVAL, ENODEV, EOPNOTSUPP, Error, Result};
+use crate::isolation::{Life, Owned, Visit, lend};
 use crate::sync::SpinLock;
 
 pub use kestrel_net::RxMode;
@@ -316,6 +316,7 @@ pub(crate) fn abandon(home: u64) {
 struct Inner {
     adapter: Arc<Adapter>,
     receiver: kestrel_net::device::Receiver,
+    name: String,
 }
 
 /// A registered network device (what a driver's `struct net_device *`
@@ -427,7 +428,7 @@ pub fn register_netdev<T: NetDeviceOps>(
     let life = Life::current();
     let lent = lend(ops)?;
     let ops = Visit::to(&lent);
-    let (name, inner) = outside(|| {
+    let inner = Owned::make(|| {
         let driver: Arc<dyn Driver> = Arc::new(Ops(ops));
         let home = life.as_ref().map(Life::home);
         let (adapter, registration) =
@@ -439,14 +440,30 @@ pub fn register_netdev<T: NetDeviceOps>(
             let adapter = adapter.clone();
             life.on_over(move || adapter.down());
         }
-        let name = String::from(registration.name());
         let receiver = registration.receiver();
-        Ok::<_, Error>((name, Inner { adapter, receiver }))
+        let name = String::from(registration.name());
+        Ok(Inner {
+            adapter,
+            receiver,
+            name,
+        })
     })?;
+    // The driver's own copy, by way of its stack: a string made by the
+    // kernel would be lost with the driver.
+    let mut text = [0; 64];
+    let len = inner
+        .with(|inner| {
+            let name = inner.name.as_bytes();
+            let len = name.len().min(text.len());
+            text[..len].copy_from_slice(&name[..len]);
+            len
+        })
+        .ok_or(ENODEV)?;
+    let name = core::str::from_utf8(&text[..len]).map_err(|_| EINVAL)?;
     Ok(Registration {
         device: NetDevice {
-            name: Arc::from(name.as_str()),
-            inner: Arc::new(Owned::new(inner)?),
+            name: Arc::from(name),
+            inner: Arc::new(inner),
         },
         _ops: HeapBox::new(lent),
     })
@@ -555,33 +572,36 @@ impl Napi {
             poll,
         });
         let lent = lend(inner.clone())?;
-        let wake = outside(|| {
-            Arc::new(Wake {
+        let wake = Owned::make(|| {
+            Ok(Arc::new(Wake {
                 scheduled: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
                 #[cfg(not(target_os = "none"))]
                 running: AtomicBool::new(false),
                 #[cfg(target_os = "none")]
                 queue: crate::sync::WaitQueue::new(),
-            })
-        });
-        let owned = Owned::new(outside(|| wake.clone()))?;
+            }))
+        })?;
         #[cfg(target_os = "none")]
         {
             let context = Visit::to(&lent);
-            if let Some(life) = context.life() {
+            wake.with(move |wake| {
+                if let Some(life) = context.life() {
+                    let wake = wake.clone();
+                    life.on_over(move || wake.end());
+                }
                 let wake = wake.clone();
-                life.on_over(move || wake.end());
-            }
-            outside(move || kestrel_sched::spawn(name, move || run(&context, &wake)))
-                .ok_or(crate::error::ENOMEM)?;
+                kestrel_sched::spawn(name, move || run(&context, &wake))
+            })
+            .flatten()
+            .ok_or(crate::error::ENOMEM)?;
         }
         #[cfg(not(target_os = "none"))]
         let _ = name;
         Ok(Napi {
             inner,
             _lent: lent,
-            wake: Arc::new(owned),
+            wake: Arc::new(wake),
         })
     }
 

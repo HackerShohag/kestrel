@@ -31,7 +31,7 @@ use crate::device::property::FwNode;
 use crate::device::{Bound, Device};
 use crate::error::{Error, Result};
 use crate::init::PinInit;
-use crate::isolation::{Owned, lend, outside};
+use crate::isolation::{Owned, lend};
 use crate::str::CStr;
 
 pub mod domain;
@@ -321,12 +321,12 @@ fn start<D: Dispatch>(
     // Claimed by the driver's domain, so that the interrupt is taken away
     // from it if it fails.
     let line = backend::Line::claim(source, flags.as_raw() & domain::IRQ_TYPE_SENSE_MASK)?;
-    let wire = outside(|| {
-        Arc::new(Wire {
+    let wire = Owned::make(|| {
+        Ok(Arc::new(Wire {
             line: SpinLock::new(Some(line)),
             waker: SpinLock::new(None),
-        })
-    });
+        }))
+    })?;
     let shared = Arc::new(Shared {
         dispatch,
         stop: AtomicBool::new(false),
@@ -334,10 +334,10 @@ fn start<D: Dispatch>(
     });
     let request = Request {
         lent: lend(shared.clone())?,
-        wire: Owned::new(outside(|| wire.clone()))?,
+        wire,
         shared,
     };
-    backend::run(&request, wire, name, threaded)?;
+    backend::run(&request, name, threaded)?;
     Ok(request)
 }
 
@@ -422,7 +422,7 @@ mod backend {
     use super::domain::VirqDesc;
     use super::{Dispatch, Request, Source, Wire};
     use crate::error::{ENXIO, Result};
-    use crate::isolation::{Visit, outside};
+    use crate::isolation::Visit;
     use crate::str::CStr;
 
     pub(super) enum Line {
@@ -493,14 +493,14 @@ mod backend {
 
     pub(super) fn run<D: Dispatch>(
         request: &Request<D>,
-        wire: Arc<Wire>,
         name: &'static CStr,
         threaded: bool,
     ) -> Result {
         // The task looks at the handler and does not hold it, so that
         // dropping the registration frees what the handler owns at once.
         let handler = Visit::to(&request.lent);
-        outside(move || {
+        let started = request.wire.with(move |wire| {
+            let wire = wire.clone();
             let task = async move {
                 while next(&wire).await {
                     if handler.visit(|shared| shared.fire()).is_none() {
@@ -516,7 +516,9 @@ mod backend {
                 drop(kestrel_async::spawn(task));
             }
             Ok(())
-        })
+        });
+        // Without the wire, the driver's life is over.
+        started.unwrap_or(Err(ENXIO))
     }
 }
 
@@ -525,7 +527,7 @@ mod backend {
     use rust_alloc::sync::Arc;
 
     use super::domain::VirqDesc;
-    use super::{Dispatch, Request, Shared, Source, Wire, fake};
+    use super::{Dispatch, Request, Shared, Source, fake};
     use crate::error::{EBUSY, ENXIO, Result};
     use crate::str::CStr;
 
@@ -576,11 +578,14 @@ mod backend {
 
     pub(super) fn run<D: Dispatch>(
         request: &Request<D>,
-        wire: Arc<Wire>,
         _name: &'static CStr,
         _threaded: bool,
     ) -> Result {
-        let irq = wire.line.lock().as_ref().map(|line| line.0).ok_or(ENXIO)?;
+        let irq = request
+            .wire
+            .with(|wire| wire.line.lock().as_ref().map(|line| line.0))
+            .flatten()
+            .ok_or(ENXIO)?;
         let weak: rust_alloc::sync::Weak<dyn fake::Raise> = Arc::downgrade(&request.shared) as _;
         let mut lines = fake::LINES.lock();
         for entry in lines.iter_mut().filter(|(taken, _)| *taken == irq) {
