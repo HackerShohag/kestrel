@@ -76,14 +76,15 @@ fn a_device_joins_the_stack_and_carries_frames() {
         }),
     );
     interface.set_up(true);
-    // No carrier until the driver says so: no route either.
+    // No carrier until the driver says so: nothing is sent.
     assert!(!device.carrier_ok() && !interface.is_running());
     let socket = Socket::new(home.clone(), Family::V4, Kind::Datagram);
     let gateway = Endpoint {
         address: mapped([10, 0, 2, 2]),
         port: 53,
     };
-    assert!(socket.send_to(b"q", Some(gateway), false).is_err());
+    socket.send_to(b"q", Some(gateway), false).unwrap();
+    assert!(card.sent.lock().unwrap().is_empty());
     device.carrier_on();
     assert!(interface.is_running());
 
@@ -102,10 +103,11 @@ fn a_device_joins_the_stack_and_carries_frames() {
         target_ip: [10, 0, 2, 15],
     };
     let frame = ether::encode(MAC, GATEWAY_MAC, ether::ETHERTYPE_ARP, &reply.encode());
-    // The answer comes through the device, and the waiting packet goes.
+    // The answer comes through the device, and the packets that waited go,
+    // the one from before there was a carrier too.
     device.receive(&frame);
     let sent = core::mem::take(&mut *card.sent.lock().unwrap());
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 2);
     assert_eq!(&sent[0][..6], &GATEWAY_MAC);
     socket.send_to(b"r", Some(gateway), false).unwrap();
     assert_eq!(card.sent.lock().unwrap().len(), 1);

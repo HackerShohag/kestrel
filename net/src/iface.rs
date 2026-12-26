@@ -895,9 +895,11 @@ impl Stack {
             if !matches(destination, route.destination, route.prefix) {
                 continue;
             }
+            // Also without a carrier, as on Linux (`ignore_routes_with_linkdown`
+            // is off): packets are lost until it is back, and TCP repeats them.
             let Some(interface) = interfaces
                 .iter()
-                .find(|interface| interface.index == route.interface && interface.is_running())
+                .find(|interface| interface.index == route.interface && interface.is_up())
             else {
                 continue;
             };

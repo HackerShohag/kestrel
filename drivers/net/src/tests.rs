@@ -355,7 +355,15 @@ fn the_link_status_follows_the_card() {
         address: mapped(GATEWAY),
         port: 53,
     };
-    assert!(socket.send_to(b"x", Some(gateway), false).is_err());
+    // The route stays, as on Linux, but nothing reaches the card.
+    // (To somebody else: the gateway is not asked for its address again
+    // within a second.)
+    let other = Endpoint {
+        address: mapped([10, 0, 2, 9]),
+        port: 53,
+    };
+    socket.send_to(b"x", Some(other), false).unwrap();
+    assert!(card.sent().is_empty());
     card.fake.write_config(6, &1u16.to_le_bytes());
     assert!(interface.is_running());
     socket.send_to(b"x", Some(gateway), false).unwrap();

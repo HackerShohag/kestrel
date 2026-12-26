@@ -479,13 +479,6 @@ fn a_host_takes_only_frames_and_requests_for_itself() {
 fn a_down_interface_or_a_lost_carrier_carries_nothing() {
     let (a, b) = pair();
     let sender = Socket::new(a.stack.clone(), Family::V4, Kind::Datagram);
-    a.port.carrier.store(false, Ordering::Relaxed);
-    assert!(!a.interface.is_running());
-    assert_eq!(
-        sender.send_to(b"x", Some(at(B, 9)), false),
-        Err(Errno::ENETUNREACH)
-    );
-    a.port.carrier.store(true, Ordering::Relaxed);
     sender.send_to(b"x", Some(at(B, 9)), false).unwrap();
     pump(&a, &b);
     b.interface.set_up(false);
@@ -505,8 +498,15 @@ fn a_down_interface_or_a_lost_carrier_carries_nothing() {
         .unwrap();
     a.port.sent.lock().clear();
     a.port.carrier.store(false, Ordering::Relaxed);
+    assert!(!a.interface.is_running());
     advance(Duration::from_secs(1));
     a.stack.run_timers();
+    assert!(a.port.sent.lock().is_empty());
+    // As on Linux the route stays, and what goes there is lost.
+    let dropped = || a.interface.stats.tx_dropped.load(Ordering::Relaxed);
+    let before = dropped();
+    assert_eq!(sender.send_to(b"x", Some(at(B, 9)), false), Ok(1));
+    assert_eq!(dropped(), before + 1);
     assert!(a.port.sent.lock().is_empty());
 }
 
