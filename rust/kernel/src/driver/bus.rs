@@ -16,6 +16,14 @@
 //! adapter's clients) may sit on another bus than their parent. So every
 //! bus that has devices is listed, and unbinding a device removes its
 //! children from all of them.
+//!
+//! The lists are the kernel's. A driver may run in a domain of its own
+//! ([`AnyDriver::isolated`], [`BusType::life`]): its binding is made and
+//! ended inside, and so are the devices its driver makes, whose drivers run
+//! in the same domain. When the domain fails, both are forgotten before its
+//! heap goes ([`crate::isolation`]); whoever holds the bus's lock may look
+//! at every device on the list, and one that leaves the lock takes a hold
+//! on the life along ([`Found`]).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,7 +33,8 @@ use rust_alloc::vec::Vec;
 use super::Binding;
 use crate::device::DeviceInner;
 use crate::device::property::FwNode;
-use crate::error::{ENODEV, ENXIO, EPROBE_DEFER, Result};
+use crate::error::{EIO, ENODEV, ENXIO, EPROBE_DEFER, Result};
+use crate::isolation::{Held, Hold, Life, outside};
 use crate::print::Level;
 use crate::str::{CStr, CString};
 use crate::sync::aref::ARef;
@@ -43,6 +52,22 @@ pub trait BusType: 'static {
     /// them.
     fn match_name(base: &Self::Base) -> &CStr {
         Self::device(base).name()
+    }
+    /// The life of the domain that a driver of the device runs in if it is
+    /// one that does; `None` when drivers do not run in domains.
+    fn life(base: &Self::Base) -> Option<Life> {
+        let _ = base;
+        None
+    }
+    /// The device's driver, which ran in a domain, was unbound or did not
+    /// bind: nothing of the domain is needed any more.
+    fn vacated(base: &Self::Base) {
+        let _ = base;
+    }
+    /// The domain of the device's driver failed: forget what the bus has of
+    /// it, without running destructors.
+    fn failed(base: &Self::Base) {
+        let _ = base;
     }
 }
 
@@ -65,23 +90,67 @@ pub trait AnyDriver<B: BusType>: Sync {
         let _ = base;
         None
     }
+    /// Whether it runs in a domain of its own, on a bus whose devices may
+    /// have one.
+    fn isolated(&self) -> bool {
+        false
+    }
     #[doc(hidden)]
     fn bind(&self, base: B::Base, id: Option<usize>) -> Result<Binding>;
 }
 
 /// One device on a bus.
 struct Entry<B: BusType> {
-    base: B::Base,
+    /// Made in the domain of the parent's driver, if that is in one.
+    base: Held<B::Base>,
     node: Option<FwNode>,
     /// The device whose driver made this one, if any.
     parent: Option<Arc<DeviceInner>>,
     /// The driver bound to it and the binding, if any.
-    bound: Option<(&'static str, Binding)>,
+    bound: Option<(&'static str, Held<Binding>)>,
     /// A probe is running for it.
     probing: bool,
     /// The only driver that may bind it, matched by name alone
     /// (Linux's `driver_override`).
     driver_override: Option<&'static str>,
+}
+
+impl<B: BusType> Entry<B> {
+    fn device(&self) -> &Arc<DeviceInner> {
+        B::device(self.base.get())
+    }
+
+    /// The device for use without the bus's lock; `None` if the domain it
+    /// was made in has failed, and it is about to go.
+    fn find(&self) -> Option<Found<B>> {
+        let hold = match self.base.life() {
+            None => None,
+            Some(life) => Some(life.hold()?),
+        };
+        Some(Found {
+            base: self.base.get().clone(),
+            _hold: hold,
+        })
+    }
+}
+
+/// A device that is used without the bus's lock. Dropped without it, too:
+/// the last hold on a life that is over ends it, which takes the lock.
+struct Found<B: BusType> {
+    // Dropped in this order.
+    base: B::Base,
+    _hold: Option<Hold>,
+}
+
+impl<B: BusType> Found<B> {
+    fn device(&self) -> &Arc<DeviceInner> {
+        B::device(&self.base)
+    }
+}
+
+/// End `binding`, inside the driver's domain if it has one.
+fn finish(binding: Held<Binding>) {
+    binding.enter(Binding::finish);
 }
 
 /// A device as [`Bus::devices`] lists it: its name, its node if it has
@@ -110,6 +179,8 @@ impl<B: BusType> Default for Bus<B> {
 /// place to put the new devices.
 pub(crate) struct Adder<'a, B: BusType> {
     devices: &'a mut Vec<Entry<B>>,
+    /// Of the driver that adds them.
+    life: Option<Life>,
 }
 
 impl<B: BusType> Adder<'_, B> {
@@ -117,7 +188,7 @@ impl<B: BusType> Adder<'_, B> {
     pub(crate) fn taken(&self, name: &CStr) -> bool {
         self.devices
             .iter()
-            .any(|entry| B::device(&entry.base).name() == name)
+            .any(|entry| entry.device().name() == name)
     }
 
     /// Add a device, made of `node` if it has one, by `parent`'s driver
@@ -129,7 +200,7 @@ impl<B: BusType> Adder<'_, B> {
         parent: Option<Arc<DeviceInner>>,
     ) {
         self.devices.push(Entry {
-            base,
+            base: Held::new(base, self.life.clone()),
             node,
             parent,
             bound: None,
@@ -154,12 +225,16 @@ impl<B: BusType> Bus<B> {
     /// Add devices with `add`, which runs with the bus locked; they are
     /// offered to the drivers by the next [`probe_all`](Bus::probe_all).
     pub(crate) fn add<R>(&'static self, add: impl FnOnce(&mut Adder<'_, B>) -> R) -> R {
-        if !self.listed.swap(true, Ordering::AcqRel) {
-            BUSES.lock().push(self);
-        }
-        let mut state = self.state.lock();
-        add(&mut Adder {
-            devices: &mut state.devices,
+        let life = Life::current();
+        outside(|| {
+            if !self.listed.swap(true, Ordering::AcqRel) {
+                BUSES.lock().push(self);
+            }
+            let mut state = self.state.lock();
+            add(&mut Adder {
+                devices: &mut state.devices,
+                life,
+            })
         })
     }
 
@@ -171,7 +246,10 @@ impl<B: BusType> Bus<B> {
             .devices
             .iter()
             .rev()
-            .filter_map(|entry| entry.bound.as_ref()?.1.shutdown_hook())
+            .filter_map(|entry| {
+                let binding = &entry.bound.as_ref()?.1;
+                binding.get().shutdown_hook(binding.life().cloned())
+            })
             .collect()
     }
 
@@ -179,7 +257,7 @@ impl<B: BusType> Bus<B> {
     /// [`device_shutdown`] does for every bus.
     pub fn shutdown(&self) {
         for hook in self.shutdown_hooks() {
-            hook();
+            hook.visit(|hook| hook());
         }
     }
 
@@ -191,7 +269,7 @@ impl<B: BusType> Bus<B> {
 
     /// Unbind every device of the driver called `name` and remove it.
     pub fn unregister(&'static self, name: &str) {
-        let bindings: Vec<(Arc<DeviceInner>, Binding)> = {
+        let bindings: Vec<(Found<B>, Held<Binding>)> = {
             let mut state = self.state.lock();
             state.drivers.retain(|driver| driver.name() != name);
             state
@@ -203,34 +281,42 @@ impl<B: BusType> Bus<B> {
                         .as_ref()
                         .is_some_and(|(driver, _)| *driver == name)
                 })
-                .filter_map(|entry| Some((B::device(&entry.base).clone(), entry.bound.take()?.1)))
+                .filter_map(|entry| Some((entry.find()?, entry.bound.take()?.1)))
                 .collect()
         };
-        for (dev, binding) in bindings {
-            remove_children_everywhere(&dev);
-            binding.finish();
+        for (found, binding) in bindings {
+            self.end(found, binding);
         }
     }
 
     /// Unbind the device called `name` from its driver. False if no
     /// driver was bound to it.
     pub fn unbind(&'static self, name: &CStr) -> bool {
-        let binding = {
+        let bound = {
             let mut state = self.state.lock();
             state
                 .devices
                 .iter_mut()
-                .find(|entry| B::device(&entry.base).name() == name)
-                .and_then(|entry| Some((B::device(&entry.base).clone(), entry.bound.take()?)))
+                .find(|entry| entry.device().name() == name)
+                .and_then(|entry| Some((entry.find()?, entry.bound.take()?.1)))
         };
-        match binding {
-            Some((dev, (_, binding))) => {
-                // Children first: their drivers may still use the parent.
-                remove_children_everywhere(&dev);
-                binding.finish();
+        match bound {
+            Some((found, binding)) => {
+                self.end(found, binding);
                 true
             }
             None => false,
+        }
+    }
+
+    /// End the binding of a device whose entry has let go of it.
+    fn end(&'static self, found: Found<B>, binding: Held<Binding>) {
+        let own_domain = binding.life().is_some() && found._hold.is_none();
+        // Children first: their drivers may still use the parent.
+        remove_children_everywhere(found.device());
+        finish(binding);
+        if own_domain {
+            B::vacated(&found.base);
         }
     }
 
@@ -245,7 +331,7 @@ impl<B: BusType> Bus<B> {
         match state
             .devices
             .iter_mut()
-            .find(|entry| B::device(&entry.base).name() == name)
+            .find(|entry| entry.device().name() == name)
         {
             Some(entry) => {
                 entry.driver_override = driver;
@@ -269,7 +355,7 @@ impl<B: BusType> Bus<B> {
             .iter()
             .filter_map(|entry| {
                 Some((
-                    B::device(&entry.base).name().to_cstring().ok()?,
+                    entry.device().name().to_cstring().ok()?,
                     entry.node.clone().map(ARef::from_owned),
                     entry.bound.as_ref().map(|(driver, _)| *driver),
                 ))
@@ -277,31 +363,50 @@ impl<B: BusType> Bus<B> {
             .collect()
     }
 
-    /// The device called `name`.
+    /// The device called `name`, unless it was made in a domain, where it
+    /// stays.
     pub(crate) fn base(&self, name: &CStr) -> Option<B::Base> {
         self.state
             .lock()
             .devices
             .iter()
-            .find(|entry| B::device(&entry.base).name() == name)
-            .map(|entry| entry.base.clone())
+            .find(|entry| entry.base.life().is_none() && entry.device().name() == name)
+            .map(|entry| entry.base.get().clone())
+    }
+
+    /// Whether a driver is bound to `dev`; `None` while one probes it.
+    #[cfg(target_os = "none")]
+    pub(crate) fn is_bound(&self, dev: &Arc<DeviceInner>) -> Option<bool> {
+        let state = self.state.lock();
+        let entry = state
+            .devices
+            .iter()
+            .find(|entry| Arc::ptr_eq(entry.device(), dev));
+        entry.map_or(Some(false), |entry| {
+            (!entry.probing).then_some(entry.bound.is_some())
+        })
     }
 
     /// Unbind and remove `dev` (and the devices its driver made, on
     /// every bus), as Linux's `device_unregister`.
     pub(crate) fn remove(&'static self, dev: &Arc<DeviceInner>) {
-        remove_children_everywhere(dev);
-        let binding = {
-            let mut state = self.state.lock();
-            let index = state
-                .devices
-                .iter()
-                .position(|entry| Arc::ptr_eq(B::device(&entry.base), dev));
-            index.and_then(|index| state.devices.remove(index).bound)
-        };
-        if let Some((_, binding)) = binding {
-            binding.finish();
-        }
+        outside(|| {
+            remove_children_everywhere(dev);
+            let entry = {
+                let mut state = self.state.lock();
+                let index = state
+                    .devices
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(entry.device(), dev));
+                index.map(|index| state.devices.remove(index))
+            };
+            // The binding before the device, and both without the lock.
+            if let Some(mut entry) = entry
+                && let Some((_, binding)) = entry.bound.take()
+            {
+                finish(binding);
+            }
+        })
     }
 
     /// Unbind and remove the devices on this bus made by `parent`'s
@@ -313,19 +418,48 @@ impl<B: BusType> Bus<B> {
                 state
                     .devices
                     .iter()
-                    .find(|entry| {
+                    .filter(|entry| {
                         entry
                             .parent
                             .as_ref()
                             .is_some_and(|p| Arc::ptr_eq(p, parent))
                     })
-                    .map(|entry| B::device(&entry.base).clone())
+                    // Not those of a domain that failed: they go with it.
+                    .find_map(Entry::find)
             };
             let Some(child) = child else {
                 return;
             };
-            self.remove(&child);
+            self.remove(child.device());
         }
+    }
+
+    /// `life` has come to its end: forget the devices made in it and the
+    /// bindings of its drivers.
+    fn forget(&self, life: &Life) {
+        let (mut devices, mut bindings) = (Vec::new(), Vec::new());
+        {
+            let mut state = self.state.lock();
+            let entries = core::mem::take(&mut state.devices);
+            for mut entry in entries {
+                if entry
+                    .bound
+                    .as_ref()
+                    .is_some_and(|(_, binding)| binding.life() == Some(life))
+                {
+                    bindings.extend(entry.bound.take());
+                }
+                if entry.base.life() == Some(life) {
+                    devices.push(entry.base);
+                } else {
+                    state.devices.push(entry);
+                }
+            }
+        }
+        bindings
+            .into_iter()
+            .for_each(|(_, binding)| binding.forget());
+        devices.into_iter().for_each(Held::forget);
     }
 
     /// The device made of `node`, if it is on this bus: its name and
@@ -342,7 +476,7 @@ impl<B: BusType> Bus<B> {
             .find(|entry| entry.bound.is_some())
             .or_else(|| made.next())?;
         Some((
-            B::device(&entry.base).name().to_cstring().ok()?,
+            entry.device().name().to_cstring().ok()?,
             entry.bound.is_some(),
         ))
     }
@@ -351,115 +485,180 @@ impl<B: BusType> Bus<B> {
     /// suppliers whose consumers are now all bound get their
     /// `sync_state`.
     pub(crate) fn probe_all(&'static self) {
-        let mut bound_any = false;
-        loop {
-            let mut progress = false;
-            type Candidate<B> = (
-                usize,
-                <B as BusType>::Base,
-                Option<FwNode>,
-                Option<&'static str>,
-            );
-            let candidates: Vec<Candidate<B>> = {
-                let mut state = self.state.lock();
-                state
-                    .devices
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.bound.is_none() && !entry.probing)
-                    .map(|(index, entry)| {
-                        entry.probing = true;
-                        (
-                            index,
-                            entry.base.clone(),
-                            entry.node.clone(),
-                            entry.driver_override,
-                        )
+        outside(|| {
+            let mut bound_any = false;
+            while self.probe_round() {
+                bound_any = true;
+            }
+            if bound_any {
+                super::sync_state::check();
+            }
+        })
+    }
+
+    /// Offer each unbound device to the drivers once: whether one bound.
+    fn probe_round(&'static self) -> bool {
+        let mut progress = false;
+        let candidates: Vec<Candidate<B>> = {
+            let mut state = self.state.lock();
+            state
+                .devices
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, entry)| entry.bound.is_none() && !entry.probing)
+                .filter_map(|(index, entry)| {
+                    let found = entry.find()?;
+                    entry.probing = true;
+                    Some(Candidate {
+                        index,
+                        found,
+                        life: entry.base.life().cloned(),
+                        node: entry.node.clone(),
+                        driver_override: entry.driver_override,
                     })
-                    .collect()
+                })
+                .collect()
+        };
+        let drivers = self.state.lock().drivers.clone();
+        for candidate in candidates {
+            let bound = candidate.probe(&drivers);
+            let device = candidate.found.device();
+            let mut state = self.state.lock();
+            // Devices are only removed by unbinding their parent, which
+            // cannot happen while the parent's driver is still binding
+            // it; but a parent unbound from another CPU could have
+            // shifted the list, so find the entry again.
+            let index = candidate.index;
+            let at = match state.devices.get(index) {
+                Some(entry) if Arc::ptr_eq(entry.device(), device) => Some(index),
+                _ => state
+                    .devices
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(entry.device(), device)),
             };
-            let drivers = self.state.lock().drivers.clone();
-            for (index, base, node, driver_override) in candidates {
-                let name = B::device(&base).name();
-                let match_name = B::match_name(&base);
-                let mut bound = None;
-                for driver in &drivers {
-                    let id = match (driver_override, &node) {
-                        (Some(only), _) if only == driver.name() => None,
-                        (Some(_), _) => continue,
-                        (None, Some(node)) => match driver.match_node(node) {
-                            Some(id) => Some(id),
-                            None => continue,
-                        },
-                        (None, None) => match driver.match_base(&base) {
-                            Some(id) => Some(id),
-                            None if driver.match_name(match_name) => None,
-                            None => continue,
-                        },
-                    };
-                    // The driver runs with no lock held.
-                    match driver.bind(base.clone(), id) {
-                        Ok(binding) => {
-                            bound = Some((driver.name(), binding));
-                            break;
-                        }
-                        Err(error) if error == EPROBE_DEFER => break,
-                        Err(error) if error == ENODEV || error == ENXIO => {}
-                        Err(error) => {
-                            crate::print::print(
-                                Level::Warning,
-                                B::NAME,
-                                format_args!(
-                                    "{}: probe of {} failed: {:?}\n",
-                                    driver.name(),
-                                    crate::fmt::Adapter(name),
-                                    error
-                                ),
-                            );
-                        }
-                    }
+            let Some(at) = at else {
+                // Removed while it probed: end the binding unlocked.
+                drop(state);
+                if let Some((_, binding)) = bound {
+                    finish(binding);
                 }
-                let mut state = self.state.lock();
-                // Devices are only removed by unbinding their parent, which
-                // cannot happen while the parent's driver is still binding
-                // it; but a parent unbound from another CPU could have
-                // shifted the list, so find the entry again.
-                let at = match state.devices.get(index) {
-                    Some(entry) if Arc::ptr_eq(B::device(&entry.base), B::device(&base)) => {
-                        Some(index)
-                    }
-                    _ => state
-                        .devices
-                        .iter()
-                        .position(|entry| Arc::ptr_eq(B::device(&entry.base), B::device(&base))),
-                };
-                let Some(at) = at else {
-                    // Removed while it probed: drop the binding unlocked.
-                    drop(state);
-                    if let Some((_, binding)) = bound {
-                        binding.finish();
-                    }
-                    continue;
-                };
-                let entry = &mut state.devices[at];
-                entry.probing = false;
-                if let Some((driver, binding)) = bound {
+                continue;
+            };
+            let entry = &mut state.devices[at];
+            entry.probing = false;
+            // A driver whose domain failed right after it bound has been
+            // forgotten already, or will be when the hold on it goes.
+            if let Some((driver, binding)) = bound
+                && !binding.life().is_some_and(Life::has_ended)
+            {
+                crate::print::print(
+                    Level::Info,
+                    B::NAME,
+                    format_args!(
+                        "{}: bound to {}\n",
+                        crate::fmt::Adapter(device.name()),
+                        driver
+                    ),
+                );
+                entry.bound = Some((driver, binding));
+                progress = true;
+            }
+        }
+        progress
+    }
+}
+
+/// An unbound device that is being offered to the drivers.
+struct Candidate<B: BusType> {
+    index: usize,
+    found: Found<B>,
+    /// The domain it was made in, where its driver runs as well.
+    life: Option<Life>,
+    node: Option<FwNode>,
+    driver_override: Option<&'static str>,
+}
+
+impl<B: BusType> Candidate<B> {
+    /// Offer it to `drivers` in turn; the one that binds it. No lock is
+    /// held.
+    fn probe(
+        &self,
+        drivers: &[&'static dyn AnyDriver<B>],
+    ) -> Option<(&'static str, Held<Binding>)> {
+        let base = &self.found.base;
+        for &driver in drivers {
+            let id = match (self.driver_override, &self.node) {
+                (Some(only), _) if only == driver.name() => None,
+                (Some(_), _) => continue,
+                (None, Some(node)) => match driver.match_node(node) {
+                    Some(id) => Some(id),
+                    None => continue,
+                },
+                (None, None) => match driver.match_base(base) {
+                    Some(id) => Some(id),
+                    None if driver.match_name(B::match_name(base)) => None,
+                    None => continue,
+                },
+            };
+            match self.bind(driver, id) {
+                Ok(binding) => return Some((driver.name(), binding)),
+                Err(error) if error == EPROBE_DEFER => return None,
+                Err(error) if error == ENODEV || error == ENXIO => {}
+                Err(error) => {
                     crate::print::print(
-                        Level::Info,
+                        Level::Warning,
                         B::NAME,
-                        format_args!("{}: bound to {}\n", crate::fmt::Adapter(name), driver),
+                        format_args!(
+                            "{}: probe of {} failed: {:?}\n",
+                            driver.name(),
+                            crate::fmt::Adapter(B::device(base).name()),
+                            error
+                        ),
                     );
-                    entry.bound = Some((driver, binding));
-                    progress = true;
                 }
             }
-            if !progress {
-                if bound_any {
-                    super::sync_state::check();
-                }
-                return;
+        }
+        None
+    }
+
+    fn bind(&self, driver: &'static dyn AnyDriver<B>, id: Option<usize>) -> Result<Held<Binding>> {
+        let base = self.found.base.clone();
+        if let Some(life) = &self.life {
+            // A device made by a driver in a domain.
+            let binding = life
+                .call(move || driver.bind(base, id))
+                .map_err(|_| EIO)??;
+            return Ok(Held::new(binding, Some(life.clone())));
+        }
+        let Some(life) = driver.isolated().then(|| B::life(&base)).flatten() else {
+            return Ok(Held::new(driver.bind(base, id)?, None));
+        };
+        if life.is_over() {
+            // It failed, and is not to be used until it is restarted.
+            return Err(EPROBE_DEFER);
+        }
+        let (over, root) = (life.clone(), base.clone());
+        life.on_end(move || {
+            let buses = BUSES.lock().clone();
+            for bus in buses {
+                bus.forget(&over);
             }
-            bound_any = true;
+            B::device(&root).forget_driver();
+            B::failed(&root);
+        });
+        let theirs = base.clone();
+        let result = life
+            .call(move || driver.bind(theirs, id))
+            .map_err(|_| EIO)
+            .flatten();
+        match result {
+            Ok(binding) => Ok(Held::new(binding, Some(life))),
+            Err(error) => {
+                if !life.is_over() {
+                    B::vacated(&base);
+                }
+                Err(error)
+            }
         }
     }
 }
@@ -469,6 +668,7 @@ trait AnyBus: Sync {
     fn remove_children(&'static self, parent: &Arc<DeviceInner>);
     fn device_of(&self, node: &FwNode) -> Option<(CString, bool)>;
     fn shutdown_hooks(&self) -> Vec<crate::driver::ShutdownHook>;
+    fn forget(&self, life: &Life);
 }
 
 impl<B: BusType> AnyBus for Bus<B> {
@@ -483,6 +683,10 @@ impl<B: BusType> AnyBus for Bus<B> {
     fn device_of(&self, node: &FwNode) -> Option<(CString, bool)> {
         Bus::device_of(self, node)
     }
+
+    fn forget(&self, life: &Life) {
+        Bus::forget(self, life)
+    }
 }
 
 /// Bring every bound device into a safe state before the machine
@@ -493,7 +697,7 @@ pub fn device_shutdown() {
     let buses: Vec<&'static dyn AnyBus> = BUSES.lock().clone();
     for bus in buses.iter().rev() {
         for hook in bus.shutdown_hooks() {
-            hook();
+            hook.visit(|hook| hook());
         }
     }
 }
@@ -520,10 +724,12 @@ pub(crate) fn device_of_node(node: &FwNode) -> Option<(CString, bool)> {
 
 /// Unbind and remove the devices `parent`'s driver made, on every bus.
 pub(crate) fn remove_children_everywhere(parent: &Arc<DeviceInner>) {
-    let buses = BUSES.lock().clone();
-    for bus in buses {
-        bus.remove_children(parent);
-    }
+    outside(|| {
+        let buses = BUSES.lock().clone();
+        for bus in buses {
+            bus.remove_children(parent);
+        }
+    })
 }
 
 #[cfg(test)]

@@ -20,11 +20,13 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use kestrel_core::exchange::Loaned;
 use kestrel_core::sync::SpinLock;
 use rust_alloc::boxed::Box;
 use rust_alloc::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::isolation::{Life, Visit, lend};
 
 pub mod bus;
 pub mod sync_state;
@@ -36,12 +38,15 @@ pub type Outcome = Arc<SpinLock<Option<Result>>>;
 pub struct Binding {
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
     unbind: Arc<AtomicBool>,
-    shutdown: Option<ShutdownHook>,
+    shutdown: Option<Loaned<ShutdownFn>>,
 }
 
 /// What a bus does to a bound device before the machine goes down
 /// (Linux's `bus_type.shutdown`).
-pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
+type ShutdownFn = Box<dyn Fn() + Send + Sync>;
+
+/// How the kernel runs it.
+pub(crate) type ShutdownHook = Visit<ShutdownFn>;
 
 /// Ready once the binding is told to end.
 pub struct Unbound(Arc<AtomicBool>);
@@ -87,12 +92,13 @@ impl Binding {
     /// Run `hook` on the device when the machine goes down, while it is
     /// bound ([`bus::device_shutdown`]).
     pub fn on_shutdown(mut self, hook: impl Fn() + Send + Sync + 'static) -> Binding {
-        self.shutdown = Some(Arc::new(hook));
+        self.shutdown = lend(Box::new(hook) as ShutdownFn).ok();
         self
     }
 
-    pub(crate) fn shutdown_hook(&self) -> Option<ShutdownHook> {
-        self.shutdown.clone()
+    /// The hook, for a binding made in `life`.
+    pub(crate) fn shutdown_hook(&self, life: Option<Life>) -> Option<ShutdownHook> {
+        Some(Visit::within(life, self.shutdown.as_ref()?))
     }
 
     fn poll(&mut self) -> bool {

@@ -223,6 +223,20 @@ impl DeviceInner {
         drop(shared);
     }
 
+    /// The bound driver's domain failed: the device is unbound, and what was
+    /// kept for the binding goes with the domain, without its destructors.
+    pub(crate) fn forget_driver(&self) {
+        *self.driver.lock() = None;
+        if self.binding().is_some() {
+            self.binding.fetch_add(1, Ordering::AcqRel);
+        }
+        let kept = core::mem::take(&mut *self.kept.lock());
+        kept.into_iter().for_each(core::mem::forget);
+        core::mem::forget(self.regmap.lock().take());
+        core::mem::forget(self.shared.lock().take());
+        core::mem::forget(core::mem::take(&mut *self.dma.lock()));
+    }
+
     /// Keep `map` as the device's register map until the driver is
     /// unbound.
     pub(crate) fn set_regmap(&self, map: crate::regmap::Regmap) {
