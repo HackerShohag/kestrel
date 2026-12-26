@@ -23,6 +23,7 @@ pub const PACKET_DROP_MEMBERSHIP: u64 = 2;
 pub const PACKET_STATISTICS: u64 = 6;
 pub const PACKET_AUXDATA: u64 = 8;
 pub const PACKET_ORIGDEV: u64 = 9;
+pub const PACKET_VERSION: u64 = 10;
 pub const PACKET_QDISC_BYPASS: u64 = 20;
 pub const PACKET_IGNORE_OUTGOING: u64 = 23;
 

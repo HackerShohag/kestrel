@@ -5682,6 +5682,14 @@ impl Process {
                         on @ (0 | 1) => socket.set_ignore_outgoing(on == 1),
                         _ => return Err(Errno::EINVAL),
                     },
+                    // Which mapped ring. There is none, so only what a
+                    // socket begins with is right; this is how programs
+                    // find out what the kernel has.
+                    packet::PACKET_VERSION => {
+                        if self.read_int(a[3], a[4])? != 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                    }
                     // Interfaces are not stacked, and there are no queues
                     // to go around.
                     packet::PACKET_ORIGDEV | packet::PACKET_QDISC_BYPASS => {
@@ -5728,7 +5736,10 @@ impl Process {
             (packet::SOL_PACKET, packet::PACKET_IGNORE_OUTGOING) => {
                 int(socket.ignores_outgoing().into())
             }
-            (packet::SOL_PACKET, packet::PACKET_ORIGDEV | packet::PACKET_QDISC_BYPASS) => int(0),
+            (
+                packet::SOL_PACKET,
+                packet::PACKET_VERSION | packet::PACKET_ORIGDEV | packet::PACKET_QDISC_BYPASS,
+            ) => int(0),
             _ => return Err(Errno::ENOPROTOOPT),
         };
         self.write_option(a[3], a[4], &answer).map(|()| 0)
