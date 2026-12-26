@@ -516,6 +516,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::root_names_only_a_disk,
     ),
     (
+        "net: megabytes wait for a reader without a large block",
+        net::a_reader_that_waits_costs_no_large_block,
+    ),
+    (
         "virtio-net: BusyBox's wget reaches the host",
         virtio_net::wget_reaches_the_host,
     ),
@@ -660,6 +664,7 @@ mod isolation;
 mod keys;
 mod linux;
 mod memory;
+mod net;
 mod pci;
 mod phy;
 mod qup;

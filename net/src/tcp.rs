@@ -43,6 +43,7 @@ use core::time::Duration;
 
 use kestrel_vfs::{Errno, Result};
 
+use crate::bytes::Bytes;
 use crate::wire::{ACK, CE, CWR, ECE, ECT0, FIN, MAX_SACK_BLOCKS, NOT_ECT, PSH, RST, SYN, Segment};
 
 /// The send and receive buffers a socket starts with.
@@ -399,11 +400,11 @@ pub struct Tcb {
     rcv_mss: usize,
     mss: usize,
     /// Bytes from `snd_una` on: sent and not acknowledged, then unsent.
-    send: VecDeque<u8>,
-    recv: VecDeque<u8>,
+    send: Bytes,
+    recv: Bytes,
     /// Data beyond `rcv_nxt`: blocks in sequence order, apart, inside the
     /// window.
-    out_of_order: Vec<(u32, Vec<u8>)>,
+    out_of_order: Vec<(u32, Bytes)>,
     /// The sequence number of a `FIN` that came beyond `rcv_nxt`.
     out_of_order_fin: Option<u32>,
     /// Where the latest out-of-order segment went: its block is the first
@@ -563,8 +564,8 @@ impl Tcb {
             rcv_adv: 0,
             rcv_mss: mss.min(DEFAULT_MSS),
             mss,
-            send: VecDeque::new(),
-            recv: VecDeque::new(),
+            send: Bytes::new(),
+            recv: Bytes::new(),
             out_of_order: Vec::new(),
             out_of_order_fin: None,
             latest_block: None,
@@ -1016,7 +1017,7 @@ impl Tcb {
     fn reset(&mut self, error: Errno) {
         self.state = State::Closed;
         self.error = Some(error);
-        self.send.clear();
+        self.send = Bytes::new();
         self.out_of_order.clear();
         self.scoreboard.clear();
         self.rto_at = None;
@@ -1038,9 +1039,9 @@ impl Tcb {
     /// send buffer keeps only what still has to be sent (`FIN` follows
     /// it), so a connection lingering in `TIME_WAIT` holds no buffers.
     pub fn release(&mut self) {
-        self.recv = VecDeque::new();
+        self.recv = Bytes::new();
         self.out_of_order = Vec::new();
-        self.send.shrink_to_fit();
+        self.send.trim();
     }
 
     /// How long `TIME_WAIT` lasts; the stack shortens it on loopback,
@@ -1078,7 +1079,7 @@ impl Tcb {
     }
 
     fn enter_time_wait(&mut self, now: Duration) {
-        self.send = VecDeque::new();
+        self.send = Bytes::new();
         self.state = State::TimeWait;
         self.rto_at = None;
         self.time_wait_until = Some(now + self.time_wait);
@@ -1253,7 +1254,7 @@ impl Tcb {
         if offset < self.send.len() {
             let len = len.min(self.send.len() - offset);
             self.stats.bytes_retrans += len as u64;
-            let payload: Vec<u8> = self.send.range(offset..offset + len).copied().collect();
+            let payload = self.send.copy(offset, len);
             let end = seq.wrapping_add(len as u32);
             let fin = if fin_out == Some(end) { FIN } else { 0 };
             Some(self.segment(seq, ACK | PSH | fin, payload))
@@ -1340,11 +1341,7 @@ impl Tcb {
                 break;
             }
             self.push_at = None;
-            let payload: Vec<u8> = self
-                .send
-                .range(data_sent..data_sent + len)
-                .copied()
-                .collect();
+            let payload = self.send.copy(data_sent, len);
             let seq = self.snd_nxt;
             out.push(self.segment(seq, ACK | PSH, payload));
             self.snd_nxt = self.snd_nxt.wrapping_add(len as u32);
@@ -1451,11 +1448,7 @@ impl Tcb {
         let mut out = Vec::new();
         let len = self.mss.min(unsent).min(room);
         let again = if len > 0 && self.snd_nxt == self.snd_max {
-            let payload: Vec<u8> = self
-                .send
-                .range(data_sent..data_sent + len)
-                .copied()
-                .collect();
+            let payload = self.send.copy(data_sent, len);
             let seq = self.snd_nxt;
             let mut segment = self.segment(seq, ACK | PSH, payload);
             self.mark_new_data(&mut segment);
@@ -1718,7 +1711,7 @@ impl Tcb {
             bytes -= 1;
         }
         let bytes = bytes.min(self.send.len());
-        self.send.drain(..bytes);
+        self.send.consume(bytes);
         self.count_delivered(bytes, ack, now);
         self.snd_una = ack;
         while self
@@ -1968,7 +1961,8 @@ impl Tcb {
         }
         for (from, to) in pieces {
             let seq = base.wrapping_add(from as u32);
-            let piece = data[from - start..to - start].to_vec();
+            let mut piece = Bytes::new();
+            piece.extend(&data[from - start..to - start]);
             let at = self
                 .out_of_order
                 .iter()
@@ -1977,11 +1971,11 @@ impl Tcb {
             self.out_of_order.insert(at, (seq, piece));
         }
         // Blocks that now touch become one.
-        let mut merged: Vec<(u32, Vec<u8>)> = Vec::with_capacity(self.out_of_order.len());
+        let mut merged: Vec<(u32, Bytes)> = Vec::with_capacity(self.out_of_order.len());
         for (block, kept) in core::mem::take(&mut self.out_of_order) {
             match merged.last_mut() {
                 Some((last, data)) if last.wrapping_add(data.len() as u32) == block => {
-                    data.extend_from_slice(&kept)
+                    kept.from(0).for_each(|piece| data.extend(piece))
                 }
                 _ => merged.push((block, kept)),
             }
@@ -2008,7 +2002,7 @@ impl Tcb {
             let (block, kept) = self.out_of_order.remove(0);
             let skip = self.rcv_nxt.wrapping_sub(block) as usize;
             if skip < kept.len() {
-                self.recv.extend(&kept[skip..]);
+                kept.from(skip).for_each(|piece| self.recv.extend(piece));
                 self.rcv_nxt = self.rcv_nxt.wrapping_add((kept.len() - skip) as u32);
             }
         }
@@ -2344,15 +2338,11 @@ impl Tcb {
     /// the peer has closed.
     pub fn recv(&mut self, buffer: &mut [u8], peek: bool) -> Result<(usize, Vec<Segment>)> {
         if !self.recv.is_empty() {
-            let len = buffer.len().min(self.recv.len());
-            let (front, back) = self.recv.as_slices();
-            let first = len.min(front.len());
-            buffer[..first].copy_from_slice(&front[..first]);
-            buffer[first..len].copy_from_slice(&back[..len - first]);
+            let len = self.recv.peek(buffer);
             if peek {
                 return Ok((len, Vec::new()));
             }
-            self.recv.drain(..len);
+            self.recv.consume(len);
             self.copied += len as u64;
             self.rcv_space_adjust();
             // Linux's rule (tcp_cleanup_rbuf): tell the peer when the

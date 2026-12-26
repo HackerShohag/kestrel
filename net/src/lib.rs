@@ -37,6 +37,7 @@
 
 extern crate alloc;
 
+mod bytes;
 pub mod device;
 pub mod dhcp;
 pub mod ether;
