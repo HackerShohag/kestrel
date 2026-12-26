@@ -34,6 +34,17 @@ endmenu
 
 menu "USB support"
 
+config USB_G_SERIAL
+	bool "Serial Gadget"
+	help
+	  A machine whose USB port can be the device's end of a cable, such
+	  as a phone, is a USB serial device (CDC-ACM) to the computer it is
+	  plugged into: /dev/ttyGS0 here is /dev/ttyACM0 there. It is Linux's
+	  g_serial.
+
+	  With console=ttyGS0 on the command line the kernel console is on
+	  that port, for reading and typing.
+
 config USB_CONSOLE
 	bool "Console over USB serial (temporary debugging aid)"
 	depends on ARM64

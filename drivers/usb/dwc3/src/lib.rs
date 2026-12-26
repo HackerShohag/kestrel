@@ -30,5 +30,8 @@ pub mod ep0;
 pub mod gadget;
 mod regs;
 
+/// The modules of this crate, for the kernel to start.
+pub static MODULES: &[&kernel::ThisModule] = &[&dwc3::THIS_MODULE, &dwc3_qcom::THIS_MODULE];
+
 #[cfg(test)]
 mod tests;

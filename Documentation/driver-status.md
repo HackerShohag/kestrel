@@ -83,6 +83,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 | Console log across a restart (ramoops) | `fs/pstore/ram.c`, `ram_core.c`, `lib/reed_solomon` | What the console showed before a crash | 5.17 | done, in host tests. On the phone the log does not survive: the firmware's restart cuts the power to memory. Console zone only |
 | USB high-speed PHY | `drivers/phy/qualcomm/phy-qcom-qusb2.c` | The USB controller | 5.17 | done, in host tests (SDM845 table). Left out: runtime suspend with wake-up interrupts |
 | USB controller (DWC3), as a device | `drivers/usb/dwc3/core.c`, `gadget.c`, `ep0.c`, `dwc3-qcom-legacy.c` | The phone as a USB device | 5.17 | done, in host tests on a simulated controller. Left out: host mode, SuperSpeed, streams, isochronous endpoints, scatter lists, runtime suspend, wake-up interrupts, extcon, interconnect votes |
+| Kernel console on a serial port | Own (`drivers/tty/serial/src/console.rs`), in place of Linux's `gs_console` | `console=ttyGS0`: the kernel console over USB, or on another serial port (`ttyMSM0`), for reading and typing | 5.17 | done. A panic's message does not reach it |
 | USB serial console | Own, in the core (`kernel/core/src/usbcon.rs`), debugging only | Console over USB until the USB stack exists | port | done (to be removed) |
 | Watchdog pet | Own (`init/src/board.rs`) | Keeps the boot loader's watchdog quiet | port | done |
 

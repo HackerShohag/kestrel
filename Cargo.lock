@@ -152,6 +152,7 @@ dependencies = [
  "kestrel-cpufreq",
  "kestrel-domain",
  "kestrel-driver",
+ "kestrel-dwc3",
  "kestrel-fbcon",
  "kestrel-fbdev",
  "kestrel-gpio",
@@ -180,6 +181,7 @@ dependencies = [
  "kestrel-spmi",
  "kestrel-sync",
  "kestrel-ufs",
+ "kestrel-usb-gadget",
  "kestrel-vfs",
  "kestrel-virtio",
 ]

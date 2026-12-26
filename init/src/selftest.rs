@@ -452,6 +452,10 @@ const TESTS: &[(&str, Test)] = &[
         qup::debug_uart_loops_back,
     ),
     (
+        "usb: the serial gadget is on the controller",
+        usb::the_serial_gadget_is_on_the_controller,
+    ),
+    (
         "dma: the core's devices reach their memory through the SMMU",
         smmu::core_devices_do_not_fault,
     ),
@@ -667,6 +671,7 @@ mod tier2;
 mod timing;
 mod tty;
 mod ufs;
+mod usb;
 mod user;
 mod virtio;
 mod virtio_blk;

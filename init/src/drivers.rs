@@ -85,6 +85,11 @@ pub fn start() {
     // platform bus behind its PHY), and the SCSI disks behind them.
     kernel::module::init(kestrel_qcom_phy::MODULES);
     kernel::module::init(kestrel_ufs::MODULES);
+    // USB as a device: the controllers, then what they show a host.
+    kernel::module::init(kestrel_dwc3::MODULES);
+    #[cfg(CONFIG_USB_G_SERIAL)]
+    crate::serial_console::load_serial_gadget();
+    crate::serial_console::start();
     // Virtio devices on PCI (QEMU's), whose drivers are on the virtio bus.
     kernel::module::init(kestrel_virtio::MODULES);
     kernel::module::init(kestrel_block_drivers::MODULES);

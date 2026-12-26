@@ -23,6 +23,7 @@ mod drivers;
 mod rootfs;
 #[cfg(CONFIG_SELFTEST)]
 mod selftest;
+mod serial_console;
 
 use core::time::Duration;
 
@@ -37,6 +38,10 @@ use kestrel_core::{boot, info, kprintln, mm};
 use {
     kestrel_async as _, kestrel_cap as _, kestrel_domain as _, kestrel_mem as _, kestrel_sync as _,
 };
+
+// The same for what a board without a USB device port leaves out.
+#[cfg(not(CONFIG_USB_G_SERIAL))]
+use kestrel_usb_gadget as _;
 
 kestrel_core::kernel_main!(main);
 
