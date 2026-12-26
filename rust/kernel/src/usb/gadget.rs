@@ -440,6 +440,7 @@ struct Status {
     speed: Speed,
     state: DeviceState,
     milliamperes: u32,
+    selfpowered: bool,
     in_epnum: u8,
     out_epnum: u8,
 }
@@ -504,6 +505,7 @@ impl Gadget {
                 speed: Speed::Unknown,
                 state: DeviceState::NotAttached,
                 milliamperes: 0,
+                selfpowered: false,
                 in_epnum: 0,
                 out_epnum: 0,
             }),
@@ -577,7 +579,9 @@ impl Gadget {
 
     /// `usb_gadget_set_selfpowered` and `usb_gadget_clear_selfpowered`.
     pub fn set_selfpowered(&self, set: bool) -> Result {
-        self.ops.set_selfpowered(set)
+        self.ops.set_selfpowered(set)?;
+        self.status.lock().selfpowered = set;
+        Ok(())
     }
 
     /// `usb_gadget_vbus_draw`.
@@ -910,6 +914,9 @@ pub fn add_gadget(gadget: Arc<Gadget>) -> Result<GadgetRegistration> {
         }
         udcs.gadgets.push(gadget.clone());
     }
+    if let Err(error) = class::add(&gadget) {
+        pr_err!("udc {}: not in sysfs: {:?}\n", gadget.name, error);
+    }
     match_all();
     Ok(GadgetRegistration { gadget })
 }
@@ -918,6 +925,7 @@ impl Drop for GadgetRegistration {
     fn drop(&mut self) {
         let _binding = BINDING.lock();
         let driver = self.gadget.driver.lock().clone();
+        class::remove(&self.gadget);
         unbind(&self.gadget);
         UDCS.lock()
             .gadgets
@@ -937,10 +945,13 @@ pub struct DriverRegistration {
 }
 
 /// Register a gadget driver, and bind it if a controller is free: the one
-/// named `udc_name`, or any (`usb_gadget_register_driver`).
+/// named `udc_name`, or any (`usb_gadget_register_driver`). If none is, it
+/// waits for one, or with `existing_only` it is `EBUSY`, whatever the
+/// reason, as on Linux.
 pub fn register_driver(
     driver: Arc<dyn GadgetDriver>,
     udc_name: Option<&str>,
+    existing_only: bool,
 ) -> Result<DriverRegistration> {
     let _binding = BINDING.lock();
     UDCS.lock().drivers.push(Waiting {
@@ -956,6 +967,12 @@ pub fn register_driver(
         .any(|waiting| Arc::ptr_eq(&waiting.driver, &driver) && waiting.is_bound);
     if !bound {
         pr_info!("{}: couldn't find an available UDC\n", driver.function());
+        if existing_only {
+            UDCS.lock()
+                .drivers
+                .retain(|waiting| !Arc::ptr_eq(&waiting.driver, &driver));
+            return Err(EBUSY);
+        }
     }
     Ok(DriverRegistration { driver })
 }
@@ -981,6 +998,7 @@ impl Drop for DriverRegistration {
     }
 }
 
+mod class;
 #[cfg(not(target_os = "none"))]
 pub mod fake;
 

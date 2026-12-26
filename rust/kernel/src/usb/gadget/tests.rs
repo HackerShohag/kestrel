@@ -55,7 +55,7 @@ impl GadgetDriver for Counter {
 #[test]
 fn a_driver_waits_for_its_controller_and_comes_back_to_it() {
     let driver = Counter::new("waits", false);
-    let registration = register_driver(driver.clone(), Some("udc.waits")).unwrap();
+    let registration = register_driver(driver.clone(), Some("udc.waits"), false).unwrap();
     assert!(driver.log().is_empty());
     let mut udc = Udc::new("udc.waits");
     assert_eq!(driver.log(), ["bind"]);
@@ -68,7 +68,7 @@ fn a_driver_waits_for_its_controller_and_comes_back_to_it() {
     assert_eq!(driver.log(), ["bind"]);
     // Taken, so a second driver waits, until the first goes.
     let second = Counter::new("second", false);
-    let _second = register_driver(second.clone(), Some("udc.waits")).unwrap();
+    let _second = register_driver(second.clone(), Some("udc.waits"), false).unwrap();
     assert!(second.log().is_empty());
     drop(registration);
     assert_eq!(driver.log(), ["disconnect", "unbind"]);
@@ -77,14 +77,28 @@ fn a_driver_waits_for_its_controller_and_comes_back_to_it() {
 }
 
 #[test]
+fn a_driver_that_will_not_wait_is_told_and_forgotten() {
+    let refused = Counter::new("refused", false);
+    let result = register_driver(refused.clone(), Some("udc.now"), true);
+    assert_eq!(result.err(), Some(EBUSY));
+    let udc = Udc::new("udc.now");
+    assert!(refused.log().is_empty() && !udc.is_pulled_up());
+    let driver = Counter::new("now", false);
+    let _registration = register_driver(driver.clone(), Some("udc.now"), true).unwrap();
+    assert_eq!(driver.log(), ["bind"]);
+    let result = register_driver(refused.clone(), Some("udc.now"), true);
+    assert_eq!(result.err(), Some(EBUSY));
+}
+
+#[test]
 fn a_driver_that_fails_to_bind_leaves_the_controller_free() {
     let udc = Udc::new("udc.fails");
     let bad = Counter::new("bad", true);
-    let _bad = register_driver(bad.clone(), Some("udc.fails")).unwrap();
+    let _bad = register_driver(bad.clone(), Some("udc.fails"), false).unwrap();
     assert_eq!(bad.log(), ["bind"]);
     assert!(!udc.is_pulled_up());
     let good = Counter::new("good", false);
-    let _good = register_driver(good.clone(), Some("udc.fails")).unwrap();
+    let _good = register_driver(good.clone(), Some("udc.fails"), false).unwrap();
     assert_eq!(good.log(), ["bind"]);
     assert!(udc.is_pulled_up());
 }
@@ -93,7 +107,7 @@ fn a_driver_that_fails_to_bind_leaves_the_controller_free() {
 fn a_deactivated_device_is_hidden() {
     let udc = Udc::new("udc.hidden");
     let driver = Counter::new("hidden", false);
-    let _registration = register_driver(driver.clone(), Some("udc.hidden")).unwrap();
+    let _registration = register_driver(driver.clone(), Some("udc.hidden"), false).unwrap();
     let gadget = udc.gadget();
     gadget.deactivate().unwrap();
     assert!(!udc.is_pulled_up());

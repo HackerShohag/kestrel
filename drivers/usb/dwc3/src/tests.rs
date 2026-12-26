@@ -489,7 +489,7 @@ impl Rig {
             name: setup.name.clone(),
             state: SpinLock::__new(TesterState::default()),
         });
-        let driver = register_driver(tester.clone(), Some(&setup.name)).unwrap();
+        let driver = register_driver(tester.clone(), Some(&setup.name), false).unwrap();
         Rig {
             _driver: driver,
             tester,

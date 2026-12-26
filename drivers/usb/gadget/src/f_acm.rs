@@ -33,7 +33,7 @@ use crate::u_serial::{self, Gserial, Line, Protocol};
 
 const USB_CDC_SUBCLASS_ACM: u8 = 0x02;
 /// The protocol that says "AT commands", which hosts expect.
-const USB_CDC_ACM_PROTO_AT_V25TER: u8 = 1;
+pub(crate) const USB_CDC_ACM_PROTO_AT_V25TER: u8 = 1;
 
 const USB_CDC_REQ_SET_LINE_CODING: u8 = 0x20;
 const USB_CDC_REQ_GET_LINE_CODING: u8 = 0x21;
@@ -76,7 +76,9 @@ struct Notices {
 
 /// The function, Linux's `struct f_acm`.
 pub struct Acm {
-    line: Line,
+    line: Arc<Line>,
+    /// The protocol the control interface claims.
+    protocol: u8,
     bound: SpinLock<Option<Arc<Bound>>>,
     line_coding: SpinLock<[u8; 7]>,
     /// DTR and RTS as the host set them.
@@ -88,9 +90,16 @@ pub struct Acm {
 impl Acm {
     /// The function with the next free serial port.
     pub fn new() -> Result<Arc<Acm>> {
-        let line = u_serial::alloc_line()?;
-        Ok(Arc::new_cyclic(|me| Acm {
+        let line = Arc::new(u_serial::alloc_line()?);
+        Ok(Acm::with_line(line, USB_CDC_ACM_PROTO_AT_V25TER))
+    }
+
+    /// The function for the serial port `line`, which several functions can
+    /// share as long as the host turns on one at a time.
+    pub fn with_line(line: Arc<Line>, protocol: u8) -> Arc<Acm> {
+        Arc::new_cyclic(|me| Acm {
             line,
+            protocol,
             bound: SpinLock::__new(None),
             line_coding: SpinLock::__new(DEFAULT_LINE_CODING),
             handshake: SpinLock::__new(0),
@@ -100,7 +109,7 @@ impl Acm {
                 pending: false,
             }),
             me: me.clone(),
-        }))
+        })
     }
 
     /// The function's serial port.
@@ -204,6 +213,7 @@ fn class(body: &[u8]) -> Descriptor {
 /// The descriptors (`acm_fs_function`, `acm_hs_function`) with these
 /// interfaces, strings and endpoints.
 fn descriptors(
+    protocol: u8,
     (control, data): (u8, u8),
     [control_name, data_name, name]: [u8; 3],
     [notify, bulk_in, bulk_out]: [EndpointDescriptor; 3],
@@ -221,7 +231,7 @@ fn descriptors(
             bInterfaceCount: 2,
             bFunctionClass: USB_CLASS_COMM,
             bFunctionSubClass: USB_CDC_SUBCLASS_ACM,
-            bFunctionProtocol: USB_CDC_ACM_PROTO_AT_V25TER,
+            bFunctionProtocol: protocol,
             iFunction: name,
         }),
         Descriptor::Interface(InterfaceDescriptor {
@@ -230,7 +240,7 @@ fn descriptors(
             bNumEndpoints: 1,
             bInterfaceClass: USB_CLASS_COMM,
             bInterfaceSubClass: USB_CDC_SUBCLASS_ACM,
-            bInterfaceProtocol: USB_CDC_ACM_PROTO_AT_V25TER,
+            bInterfaceProtocol: protocol,
             iInterface: control_name,
         }),
         // CDC 1.10.
@@ -313,8 +323,14 @@ impl Function for Acm {
             ..desc
         };
         Ok(Descriptors {
-            full: Some(descriptors(interfaces, strings, [fs_notify, fs_in, fs_out])),
+            full: Some(descriptors(
+                self.protocol,
+                interfaces,
+                strings,
+                [fs_notify, fs_in, fs_out],
+            )),
             high: Some(descriptors(
+                self.protocol,
                 interfaces,
                 strings,
                 [

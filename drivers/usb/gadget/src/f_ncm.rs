@@ -449,7 +449,7 @@ struct Port {
 
 /// The function, Linux's `struct f_ncm`.
 pub struct Ncm {
-    ether: Ether,
+    ether: Arc<Ether>,
     port: Arc<Port>,
     /// Whether the host chose the data interface's setting with endpoints.
     active: Mutex<bool>,
@@ -583,18 +583,29 @@ impl Framing for Port {
 impl Ncm {
     /// The function with its network interface.
     pub fn new(options: &Options) -> Result<Arc<Ncm>> {
+        let ether = Arc::new(Ncm::interface(options)?);
+        Ok(Ncm::with_interface(ether, options.max_segment_size))
+    }
+
+    /// The network interface for functions with these options.
+    pub fn interface(options: &Options) -> Result<Ether> {
         let size = options.max_segment_size;
         if size <= ETH_HLEN || size > MAX_DATAGRAM_SIZE {
             return Err(EINVAL);
         }
-        let ether = Ether::new(&u_ether::Options {
+        Ether::new(&u_ether::Options {
             mtu: size - ETH_HLEN,
             ..options.ether.clone()
-        })?;
-        Ok(Arc::new(Ncm {
+        })
+    }
+
+    /// The function for the interface `ether`, which several functions can
+    /// share as long as the host turns on one at a time.
+    pub fn with_interface(ether: Arc<Ether>, max_segment_size: usize) -> Arc<Ncm> {
+        Arc::new(Ncm {
             ether,
             port: Arc::new(Port {
-                max_segment_size: size,
+                max_segment_size,
                 bound: SpinLock::__new(None),
                 settings: SpinLock::__new(DEFAULT_SETTINGS),
                 notices: SpinLock::__new(Notices {
@@ -604,7 +615,7 @@ impl Ncm {
                 }),
             }),
             active: Mutex::__new(false),
-        }))
+        })
     }
 
     /// The function's network interface.

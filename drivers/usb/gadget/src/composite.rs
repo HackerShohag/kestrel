@@ -19,8 +19,8 @@
 //! endpoint zero, which in Linux it lends to the functions.
 //!
 //! Left out: SuperSpeed (its descriptors, function suspend), OTG, Microsoft
-//! OS descriptors, WebUSB, strings in several languages, and functions that
-//! keep the device hidden while they get ready.
+//! OS descriptors, WebUSB, and functions that keep the device hidden while
+//! they get ready.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -40,12 +40,12 @@ const EP0_BUFSIZ: usize = 4096;
 /// `MAX_CONFIG_INTERFACES`.
 const MAX_CONFIG_INTERFACES: usize = 16;
 /// The longest string a descriptor holds (`USB_MAX_STRING_LEN`).
-const MAX_STRING_LEN: usize = 126;
-/// The language of all strings: US English.
+pub(crate) const MAX_STRING_LEN: usize = 126;
+/// The language of all strings that do not say theirs: US English.
 const LANGUAGE: u16 = 0x0409;
 /// What the device may draw when a configuration does not say
 /// (`CONFIG_USB_GADGET_VBUS_DRAW`), in milliamperes.
-const VBUS_DRAW: u16 = 2;
+pub(crate) const VBUS_DRAW: u16 = 2;
 /// A device that draws more than this is not self-powered
 /// (`USB_SELF_POWER_VBUS_MAX_DRAW`).
 const SELF_POWER_VBUS_MAX_DRAW: u16 = 100;
@@ -136,7 +136,8 @@ pub trait Function: Send + Sync {
 /// What a configuration is, Linux's `struct usb_configuration`.
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub label: String,
+    /// What the configuration's string says.
+    pub text: Text,
     /// The number the host chooses it by, not 0.
     pub value: u8,
     /// `USB_CONFIG_ATT_*`.
@@ -212,31 +213,72 @@ impl Configuration {
     }
 }
 
+/// A string of the device, in every language there is of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Text(Vec<(u16, String)>);
+
+impl Text {
+    /// The text by language identifier.
+    pub fn new(languages: Vec<(u16, String)>) -> Text {
+        Text(languages)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for Text {
+    /// In US English; no string at all if `text` is empty.
+    fn from(text: &str) -> Text {
+        match text {
+            "" => Text::default(),
+            _ => Text(Vec::from([(LANGUAGE, text.into())])),
+        }
+    }
+}
+
 /// The device's strings, by number.
 #[derive(Default)]
-struct Strings(Vec<String>);
+struct Strings(Vec<Text>);
 
 impl Strings {
-    /// Keep `text` and number it (`usb_string_id`).
-    fn add(&mut self, text: &str) -> Result<u8> {
+    /// Keep `text` and number it (`usb_string_id`); 0 for no string.
+    fn add(&mut self, text: Text) -> Result<u8> {
+        if text.is_empty() {
+            return Ok(0);
+        }
         if self.0.len() >= 254 {
             return Err(ENODEV);
         }
-        self.0.push(text.into());
+        self.0.push(text);
         // 0 is the list of languages.
         Ok(self.0.len() as u8)
+    }
+
+    /// The languages there are strings in (`collect_langs`), and US English
+    /// if there are no strings.
+    fn languages(&self) -> Vec<u16> {
+        let mut languages = Vec::new();
+        for (language, _) in self.0.iter().flat_map(|text| &text.0) {
+            if !languages.contains(language) && languages.len() < MAX_STRING_LEN {
+                languages.push(*language);
+            }
+        }
+        if languages.is_empty() {
+            languages.push(LANGUAGE);
+        }
+        languages
     }
 
     /// The string descriptor numbered `id` (`get_string` with
     /// `usb_gadget_get_string`).
     fn descriptor(&self, language: u16, id: u8) -> Result<Vec<u8>> {
         let words: Vec<u16> = if id == 0 {
-            Vec::from([LANGUAGE])
+            self.languages()
         } else {
-            if language != LANGUAGE {
-                return Err(EINVAL);
-            }
             let text = self.0.get(usize::from(id) - 1).ok_or(EINVAL)?;
+            let (_, text) = text.0.iter().find(|(l, _)| *l == language).ok_or(EINVAL)?;
             text.encode_utf16().take(MAX_STRING_LEN).collect()
         };
         let mut bytes = Vec::from([2 + 2 * words.len() as u8, USB_DT_STRING]);
@@ -260,7 +302,7 @@ impl Binding<'_> {
 
     /// Number a string for a descriptor.
     pub fn string_id(&mut self, text: &str) -> Result<u8> {
-        self.strings.add(text)
+        self.strings.add(text.into())
     }
 
     /// The number of a new interface (`usb_interface_id`).
@@ -285,12 +327,11 @@ impl Binding<'_> {
 /// What the strings of a device say, by the descriptor's fields.
 #[derive(Clone, Debug, Default)]
 pub struct DeviceStrings {
-    /// Kestrel and the controller's name if empty
+    /// Kestrel and the controller's name if not given
     /// (`composite_default_mfr`).
-    pub manufacturer: String,
-    pub product: String,
-    /// Left out of the descriptor if empty.
-    pub serial: String,
+    pub manufacturer: Option<Text>,
+    pub product: Text,
+    pub serial: Text,
 }
 
 /// The functions of one configuration.
@@ -298,7 +339,7 @@ pub type Functions = Vec<Arc<dyn Function>>;
 
 /// A device made of functions, Linux's `struct usb_composite_driver`.
 pub trait CompositeDriver: Send + Sync {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     /// The device's descriptor; the framework fills in the USB version,
     /// the strings and what depends on the controller.
     fn device(&self) -> DeviceDescriptor;
@@ -573,16 +614,14 @@ impl Composite {
             current: None,
             suspended: false,
         };
-        let mut texts = self.driver.strings();
-        if texts.manufacturer.is_empty() {
+        let texts = self.driver.strings();
+        let manufacturer = texts.manufacturer.unwrap_or_else(|| {
             let version = env!("CARGO_PKG_VERSION");
-            texts.manufacturer = alloc::format!("Kestrel {version} with {}", gadget.name());
-        }
-        device.desc.iManufacturer = device.strings.add(&texts.manufacturer)?;
-        device.desc.iProduct = device.strings.add(&texts.product)?;
-        if !texts.serial.is_empty() {
-            device.desc.iSerialNumber = device.strings.add(&texts.serial)?;
-        }
+            Text::from(&*alloc::format!("Kestrel {version} with {}", gadget.name()))
+        });
+        device.desc.iManufacturer = device.strings.add(manufacturer)?;
+        device.desc.iProduct = device.strings.add(texts.product)?;
+        device.desc.iSerialNumber = device.strings.add(texts.serial)?;
         for (config, functions) in self.driver.configurations()? {
             let known = &device.configurations;
             let built = if config.value == 0 {
@@ -610,10 +649,14 @@ impl Composite {
     fn build_configuration(
         gadget: &Arc<Gadget>,
         strings: &mut Strings,
-        config: Config,
+        mut config: Config,
         functions: Vec<Arc<dyn Function>>,
     ) -> Result<Configuration> {
-        let string = strings.add(&config.label)?;
+        let string = strings.add(core::mem::take(&mut config.text))?;
+        // `check_remote_wakeup_config`.
+        if !gadget.caps().wakeup_capable {
+            config.attributes &= !USB_CONFIG_ATT_WAKEUP;
+        }
         let mut configuration = Configuration {
             config,
             string,
@@ -857,10 +900,11 @@ impl GadgetDriver for Composite {
 
 /// Make a gadget driver of `driver` and bind it to the controller
 /// `udc_name`, or the first that is free, now or when it comes
-/// (`usb_composite_probe`).
+/// (`usb_composite_probe`), or with `existing_only` only now.
 pub fn register(
     driver: Arc<dyn CompositeDriver>,
     udc_name: Option<&str>,
+    existing_only: bool,
 ) -> Result<DriverRegistration> {
     let composite = Arc::new_cyclic(|me| Composite {
         driver,
@@ -868,5 +912,5 @@ pub fn register(
         control: SpinLock::__new(None),
         me: me.clone(),
     });
-    gadget::register_driver(composite, udc_name)
+    gadget::register_driver(composite, udc_name, existing_only)
 }

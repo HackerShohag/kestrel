@@ -21,7 +21,7 @@ use kernel::error::{EINVAL, Result};
 use kernel::usb::ch9::*;
 use kernel::usb::gadget::DriverRegistration;
 
-use crate::composite::{self, CompositeDriver, Config, DeviceStrings, Function, Functions};
+use crate::composite::{self, CompositeDriver, Config, DeviceStrings, Function, Functions, Text};
 use crate::f_acm::Acm;
 
 /// The product's number, given to Linux's gadget by NetChip.
@@ -61,7 +61,7 @@ struct Serial {
 }
 
 impl CompositeDriver for Serial {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "g_serial"
     }
 
@@ -78,18 +78,15 @@ impl CompositeDriver for Serial {
     fn strings(&self) -> DeviceStrings {
         let options = &self.options;
         DeviceStrings {
-            manufacturer: options.manufacturer.clone().unwrap_or_default(),
-            product: options
-                .product
-                .clone()
-                .unwrap_or_else(|| GS_VERSION_NAME.into()),
-            serial: options.serial_number.clone().unwrap_or_default(),
+            manufacturer: options.manufacturer.as_deref().map(Text::from),
+            product: options.product.as_deref().unwrap_or(GS_VERSION_NAME).into(),
+            serial: options.serial_number.as_deref().unwrap_or_default().into(),
         }
     }
 
     fn configurations(&self) -> Result<Vec<(Config, Functions)>> {
         let config = Config {
-            label: "CDC ACM config".into(),
+            text: "CDC ACM config".into(),
             value: 2,
             attributes: USB_CONFIG_ATT_SELFPOWER,
             max_power: 0,
@@ -130,7 +127,7 @@ pub fn load(options: Options) -> Result<Gadget> {
         options,
         ports: ports.clone(),
     });
-    let registration = composite::register(driver, udc.as_deref())?;
+    let registration = composite::register(driver, udc.as_deref(), false)?;
     Ok(Gadget {
         _registration: registration,
         ports,
