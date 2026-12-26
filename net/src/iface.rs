@@ -71,6 +71,14 @@ pub trait Link: Send + Sync {
     fn carrier(&self) -> bool {
         true
     }
+    /// The interface went up or down; `up` says which it is now. Linux
+    /// calls `ndo_open` and `ndo_stop` under a lock of all devices. Here
+    /// calls can overlap, so the link looks at `up` with its own lock
+    /// held: whoever comes last sees how it ends. An error when it is up
+    /// takes the interface down again.
+    fn up_changed(&self, _up: &dyn Fn() -> bool) -> Result<()> {
+        Ok(())
+    }
     /// What it is to receive changed (Linux's `ndo_set_rx_mode`). Called
     /// while the interface is up, with no lock of the stack held.
     fn set_rx_mode(&self, _mode: &RxMode) {}
@@ -250,20 +258,27 @@ impl Interface {
         self.is_up() && self.link.carrier()
     }
 
-    /// Bring it up or down. Up, the link gets its receive mode, and the
-    /// interface joins all hosts' group (Linux's `dev_open`, then
-    /// `ip_mc_up`); down, it leaves the group and forgets its neighbours.
-    pub fn set_up(&self, up: bool) {
+    /// Bring it up or down. Up, the link starts and gets its receive
+    /// mode, and the interface joins all hosts' group (Linux's `dev_open`,
+    /// then `ip_mc_up`); down, it leaves the group and forgets its
+    /// neighbours, and the link stops. It stays down if the link does not
+    /// start.
+    pub fn set_up(&self, up: bool) -> Result<()> {
         if self.up.swap(up, Ordering::AcqRel) == up {
-            return;
+            return Ok(());
         }
         if up {
+            if let Err(error) = self.link.up_changed(&|| self.is_up()) {
+                self.up.store(false, Ordering::Release);
+                return Err(error);
+            }
             self.sync_rx_mode();
             self.add_multicast(ALL_HOSTS, false);
-        } else {
-            let _ = self.delete_multicast(ALL_HOSTS, false);
-            self.neighbours.lock().clear();
+            return Ok(());
         }
+        let _ = self.delete_multicast(ALL_HOSTS, false);
+        self.neighbours.lock().clear();
+        self.link.up_changed(&|| self.is_up())
     }
 
     /// What its link is to receive now.
@@ -304,12 +319,13 @@ impl Interface {
     /// `__dev_change_flags`): the link hears the receive mode again, the
     /// interface goes up or down, then promiscuous and all-multicast
     /// reception follow.
-    pub fn change_flags(&self, up: bool, promisc: bool, allmulti: bool) {
+    pub fn change_flags(&self, up: bool, promisc: bool, allmulti: bool) -> Result<()> {
         self.sync_rx_mode();
-        self.set_up(up);
+        let changed = self.set_up(up);
         let (_, old_allmulti) = self.receive_flags();
         self.set_receive_flags(promisc, old_allmulti);
         self.set_receive_flags(promisc, allmulti);
+        changed
     }
 
     /// Its multicast list: each address, how many added it, and whether

@@ -17,9 +17,20 @@ struct Card {
     sent: Mutex<Vec<Vec<u8>>>,
     modes: Mutex<Vec<RxMode>>,
     addresses: Mutex<Vec<[u8; ETH_ALEN]>>,
+    /// Each time it was opened (true) and stopped.
+    opened: Mutex<Vec<bool>>,
 }
 
 impl NetDeviceOps for Card {
+    fn open(&self) -> Result {
+        self.opened.lock().unwrap().push(true);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.opened.lock().unwrap().push(false);
+    }
+
     fn start_xmit(&self, frame: &[u8]) -> NetdevTx {
         self.sent.lock().unwrap().push(frame.to_vec());
         NetdevTx::Ok
@@ -60,6 +71,7 @@ fn a_device_joins_the_stack_and_carries_frames() {
         sent: Mutex::new(Vec::new()),
         modes: Mutex::new(Vec::new()),
         addresses: Mutex::new(Vec::new()),
+        opened: Mutex::new(Vec::new()),
     });
     let registration = register_netdev("eth%d", MAC, ETH_DATA_LEN, card.clone()).unwrap();
     let device = registration.device().clone();
@@ -75,7 +87,7 @@ fn a_device_joins_the_stack_and_carries_frames() {
             prefix: 24,
         }),
     );
-    interface.set_up(true);
+    interface.set_up(true).unwrap();
     // No carrier until the driver says so: nothing is sent.
     assert!(!device.carrier_ok() && !interface.is_running());
     let socket = Socket::new(home.clone(), Family::V4, Kind::Datagram);
@@ -124,7 +136,7 @@ fn a_device_joins_the_stack_and_carries_frames() {
     // and never to a group address or zeros.
     const NEW: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x57];
     assert_eq!(interface.set_mac(NEW), Err(kestrel_vfs::Errno::EBUSY));
-    interface.set_up(false);
+    interface.set_up(false).unwrap();
     for bad in [all_hosts, [0; 6]] {
         assert_eq!(
             interface.set_mac(bad),
@@ -136,15 +148,21 @@ fn a_device_joins_the_stack_and_carries_frames() {
     assert_eq!(interface.mac(), NEW);
     // The driver has the stack tell the neighbours: a gratuitous ARP
     // request from the new address.
-    interface.set_up(true);
+    interface.set_up(true).unwrap();
     device.notify_peers();
     let sent = core::mem::take(&mut *card.sent.lock().unwrap());
     assert_eq!(sent.len(), 1);
     assert_eq!((&sent[0][..6], &sent[0][6..12]), (&[0xff; 6][..], &NEW[..]));
 
     // Unregistered, the interface is gone, and the handle does nothing.
+    assert_eq!(*card.opened.lock().unwrap(), [true, false, true]);
     drop(registration);
     assert!(home.interface("eth0").is_none());
+    // Its driver stopped it, and hears nothing more of what is done with
+    // the interface by whoever still has it.
+    interface.set_up(false).unwrap();
+    interface.set_up(true).unwrap();
+    assert_eq!(*card.opened.lock().unwrap(), [true, false, true, false]);
     device.receive(&frame);
     assert!(kestrel_net::device::names().is_empty());
 }

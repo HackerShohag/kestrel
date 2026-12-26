@@ -52,7 +52,7 @@ use rust_alloc::vec::Vec;
 
 use crate::error::{EADDRNOTAVAIL, EBUSY, EEXIST, EINVAL, ENODEV, EOPNOTSUPP, Error, Result};
 use crate::isolation::{Life, Owned, Visit, lend};
-use crate::sync::SpinLock;
+use crate::sync::{Mutex, SpinLock};
 
 pub use kestrel_net::RxMode;
 
@@ -82,6 +82,17 @@ pub trait NetDeviceOps: Send + Sync + 'static {
     /// Send `frame` (`ndo_start_xmit`). Called from any task, perhaps
     /// several at once, never with the device's queue stopped.
     fn start_xmit(&self, frame: &[u8]) -> NetdevTx;
+
+    /// The interface goes up (`ndo_open`). May sleep. An error keeps it
+    /// down. A driver in a domain that is back after a fault is asked
+    /// again if the interface is up.
+    fn open(&self) -> Result {
+        Ok(())
+    }
+
+    /// The interface goes down, or the device is unregistered
+    /// (`ndo_stop`). May sleep.
+    fn stop(&self) {}
 
     /// The device may take a new address while up (Linux's
     /// `IFF_LIVE_ADDR_CHANGE`).
@@ -116,6 +127,23 @@ pub fn is_valid_ether_addr(addr: &[u8; ETH_ALEN]) -> bool {
     addr[0] & 1 == 0 && *addr != [0; ETH_ALEN]
 }
 
+/// Linux's `eth_random_addr`: an address of no maker (bit 1) for one
+/// device (bit 0 clear), unlike any given before. Not a secret.
+pub fn eth_random_addr() -> [u8; ETH_ALEN] {
+    use core::sync::atomic::AtomicU64;
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    // splitmix64, stirred with the time.
+    let mut x = STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+        ^ crate::time::now().as_nanos() as u64;
+    x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let mut addr = [0; ETH_ALEN];
+    addr.copy_from_slice(&x.to_le_bytes()[..ETH_ALEN]);
+    addr[0] = addr[0] & !1 | 2;
+    addr
+}
+
 fn errno(error: Error) -> kestrel_vfs::Errno {
     kestrel_vfs::Errno(u16::try_from(-error.to_errno()).unwrap_or(5))
 }
@@ -123,6 +151,8 @@ fn errno(error: Error) -> kestrel_vfs::Errno {
 /// The driver of an [`Adapter`], as the stack calls it: into the driver's
 /// domain, if it is in one.
 trait Driver: Send + Sync {
+    fn open(&self) -> Result;
+    fn stop(&self);
     fn start_xmit(&self, frame: Vec<u8>);
     fn set_rx_mode(&self, mode: &RxMode);
     /// `ENODEV` when the driver is gone.
@@ -132,6 +162,14 @@ trait Driver: Send + Sync {
 struct Ops<T: NetDeviceOps>(Visit<Arc<T>>);
 
 impl<T: NetDeviceOps> Driver for Ops<T> {
+    fn open(&self) -> Result {
+        self.0.visit(|ops| ops.open()).unwrap_or(Err(ENODEV))
+    }
+
+    fn stop(&self) {
+        self.0.visit(|ops| ops.stop());
+    }
+
     fn start_xmit(&self, frame: Vec<u8>) {
         if self.0.life().is_none() {
             self.0.visit(move |ops| ops.start_xmit(&frame));
@@ -170,6 +208,9 @@ impl<T: NetDeviceOps> Driver for Ops<T> {
 struct Adapter {
     /// `None` while the driver is down.
     driver: SpinLock<Option<Arc<dyn Driver>>>,
+    /// Whether the driver was asked to open the device. The lock is held
+    /// while it opens or stops it.
+    opened: Mutex<bool>,
     live_addr_change: bool,
     mac: SpinLock<[u8; ETH_ALEN]>,
     /// The address the driver came with.
@@ -196,12 +237,40 @@ impl Adapter {
     }
 
     /// The driver is back.
-    fn up(&self, driver: Arc<dyn Driver>, mac: [u8; ETH_ALEN]) {
+    fn up(self: &Arc<Self>, driver: Arc<dyn Driver>, mac: [u8; ETH_ALEN]) {
         *self.own_mac.lock() = mac;
         self.carrier.store(false, Ordering::Release);
         self.stopped.store(false, Ordering::Release);
         self.restore.store(true, Ordering::Release);
         *self.driver.lock() = Some(driver);
+        let adapter = self.clone();
+        // Not from here: the driver is still in its probe.
+        let _ = crate::workqueue::system().try_spawn(crate::alloc::flags::GFP_KERNEL, {
+            move || adapter.open_again()
+        });
+    }
+
+    /// Open the device of a driver that is back, if it was open.
+    fn open_again(&self) {
+        let opened = self.opened.lock();
+        if *opened
+            && let Some(driver) = self.driver()
+            && let Err(error) = driver.open()
+        {
+            crate::pr_warn!("net: the device was not opened again: {:?}\n", error);
+        }
+    }
+
+    /// The device goes: stop it if it is open, and ask nothing of its
+    /// driver from then on.
+    fn close(&self) {
+        let mut opened = self.opened.lock();
+        let driver = self.driver.lock().take();
+        if core::mem::take(&mut *opened)
+            && let Some(driver) = driver
+        {
+            driver.stop();
+        }
     }
 
     fn carrier_on(self: &Arc<Self>) {
@@ -234,6 +303,22 @@ impl Adapter {
 }
 
 impl kestrel_net::Link for Adapter {
+    fn up_changed(&self, up: &dyn Fn() -> bool) -> kestrel_vfs::Result<()> {
+        let mut opened = self.opened.lock();
+        let up = up();
+        if up == *opened {
+            return Ok(());
+        }
+        match self.driver() {
+            Some(driver) if up => driver.open().map_err(errno)?,
+            Some(driver) => driver.stop(),
+            // While it is down: it is asked when it is back.
+            None => {}
+        }
+        *opened = up;
+        Ok(())
+    }
+
     fn transmit(&self, frame: Vec<u8>) {
         if self.stopped.load(Ordering::Acquire) {
             return;
@@ -282,7 +367,7 @@ struct Listed {
     /// Whose it is: a driver's domain ([`Life::home`]), whose next life
     /// may take it over.
     home: Option<u64>,
-    template: &'static str,
+    template: String,
     adapter: Arc<Adapter>,
     registration: Arc<kestrel_net::device::Registration>,
 }
@@ -407,6 +492,7 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         self.device.inner.with(|inner| {
+            inner.adapter.close();
             unlist(|entry| Arc::ptr_eq(&entry.adapter, &inner.adapter));
         });
     }
@@ -420,7 +506,7 @@ impl Drop for Registration {
 ///
 /// A driver that is back after a fault gets the interface it had.
 pub fn register_netdev<T: NetDeviceOps>(
-    template: &'static str,
+    template: &str,
     mac: [u8; ETH_ALEN],
     mtu: usize,
     ops: Arc<T>,
@@ -497,7 +583,7 @@ fn take_over(
 /// Make a new interface.
 fn list(
     home: Option<u64>,
-    template: &'static str,
+    template: &str,
     live_addr_change: bool,
     mtu: usize,
     driver: Arc<dyn Driver>,
@@ -505,6 +591,7 @@ fn list(
 ) -> Result<Interface> {
     let adapter = Arc::new(Adapter {
         driver: SpinLock::__new(Some(driver)),
+        opened: Mutex::__new(false),
         live_addr_change,
         mac: SpinLock::__new(mac),
         own_mac: SpinLock::__new(mac),
@@ -518,7 +605,7 @@ fn list(
         Arc::new(kestrel_net::device::register(template, adapter.clone()).ok_or(EEXIST)?);
     LISTED.lock().push(Listed {
         home,
-        template,
+        template: template.into(),
         adapter: adapter.clone(),
         registration: registration.clone(),
     });

@@ -254,7 +254,7 @@ pub fn answer_ethernet(
                 flags & IFF_UP != 0,
                 flags & IFF_PROMISC != 0,
                 flags & IFF_ALLMULTI != 0,
-            );
+            )?;
         }
         SIOCSIFHWADDR => {
             if union[..2] != ARPHRD_ETHER.to_le_bytes() {
@@ -870,7 +870,7 @@ mod tests {
                 prefix: 24,
             }),
         );
-        eth0.set_up(true);
+        eth0.set_up(true).unwrap();
         let request = route_request(&rtentry([0; 4], Some([10, 0, 2, 2]), 0)).unwrap();
         assert_eq!(
             request,

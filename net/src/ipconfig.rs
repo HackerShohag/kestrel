@@ -19,6 +19,8 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use kestrel_vfs::Errno;
+
 use crate::Stack;
 use crate::iface::{IfAddress, Interface, Route, class_prefix, prefix_of};
 
@@ -120,6 +122,8 @@ pub enum Error {
     BadNetmask,
     /// The gateway is not on the interface's subnet.
     GatewayNotOnLink,
+    /// The interface's driver could not start it.
+    Link(Errno),
 }
 
 /// Give `config`'s interface on `stack` its address, bring it up and add
@@ -146,7 +150,7 @@ pub fn apply(stack: &Stack, config: &Static) -> Result<Arc<Interface>, Error> {
         return Err(Error::GatewayNotOnLink);
     }
     stack.set_address(&interface, Some(own));
-    interface.set_up(true);
+    interface.set_up(true).map_err(Error::Link)?;
     if let Some(gateway) = config.gateway {
         // A default route left from before stays.
         let _ = stack.add_route(Route {

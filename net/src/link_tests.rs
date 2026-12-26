@@ -48,6 +48,11 @@ struct Port {
     carrier: AtomicBool,
     /// The receive modes it was given, in order.
     modes: SpinLock<Vec<RxMode>>,
+    /// Whether it was started, how often that changed, and whether it
+    /// refuses to.
+    started: AtomicBool,
+    changes: AtomicUsize,
+    broken: AtomicBool,
 }
 
 impl Link for Port {
@@ -59,6 +64,14 @@ impl Link for Port {
     }
     fn carrier(&self) -> bool {
         self.carrier.load(Ordering::Relaxed)
+    }
+    fn up_changed(&self, up: &dyn Fn() -> bool) -> Result<()> {
+        if up() && self.broken.load(Ordering::Relaxed) {
+            return Err(Errno::EIO);
+        }
+        self.started.store(up(), Ordering::Relaxed);
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
     fn set_rx_mode(&self, mode: &RxMode) {
         self.modes.lock().push(mode.clone());
@@ -82,10 +95,13 @@ fn host(mac: Mac, address: [u8; 4]) -> Host {
         sent: SpinLock::new(Vec::new()),
         carrier: AtomicBool::new(true),
         modes: SpinLock::new(Vec::new()),
+        started: AtomicBool::new(false),
+        changes: AtomicUsize::new(0),
+        broken: AtomicBool::new(false),
     });
     let interface = stack.attach("eth0", port.clone());
     assert!(!interface.is_up());
-    interface.set_up(true);
+    interface.set_up(true).unwrap();
     stack.set_address(
         &interface,
         Some(IfAddress {
@@ -481,7 +497,7 @@ fn a_down_interface_or_a_lost_carrier_carries_nothing() {
     let sender = Socket::new(a.stack.clone(), Family::V4, Kind::Datagram);
     sender.send_to(b"x", Some(at(B, 9)), false).unwrap();
     pump(&a, &b);
-    b.interface.set_up(false);
+    b.interface.set_up(false).unwrap();
     assert!(b.interface.neighbours().is_empty());
     sender.send_to(b"y", Some(at(B, 9)), false).unwrap();
     // B is down: it drops what comes and answers nothing.
@@ -531,7 +547,7 @@ fn ipv6_off_the_host_has_no_route_and_loopback_still_works() {
     assert_eq!(client.local().address, mapped(A));
     assert!(a.port.sent.lock().is_empty());
     // Not while the interface is down: its address goes with it.
-    a.interface.set_up(false);
+    a.interface.set_up(false).unwrap();
     let late = Socket::new(a.stack.clone(), Family::V4, Kind::Stream);
     assert_eq!(late.connect(at(A, 22)), Err(Errno::ENETUNREACH));
 }
@@ -582,13 +598,13 @@ fn the_link_hears_what_to_receive_while_up() {
     // Down, the group goes and the link hears nothing; up again, it
     // comes back.
     a.port.modes.lock().clear();
-    a.interface.set_up(false);
-    a.interface.set_up(false);
+    a.interface.set_up(false).unwrap();
+    a.interface.set_up(false).unwrap();
     a.interface.set_receive_flags(false, false);
     assert!(a.port.modes.lock().is_empty());
     assert_eq!(a.interface.rx_mode(), mode(false, false, &[]));
-    a.interface.set_up(true);
-    a.interface.set_up(true);
+    a.interface.set_up(true).unwrap();
+    a.interface.set_up(true).unwrap();
     assert_eq!(
         *a.port.modes.lock(),
         [mode(false, false, &[]), mode(false, false, &[ALL_HOSTS])]
@@ -634,4 +650,33 @@ fn a_new_address_is_told_to_the_neighbours() {
     a.stack.set_address(&a.interface, None);
     a.interface.notify_peers();
     assert!(a.port.sent.lock().is_empty());
+}
+
+/// A link starts and stops with its interface, once each time, and an
+/// interface whose link does not start stays down.
+#[test]
+fn a_link_starts_and_stops_with_its_interface() {
+    let a = host(MAC_A, A);
+    let (port, interface) = (&a.port, &a.interface);
+    let state = || {
+        (
+            interface.is_up(),
+            port.started.load(Ordering::Relaxed),
+            port.changes.load(Ordering::Relaxed),
+        )
+    };
+    assert_eq!(state(), (true, true, 1));
+    interface.set_up(true).unwrap();
+    assert_eq!(state(), (true, true, 1));
+    interface.set_up(false).unwrap();
+    assert_eq!(state(), (false, false, 2));
+    port.broken.store(true, Ordering::Relaxed);
+    let modes = port.modes.lock().len();
+    assert_eq!(interface.set_up(true), Err(Errno::EIO));
+    assert_eq!(interface.change_flags(true, false, false), Err(Errno::EIO));
+    assert_eq!(state(), (false, false, 2));
+    assert_eq!(port.modes.lock().len(), modes);
+    port.broken.store(false, Ordering::Relaxed);
+    interface.change_flags(true, false, false).unwrap();
+    assert_eq!(state(), (true, true, 3));
 }

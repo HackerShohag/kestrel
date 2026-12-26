@@ -207,7 +207,7 @@ fn configure(stack: &Stack, interface: &Interface) {
             prefix: 24,
         }),
     );
-    interface.set_up(true);
+    interface.set_up(true).unwrap();
 }
 
 fn arp_of(frame: &[u8]) -> Option<Arp> {
@@ -376,7 +376,7 @@ fn the_link_status_follows_the_card() {
     let interface = stack.interface("eth0").unwrap();
     assert_ne!(interface.mac(), MAC);
     assert_eq!(interface.mac()[0] & 3, 2);
-    interface.set_up(true);
+    interface.set_up(true).unwrap();
     assert!(interface.is_running());
     card.fake.remove();
 }
