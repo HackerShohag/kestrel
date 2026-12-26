@@ -10,11 +10,13 @@ use alloc::string::String;
 
 use kernel::usb::gadget;
 
-/// The serial gadget is on the USB device controller, with its port, and
-/// its configuration fits the controller's endpoints.
-pub fn the_serial_gadget_is_on_the_controller() -> Result<(), String> {
-    if !cfg!(CONFIG_USB_G_SERIAL) {
-        kestrel_core::kprintln!("        (CONFIG_USB_G_SERIAL is off; not exercised)");
+/// The gadget the configuration names is on the USB device controller, with
+/// its serial port and its network interface, and its configuration fits
+/// the controller's endpoints.
+pub fn the_gadget_is_on_the_controller() -> Result<(), String> {
+    let network = cfg!(CONFIG_USB_CDC_COMPOSITE);
+    if !network && !cfg!(CONFIG_USB_G_SERIAL) {
+        kestrel_core::kprintln!("        (no gadget is configured; not exercised)");
         return Ok(());
     }
     let present = kestrel_core::boot::device_tree()
@@ -35,9 +37,16 @@ pub fn the_serial_gadget_is_on_the_controller() -> Result<(), String> {
         .into_iter()
         .any(|port| port.name() == "ttyGS0");
     check!(port, "there is no ttyGS0");
-    // The function took its three endpoints: notifications and data both
+    let interface = kestrel_linux::socket::stack().interface("usb0");
+    check!(
+        interface.is_some() == network,
+        "usb0 is there: {}",
+        interface.is_some()
+    );
+    // Each function took three endpoints: notifications and data both
     // ways.
     let taken = gadget.eps().iter().filter(|ep| ep.address() != 0).count();
-    check!(taken >= 3, "the gadget has {taken} endpoints");
+    let wanted = if network { 6 } else { 3 };
+    check!(taken >= wanted, "the gadget has {taken} endpoints");
     Ok(())
 }

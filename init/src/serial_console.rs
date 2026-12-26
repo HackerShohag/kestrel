@@ -2,8 +2,7 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! The kernel console on a serial port, and the machine as a USB serial
-//! device.
+//! The kernel console on a serial port.
 
 use alloc::vec::Vec;
 
@@ -50,31 +49,5 @@ pub fn start() {
         } else {
             info!("console on {port}");
         }
-    }
-}
-
-/// Load the serial gadget (`CONFIG_USB_G_SERIAL`). It is Kestrel's device
-/// on the machine the device tree names, with the serial number the boot
-/// loader passes (Android's do, as `androidboot.serialno`).
-#[cfg(CONFIG_USB_G_SERIAL)]
-pub fn load_serial_gadget() {
-    use kestrel_core::sync::Once;
-    use kestrel_usb_gadget::serial::{Gadget, Options, load};
-    // It stays for good.
-    static GADGET: Once<Gadget> = Once::new();
-    let model = boot::device_tree()
-        .and_then(|tree| tree.root())
-        .and_then(|root| root.string("model"));
-    let options = Options {
-        manufacturer: Some(crate::NAME.into()),
-        product: model.map(Into::into),
-        serial_number: crate::option("androidboot.serialno=").map(Into::into),
-        ..Options::default()
-    };
-    match load(options) {
-        Ok(gadget) => {
-            GADGET.call_once(|| gadget);
-        }
-        Err(error) => warn!("g_serial: not loaded: {error:?}"),
     }
 }

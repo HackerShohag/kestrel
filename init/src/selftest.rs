@@ -452,8 +452,8 @@ const TESTS: &[(&str, Test)] = &[
         qup::debug_uart_loops_back,
     ),
     (
-        "usb: the serial gadget is on the controller",
-        usb::the_serial_gadget_is_on_the_controller,
+        "usb: the configured gadget is on the controller",
+        usb::the_gadget_is_on_the_controller,
     ),
     (
         "dma: the display and USB reach their memory through the SMMU",

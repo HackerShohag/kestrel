@@ -34,16 +34,44 @@ endmenu
 
 menu "USB support"
 
+choice
+	prompt "USB Gadget precomposed configurations"
+	default USB_GADGET_NONE
+	help
+	  What a machine whose USB port can be the device's end of a cable,
+	  such as a phone, is to the computer it is plugged into. The gadget
+	  is there from boot. On a machine without such a port it waits for
+	  one and does no harm.
+
+config USB_GADGET_NONE
+	bool "None"
+	help
+	  The computer sees no device.
+
 config USB_G_SERIAL
 	bool "Serial Gadget"
 	help
-	  A machine whose USB port can be the device's end of a cable, such
-	  as a phone, is a USB serial device (CDC-ACM) to the computer it is
-	  plugged into: /dev/ttyGS0 here is /dev/ttyACM0 there. It is Linux's
-	  g_serial.
+	  The machine is a USB serial device (CDC-ACM): /dev/ttyGS0 here is
+	  /dev/ttyACM0 on the computer. It is Linux's g_serial.
 
 	  With console=ttyGS0 on the command line the kernel console is on
 	  that port, for reading and typing.
+
+config USB_CDC_COMPOSITE
+	bool "CDC Composite Device (Ethernet and ACM)"
+	help
+	  The machine is a network interface (CDC-NCM) and a USB serial
+	  device (CDC-ACM) in one. The network interface is usb0 here; what
+	  the computer calls its end is up to it (enx and the address, on
+	  most Linux distributions). The serial port is that of the Serial
+	  Gadget. It is Linux's g_cdc, with NCM in the place of ECM.
+
+	  ip=172.16.42.1:::255.255.255.0::usb0 on the command line gives
+	  the interface an address. The hardware addresses are made from the
+	  machine's serial number; g_cdc.dev_addr= and g_cdc.host_addr= set
+	  them.
+
+endchoice
 
 endmenu
 
