@@ -95,32 +95,29 @@ impl Shared {
         })
     }
 
-    /// What a read hands back, in memory of the kernel's.
-    fn take_data(&self) -> Option<Data> {
+    /// What a read of a driver in a domain hands back, in memory of the
+    /// kernel's, whose code calls this.
+    fn copied_data(&self, lent: Option<&(Arc<dyn Memory>, usize)>, filled: &[u8]) -> Option<Data> {
         let len = self.bytes as usize;
-        let lent = self.lent.lock().take();
-        if let Some((memory, offset)) = lent {
-            if !is_isolated() {
-                return Data::lent(memory, offset, len).ok();
-            }
-            return outside(|| match memory.lease() {
-                Some(lease) => Data::lent(lease, offset, len).ok(),
+        match lent {
+            Some((memory, offset)) => match memory.lease() {
+                Some(lease) => Data::lent(lease, *offset, len).ok(),
                 None => {
                     let mut bytes = rust_alloc::vec![0; len];
-                    memory.read(offset, &mut bytes);
+                    memory.read(*offset, &mut bytes);
                     Some(Data::from(bytes))
                 }
-            });
+            },
+            None => (!filled.is_empty()).then(|| Data::from(filled.to_vec())),
         }
-        let filled = core::mem::take(&mut *self.filled.lock());
-        if filled.is_empty() {
-            return None;
+    }
+
+    /// The same of a driver in the kernel proper: nothing is copied.
+    fn own_data(&self, lent: Option<(Arc<dyn Memory>, usize)>, filled: Vec<u8>) -> Option<Data> {
+        match lent {
+            Some((memory, offset)) => Data::lent(memory, offset, self.bytes as usize).ok(),
+            None => (!filled.is_empty()).then(|| Data::from(filled)),
         }
-        Some(if is_isolated() {
-            outside(|| Data::from(filled.as_slice().to_vec()))
-        } else {
-            Data::from(filled)
-        })
     }
 
     /// End the request with `result`, once: give its tag back and its
@@ -136,10 +133,24 @@ impl Shared {
         // The tag first: the block layer counts on one being free when a
         // request has ended.
         self.tags.put(self.tag);
-        let result = result
-            .map(|()| self.take_data())
-            .map_err(crate::scsi::to_errno);
-        outside(|| self.ticket.clone().complete(result));
+        let result = result.map_err(crate::scsi::to_errno);
+        let lent = self.lent.lock().take();
+        let filled = core::mem::take(&mut *self.filled.lock());
+        if is_isolated() {
+            #[cfg(target_os = "none")]
+            if result.is_err() {
+                crate::isolation::domains::device_failed();
+            }
+            // In one go: data that was handed to a driver that fails before
+            // it passes it on would be lost.
+            outside(|| {
+                let data = result.map(|()| self.copied_data(lent.as_ref(), &filled));
+                self.ticket.clone().complete(data);
+            });
+        } else {
+            let data = result.map(|()| self.own_data(lent, filled));
+            self.ticket.clone().complete(data);
+        }
     }
 
     /// `queue_rq` returned: the request is the driver's now, or, if its

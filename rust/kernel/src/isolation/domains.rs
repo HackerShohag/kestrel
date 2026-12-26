@@ -152,6 +152,25 @@ impl DriverDomain {
         }
     }
 
+    /// Stop the driver if its device was kept from memory it has no
+    /// business with; whether it was.
+    fn stop_if_blocked(&self) -> bool {
+        let faults = kestrel_core::dma::faults_of(self.base.requester());
+        // A device that was cut off may still have been on its way to
+        // memory it had: only what happens to a living driver is its fault.
+        let Some(fault) = faults.first().filter(|_| self.domain.is_alive()) else {
+            return false;
+        };
+        kestrel_core::warn!(
+            "{}: blocked DMA {} {:#x}; stopping the driver",
+            self.domain.name(),
+            if fault.write { "write to" } else { "read of" },
+            fault.address
+        );
+        self.domain.stop();
+        true
+    }
+
     /// End `life` and begin the next.
     fn renew(&self, life: &Life) -> Result<u64, DomainError> {
         life.stop();
@@ -191,21 +210,7 @@ impl Supervised for DriverDomain {
         if stopped > 0 {
             kestrel_core::warn!("{}: the driver hangs; stopping it", self.domain.name());
         }
-        // A device that was cut off may still have been on its way to
-        // memory it had: only what happens to a living driver is its fault.
-        let faults = kestrel_core::dma::faults_of(self.base.requester());
-        if let Some(fault) = faults.first()
-            && self.domain.is_alive()
-        {
-            kestrel_core::warn!(
-                "{}: blocked DMA {} {:#x}; stopping the driver",
-                self.domain.name(),
-                if fault.write { "write to" } else { "read of" },
-                fault.address
-            );
-            self.domain.stop();
-            stopped += 1;
-        }
+        stopped += usize::from(self.stop_if_blocked());
         if self.domain.is_alive() && kestrel_blk::shell::stuck(self.domain.id(), STUCK) {
             kestrel_core::warn!(
                 "{}: a disk request does not end; stopping the driver",
@@ -251,6 +256,25 @@ impl Supervised for DriverDomain {
         crate::net::abandon(self.domain.id());
         kestrel_blk::shell::abandon(self.domain.id());
     }
+}
+
+/// The driver whose code calls this says that its device failed. Stop it if
+/// the device was kept from memory: then the driver told it something wrong,
+/// and the next one is to try what failed.
+pub(crate) fn device_failed() {
+    let Some(life) = Life::current() else {
+        return;
+    };
+    outside(|| {
+        let own = DOMAINS
+            .lock()
+            .iter()
+            .find(|own| own.domain.id() == life.home())
+            .cloned();
+        if let Some(own) = own {
+            own.stop_if_blocked();
+        }
+    });
 }
 
 /// Wait until every driver that failed is back, or given up: whoever is
