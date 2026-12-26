@@ -45,23 +45,23 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub mod inject;
+pub mod life;
 pub mod supervisor;
 pub mod tier2;
 
+pub use life::{Hold, Kept, Life};
 pub use supervisor::{Policy, Supervisor};
 pub use tier2::Tier2;
 
-use alloc::vec::Vec;
 use core::time::Duration;
 
 use kestrel_core::exchange::Exchangeable;
-use kestrel_core::mm::{DomainHeap, in_kernel_heap};
-use kestrel_core::recover::AbortToken;
-use kestrel_core::recover::{self, Fault};
+use kestrel_core::mm::in_kernel_heap;
+use kestrel_core::recover::Fault;
 use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_core::time;
 
@@ -88,73 +88,28 @@ pub enum DomainError {
     Refused(&'static str),
 }
 
-/// One life of a domain, from its creation or a restart to its fault or
-/// the next restart.
-struct Incarnation {
-    heap: DomainHeap,
-    /// Calls that are inside.
-    calls: AtomicUsize,
-    /// The calls inside, and when each began: what a supervisor stops.
-    running: SpinLock<Vec<(u64, AbortToken, Duration)>>,
-    /// Set when the incarnation is over. Its heap is destroyed as soon as
-    /// no call is inside any more.
-    over: AtomicBool,
-}
-
-impl Incarnation {
-    fn new(limit: usize) -> Arc<Incarnation> {
-        // The record outlives the heap it describes: it is the kernel's.
-        in_kernel_heap(|| {
-            Arc::new(Incarnation {
-                heap: DomainHeap::new(limit),
-                calls: AtomicUsize::new(0),
-                running: SpinLock::new(Vec::new()),
-                over: AtomicBool::new(false),
-            })
-        })
-    }
-
-    /// Count a call in. Refused once the incarnation is over.
-    fn enter(&self) -> bool {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.over.load(Ordering::SeqCst) {
-            self.leave();
-            return false;
-        }
-        true
-    }
-
-    /// Count a call out, and take the heap down if that was the last call
-    /// of an incarnation that is over.
-    fn leave(&self) {
-        if self.calls.fetch_sub(1, Ordering::SeqCst) == 1 && self.over.load(Ordering::SeqCst) {
-            self.heap.destroy();
-        }
-    }
-
-    /// End the incarnation. Its heap goes now if nobody is inside, and
-    /// with the last call to leave otherwise.
-    fn end(&self) {
-        self.over.store(true, Ordering::SeqCst);
-        if self.calls.load(Ordering::SeqCst) == 0 {
-            self.heap.destroy();
-        }
-    }
-}
-
 /// A unit of fault containment.
 pub struct Domain {
     name: String,
-    alive: AtomicBool,
+    id: u64,
+    linked: bool,
     /// Counts restarts. Callers can use it to tell that state they cached
     /// about the domain belongs to an earlier incarnation.
     generation: AtomicU64,
     faults: AtomicU64,
     last_fault: SpinLock<Option<String>>,
     memory_limit: usize,
-    current: SpinLock<Arc<Incarnation>>,
-    /// Numbers the calls, to find them in the incarnation's list.
-    next_call: AtomicU64,
+    current: SpinLock<Life>,
+    /// For the lives, which name their domain.
+    this: Weak<Domain>,
+}
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        // Whoever holds the life finds it over; what it had goes with the
+        // last call inside.
+        self.life().finish();
+    }
 }
 
 impl Domain {
@@ -167,17 +122,31 @@ impl Domain {
     /// Create a domain whose heap may hold at most `limit` bytes. A call
     /// that needs more than that faults.
     pub fn with_memory_limit(name: &str, limit: usize) -> Arc<Domain> {
+        Self::make(name, limit, false)
+    }
+
+    /// Create a domain whose calls end together: a fault in one stops the
+    /// others, which would otherwise go on with whatever state it left. For
+    /// a driver, whose tasks and callers work on the same device.
+    pub fn linked(name: &str, limit: usize) -> Arc<Domain> {
+        Self::make(name, limit, true)
+    }
+
+    fn make(name: &str, limit: usize, linked: bool) -> Arc<Domain> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // A domain is the kernel's object, whoever creates it.
         in_kernel_heap(|| {
-            Arc::new(Domain {
+            Arc::new_cyclic(|this| Domain {
                 name: String::from(name),
-                alive: AtomicBool::new(true),
+                id,
+                linked,
                 generation: AtomicU64::new(0),
                 faults: AtomicU64::new(0),
                 last_fault: SpinLock::new(None),
                 memory_limit: limit,
-                current: SpinLock::new(Incarnation::new(limit)),
-                next_call: AtomicU64::new(0),
+                current: SpinLock::new(Life::new(this.clone(), id, linked, limit)),
+                this: this.clone(),
             })
         })
     }
@@ -187,9 +156,14 @@ impl Domain {
         &self.name
     }
 
+    /// A number no other domain has, ever.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Whether calls are accepted.
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        !self.life().is_over()
     }
 
     /// How many times the domain has been restarted.
@@ -207,59 +181,45 @@ impl Domain {
         self.last_fault.lock().clone()
     }
 
+    /// The life the domain is living, or lived last. It keeps its meaning
+    /// over a restart: calls through it are refused then.
+    pub fn life(&self) -> Life {
+        self.current.lock().clone()
+    }
+
+    /// Note that a call faulted.
+    pub(crate) fn faulted(&self, fault: &Fault) {
+        self.faults.fetch_add(1, Ordering::AcqRel);
+        let message = in_kernel_heap(|| String::from(fault.message()));
+        *self.last_fault.lock() = Some(message);
+    }
+
     /// Shut the current incarnation down: refuse new calls, and stop the
     /// ones running. Each ends with a fault; the heap goes when the last
     /// has left. What it does not stop is a call waiting for something
     /// that never comes in a way that is not a wait of the kernel's: such
     /// a call stays as it is, and its memory with it.
     pub fn stop(&self) {
-        self.alive.store(false, Ordering::Release);
-        let incarnation = self.current.lock().clone();
-        incarnation.over.store(true, Ordering::SeqCst);
-        let running: Vec<AbortToken> = incarnation
-            .running
-            .lock()
-            .iter()
-            .map(|(_, token, _)| token.clone())
-            .collect();
-        running.iter().for_each(AbortToken::abort);
-        if incarnation.calls.load(Ordering::SeqCst) == 0 {
-            incarnation.heap.destroy();
-        }
+        self.life().stop();
     }
 
-    /// Stop the calls that have been running for longer than `deadline`.
-    /// Each ends with a fault, which ends the incarnation. Returns how
-    /// many were stopped.
+    /// Stop the calls that have been running for longer than `deadline`,
+    /// not counting what the kernel did for them. Each ends with a fault,
+    /// which ends the incarnation. Returns how many were stopped.
     pub fn stop_overdue(&self, deadline: Duration) -> usize {
-        // Read before the lock: a call that starts in between began after
-        // `now`, so its age saturates to zero rather than underflowing.
-        let now = time::now();
-        let incarnation = self.current.lock().clone();
-        let overdue: Vec<AbortToken> = incarnation
-            .running
-            .lock()
-            .iter()
-            .filter(|(_, token, started)| {
-                now.saturating_sub(*started) > deadline && !token.is_requested()
-            })
-            .map(|(_, token, _)| token.clone())
-            .collect();
-        overdue.iter().for_each(AbortToken::abort);
-        overdue.len()
+        self.life().stop_overdue(deadline)
     }
 
     /// The protection key of the current incarnation's heap: 0 where the
     /// CPU has none, and then domains are not kept out of each other's
     /// memory by the hardware.
     pub fn protection_key(&self) -> u8 {
-        self.current.lock().clone().heap.protection_key()
+        self.life().0.heap.protection_key()
     }
 
     /// Memory use of the current incarnation's heap.
     pub fn memory(&self) -> DomainMemory {
-        let incarnation = self.current.lock().clone();
-        incarnation.heap.stats()
+        self.life().0.heap.stats()
     }
 
     /// Run `action` inside the domain: on a stack of its own, allocating
@@ -274,39 +234,7 @@ impl Domain {
     /// [`Domain::stop_overdue`]); that is why `action` must also be
     /// `Send` (see `kestrel_core::recover::catch_abortable`).
     pub fn call<R>(&self, action: impl FnOnce() -> R + Send + 'static) -> Result<R, DomainError> {
-        if !self.is_alive() {
-            return Err(DomainError::Dead);
-        }
-        let incarnation = self.current.lock().clone();
-        if !incarnation.enter() {
-            return Err(DomainError::Dead);
-        }
-        let token = AbortToken::new();
-        let id = self.next_call.fetch_add(1, Ordering::Relaxed);
-        in_kernel_heap(|| {
-            incarnation
-                .running
-                .lock()
-                .push((id, token.clone(), time::now()))
-        });
-        let inside = incarnation.clone();
-        let outcome = recover::catch_abortable(&token, move || inside.heap.run(action));
-        incarnation
-            .running
-            .lock()
-            .retain(|(call, _, _)| *call != id);
-        if let Err(fault) = &outcome {
-            // Calls already running elsewhere carry on, in a heap that
-            // lasts until the last of them leaves; new ones are refused
-            // from here until a restart.
-            self.alive.store(false, Ordering::Release);
-            incarnation.over.store(true, Ordering::SeqCst);
-            self.faults.fetch_add(1, Ordering::AcqRel);
-            let message = in_kernel_heap(|| String::from(fault.message()));
-            *self.last_fault.lock() = Some(message);
-        }
-        incarnation.leave();
-        outcome.map_err(DomainError::Fault)
+        self.life().call(action)
     }
 
     /// Call `action` inside the domain with `argument`, and get its
@@ -339,12 +267,10 @@ impl Domain {
     /// the domain's state. Everything the previous incarnation allocated
     /// is gone, or goes when the last call still inside it leaves.
     pub fn restart(&self) -> u64 {
-        let fresh = Incarnation::new(self.memory_limit);
+        let fresh = Life::new(self.this.clone(), self.id, self.linked, self.memory_limit);
         let previous = core::mem::replace(&mut *self.current.lock(), fresh);
-        previous.end();
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.alive.store(true, Ordering::Release);
-        generation
+        previous.finish();
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 }
 

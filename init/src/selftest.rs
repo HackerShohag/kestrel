@@ -129,6 +129,10 @@ const TESTS: &[(&str, Test)] = &[
     ),
     ("domains contain faults", domains::domains_contain_faults),
     (
+        "domains: a life ends with its last call",
+        isolation::a_life_ends_with_its_last_call,
+    ),
+    (
         "domains: a fault gives the memory back",
         domains::a_faulted_domain_gives_its_memory_back,
     ),

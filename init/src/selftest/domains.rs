@@ -15,7 +15,7 @@ use kestrel_core::cpu;
 use kestrel_core::recover::catch;
 use kestrel_core::sync::SpinLock;
 use kestrel_core::task::{self, PreemptGuard};
-use kestrel_domain::{Domain, DomainError};
+use kestrel_domain::{Domain, DomainError, Life};
 use kestrel_sync::Mutex;
 
 pub fn a_panic_is_caught() -> Result<(), String> {
@@ -285,8 +285,18 @@ pub fn a_faulted_domain_gives_its_memory_back() -> Result<(), String> {
     // once and kept do not count below.
     let _ = domain.call(|| -> usize { panic!("warming up after {} bytes", exercise_heap()) });
     domain.restart();
+    // The last call of every round leaves its stack in the cache of stacks,
+    // and so does this one: a fault takes a stack out of the cache for
+    // good, and the tests before may have emptied it.
+    check!(
+        domain.call(exercise_heap).is_ok(),
+        "the restarted domain cannot allocate"
+    );
 
-    let before = kestrel_mem::report().uncommitted_frames();
+    let records = Life::records();
+    // What the domain holds now goes with it at the end.
+    let held = domain.memory().mapped_bytes / 4096;
+    let before = kestrel_mem::report().uncommitted_frames() + held;
     let mut lowest = before;
     for round in 0..12 {
         let crash = domain.call(move || -> usize {
@@ -314,6 +324,11 @@ pub fn a_faulted_domain_gives_its_memory_back() -> Result<(), String> {
         lowest = lowest.min(kestrel_mem::report().uncommitted_frames() + 1024);
     }
     drop(domain);
+    check!(
+        Life::records() < records,
+        "{} lives left their record behind",
+        Life::records() + 1 - records
+    );
     let after = kestrel_mem::report().uncommitted_frames();
     // Twelve rounds of two megabytes each would be 6000 frames if they
     // leaked. A handful may sit in per-CPU caches.

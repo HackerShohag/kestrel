@@ -21,7 +21,7 @@ use kestrel_core::recover::{AbortToken, catch, catch_abortable, outside};
 use kestrel_core::sync::{SpinLock, irq};
 use kestrel_core::task::{PreemptGuard, Task};
 use kestrel_core::time;
-use kestrel_domain::{Domain, DomainError};
+use kestrel_domain::{Domain, DomainError, Life};
 use kestrel_sync::Mutex;
 
 /// Spin for ever, in a way the compiler leaves alone.
@@ -265,6 +265,112 @@ pub fn kernel_work_inside_a_domain_is_finished() -> Result<(), String> {
         "a call was stopped for time it spent in the kernel: {:?}",
         outcome
     );
+    Ok(())
+}
+
+/// What the hooks of a life saw, in order.
+type Seen = Arc<SpinLock<Vec<&'static str>>>;
+
+pub fn a_life_ends_with_its_last_call() -> Result<(), String> {
+    let domain = Domain::new("mortal");
+    let life = domain.life();
+    let inside = domain.call(|| (Life::current(), outside(Life::current)));
+    check!(
+        matches!(&inside, Ok((Some(now), None)) if *now == life),
+        "the current life is {:?}",
+        inside
+    );
+    check!(Life::current().is_none(), "the kernel is in a life");
+
+    // An object of the kernel's that the domain uses goes when the domain
+    // lets go of it, or with the life.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (first, second) = (Counted(drops.clone()), Counted(drops.clone()));
+    let kept = domain.call(move || {
+        let life = Life::current()?;
+        let dropped = life.keep((first, 1))?;
+        let lost = life.keep((second, 2))?;
+        let seen = (dropped.with(|value| value.1), lost.with(|value| value.1));
+        drop(dropped);
+        core::mem::forget(lost);
+        Some(seen)
+    });
+    check!(
+        matches!(kept, Ok(Some((Some(1), Some(2))))),
+        "kept objects are wrong: {:?}",
+        kept
+    );
+    check!(
+        drops.load(Ordering::Acquire) == 1,
+        "{} of two kept objects went",
+        drops.load(Ordering::Acquire)
+    );
+
+    // Over at the fault, ended when the last hold goes. Until then what is
+    // in the heap can be looked at, by the hooks too.
+    let value = domain
+        .call(|| Arc::new(41u32))
+        .map_err(|error| alloc::format!("{error:?}"))?;
+    let seen: Seen = Arc::new(SpinLock::new(Vec::new()));
+    let (over, end, last) = (seen.clone(), seen.clone(), seen.clone());
+    let here = life.clone();
+    life.on_over(move || over.lock().push("over"));
+    let pointed = value.clone();
+    life.on_end(move || {
+        let intact = *pointed == 41 && here.is_over() && !here.has_ended();
+        end.lock()
+            .push(if intact { "end" } else { "end, too late" });
+        core::mem::forget(pointed);
+    });
+    let hold = life.hold();
+    check!(hold.is_some(), "a living domain cannot be held");
+    let fault = life.call(|| panic!("the end of a life"));
+    check!(
+        matches!(fault, Err(DomainError::Fault(_))) && life.is_over() && !domain.is_alive(),
+        "the fault did not end the life"
+    );
+    check!(
+        !life.has_ended() && *seen.lock() == ["over"] && *value == 41,
+        "the life ended with a hold on it"
+    );
+    check!(life.hold().is_none(), "a life that is over can be held");
+    core::mem::forget(value);
+    drop(hold);
+    check!(
+        life.has_ended() && *seen.lock() == ["over", "end"],
+        "after the last hold the hooks saw {:?}",
+        *seen.lock()
+    );
+    check!(
+        drops.load(Ordering::Acquire) == 2,
+        "the life kept an object after its end"
+    );
+
+    // Another life does not bring this one back, and what a refused call
+    // held is left alone: it may lead into the heap that is gone.
+    domain.restart();
+    check!(
+        domain.life() != life && domain.is_alive(),
+        "the restart gave the old life"
+    );
+    let held = Counted(drops.clone());
+    let refused = life.call(move || drop(held));
+    check!(
+        matches!(refused, Err(DomainError::Dead)) && drops.load(Ordering::Acquire) == 2,
+        "a call into an old life: {:?}",
+        refused
+    );
+    // Too late to wait for: at once.
+    life.on_over(move || last.lock().push("late"));
+    check!(seen.lock().len() == 3, "a late hook did not run");
+    check!(
+        life.keep(1u8).is_none(),
+        "a life that has ended kept something"
+    );
+    // The domain's end is its life's.
+    let life = domain.life();
+    drop(domain);
+    check!(life.has_ended(), "a life outlived its domain");
     Ok(())
 }
 
