@@ -77,6 +77,11 @@ fn main() {
         kestrel_linux::process::TRACE.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
+    // Linux's `panic=`: restart that long after a panic. A phone with no
+    // buttons in reach comes back by itself.
+    if let Some(seconds) = option("panic=").and_then(|text| text.parse().ok()) {
+        power::restart_after_panic(seconds);
+    }
     // A deliberate crash, asked for on the command line, shows that the
     // kernel's last line of defence works: it must end in a panic message
     // and a failure status, never in silence or a reset.

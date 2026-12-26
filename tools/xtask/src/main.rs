@@ -52,10 +52,16 @@ const KERNEL_FAILURE: i32 = 0x11;
 const PANIC_MARKER: &str = "KERNEL PANIC";
 /// The crashes the kernel can be asked for, and what its report must
 /// mention (one of the phrases; the architectures name the exception that
-/// a stack overflow ends in differently).
-const CRASHES: &[(&str, &[&str])] = &[
-    ("panic", &["crash requested"]),
-    ("stack-overflow", &["double fault", "stack overflow"]),
+/// a stack overflow ends in differently). The last one asks for a restart
+/// afterwards, which ends QEMU with success (`-no-reboot`).
+const CRASHES: &[(&str, &[&str], bool)] = &[
+    ("crash=panic", &["crash requested"], false),
+    (
+        "crash=stack-overflow",
+        &["double fault", "stack overflow"],
+        false,
+    ),
+    ("crash=panic panic=1", &["crash requested"], true),
 ];
 
 /// The architecture to build and run for.
@@ -1135,13 +1141,15 @@ fn boot_until(options: &Options, image: &Path, markers: &[&str]) -> Result<()> {
 }
 
 /// Boot the kernel once for each deliberate crash and require that it
-/// reports a panic and stops with the failure status. A kernel that
+/// reports a panic and stops with the failure status, or restarts if it
+/// was asked to. A kernel that
 /// hangs, resets or carries on has lost its last line of defence.
 fn crash(mut options: Options) -> Result<()> {
     options.require_emulated("crash")?;
     let failure = options.arch.qemu_status(KERNEL_FAILURE);
-    for (kind, phrases) in CRASHES {
-        options.cmdline = Some(format!("crash={kind}"));
+    for &(kind, phrases, restarts) in CRASHES {
+        let expected = if restarts { 0 } else { failure };
+        options.cmdline = Some(kind.into());
         let image = build(&options)?;
         let mut attempts = 0;
         let (status, output) = loop {
@@ -1151,25 +1159,25 @@ fn crash(mut options: Options) -> Result<()> {
                 Boot::FirmwareStalled if attempts < FIRMWARE_ATTEMPTS => continue,
                 Boot::FirmwareStalled => return Err("the firmware keeps stalling".into()),
                 Boot::TimedOut => {
-                    return Err(format!("`crash={kind}` hung instead of panicking"));
+                    return Err(format!("`{kind}` hung instead of panicking"));
                 }
             }
         };
         let report = output
             .split_once(PANIC_MARKER)
             .map(|(_, report)| report)
-            .ok_or_else(|| format!("`crash={kind}` ended without a panic report ({status})"))?;
+            .ok_or_else(|| format!("`{kind}` ended without a panic report ({status})"))?;
         if !phrases.iter().any(|phrase| report.contains(phrase)) {
             return Err(format!(
-                "the panic report for `crash={kind}` mentions none of {phrases:?}"
+                "the panic report for `{kind}` mentions none of {phrases:?}"
             ));
         }
-        if status.code() != Some(failure) {
+        if status.code() != Some(expected) {
             return Err(format!(
-                "`crash={kind}`: qemu exited with {status}, expected status {failure}"
+                "`{kind}`: qemu exited with {status}, expected status {expected}"
             ));
         }
-        println!("\nxtask: `crash={kind}` ended in a panic report, as it should");
+        println!("\nxtask: `{kind}` ended in a panic report, as it should");
     }
     // Leave no crash request behind in the boot image.
     options.cmdline = None;
