@@ -352,10 +352,10 @@ impl DomainHeap {
     /// What `action` allocates and leaves behind stays valid until the
     /// heap is destroyed, and not a moment longer.
     pub fn run<R>(&self, action: impl FnOnce() -> R) -> R {
-        // This frame keeps the heap alive while the task points at it.
-        let heap = self.inner.clone();
-        let previous = task::swap_heap(Arc::as_ptr(&heap));
-        let rights = task::swap_key_rights(rights_inside(heap.key));
+        // The borrow keeps the heap alive while the task points at it. A
+        // reference of this frame's own would be lost if `action` faults.
+        let previous = task::swap_heap(Arc::as_ptr(&self.inner));
+        let rights = task::swap_key_rights(rights_inside(self.inner.key));
         let result = action();
         task::swap_key_rights(rights);
         task::swap_heap(previous);

@@ -49,6 +49,7 @@ use core::time::Duration;
 
 use crate::arch::context::{gate_abort, gate_enter};
 use crate::cpu;
+use crate::mm::DomainHeap;
 use crate::mm::kspace::KStack;
 use crate::sync::{SpinLock, irq};
 use crate::task;
@@ -361,7 +362,7 @@ unsafe fn run_on<B: FnMut()>(gate: &mut Gate, stack_top: usize, body: &mut B) ->
 /// A panic while interrupts are masked, including one while a spin lock is
 /// held, is not recovered and stops the kernel.
 pub fn catch<R>(action: impl FnOnce() -> R + 'static) -> Result<R, Fault> {
-    run_gated(action, None)
+    run_gated(action, None, None)
 }
 
 /// Like [`catch`], and the call can also be stopped from outside with
@@ -380,12 +381,25 @@ pub fn catch_abortable<R>(
     token: &AbortToken,
     action: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, Fault> {
-    run_gated(action, Some(token.0.clone()))
+    run_gated(action, Some(token.0.clone()), None)
+}
+
+/// Like [`catch_abortable`], with `action` running in `heap`
+/// ([`DomainHeap::run`]). The caller lends the heap and has it back
+/// whatever happens; a handle that `action` owned would be lost with a
+/// fault, and the heap's record with it.
+pub fn catch_in<R>(
+    heap: &DomainHeap,
+    token: &AbortToken,
+    action: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, Fault> {
+    run_gated(action, Some(token.0.clone()), Some(heap))
 }
 
 fn run_gated<R>(
     action: impl FnOnce() -> R + 'static,
     abort: Option<Arc<TokenState>>,
+    heap: Option<&DomainHeap>,
 ) -> Result<R, Fault> {
     let Some(stack) = KStack::new() else {
         return Err(Fault::new("no memory for a recovery stack"));
@@ -402,7 +416,10 @@ fn run_gated<R>(
     let mut action = Some(action);
     let mut body = || {
         if let Some(action) = action.take() {
-            result = Some(action());
+            result = Some(match heap {
+                Some(heap) => heap.run(action),
+                None => action(),
+            });
         }
     };
 
