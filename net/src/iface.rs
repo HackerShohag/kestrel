@@ -45,6 +45,7 @@ use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 use crate::ether::{self, ARP_REPLY, ARP_REQUEST, Arp, BROADCAST, Frame, Mac};
+use crate::packet::{Membership, Tap, Taps};
 use crate::wire::{Address, mapped, v4};
 use crate::{LOOPBACK, LOOPBACK6, MSS, Out, Stack, is_local};
 
@@ -123,6 +124,10 @@ struct Group {
 struct Filter {
     promisc: bool,
     allmulti: bool,
+    /// Packet sockets that asked for either (Linux's `dev->promiscuity`
+    /// and `dev->allmulti`, without the flags').
+    promisc_users: u32,
+    allmulti_users: u32,
     multicast: Vec<Group>,
 }
 
@@ -218,6 +223,8 @@ pub struct Interface {
     addresses: SpinLock<Vec<IfAddress>>,
     neighbours: SpinLock<BTreeMap<[u8; 4], Neighbour>>,
     filter: SpinLock<Filter>,
+    /// The stack's packet sockets.
+    taps: Arc<Taps>,
     pub stats: Stats,
 }
 
@@ -278,6 +285,7 @@ impl Interface {
         }
         let _ = self.delete_multicast(ALL_HOSTS, false);
         self.neighbours.lock().clear();
+        self.taps.went_down(self.index, false);
         self.link.up_changed(&|| self.is_up())
     }
 
@@ -285,8 +293,8 @@ impl Interface {
     pub fn rx_mode(&self) -> RxMode {
         let filter = self.filter.lock();
         RxMode {
-            promisc: filter.promisc,
-            allmulti: filter.allmulti,
+            promisc: filter.promisc || filter.promisc_users > 0,
+            allmulti: filter.allmulti || filter.allmulti_users > 0,
             unicast: Vec::new(),
             multicast: filter.multicast.iter().map(|group| group.mac).collect(),
         }
@@ -313,6 +321,27 @@ impl Interface {
         if changed {
             self.sync_rx_mode();
         }
+    }
+
+    /// Receive more for a packet socket, or no longer.
+    pub(crate) fn serve(&self, membership: Membership, on: bool) {
+        let count = |users: &mut u32| {
+            *users = if on {
+                *users + 1
+            } else {
+                users.saturating_sub(1)
+            }
+        };
+        match membership {
+            Membership::Multicast(mac) if on => return self.add_multicast(mac, false),
+            Membership::Multicast(mac) => {
+                let _ = self.delete_multicast(mac, false);
+                return;
+            }
+            Membership::Promiscuous => count(&mut self.filter.lock().promisc_users),
+            Membership::AllMulticast => count(&mut self.filter.lock().allmulti_users),
+        }
+        self.sync_rx_mode();
     }
 
     /// Its flags as `SIOCSIFFLAGS` sets them (Linux's
@@ -599,6 +628,11 @@ impl Interface {
     }
 
     fn send(&self, frames: Vec<Vec<u8>>) {
+        self.send_from(frames, None);
+    }
+
+    /// Send frames, `sender`'s if a packet socket made them.
+    pub(crate) fn send_from(&self, frames: Vec<Vec<u8>>, sender: Option<&Tap>) {
         for frame in frames {
             if !self.is_running() {
                 self.stats.tx_dropped.fetch_add(1, Ordering::Relaxed);
@@ -608,6 +642,7 @@ impl Interface {
             self.stats
                 .tx_bytes
                 .fetch_add(frame.len() as u64, Ordering::Relaxed);
+            self.taps.leaves(self.index, &frame, sender);
             self.link.transmit(frame);
         }
     }
@@ -705,6 +740,7 @@ impl Stack {
             addresses: SpinLock::new(Vec::new()),
             neighbours: SpinLock::new(BTreeMap::new()),
             filter: SpinLock::new(Filter::default()),
+            taps: self.taps.clone(),
             stats: Stats::default(),
         });
         interfaces.push(interface.clone());
@@ -721,6 +757,7 @@ impl Stack {
         };
         if removed {
             self.routes.lock().retain(|route| route.interface != index);
+            self.taps.went_down(index, true);
             (self.hooks.changed)();
         }
     }
@@ -1065,6 +1102,9 @@ impl Stack {
             .stats
             .rx_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if interface.is_up() {
+            self.taps.arrived(interface.index, interface.mac(), bytes);
+        }
         let frame = Frame::decode(bytes);
         let Some(frame) = frame.filter(|frame| {
             interface.is_running()

@@ -10,6 +10,10 @@ use crate::ether::{
     ARP_REPLY, ARP_REQUEST, Arp, BROADCAST, ETHERTYPE_ARP, ETHERTYPE_IPV4, Frame, Mac,
 };
 use crate::iface::{ALL_HOSTS, LOOPBACK_INDEX};
+use crate::packet::{
+    ETH_P_ALL, LinkAddress, Membership, PACKET_BROADCAST, PACKET_HOST, PACKET_MULTICAST,
+    PACKET_OTHERHOST, PACKET_OUTGOING, PacketSocket, Style,
+};
 use core::cell::Cell;
 
 std::thread_local! {
@@ -679,6 +683,260 @@ fn a_link_starts_and_stops_with_its_interface() {
     port.broken.store(false, Ordering::Relaxed);
     interface.change_flags(true, false, false).unwrap();
     assert_eq!(state(), (true, true, 3));
+}
+
+/// The next frame of `socket`: its bytes, protocol and kind.
+fn next(socket: &PacketSocket) -> Option<(Vec<u8>, u16, u8)> {
+    let mut buffer = [0; 2000];
+    let got = socket.recv(&mut buffer, false).ok()?;
+    assert_eq!(got.len, got.whole);
+    Some((buffer[..got.len].to_vec(), got.from.protocol, got.from.kind))
+}
+
+fn to(host: &Host, protocol: u16, mac: Mac) -> LinkAddress {
+    let mut address = [0; 8];
+    address[..6].copy_from_slice(&mac);
+    LinkAddress {
+        protocol,
+        interface: host.interface.index(),
+        len: 6,
+        address,
+        ..LinkAddress::default()
+    }
+}
+
+/// What a DHCP client does: it has no address, and talks in frames.
+#[test]
+fn packet_sockets_talk_past_the_stack() {
+    let (a, b) = pair();
+    b.stack.set_address(&b.interface, None);
+    let index = b.interface.index();
+    let client = PacketSocket::new(b.stack.clone(), Style::Datagram, ETHERTYPE_IPV4);
+    client.bind(index, 0).unwrap();
+    let other = PacketSocket::new(b.stack.clone(), Style::Raw, ETHERTYPE_ARP);
+    let packet = b"not really IP";
+    let everyone = to(&b, ETHERTYPE_IPV4, BROADCAST);
+    assert_eq!(client.send(packet, Some(&everyone)), Ok(packet.len()));
+    // Without an address there is no header to write.
+    assert_eq!(client.send(packet, None), Err(Errno::EINVAL));
+
+    let server = PacketSocket::new(a.stack.clone(), Style::Raw, ETHERTYPE_IPV4);
+    let sent = pump(&a, &b);
+    let frame = ether::encode(BROADCAST, MAC_B, ETHERTYPE_IPV4, packet);
+    assert_eq!(sent, [frame.clone()]);
+    let mut buffer = [0; 20];
+    let got = server.recv(&mut buffer, true).unwrap();
+    assert_eq!((got.len, got.whole), (20, frame.len()));
+    assert_eq!(buffer, frame[..20]);
+    assert_eq!(got.network, 14);
+    let from = LinkAddress {
+        hardware: packet::ARPHRD_ETHER,
+        kind: PACKET_BROADCAST,
+        ..to(&a, ETHERTYPE_IPV4, MAC_B)
+    };
+    assert_eq!(got.from, from);
+    assert_eq!(server.next_len(), frame.len());
+    assert_eq!(
+        next(&server),
+        Some((frame, ETHERTYPE_IPV4, PACKET_BROADCAST))
+    );
+    assert_eq!(next(&server), None);
+    assert!(!server.readiness().readable);
+
+    // The answer, without its header at the other end.
+    let answer = ether::encode(MAC_B, MAC_A, ETHERTYPE_IPV4, b"answer");
+    server.bind(a.interface.index(), 0).unwrap();
+    assert_eq!(server.send(&answer, None), Ok(answer.len()));
+    pump(&a, &b);
+    let mut buffer = [0; 100];
+    let got = client.recv(&mut buffer, false).unwrap();
+    assert_eq!(&buffer[..got.len], b"answer");
+    assert_eq!((got.network, got.from.kind), (0, PACKET_HOST));
+    assert_eq!(got.from.address[..6], MAC_A);
+    assert_eq!(next(&other), None);
+    let own = client.local();
+    assert_eq!((own.interface, own.protocol), (index, ETHERTYPE_IPV4));
+    assert_eq!(own.address[..6], MAC_B);
+}
+
+#[test]
+fn packet_sockets_of_every_protocol_see_what_leaves() {
+    let (a, b) = pair();
+    let all = PacketSocket::new(a.stack.clone(), Style::Raw, ETH_P_ALL);
+    let quiet = PacketSocket::new(a.stack.clone(), Style::Raw, ETH_P_ALL);
+    quiet.set_ignore_outgoing(true);
+    let ip = PacketSocket::new(a.stack.clone(), Style::Raw, ETHERTYPE_IPV4);
+    let sender = Socket::new(a.stack.clone(), Family::V4, Kind::Datagram);
+    sender.send_to(b"x", Some(at(B, 9)), false).unwrap();
+    pump(&a, &b);
+    let seen: Vec<(u16, u8)> = core::iter::from_fn(|| next(&all))
+        .map(|(_, protocol, kind)| (protocol, kind))
+        .collect();
+    let expected = [
+        (ETHERTYPE_ARP, PACKET_OUTGOING),
+        (ETHERTYPE_ARP, PACKET_HOST),
+        (ETHERTYPE_IPV4, PACKET_OUTGOING),
+    ];
+    assert_eq!(seen, expected);
+    assert_eq!(
+        next(&quiet).map(|got| got.2),
+        Some(PACKET_HOST),
+        "only the answer"
+    );
+    assert_eq!((next(&quiet), next(&ip)), (None, None));
+
+    // Not its own, but another's; and frames for other hosts, of groups
+    // and of the old kind with a length.
+    let frame =
+        |destination: Mac, ethertype| ether::encode(destination, MAC_A, ethertype, &[0; 46]);
+    all.bind(a.interface.index(), 0).unwrap();
+    all.send(&frame(MAC_B, 0x88b5), None).unwrap();
+    assert_eq!(next(&all), None);
+    assert_eq!(next(&quiet), None);
+    let odd = PacketSocket::new(a.stack.clone(), Style::Raw, 0);
+    odd.send(&frame(MAC_B, 0x88b5), Some(&to(&a, 0, MAC_B)))
+        .unwrap();
+    assert_eq!(next(&all).map(|got| got.2), Some(PACKET_OUTGOING));
+    for (destination, ethertype, protocol, kind) in [
+        (MAC_B, 0x88b5, 0x88b5, PACKET_OTHERHOST),
+        (ALL_HOSTS, ETHERTYPE_IPV4, ETHERTYPE_IPV4, PACKET_MULTICAST),
+        (MAC_A, 46, 4, PACKET_HOST),
+    ] {
+        a.stack
+            .receive_frame(&a.interface, &frame(destination, ethertype));
+        let got = next(&all).unwrap();
+        assert_eq!((got.1, got.2), (protocol, kind));
+    }
+    // Bound to no protocol, it only sends.
+    assert_eq!(next(&odd), None);
+    drop(all);
+    assert_eq!(a.stack.taps.len(), 3);
+}
+
+#[test]
+fn packet_sockets_say_what_cannot_be_sent() {
+    let (a, b) = pair();
+    let socket = PacketSocket::new(a.stack.clone(), Style::Raw, ETHERTYPE_IPV4);
+    let index = a.interface.index();
+    assert_eq!(socket.send(&[0; 60], None), Err(Errno::ENXIO));
+    assert_eq!(socket.bind(77, 0), Err(Errno::ENODEV));
+    assert_eq!(socket.bind_to("eth7"), Err(Errno::ENODEV));
+    socket.bind_to("eth0").unwrap();
+    assert_eq!(socket.send(&[0; 13], None), Err(Errno::EINVAL));
+    assert_eq!(socket.send(&[0; 1515], None), Err(Errno::EMSGSIZE));
+    assert_eq!(socket.send(&[0; 1514], None), Ok(1514));
+    // A VLAN's tag is not counted.
+    let mut tagged = [0; 1518];
+    tagged[12] = 0x81;
+    assert_eq!(socket.send(&tagged, None), Ok(1518));
+    assert_eq!(socket.send_by(&[0; 60], "eth7"), Err(Errno::ENODEV));
+    assert_eq!(socket.send_by(&[0; 60], "eth0"), Ok(60));
+    pump(&a, &b);
+
+    // Down is told once, and then again at each attempt to send.
+    a.interface.set_up(false).unwrap();
+    assert!(socket.readiness().readable);
+    assert_eq!(socket.recv(&mut [], false), Err(Errno::ENETDOWN));
+    assert_eq!(socket.recv(&mut [], false), Err(Errno::EAGAIN));
+    assert_eq!(socket.send(&[0; 60], None), Err(Errno::ENETDOWN));
+    let late = PacketSocket::new(a.stack.clone(), Style::Raw, ETHERTYPE_IPV4);
+    late.bind(index, 0).unwrap();
+    assert_eq!(late.take_error(), Some(Errno::ENETDOWN));
+    assert_eq!(late.take_error(), None);
+    // Up again it goes on; gone, it does not.
+    a.interface.set_up(true).unwrap();
+    let frame = ether::encode(MAC_A, MAC_B, ETHERTYPE_IPV4, &[0; 46]);
+    a.stack.receive_frame(&a.interface, &frame);
+    assert!(next(&late).is_some());
+    a.stack.detach(index);
+    assert_eq!(late.recv(&mut [], false), Err(Errno::ENETDOWN));
+    assert_eq!(late.local().interface, u32::MAX);
+    assert_eq!(late.send(&frame, None), Err(Errno::ENXIO));
+}
+
+#[test]
+fn packet_sockets_drop_what_has_no_room() {
+    let (a, _b) = pair();
+    let socket = PacketSocket::new(a.stack.clone(), Style::Raw, ETHERTYPE_IPV4);
+    socket.set_receive_buffer(1000);
+    let frame = ether::encode(MAC_A, MAC_B, ETHERTYPE_IPV4, &[0; 186]);
+    for _ in 0..5 {
+        a.stack.receive_frame(&a.interface, &frame);
+    }
+    // 200 bytes and what holding them costs, 256: two fit.
+    assert_eq!(core::iter::from_fn(|| next(&socket)).count(), 2);
+    assert_eq!(socket.take_statistics(), (5, 3));
+    assert_eq!(socket.take_statistics(), (0, 0));
+    a.stack.receive_frame(&a.interface, &frame);
+    assert!(next(&socket).is_some());
+}
+
+#[test]
+fn packet_sockets_have_the_interface_receive_more() {
+    let (a, _b) = pair();
+    let index = a.interface.index();
+    let mode = || a.port.modes.lock().last().cloned().unwrap();
+    let group = [1, 2, 3, 4, 5, 6];
+    let one = PacketSocket::new(a.stack.clone(), Style::Raw, 0);
+    let two = PacketSocket::new(a.stack.clone(), Style::Raw, 0);
+    assert_eq!(one.join(9, Membership::Promiscuous), Err(Errno::ENODEV));
+    one.join(index, Membership::Promiscuous).unwrap();
+    one.join(index, Membership::Promiscuous).unwrap();
+    two.join(index, Membership::Promiscuous).unwrap();
+    two.join(index, Membership::AllMulticast).unwrap();
+    two.join(index, Membership::Multicast(group)).unwrap();
+    assert!(mode().promisc && mode().allmulti);
+    assert_eq!(mode().multicast, [ALL_HOSTS, group]);
+    // The flags are the user's.
+    assert_eq!(a.interface.receive_flags(), (false, false));
+    two.leave(index, Membership::Multicast(group));
+    assert_eq!(mode().multicast, [ALL_HOSTS]);
+    drop(two);
+    assert!(mode().promisc && !mode().allmulti);
+    one.leave(index, Membership::Promiscuous);
+    assert!(mode().promisc);
+    one.leave(index, Membership::Promiscuous);
+    one.leave(index, Membership::Promiscuous);
+    assert!(!mode().promisc);
+}
+
+#[test]
+fn packet_sockets_see_loopback_with_a_header_of_zeros() {
+    let stack = stack();
+    let socket = PacketSocket::new(stack.clone(), Style::Raw, ETH_P_ALL);
+    let ip = PacketSocket::new(stack.clone(), Style::Datagram, ETHERTYPE_IPV4);
+    let receiver = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    let port = 4000;
+    receiver
+        .bind(Endpoint {
+            address: LOOPBACK,
+            port,
+        })
+        .unwrap();
+    let sender = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    let here = Endpoint {
+        address: LOOPBACK,
+        port,
+    };
+    sender.send_to(b"loop", Some(here), false).unwrap();
+    let out = next(&socket).unwrap();
+    assert_eq!((out.1, out.2), (ETHERTYPE_IPV4, PACKET_OUTGOING));
+    assert_eq!(out.0[..14], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0]);
+    let back = next(&socket).unwrap();
+    assert_eq!((back.0, back.2), (out.0.clone(), PACKET_HOST));
+    assert_eq!(next(&ip).map(|got| got.0), Some(out.0[14..].to_vec()));
+    let mut buffer = [0; 10];
+    assert_eq!(receiver.recv(&mut buffer, false), Ok(4));
+
+    // The same frame from a packet socket arrives too, and the socket sees
+    // it arrive only.
+    socket.bind_to("lo").unwrap();
+    socket.send(&out.0, None).unwrap();
+    assert_eq!(next(&socket).map(|got| got.2), Some(PACKET_HOST));
+    assert_eq!(next(&socket), None);
+    assert_eq!(receiver.recv(&mut buffer, false), Ok(4));
+    stack.set_up(false);
+    assert_eq!(socket.send(&out.0, None), Err(Errno::ENETDOWN));
 }
 
 /// A host with a second interface, `eth1`, that has no address.

@@ -8,7 +8,8 @@
 //! - [`wire`]: packet formats and checksums; [`ether`]: Ethernet frames
 //!   and ARP.
 //! - [`tcp`]: a TCP connection as a state machine.
-//! - [`raw`]: ICMP echo, raw sockets and ping sockets.
+//! - [`raw`]: ICMP echo, raw sockets and ping sockets; [`packet`]:
+//!   sockets that see whole frames.
 //! - [`iface`]: interfaces on drivers' links, routes and ARP;
 //!   [`device`]: the devices drivers register.
 //! - [`Stack`]: loopback, the interfaces, the connection tables and
@@ -39,6 +40,7 @@ pub mod device;
 pub mod ether;
 pub mod iface;
 pub mod ipconfig;
+pub mod packet;
 pub mod raw;
 pub mod reassembly;
 pub mod tcp;
@@ -328,6 +330,8 @@ pub struct Stack {
     ping: SpinLock<Ports>,
     raw: SpinLock<BTreeMap<u32, Arc<raw::Raw>>>,
     next_raw: AtomicU32,
+    /// Packet sockets.
+    taps: Arc<packet::Taps>,
     /// Whether loopback is up: a stack made for a new network namespace
     /// starts with it down, as on Linux, and reaches nothing then.
     up: AtomicBool,
@@ -360,6 +364,7 @@ impl Stack {
             ping: SpinLock::new(BTreeMap::new()),
             raw: SpinLock::new(BTreeMap::new()),
             next_raw: AtomicU32::new(0),
+            taps: Arc::new(packet::Taps::new(hooks.changed)),
             up: AtomicBool::new(true),
             interfaces: SpinLock::new(Vec::new()),
             routes: SpinLock::new(Vec::new()),
@@ -589,6 +594,7 @@ impl Stack {
         }
         let mut queue: VecDeque<Out> = self.output(packets).into();
         while let Some(Out { packet, device }) = queue.pop_front() {
+            self.taps.loops_packet(&packet);
             // As Linux, one from a socket bound to an interface counts as
             // come from there.
             let from = if device == 0 {
