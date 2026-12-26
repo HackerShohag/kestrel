@@ -293,6 +293,9 @@ pub struct DeviceStrings {
     pub serial: String,
 }
 
+/// The functions of one configuration.
+pub type Functions = Vec<Arc<dyn Function>>;
+
 /// A device made of functions, Linux's `struct usb_composite_driver`.
 pub trait CompositeDriver: Send + Sync {
     fn name(&self) -> &'static str;
@@ -304,7 +307,7 @@ pub trait CompositeDriver: Send + Sync {
         Speed::High
     }
     /// The configurations with their functions.
-    fn configurations(&self) -> Result<Vec<(Config, Vec<Arc<dyn Function>>)>>;
+    fn configurations(&self) -> Result<Vec<(Config, Functions)>>;
     /// The device is bound no more.
     fn unbound(&self) {}
 }

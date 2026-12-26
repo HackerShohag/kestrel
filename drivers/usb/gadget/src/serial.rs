@@ -21,7 +21,7 @@ use kernel::error::{EINVAL, Result};
 use kernel::usb::ch9::*;
 use kernel::usb::gadget::DriverRegistration;
 
-use crate::composite::{self, CompositeDriver, Config, DeviceStrings, Function};
+use crate::composite::{self, CompositeDriver, Config, DeviceStrings, Function, Functions};
 use crate::f_acm::Acm;
 
 /// The product's number, given to Linux's gadget by NetChip.
@@ -87,7 +87,7 @@ impl CompositeDriver for Serial {
         }
     }
 
-    fn configurations(&self) -> Result<Vec<(Config, Vec<Arc<dyn Function>>)>> {
+    fn configurations(&self) -> Result<Vec<(Config, Functions)>> {
         let config = Config {
             label: "CDC ACM config".into(),
             value: 2,

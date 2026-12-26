@@ -67,6 +67,8 @@ pub struct Gserial {
 /// Requests of one direction.
 #[derive(Default)]
 struct Pool {
+    // Boxed as `Ep::queue` takes and completion returns them.
+    #[allow(clippy::vec_box)]
     idle: Vec<Box<Request>>,
     /// How many the endpoint has.
     started: usize,
