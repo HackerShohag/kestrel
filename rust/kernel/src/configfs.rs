@@ -14,11 +14,14 @@
 //! first, if the parent has one). None of these is called with a lock of
 //! the tree held, so each may sleep.
 //!
-//! As Linux's Rust configfs, this has no items that are not groups, no
-//! links, no default groups and no `disconnect_notify`. Linux builds the
-//! tree from C structures and raw pointers; here it is a small file
-//! system of `kestrel-vfs` inodes holding the objects, which the kernel
-//! mounts at `/sys/kernel/config` ([`root`]).
+//! Two things Linux has only in C are here in a form of their own: groups
+//! that a group has from the start ([`Group::with_groups`]), which user
+//! space cannot remove, and links from one object to another
+//! ([`LinkOperations`]), which keep the other from being removed. As
+//! Linux's Rust configfs, this has no items that are not groups and no
+//! `disconnect_notify`. Linux builds the tree from C structures and raw
+//! pointers; here it is a small file system of `kestrel-vfs` inodes holding
+//! the objects, which the kernel mounts at `/sys/kernel/config` ([`root`]).
 
 use core::any::Any;
 use core::marker::PhantomData;
@@ -61,7 +64,7 @@ fn from_errno(errno: Errno) -> Error {
 
 fn tree() -> Arc<Directory> {
     ROOT.lock()
-        .get_or_insert_with(|| Directory::new(None, Weak::new()))
+        .get_or_insert_with(|| Directory::new("", None, Weak::new(), false))
         .clone()
 }
 
@@ -81,6 +84,16 @@ trait Object: Send + Sync + Any {
     fn make_group(&self, name: &CStr) -> Result<Arc<dyn Object>>;
     /// Before `rmdir` takes `child` away.
     fn drop_item(&self, child: &dyn Object);
+    /// Whether its directory takes links.
+    fn takes_links(&self) -> bool;
+    /// `symlink` in the directory to `target`'s.
+    fn allow_link(&self, target: &dyn Object) -> Result;
+    /// The link to `target` is gone.
+    fn drop_link(&self, target: &dyn Object);
+    /// The groups in the directory from the start.
+    fn default_groups(&self) -> &[DefaultGroup] {
+        &[]
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -92,6 +105,13 @@ struct Kind<Data: 'static> {
     attributes: &'static [&'static dyn AnyAttribute<Data>],
     make: Option<MakeGroup<Data>>,
     drop_item: Option<fn(&Data, &dyn Object)>,
+    links: Option<Links<Data>>,
+}
+
+/// What a directory does about links: [`LinkOperations`].
+struct Links<Data: 'static> {
+    allow: fn(&Data, &dyn Object) -> Result,
+    drop: fn(&Data, &dyn Object),
 }
 
 impl<Data> Kind<Data> {
@@ -119,6 +139,16 @@ impl<Data> Kind<Data> {
             drop_item(data, child);
         }
     }
+
+    fn allow_link(&self, data: &Data, target: &dyn Object) -> Result {
+        (self.links.as_ref().ok_or(EPERM)?.allow)(data, target)
+    }
+
+    fn drop_link(&self, data: &Data, target: &dyn Object) {
+        if let Some(links) = &self.links {
+            (links.drop)(data, target);
+        }
+    }
 }
 
 /// The shape of a subsystem's or group's directory: its attributes and
@@ -138,6 +168,29 @@ impl<Container, Data> ItemType<Container, Data> {
                 attributes,
                 make: None,
                 drop_item: None,
+                links: None,
+            },
+            _container: PhantomData,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn new_with_links<const N: usize, Target>(
+        attributes: &'static [&'static dyn AnyAttribute<Data>; N],
+    ) -> Self
+    where
+        Data: LinkOperations<Target = Target>,
+        Target: Send + Sync + 'static,
+    {
+        ItemType {
+            kind: Kind {
+                attributes,
+                make: None,
+                drop_item: None,
+                links: Some(Links {
+                    allow: allow_link::<Data, Target>,
+                    drop: drop_link::<Data, Target>,
+                }),
             },
             _container: PhantomData,
         }
@@ -156,6 +209,7 @@ impl<Container, Data> ItemType<Container, Data> {
                 attributes,
                 make: Some(make_child::<Data, Child>),
                 drop_item: Some(drop_child::<Data, Child>),
+                links: None,
             },
             _container: PhantomData,
         }
@@ -182,6 +236,26 @@ where
     }
     if let Some(held) = child.as_any().downcast_ref::<Held<Child>>() {
         data.drop_item(held.0.as_arc_borrow());
+    }
+}
+
+fn allow_link<Data, Target>(data: &Data, target: &dyn Object) -> Result
+where
+    Data: LinkOperations<Target = Target>,
+    Target: Send + Sync + 'static,
+{
+    // Whatever else user space points at is not for this directory.
+    let target = target.as_any().downcast_ref::<Held<Target>>();
+    data.allow_link(target.ok_or(EINVAL)?.0.as_arc_borrow())
+}
+
+fn drop_link<Data, Target>(data: &Data, target: &dyn Object)
+where
+    Data: LinkOperations<Target = Target>,
+    Target: Send + Sync + 'static,
+{
+    if let Some(target) = target.as_any().downcast_ref::<Held<Target>>() {
+        data.drop_link(target.0.as_arc_borrow());
     }
 }
 
@@ -217,8 +291,8 @@ impl<Data: Send + Sync + 'static> Subsystem<Data> {
                 data: data.__pinned_init()?,
             });
             let root = tree();
-            let directory = Directory::new(Some(object), Arc::downgrade(&root));
-            root.insert(text, directory.clone(), true)
+            let directory = Directory::new(text, Some(object), Arc::downgrade(&root), false);
+            root.insert(text, Child::Directory(directory.clone()), true)
                 .map_err(from_errno)?;
             Ok(Subsystem {
                 directory,
@@ -237,6 +311,7 @@ impl<Data: Send + Sync + 'static> Drop for Subsystem<Data> {
         if let Ok(text) = self.name.to_str() {
             root.take(text, &self.directory);
         }
+        self.directory.drop_links();
         self.directory.detach();
     }
 }
@@ -262,6 +337,18 @@ impl<Data: Send + Sync + 'static> Object for SubsystemObject<Data> {
         self.kind.drop_item(&self.data, child);
     }
 
+    fn takes_links(&self) -> bool {
+        self.kind.links.is_some()
+    }
+
+    fn allow_link(&self, target: &dyn Object) -> Result {
+        self.kind.allow_link(&self.data, target)
+    }
+
+    fn drop_link(&self, target: &dyn Object) {
+        self.kind.drop_link(&self.data, target);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -273,6 +360,28 @@ pub struct Group<Data: 'static> {
     name: CString,
     kind: &'static Kind<Data>,
     data: Data,
+    groups: Vec<DefaultGroup>,
+}
+
+/// A group that another has from the start, as Linux's
+/// `configfs_add_default_group` makes: it comes and goes with the other
+/// and cannot be removed by itself.
+pub struct DefaultGroup {
+    name: String,
+    object: Arc<dyn Object>,
+}
+
+impl DefaultGroup {
+    /// The default group with the name, attributes and data of `group`.
+    pub fn new<Data: Send + Sync + 'static>(
+        group: impl PinInit<Group<Data>, Error>,
+    ) -> Result<DefaultGroup> {
+        let group = crate::sync::Arc::new(group.__pinned_init()?, GFP_KERNEL)?;
+        Ok(DefaultGroup {
+            name: group.name.to_str().map_err(|_| EINVAL)?.to_string(),
+            object: Arc::new(Held(group)),
+        })
+    }
 }
 
 impl<Data> Group<Data> {
@@ -283,13 +392,29 @@ impl<Data> Group<Data> {
         item_type: &'static ItemType<Group<Data>, Data>,
         data: impl PinInit<Data, Error>,
     ) -> impl PinInit<Self, Error> {
+        Self::with_groups(name, item_type, data, Vec::new())
+    }
+
+    /// [`new`](Group::new), with `groups` in its directory from the start.
+    pub fn with_groups(
+        name: CString,
+        item_type: &'static ItemType<Group<Data>, Data>,
+        data: impl PinInit<Data, Error>,
+        groups: Vec<DefaultGroup>,
+    ) -> impl PinInit<Self, Error> {
         crate::init::pin_init_from_fn(move || {
             Ok(Group {
                 name,
                 kind: &item_type.kind,
                 data: data.__pinned_init()?,
+                groups,
             })
         })
+    }
+
+    /// What the group is about.
+    pub fn data(&self) -> &Data {
+        &self.data
     }
 
     /// The group's name, the directory's.
@@ -322,6 +447,22 @@ impl<Data: Send + Sync + 'static> Object for Held<Data> {
         self.0.kind.drop_item(&self.0.data, child);
     }
 
+    fn takes_links(&self) -> bool {
+        self.0.kind.links.is_some()
+    }
+
+    fn allow_link(&self, target: &dyn Object) -> Result {
+        self.0.kind.allow_link(&self.0.data, target)
+    }
+
+    fn drop_link(&self, target: &dyn Object) {
+        self.0.kind.drop_link(&self.0.data, target);
+    }
+
+    fn default_groups(&self) -> &[DefaultGroup] {
+        &self.0.groups
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -340,6 +481,21 @@ pub trait GroupOperations {
     /// Before `rmdir` takes `child` away: the group's last chance to let
     /// go of what it holds. The tree drops its reference after.
     fn drop_item(&self, _child: ArcBorrow<'_, Group<Self::Child>>) {}
+}
+
+/// What a group implements whose directory takes links to other groups,
+/// Linux's `allow_link` and `drop_link`. `configfs_attrs!` with `links`
+/// makes its item type.
+pub trait LinkOperations {
+    /// The data of the groups it takes links to; `EINVAL` for any others.
+    type Target: 'static;
+
+    /// `symlink` in the directory: take the link, or say why not. The
+    /// target cannot be removed while the link is there.
+    fn allow_link(&self, target: ArcBorrow<'_, Group<Self::Target>>) -> Result;
+
+    /// The link was removed.
+    fn drop_link(&self, target: ArcBorrow<'_, Group<Self::Target>>);
 }
 
 /// The operations of attribute `ID` of the directories whose data is
@@ -414,7 +570,8 @@ where
 /// Declare the attributes of a subsystem's or group's directory, as
 /// Linux's macro: each name becomes a file whose operations are the
 /// data's implementation of [`AttributeOperations`] with that number;
-/// with `child`, a `mkdir` makes groups of that data. Gives a
+/// with `child`, a `mkdir` makes groups of that data; with `links`, the
+/// directory takes links to groups of that data. Gives a
 /// `&'static ItemType`.
 #[macro_export]
 macro_rules! configfs_attrs {
@@ -447,6 +604,22 @@ macro_rules! configfs_attrs {
             );
         &ITEM_TYPE
     }};
+    (
+        container: $container:ty,
+        data: $data:ty,
+        links: $target:ty,
+        attributes: [$($name:ident: $attr:literal),* $(,)?] $(,)?
+    ) => {{
+        static ATTRIBUTES: [&'static dyn $crate::configfs::AnyAttribute<$data>;
+            $crate::configfs_attrs!(@count $($name)*)] = [$(
+            &$crate::configfs::Attribute::<$attr, $data, $data>::new(::core::stringify!($name)),
+        )*];
+        static ITEM_TYPE: $crate::configfs::ItemType<$container, $data> =
+            $crate::configfs::ItemType::<$container, $data>::new_with_links::<_, $target>(
+                &ATTRIBUTES,
+            );
+        &ITEM_TYPE
+    }};
     (@count) => { 0usize };
     (@count $head:ident $($rest:ident)*) => { 1usize + $crate::configfs_attrs!(@count $($rest)*) };
 }
@@ -456,6 +629,9 @@ pub use crate::configfs_attrs;
 /// A directory of the tree: the root, a subsystem or a group.
 struct Directory {
     inode: u64,
+    name: String,
+    /// It came with its parent and goes with it.
+    default: bool,
     /// `None` for the root.
     object: Option<Arc<dyn Object>>,
     parent: Weak<Directory>,
@@ -467,13 +643,36 @@ struct Directory {
 }
 
 struct DirectoryState {
-    children: BTreeMap<String, Arc<Directory>>,
+    children: BTreeMap<String, Child>,
+    /// Links to this from elsewhere, which keep it.
+    links: usize,
     /// Taken away: nothing more is made in it.
     removed: bool,
 }
 
+/// What user space made in a directory, or what came with it.
+#[derive(Clone)]
+enum Child {
+    Directory(Arc<Directory>),
+    Link(Arc<Link>),
+}
+
+impl Child {
+    fn directory(&self) -> Option<&Arc<Directory>> {
+        match self {
+            Child::Directory(directory) => Some(directory),
+            Child::Link(_) => None,
+        }
+    }
+}
+
 impl Directory {
-    fn new(object: Option<Arc<dyn Object>>, parent: Weak<Directory>) -> Arc<Directory> {
+    fn new(
+        name: &str,
+        object: Option<Arc<dyn Object>>,
+        parent: Weak<Directory>,
+        default: bool,
+    ) -> Arc<Directory> {
         let files = object.as_ref().map_or_else(Vec::new, |object| {
             object
                 .attributes()
@@ -491,23 +690,47 @@ impl Directory {
                 })
                 .collect()
         });
-        Arc::new_cyclic(|this| Directory {
-            inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
-            object,
-            parent,
-            this: this.clone(),
-            times: Times::now(),
-            state: SpinLock::new(DirectoryState {
-                children: BTreeMap::new(),
-                removed: false,
-            }),
-            files,
+        Arc::new_cyclic(|this| {
+            let groups = object.as_ref().map_or(&[][..], |o| o.default_groups());
+            let children = groups
+                .iter()
+                .map(|group| {
+                    let object = Some(group.object.clone());
+                    let child = Directory::new(&group.name, object, this.clone(), true);
+                    (group.name.clone(), Child::Directory(child))
+                })
+                .collect();
+            Directory {
+                inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
+                name: name.to_string(),
+                default,
+                object,
+                parent,
+                this: this.clone(),
+                times: Times::now(),
+                state: SpinLock::new(DirectoryState {
+                    children,
+                    links: 0,
+                    removed: false,
+                }),
+                files,
+            }
         })
+    }
+
+    /// The names from a subsystem's directory down to this one.
+    fn path(&self) -> Vec<String> {
+        let mut path = self.parent.upgrade().map_or(Vec::new(), |up| up.path());
+        // The root has no name.
+        if self.object.is_some() {
+            path.push(self.name.clone());
+        }
+        path
     }
 
     /// Add `child` as `name`: `EEXIST` if the name is taken (also by an
     /// attribute), `ENOENT` if this was taken away meanwhile.
-    fn insert(&self, name: &str, child: Arc<Directory>, root: bool) -> kestrel_vfs::Result<()> {
+    fn insert(&self, name: &str, child: Child, root: bool) -> kestrel_vfs::Result<()> {
         if self.files.iter().any(|(file, _)| *file == name) {
             return Err(Errno::EEXIST);
         }
@@ -528,11 +751,41 @@ impl Directory {
         let same = state
             .children
             .get(name)
+            .and_then(Child::directory)
             .is_some_and(|found| Arc::ptr_eq(found, child));
         if same {
             state.children.remove(name);
         }
         same
+    }
+
+    /// The directories in this one.
+    fn directories(&self) -> Vec<Arc<Directory>> {
+        let state = self.state.lock();
+        let children = state.children.values();
+        children.filter_map(Child::directory).cloned().collect()
+    }
+
+    /// Take away every link below, before what they lead to goes.
+    fn drop_links(&self) {
+        let links: Vec<Arc<Link>> = {
+            let mut state = self.state.lock();
+            state.removed = true;
+            let gone = state
+                .children
+                .extract_if(.., |_, child| matches!(child, Child::Link(_)));
+            gone.filter_map(|(_, child)| match child {
+                Child::Link(link) => Some(link),
+                Child::Directory(_) => None,
+            })
+            .collect()
+        };
+        for link in links {
+            self.dropped_link(&link);
+        }
+        for child in self.directories() {
+            child.drop_links();
+        }
     }
 
     /// Take away everything below, deepest first, as a subsystem that
@@ -543,9 +796,10 @@ impl Directory {
             state.removed = true;
             core::mem::take(&mut state.children)
         };
-        for child in children.into_values() {
+        for child in children.values().filter_map(Child::directory) {
             child.detach();
-            if let (Some(object), Some(gone)) = (&self.object, &child.object) {
+            if let (Some(object), Some(gone), false) = (&self.object, &child.object, child.default)
+            {
                 object.drop_item(gone.as_ref());
             }
         }
@@ -566,8 +820,8 @@ impl Directory {
         let text = CString::try_from_str(name).map_err(|_| Errno::EINVAL)?;
         // Made without the tree's locks: `make_group` may sleep.
         let made = object.make_group(&text).map_err(errno)?;
-        let child = Directory::new(Some(made.clone()), self.this.clone());
-        if let Err(error) = self.insert(name, child.clone(), false) {
+        let child = Directory::new(name, Some(made.clone()), self.this.clone(), false);
+        if let Err(error) = self.insert(name, Child::Directory(child.clone()), false) {
             // Somebody made the name meanwhile: this group never showed.
             object.drop_item(made.as_ref());
             return Err(error);
@@ -575,41 +829,175 @@ impl Directory {
         Ok(child)
     }
 
-    /// `rmdir name`: a group without groups below it.
+    /// Mark this and the groups that came with it as removed, if nobody
+    /// needs them (`configfs_detach_prep`). `marked` gets what was marked.
+    fn prepare_removal(&self, marked: &mut Vec<Arc<Directory>>) -> kestrel_vfs::Result<()> {
+        {
+            let mut state = self.state.lock();
+            if state.removed {
+                return Err(Errno::ENOENT);
+            }
+            if state.links > 0 {
+                return Err(Errno::EBUSY);
+            }
+            let came_along = |child: &Child| child.directory().is_some_and(|d| d.default);
+            if !state.children.values().all(came_along) {
+                return Err(Errno::ENOTEMPTY);
+            }
+            state.removed = true;
+            marked.extend(self.this.upgrade());
+        }
+        self.directories()
+            .iter()
+            .try_for_each(|child| child.prepare_removal(marked))
+    }
+
+    /// `rmdir name`: a group in which nothing was made and to which no
+    /// link leads.
     fn remove(&self, name: &str) -> kestrel_vfs::Result<()> {
         if self.files.iter().any(|(file, _)| *file == name) {
             return Err(Errno::ENOTDIR);
         }
-        let child = self
-            .state
-            .lock()
-            .children
-            .get(name)
-            .cloned()
-            .ok_or(Errno::ENOENT)?;
+        let child = match self.state.lock().children.get(name) {
+            Some(Child::Directory(child)) => child.clone(),
+            Some(Child::Link(_)) => return Err(Errno::ENOTDIR),
+            None => return Err(Errno::ENOENT),
+        };
         // A subsystem is the kernel's to take away.
         let object = self.object.as_ref().ok_or(Errno::EPERM)?;
-        {
-            let mut state = child.state.lock();
-            if !state.children.is_empty() {
-                return Err(Errno::ENOTEMPTY);
+        if child.default {
+            return Err(Errno::EPERM);
+        }
+        let mut marked = Vec::new();
+        if let Err(error) = child.prepare_removal(&mut marked) {
+            for directory in marked {
+                directory.state.lock().removed = false;
             }
-            state.removed = true;
+            return Err(error);
         }
-        if !self.take(name, &child) {
-            child.state.lock().removed = false;
-            return Err(Errno::ENOENT);
-        }
+        // Only who marked it gets here.
+        self.take(name, &child);
         if let Some(gone) = &child.object {
             object.drop_item(gone.as_ref());
         }
         Ok(())
     }
+
+    /// `symlink name` to the directory `target` finds
+    /// (`configfs_symlink`).
+    fn link(
+        &self,
+        name: &str,
+        target: &dyn Fn() -> kestrel_vfs::Result<Arc<dyn Inode>>,
+    ) -> kestrel_vfs::Result<Arc<dyn Inode>> {
+        if self.lookup(name).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        let object = self.object.as_ref().filter(|object| object.takes_links());
+        let object = object.ok_or(Errno::EPERM)?;
+        let target = target()?;
+        if target.kind() != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let target = target.as_any().downcast_ref::<Directory>();
+        let target = target.ok_or(Errno::EPERM)?;
+        // The root stands for nothing.
+        let theirs = target.object.as_ref().ok_or(Errno::EPERM)?;
+        let target = target.this.upgrade().ok_or(Errno::ENOENT)?;
+        let body = "../".repeat(self.path().len()) + &target.path().join("/");
+        // From here on the target stays.
+        {
+            let mut state = target.state.lock();
+            if state.removed {
+                return Err(Errno::ENOENT);
+            }
+            state.links += 1;
+        }
+        if let Err(error) = object.allow_link(theirs.as_ref()) {
+            target.state.lock().links -= 1;
+            return Err(errno(error));
+        }
+        let link = Arc::new(Link {
+            inode: NEXT_INODE.fetch_add(1, Ordering::Relaxed),
+            target,
+            body,
+            times: Times::now(),
+        });
+        if let Err(error) = self.insert(name, Child::Link(link.clone()), false) {
+            self.dropped_link(&link);
+            return Err(error);
+        }
+        Ok(link)
+    }
+
+    /// `link` is no longer in this directory: tell the object, then let the
+    /// target go.
+    fn dropped_link(&self, link: &Link) {
+        if let (Some(object), Some(theirs)) = (&self.object, &link.target.object) {
+            object.drop_link(theirs.as_ref());
+        }
+        link.target.state.lock().links -= 1;
+    }
+
+    /// `unlink name`, a link.
+    fn unlink_link(&self, name: &str) -> kestrel_vfs::Result<()> {
+        let link = {
+            let mut state = self.state.lock();
+            match state.children.get(name) {
+                Some(Child::Link(link)) => {
+                    let link = link.clone();
+                    state.children.remove(name);
+                    link
+                }
+                Some(Child::Directory(_)) => return Err(Errno::EISDIR),
+                None if self.files.iter().any(|(file, _)| *file == name) => {
+                    return Err(Errno::EPERM);
+                }
+                None => return Err(Errno::ENOENT),
+            }
+        };
+        self.dropped_link(&link);
+        Ok(())
+    }
+}
+
+/// A link from one object to another. It names the other by a path from
+/// its own directory, as Linux's do, whatever user space wrote.
+struct Link {
+    inode: u64,
+    target: Arc<Directory>,
+    body: String,
+    times: Times,
+}
+
+impl Inode for Link {
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            device: DEVICE,
+            inode: self.inode,
+            kind: FileType::Symlink,
+            permissions: 0o777,
+            links: 1,
+            uid: 0,
+            gid: 0,
+            size: self.body.len() as u64,
+            rdev: (0, 0),
+            times: self.times,
+        }
+    }
+
+    fn read_link(&self) -> kestrel_vfs::Result<String> {
+        Ok(self.body.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 impl Inode for Directory {
     fn metadata(&self) -> Metadata {
-        let groups = self.state.lock().children.len() as u32;
+        let groups = self.directories().len() as u32;
         Metadata {
             device: DEVICE,
             inode: self.inode,
@@ -632,7 +1020,10 @@ impl Inode for Directory {
             .lock()
             .children
             .get(name)
-            .map(|child| child.clone() as Arc<dyn Inode>)
+            .map(|child| match child {
+                Child::Directory(directory) => directory.clone() as Arc<dyn Inode>,
+                Child::Link(link) => link.clone(),
+            })
             .ok_or(Errno::ENOENT)
     }
 
@@ -655,11 +1046,17 @@ impl Inode for Directory {
     fn unlink(&self, name: &str, directory: bool) -> kestrel_vfs::Result<()> {
         if directory {
             self.remove(name)
-        } else if self.lookup(name)?.kind() == FileType::Directory {
-            Err(Errno::EISDIR)
         } else {
-            Err(Errno::EPERM)
+            self.unlink_link(name)
         }
+    }
+
+    fn symlink_object(
+        &self,
+        name: &str,
+        target: &dyn Fn() -> kestrel_vfs::Result<Arc<dyn Inode>>,
+    ) -> Option<kestrel_vfs::Result<Arc<dyn Inode>>> {
+        Some(self.link(name, target))
     }
 
     fn read_dir(&self, index: usize) -> kestrel_vfs::Result<Option<DirEntry>> {
@@ -687,7 +1084,10 @@ impl Inode for Directory {
                 .children
                 .iter()
                 .nth(index - 2 - self.files.len())
-                .map(|(name, child)| entry(name, child.inode, FileType::Directory)),
+                .map(|(name, child)| match child {
+                    Child::Directory(child) => entry(name, child.inode, FileType::Directory),
+                    Child::Link(link) => entry(name, link.inode, FileType::Symlink),
+                }),
         })
     }
 

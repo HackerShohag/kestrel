@@ -167,3 +167,156 @@ fn a_subsystem_name_is_one_directory_name() {
     };
     assert!(!names.contains("a/b"));
 }
+
+/// A group with two that come with it: `parts`, where leaves are made, and
+/// `uses`, which takes links to them.
+struct Whole;
+
+struct Parts;
+
+static LINKS: AtomicUsize = AtomicUsize::new(0);
+
+struct Uses;
+
+impl configfs::LinkOperations for Uses {
+    type Target = Leaf;
+
+    fn allow_link(&self, target: ArcBorrow<'_, configfs::Group<Leaf>>) -> Result {
+        if target.name().to_bytes() == b"leaf-no" {
+            return Err(EBUSY);
+        }
+        LINKS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn drop_link(&self, target: ArcBorrow<'_, configfs::Group<Leaf>>) {
+        assert!(target.name().to_bytes().starts_with(b"leaf"));
+        LINKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[macros::vtable]
+impl GroupOperations for Parts {
+    type Child = Leaf;
+
+    fn make_group(&self, name: &CStr) -> Result<impl PinInit<configfs::Group<Leaf>, Error>> {
+        static LEAF: configfs::ItemType<configfs::Group<Leaf>, Leaf> =
+            configfs::ItemType::new::<0>(&[]);
+        Ok(configfs::Group::new(name.try_into()?, &LEAF, Leaf))
+    }
+
+    fn drop_item(&self, child: ArcBorrow<'_, configfs::Group<Leaf>>) {
+        if child.name().to_bytes() == b"leaf" {
+            assert_eq!(LINKS.load(Ordering::SeqCst), 0, "links go first");
+        }
+    }
+}
+
+#[macros::vtable]
+impl GroupOperations for Whole {
+    type Child = Whole;
+
+    fn make_group(&self, name: &CStr) -> Result<impl PinInit<configfs::Group<Whole>, Error>> {
+        static WHOLE: configfs::ItemType<configfs::Group<Whole>, Whole> =
+            configfs::ItemType::new::<0>(&[]);
+        let parts = crate::configfs_attrs! {
+            container: configfs::Group<Parts>,
+            data: Parts,
+            child: Leaf,
+            attributes: [],
+        };
+        let uses = crate::configfs_attrs! {
+            container: configfs::Group<Uses>,
+            data: Uses,
+            links: Leaf,
+            attributes: [],
+        };
+        let groups = rust_alloc::vec![
+            configfs::DefaultGroup::new(configfs::Group::new(c"parts".try_into()?, parts, Parts))?,
+            configfs::DefaultGroup::new(configfs::Group::new(c"uses".try_into()?, uses, Uses))?,
+        ];
+        Ok(configfs::Group::with_groups(
+            name.try_into()?,
+            &WHOLE,
+            Whole,
+            groups,
+        ))
+    }
+}
+
+#[test]
+fn links_hold_their_target_and_default_groups_stay() {
+    let item_type = crate::configfs_attrs! {
+        container: configfs::Subsystem<Whole>,
+        data: Whole,
+        child: Whole,
+        attributes: [],
+    };
+    let held = configfs::Subsystem::new(c"kestrel-test-links", item_type, Whole)
+        .__pinned_init()
+        .unwrap();
+    let root = configfs::root();
+    let top = root.lookup("kestrel-test-links").unwrap();
+    let whole = mkdir(&top, "one").unwrap();
+    let parts = whole.lookup("parts").unwrap();
+    let uses = whole.lookup("uses").unwrap();
+    assert_eq!(whole.metadata().links, 4);
+    assert_eq!(whole.unlink("parts", true), Err(Errno::EPERM));
+    // It makes nothing itself.
+    assert_eq!(mkdir(&whole, "x").err(), Some(Errno::EPERM));
+    assert_eq!(mkdir(&uses, "x").err(), Some(Errno::EPERM));
+
+    let leaf = mkdir(&parts, "leaf").unwrap();
+    mkdir(&parts, "leaf-no").unwrap();
+    let to = |inode: &Arc<dyn Inode>| {
+        let inode = inode.clone();
+        move || Ok(inode.clone())
+    };
+    let link = uses.symlink_object("a", &to(&leaf)).unwrap().unwrap();
+    assert_eq!(link.kind(), FileType::Symlink);
+    // Three directories up from the link's is the root of the tree.
+    assert_eq!(
+        link.read_link().unwrap(),
+        "../../../kestrel-test-links/one/parts/leaf"
+    );
+    let error = |directory: &Arc<dyn Inode>, name: &str, target: &Arc<dyn Inode>| {
+        directory
+            .symlink_object(name, &to(target))
+            .unwrap()
+            .err()
+            .unwrap()
+    };
+    assert_eq!(error(&uses, "a", &leaf), Errno::EEXIST);
+    assert_eq!(error(&uses, "b", &parts), Errno::EINVAL);
+    assert_eq!(error(&uses, "b", &root), Errno::EPERM);
+    assert_eq!(error(&uses, "b", &link), Errno::ENOTDIR);
+    assert_eq!(error(&parts, "b", &leaf), Errno::EPERM);
+    let no = parts.lookup("leaf-no").unwrap();
+    assert_eq!(error(&uses, "b", &no), Errno::EBUSY);
+    assert_eq!(LINKS.load(Ordering::SeqCst), 1);
+    // The refused link left nothing that holds the target.
+    parts.unlink("leaf-no", true).unwrap();
+    assert_eq!(error(&uses, "b", &no), Errno::ENOENT);
+
+    assert_eq!(parts.unlink("leaf", true), Err(Errno::EBUSY));
+    assert_eq!(uses.unlink("a", true), Err(Errno::ENOTDIR));
+    // What was made in a group that came along keeps the whole, and trying
+    // changed nothing.
+    assert_eq!(top.unlink("one", true), Err(Errno::ENOTEMPTY));
+    mkdir(&parts, "leaf-more").unwrap();
+    parts.unlink("leaf-more", true).unwrap();
+    uses.unlink("a", false).unwrap();
+    assert_eq!(LINKS.load(Ordering::SeqCst), 0);
+    assert_eq!(uses.lookup("a").err(), Some(Errno::ENOENT));
+    parts.unlink("leaf", true).unwrap();
+    top.unlink("one", true).unwrap();
+    assert_eq!(mkdir(&parts, "leaf").err(), Some(Errno::ENOENT));
+
+    // The end of the subsystem takes links before what they lead to.
+    let whole = mkdir(&top, "two").unwrap();
+    let leaf = mkdir(&whole.lookup("parts").unwrap(), "leaf").unwrap();
+    let uses = whole.lookup("uses").unwrap();
+    uses.symlink_object("a", &to(&leaf)).unwrap().unwrap();
+    drop(held);
+    assert_eq!(LINKS.load(Ordering::SeqCst), 0);
+}
