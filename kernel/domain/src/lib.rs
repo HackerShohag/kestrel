@@ -99,7 +99,7 @@ pub struct Domain {
     faults: AtomicU64,
     last_fault: SpinLock<Option<String>>,
     memory_limit: usize,
-    current: SpinLock<Life>,
+    current: SpinLock<Arc<life::Inner>>,
     /// For the lives, which name their domain.
     this: Weak<Domain>,
 }
@@ -108,7 +108,7 @@ impl Drop for Domain {
     fn drop(&mut self) {
         // Whoever holds the life finds it over; what it had goes with the
         // last call inside.
-        self.life().finish();
+        self.record().finish();
     }
 }
 
@@ -145,7 +145,7 @@ impl Domain {
                 faults: AtomicU64::new(0),
                 last_fault: SpinLock::new(None),
                 memory_limit: limit,
-                current: SpinLock::new(Life::new(this.clone(), id, linked, limit)),
+                current: SpinLock::new(life::Inner::begin(this.clone(), id, linked, limit)),
                 this: this.clone(),
             })
         })
@@ -184,6 +184,10 @@ impl Domain {
     /// The life the domain is living, or lived last. It keeps its meaning
     /// over a restart: calls through it are refused then.
     pub fn life(&self) -> Life {
+        self.record().name()
+    }
+
+    fn record(&self) -> Arc<life::Inner> {
         self.current.lock().clone()
     }
 
@@ -214,12 +218,12 @@ impl Domain {
     /// CPU has none, and then domains are not kept out of each other's
     /// memory by the hardware.
     pub fn protection_key(&self) -> u8 {
-        self.life().0.heap.protection_key()
+        self.record().heap.protection_key()
     }
 
     /// Memory use of the current incarnation's heap.
     pub fn memory(&self) -> DomainMemory {
-        self.life().0.heap.stats()
+        self.record().heap.stats()
     }
 
     /// Run `action` inside the domain: on a stack of its own, allocating
@@ -267,7 +271,7 @@ impl Domain {
     /// the domain's state. Everything the previous incarnation allocated
     /// is gone, or goes when the last call still inside it leaves.
     pub fn restart(&self) -> u64 {
-        let fresh = Life::new(self.this.clone(), self.id, self.linked, self.memory_limit);
+        let fresh = life::Inner::begin(self.this.clone(), self.id, self.linked, self.memory_limit);
         let previous = core::mem::replace(&mut *self.current.lock(), fresh);
         previous.finish();
         self.generation.fetch_add(1, Ordering::AcqRel) + 1

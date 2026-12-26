@@ -82,6 +82,16 @@ pub(crate) fn blocking_released(class: &LockClass) {
     let _ = class;
 }
 
+/// The caller is about to do `what`, which must not be done with a spin
+/// lock held: a violation if one is.
+#[inline]
+pub fn check_no_spin_lock(what: &str) {
+    #[cfg(debug_assertions)]
+    checker::no_spin_lock(what);
+    #[cfg(not(debug_assertions))]
+    let _ = what;
+}
+
 /// Start checking. Called once the boot CPU's per-CPU area exists.
 pub(crate) fn start() {
     #[cfg(debug_assertions)]
@@ -320,6 +330,22 @@ mod checker {
         if let Some(id) = id_of(class) {
             let irq = IrqGuard::new();
             cpu::local(&irq).lock_stack.remove(id);
+        }
+    }
+
+    pub(super) fn no_spin_lock(what: &str) {
+        if !READY.load(Ordering::Acquire) {
+            return;
+        }
+        let (spinning, held) = {
+            let irq = IrqGuard::new();
+            cpu::local(&irq).lock_stack.held()
+        };
+        if held > 0 {
+            violation(format_args!(
+                "{what} while a spin lock is held (the last one taken was created at {})",
+                site_of(spinning[held - 1])
+            ));
         }
     }
 

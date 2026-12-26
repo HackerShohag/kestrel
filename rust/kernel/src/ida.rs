@@ -45,10 +45,7 @@ impl Ida {
             let id = own
                 .or_else(|| (0..=u32::MAX).find(|id| !taken.contains_key(id)))
                 .ok_or(ENOSPC)?;
-            // The life it replaces is dropped without the lock.
-            let previous = taken.insert(id, life);
-            drop(taken);
-            drop(previous);
+            taken.insert(id, life);
             Ok(id)
         })
     }
@@ -56,8 +53,7 @@ impl Ida {
     /// Give `id` back (Linux's `ida_free`).
     pub fn free(&self, id: u32) {
         outside(|| {
-            let owner = self.taken.lock().remove(&id);
-            drop(owner);
+            self.taken.lock().remove(&id);
         });
     }
 }

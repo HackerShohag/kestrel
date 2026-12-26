@@ -35,7 +35,7 @@ use core::time::Duration;
 use kestrel_core::exchange::{Loaned, View};
 use kestrel_core::mm::{DomainHeap, current_heap_id, in_kernel_heap};
 use kestrel_core::recover::{self, AbortToken, outside};
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{SpinLock, lockdep};
 
 use crate::{Domain, DomainError};
 
@@ -80,8 +80,6 @@ impl Hooks {
 pub(crate) struct Inner {
     /// The domain whose life it is, to record a fault in.
     domain: Weak<Domain>,
-    /// The domain's number.
-    home: u64,
     /// A fault in one call stops the others ([`Domain::linked`]).
     linked: bool,
     pub(crate) heap: DomainHeap,
@@ -101,6 +99,8 @@ pub(crate) struct Inner {
     /// Objects of the kernel's that it owns ([`Life::keep`]).
     kept: SpinLock<BTreeMap<u64, Box<dyn Any + Send>>>,
     next_kept: AtomicU64,
+    /// Its name for others. `None` only while it is being made.
+    name: SpinLock<Option<Life>>,
 }
 
 /// Lives that have a record in memory.
@@ -112,17 +112,24 @@ impl Drop for Inner {
     }
 }
 
-/// Every life whose heap exists, by the heap's identifier.
-static LIVES: SpinLock<BTreeMap<u64, Weak<Inner>>> = SpinLock::new(BTreeMap::new());
+/// Every life that has not ended, by its heap's identifier.
+static LIVES: SpinLock<BTreeMap<u64, Loaned<Arc<Inner>>>> = SpinLock::new(BTreeMap::new());
 
-/// See the module's documentation. A handle: cloning it makes another for
-/// the same life.
+/// See the module's documentation. A name for the life: cloning it makes
+/// another for the same, and losing one, as a domain does that fails with
+/// it in its hands, loses nothing.
 #[derive(Clone)]
-pub struct Life(pub(crate) Arc<Inner>);
+pub struct Life {
+    /// Its heap's identifier, which no other life has.
+    id: u64,
+    home: u64,
+    /// Refused once the life has ended.
+    record: View<Arc<Inner>>,
+}
 
 impl PartialEq for Life {
     fn eq(&self, other: &Life) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.id == other.id
     }
 }
 
@@ -130,12 +137,12 @@ impl Eq for Life {}
 
 impl core::fmt::Debug for Life {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Life({})", self.0.heap.id())
+        write!(f, "Life({})", self.id)
     }
 }
 
 /// Keeps a life's heap, see [`Life::hold`].
-pub struct Hold(Life);
+pub struct Hold(Arc<Inner>);
 
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -143,16 +150,15 @@ impl Drop for Hold {
     }
 }
 
-impl Life {
-    /// The first or next life of `domain`, whose heap may hold `limit`
-    /// bytes.
-    pub(crate) fn new(domain: Weak<Domain>, home: u64, linked: bool, limit: usize) -> Life {
+impl Inner {
+    /// Begin the first or next life of `domain`, whose heap may hold
+    /// `limit` bytes.
+    pub(crate) fn begin(domain: Weak<Domain>, home: u64, linked: bool, limit: usize) -> Arc<Inner> {
         // The record outlives the heap it describes: it is the kernel's.
         in_kernel_heap(|| {
             RECORDS.fetch_add(1, Ordering::Relaxed);
-            let life = Life(Arc::new(Inner {
+            let record = Arc::new(Inner {
                 domain,
-                home,
                 linked,
                 heap: DomainHeap::new(limit),
                 calls: AtomicUsize::new(0),
@@ -165,54 +171,32 @@ impl Life {
                 on_end: Hooks::new(),
                 kept: SpinLock::new(BTreeMap::new()),
                 next_kept: AtomicU64::new(0),
-            }));
-            LIVES
-                .lock()
-                .insert(life.0.heap.id(), Arc::downgrade(&life.0));
-            life
+                name: SpinLock::new(None),
+            });
+            let id = record.heap.id();
+            let Ok(named) = Loaned::try_new(record.clone()) else {
+                panic!("no memory for a domain's record");
+            };
+            *record.name.lock() = Some(Life {
+                id,
+                home,
+                record: named.view(),
+            });
+            LIVES.lock().insert(id, named);
+            record
         })
     }
 
-    /// The life whose code the calling task is running; `None` in the
-    /// kernel's own code, also when a domain called it
-    /// ([`recover::outside`]): ask before going there.
-    pub fn current() -> Option<Life> {
-        let id = current_heap_id()?;
-        LIVES.lock().get(&id)?.upgrade().map(Life)
-    }
-
-    /// How many lives have a record in memory, ended ones that somebody
-    /// still has a handle of included: to find out who forgets to let go.
-    pub fn records() -> usize {
-        RECORDS.load(Ordering::Relaxed)
-    }
-
-    /// The domain whose life it is, unless that has been dropped.
-    pub fn domain(&self) -> Option<Arc<Domain>> {
-        self.0.domain.upgrade()
-    }
-
-    /// Names the domain ([`Domain::id`]): the same for all its lives, and
-    /// for no other domain's.
-    pub fn home(&self) -> u64 {
-        self.0.home
-    }
-
-    /// Whether it is over: calls are refused from then on.
-    pub fn is_over(&self) -> bool {
-        self.0.over.load(Ordering::SeqCst)
-    }
-
-    /// Whether it has ended: no call is inside and everything it had is
-    /// gone.
-    pub fn has_ended(&self) -> bool {
-        self.0.ended.load(Ordering::SeqCst)
+    /// Its name, which means nothing any more once it has ended.
+    pub(crate) fn name(&self) -> Life {
+        let name = self.name.lock().clone();
+        name.expect("set before anyone gets the record")
     }
 
     /// Count a call in. Refused once the life is over.
     fn enter(&self) -> bool {
-        self.0.calls.fetch_add(1, Ordering::SeqCst);
-        if self.is_over() {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.over.load(Ordering::SeqCst) {
             self.leave();
             return false;
         }
@@ -222,7 +206,7 @@ impl Life {
     /// Count a call out, and end the life if it is over and that was the
     /// last call.
     fn leave(&self) {
-        if self.0.calls.fetch_sub(1, Ordering::SeqCst) == 1 && self.is_over() {
+        if self.calls.fetch_sub(1, Ordering::SeqCst) == 1 && self.over.load(Ordering::SeqCst) {
             self.end();
         }
     }
@@ -230,19 +214,21 @@ impl Life {
     /// Everything the life had goes. Called with nobody inside, when nobody
     /// can get in any more; only the first caller does it.
     fn end(&self) {
-        if self.0.ending.swap(true, Ordering::SeqCst) {
+        if self.ending.swap(true, Ordering::SeqCst) {
             return;
         }
         outside(|| {
             // In this order: a hook may look at what the life's code made,
             // and the objects are its until then.
-            self.0.on_end.run();
-            let kept = core::mem::take(&mut *self.0.kept.lock());
+            self.on_end.run();
+            let kept = core::mem::take(&mut *self.kept.lock());
             drop(kept);
-            LIVES.lock().remove(&self.0.heap.id());
-            self.0.heap.destroy();
+            self.heap.destroy();
+            self.ended.store(true, Ordering::SeqCst);
+            // Its names mean nothing from here on.
+            let named = LIVES.lock().remove(&self.heap.id());
+            drop(named);
         });
-        self.0.ended.store(true, Ordering::SeqCst);
     }
 
     /// The life is over: refuse calls from now on, and end it if nobody is
@@ -250,27 +236,18 @@ impl Life {
     /// [linked](Domain::linked) domain.
     pub(crate) fn finish(&self) {
         // Counted in, so that it does not end before the hooks have run.
-        self.0.calls.fetch_add(1, Ordering::SeqCst);
-        self.0.over.store(true, Ordering::SeqCst);
-        outside(|| self.0.on_over.run());
-        if self.0.linked {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.over.store(true, Ordering::SeqCst);
+        outside(|| self.on_over.run());
+        if self.linked {
             self.abort_calls(|_| true);
         }
         self.leave();
     }
 
-    /// End it from outside: refuse calls, and stop the ones running, each
-    /// of which ends with a fault. It has [ended](Life::has_ended) when the
-    /// last has left.
-    pub fn stop(&self) {
-        self.finish();
-        self.abort_calls(|_| true);
-    }
-
     fn abort_calls(&self, which: impl Fn(&AbortToken) -> bool) -> usize {
         let chosen: Vec<AbortToken> = in_kernel_heap(|| {
-            self.0
-                .running
+            self.running
                 .lock()
                 .iter()
                 .filter(|(_, token)| !token.is_requested() && which(token))
@@ -280,11 +257,85 @@ impl Life {
         chosen.iter().for_each(AbortToken::abort);
         chosen.len()
     }
+}
+
+impl Life {
+    /// The life whose code the calling task is running; `None` in the
+    /// kernel's own code, also when a domain called it
+    /// ([`recover::outside`]): ask before going there.
+    pub fn current() -> Option<Life> {
+        let id = current_heap_id()?;
+        LIVES
+            .lock()
+            .get(&id)?
+            .view()
+            .try_with(|record| record.name())
+    }
+
+    /// How many lives have begun and not ended.
+    pub fn count() -> usize {
+        LIVES.lock().len()
+    }
+
+    /// How many lives have a record in memory, ended ones that somebody
+    /// still looks at included: to find out who forgets to let go.
+    pub fn records() -> usize {
+        RECORDS.load(Ordering::Relaxed)
+    }
+
+    /// The record, unless the life has ended. The caller must be the
+    /// kernel, or be in [`outside`]: a domain that fails would lose it.
+    fn record(&self) -> Option<Arc<Inner>> {
+        self.record.try_with(Arc::clone)
+    }
+
+    /// The domain whose life it is, unless that has been dropped or the
+    /// life has ended.
+    pub fn domain(&self) -> Option<Arc<Domain>> {
+        self.record()?.domain.upgrade()
+    }
+
+    /// Names the domain ([`Domain::id`]): the same for all its lives, and
+    /// for no other domain's.
+    pub fn home(&self) -> u64 {
+        self.home
+    }
+
+    /// Whether it is over: calls are refused from then on.
+    pub fn is_over(&self) -> bool {
+        self.record
+            .try_with(|record| record.over.load(Ordering::SeqCst))
+            .unwrap_or(true)
+    }
+
+    /// Whether it has ended: no call is inside and everything it had is
+    /// gone.
+    pub fn has_ended(&self) -> bool {
+        self.record
+            .try_with(|record| record.ended.load(Ordering::SeqCst))
+            .unwrap_or(true)
+    }
+
+    /// End it from outside: refuse calls, and stop the ones running, each
+    /// of which ends with a fault. It has [ended](Life::has_ended) when the
+    /// last has left.
+    pub fn stop(&self) {
+        outside(|| {
+            if let Some(record) = self.record() {
+                record.finish();
+                record.abort_calls(|_| true);
+            }
+        });
+    }
 
     /// Stop the calls that have been running for longer than `deadline`,
     /// not counting what the kernel did for them. Returns how many.
     pub fn stop_overdue(&self, deadline: Duration) -> usize {
-        self.abort_calls(|token| token.running_for() > deadline)
+        outside(|| {
+            self.record().map_or(0, |record| {
+                record.abort_calls(|token| token.running_for() > deadline)
+            })
+        })
     }
 
     /// Run `action` in this life of the domain, as [`Domain::call`] does.
@@ -292,30 +343,46 @@ impl Life {
     /// If the life is over, `action` is not run but forgotten: its
     /// destructor does not run either, since what it holds may lead into a
     /// heap that is gone.
+    ///
+    /// Call it with no spin lock of the kernel's held: a fault would find
+    /// the lock's data half-changed, and could not be recovered.
     pub fn call<R>(&self, action: impl FnOnce() -> R + Send + 'static) -> Result<R, DomainError> {
-        if !self.enter() {
+        if current_heap_id().is_none() {
+            lockdep::check_no_spin_lock("a domain is called");
+        }
+        // As the kernel, when another domain makes the call: a stop of that
+        // one must not keep this one from noting that the call is over.
+        // This call can be stopped all the same, by its own token.
+        outside(|| self.call_counted(action))
+    }
+
+    fn call_counted<R>(
+        &self,
+        action: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, DomainError> {
+        let Some(record) = self.record().filter(|record| record.enter()) else {
             core::mem::forget(action);
             return Err(DomainError::Dead);
-        }
+        };
         let token = AbortToken::new();
-        let id = self.0.next_call.fetch_add(1, Ordering::Relaxed);
-        in_kernel_heap(|| self.0.running.lock().push((id, token.clone())));
+        let id = record.next_call.fetch_add(1, Ordering::Relaxed);
+        in_kernel_heap(|| record.running.lock().push((id, token.clone())));
         // A life that is stopped looks at the list once: a call that was
         // counted in but not on the list yet stops itself.
-        if self.is_over() {
+        if record.over.load(Ordering::SeqCst) {
             token.abort();
         }
-        let outcome = recover::catch_in(&self.0.heap, &token, action);
-        self.0.running.lock().retain(|(call, _)| *call != id);
+        let outcome = recover::catch_in(&record.heap, &token, action);
+        record.running.lock().retain(|(call, _)| *call != id);
         if let Err(fault) = &outcome {
-            if let Some(domain) = self.domain() {
+            if let Some(domain) = record.domain.upgrade() {
                 domain.faulted(fault);
             }
             // Calls already running elsewhere carry on, in a heap that
             // lasts until the last of them leaves; new ones are refused.
-            self.finish();
+            record.finish();
         }
-        self.leave();
+        record.leave();
         outcome.map_err(DomainError::Fault)
     }
 
@@ -325,7 +392,7 @@ impl Life {
     /// Let go of it soon, and not with a spin lock held: the heap goes with
     /// the last hold.
     pub fn hold(&self) -> Option<Hold> {
-        self.enter().then(|| Hold(self.clone()))
+        self.record().filter(|record| record.enter()).map(Hold)
     }
 
     /// Run `hook` as soon as the life is over, in the task that ends it,
@@ -334,7 +401,10 @@ impl Life {
     ///
     /// The hook is the kernel's, and must not wait for the domain.
     pub fn on_over(&self, hook: impl FnOnce() + Send + 'static) {
-        outside(|| self.0.on_over.add(Box::new(hook)));
+        outside(|| match self.record() {
+            Some(record) => record.on_over.add(Box::new(hook)),
+            None => hook(),
+        });
     }
 
     /// Run `hook` when the last call has left and before the heap goes;
@@ -342,7 +412,10 @@ impl Life {
     /// of the domain's: it may look at it, but must not run its
     /// destructors, whose state may be half-changed.
     pub fn on_end(&self, hook: impl FnOnce() + Send + 'static) {
-        outside(|| self.0.on_end.add(Box::new(hook)));
+        outside(|| match self.record() {
+            Some(record) => record.on_end.add(Box::new(hook)),
+            None => hook(),
+        });
     }
 
     /// Make the life the owner of `value`, an object of the kernel's that
@@ -351,19 +424,20 @@ impl Life {
     /// ended.
     pub fn keep<T: Send + Sync + 'static>(&self, value: T) -> Option<Kept<T>> {
         outside(|| {
+            let record = self.record()?;
             let value = Loaned::try_new(value).ok()?;
             let view = value.view();
-            let id = self.0.next_kept.fetch_add(1, Ordering::Relaxed);
-            self.0.kept.lock().insert(id, Box::new(value));
+            let id = record.next_kept.fetch_add(1, Ordering::Relaxed);
+            record.kept.lock().insert(id, Box::new(value));
             // The end empties the list once; what comes later would stay.
-            if self.0.ending.load(Ordering::SeqCst) {
-                let late = self.0.kept.lock().remove(&id);
+            if record.ending.load(Ordering::SeqCst) {
+                let late = record.kept.lock().remove(&id);
                 drop(late);
                 return None;
             }
             Some(Kept {
                 view,
-                life: Arc::downgrade(&self.0),
+                life: self.clone(),
                 id,
             })
         })
@@ -374,7 +448,7 @@ impl Life {
 /// Dropping it drops the object.
 pub struct Kept<T: Send + Sync + 'static> {
     view: View<T>,
-    life: Weak<Inner>,
+    life: Life,
     id: u64,
 }
 
@@ -394,8 +468,8 @@ impl<T: Send + Sync + 'static> Kept<T> {
 impl<T: Send + Sync + 'static> Drop for Kept<T> {
     fn drop(&mut self) {
         outside(|| {
-            if let Some(life) = self.life.upgrade() {
-                let value = life.kept.lock().remove(&self.id);
+            if let Some(record) = self.life.record() {
+                let value = record.kept.lock().remove(&self.id);
                 drop(value);
             }
         });

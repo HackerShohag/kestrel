@@ -15,7 +15,7 @@ use kestrel_core::cpu;
 use kestrel_core::exchange::{self, RRef};
 use kestrel_core::recover::catch;
 use kestrel_core::sync::SpinLock;
-use kestrel_domain::{Domain, DomainError};
+use kestrel_domain::{Domain, DomainError, Life};
 
 /// A request as a driver would get it: plain fields and a buffer.
 struct Packet {
@@ -25,8 +25,10 @@ struct Packet {
 
 kestrel_core::exchangeable!(Packet { length, data });
 
+/// The values there are, but for the records of lives, which come and go
+/// with these tests' domains.
 fn live() -> usize {
-    exchange::stats().live
+    exchange::stats().live - Life::count()
 }
 
 pub fn values_live_on_the_exchange_heap() -> Result<(), String> {
@@ -54,7 +56,7 @@ pub fn values_live_on_the_exchange_heap() -> Result<(), String> {
     check!(
         live() == before + 2,
         "{} values are counted",
-        live() - before
+        live() as i64 - before as i64
     );
 
     // Taking the value out and dropping the handle both free the place;
@@ -75,7 +77,7 @@ pub fn values_live_on_the_exchange_heap() -> Result<(), String> {
     check!(
         live() == before,
         "{} values were not freed",
-        live() - before
+        live() as i64 - before as i64
     );
 
     // Freed places are used again: after a first round, which may have
@@ -176,7 +178,7 @@ pub fn a_domains_values_die_with_it() -> Result<(), String> {
         check!(
             live() == before,
             "{} exchange values outlived their domain",
-            live() - before
+            live() as i64 - before as i64
         );
         // The places are reused: after the first round the heap is as
         // large as it will get.
@@ -360,6 +362,10 @@ pub fn exchange_values_from_every_cpu() -> Result<(), String> {
         wrong.load(Ordering::Relaxed)
     );
     shared.lock().clear();
-    check!(live() == before, "{} values were lost", live() - before);
+    check!(
+        live() == before,
+        "{} values were lost",
+        live() as i64 - before as i64
+    );
     Ok(())
 }
