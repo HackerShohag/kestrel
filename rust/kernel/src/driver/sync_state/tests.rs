@@ -183,6 +183,34 @@ fn references_follow_the_cells_of_what_they_refer_to() {
 }
 
 #[test]
+fn suppliers_of_several_trees_have_their_own_consumers() {
+    // The same nodes in each tree, and another consumer.
+    let tree = |consumer: &str| {
+        let mut tree = FdtBuilder::new();
+        tree.begin("");
+        tree.begin("ss-source");
+        tree.cells("#clock-cells", &[0]);
+        tree.cells("phandle", &[1]);
+        tree.end();
+        tree.begin(consumer);
+        tree.cells("clocks", &[1]);
+        tree.end();
+        tree.end();
+        let root = FwNode::root(tree.finish()).unwrap();
+        let source = root.get_child_by_name(c"ss-source").unwrap();
+        (*source).clone()
+    };
+    let (one, two) = (tree("ss-one"), tree("ss-two"));
+    assert!(one != two);
+    let found = super::consumers_of(&[one, two]);
+    let paths: Vec<Vec<&str>> = found
+        .iter()
+        .map(|nodes| nodes.iter().map(|node| node.path()).collect())
+        .collect();
+    assert_eq!(paths, [["/ss-one"], ["/ss-two"]]);
+}
+
+#[test]
 fn a_supplier_does_not_wait_for_its_own_device() {
     // ss-wrap is a device without a driver; ss-cluster, inside it, is the
     // supplier, and its only consumer is ss-cpu, inside the same device

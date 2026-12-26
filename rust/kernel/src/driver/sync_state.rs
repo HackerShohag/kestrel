@@ -268,14 +268,35 @@ fn references(property: &str, value: &[u8], phandles: &BTreeMap<u32, FwNode>) ->
 }
 
 /// For each of `suppliers`, the available nodes that refer to it, or to a
-/// node inside it, from outside it.
+/// node inside it, from outside it. The suppliers may be of several trees
+/// (tests make their own).
 fn consumers_of(suppliers: &[FwNode]) -> Vec<Vec<FwNode>> {
     let mut consumers = suppliers.iter().map(|_| Vec::new()).collect::<Vec<_>>();
-    let Some(root) = suppliers.first().and_then(|node| FwNode::root(node.tree())) else {
-        return consumers;
-    };
+    let roots: Vec<Option<FwNode>> = suppliers
+        .iter()
+        .map(|node| FwNode::root(node.tree()))
+        .collect();
+    for (index, root) in roots.iter().enumerate() {
+        // Each tree is read once.
+        if let Some(root) = root
+            && !roots[..index].contains(&Some(root.clone()))
+        {
+            consumers_in(root, suppliers, &roots, &mut consumers);
+        }
+    }
+    consumers
+}
+
+/// [`consumers_of`] for the suppliers of the tree under `root`; `roots` has
+/// the root of each supplier's.
+fn consumers_in(
+    root: &FwNode,
+    suppliers: &[FwNode],
+    roots: &[Option<FwNode>],
+    consumers: &mut [Vec<FwNode>],
+) {
     let mut nodes = Vec::new();
-    collect(&root, &mut nodes);
+    collect(root, &mut nodes);
     let phandles: BTreeMap<u32, FwNode> = nodes
         .iter()
         .filter_map(|(node, _)| {
@@ -293,7 +314,8 @@ fn consumers_of(suppliers: &[FwNode]) -> Vec<Vec<FwNode>> {
         for (property, value) in node.node().properties() {
             for target in references(property, value, &phandles) {
                 for (index, supplier) in suppliers.iter().enumerate() {
-                    let uses = within(target.path(), supplier.path())
+                    let uses = roots[index].as_ref() == Some(root)
+                        && within(target.path(), supplier.path())
                         && !within(node.path(), supplier.path())
                         && !within(supplier.path(), node.path());
                     if uses && !consumers[index].contains(node) {
@@ -303,7 +325,6 @@ fn consumers_of(suppliers: &[FwNode]) -> Vec<Vec<FwNode>> {
             }
         }
     }
-    consumers
 }
 
 /// Every node under `node`, and whether it and its ancestors are all

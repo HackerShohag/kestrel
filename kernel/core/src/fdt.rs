@@ -69,6 +69,12 @@ enum Token<'a> {
 }
 
 impl<'a> Fdt<'a> {
+    /// Whether `other` is this very tree, in the same memory: not one that
+    /// happens to say the same.
+    pub fn is_same(&self, other: &Fdt) -> bool {
+        core::ptr::eq(self.structure, other.structure)
+    }
+
     /// Wrap `data`, which must hold the whole blob.
     pub fn new(data: &'a [u8]) -> Option<Fdt<'a>> {
         let total = blob_size(data)?;

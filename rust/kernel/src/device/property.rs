@@ -26,7 +26,7 @@ use crate::sync::aref::{ARef, AlwaysRefCounted};
 pub struct FwNode {
     tree: Fdt<'static>,
     node: Node<'static>,
-    /// The full path, `/soc@0/rtc@9010000`, which also identifies it.
+    /// The full path, `/soc@0/rtc@9010000`, which identifies it in its tree.
     path: Arc<str>,
 }
 
@@ -34,7 +34,7 @@ impl AlwaysRefCounted for FwNode {}
 
 impl PartialEq for FwNode {
     fn eq(&self, other: &FwNode) -> bool {
-        self.path == other.path
+        self.path == other.path && self.tree.is_same(&other.tree)
     }
 }
 
