@@ -168,6 +168,21 @@ pub fn a_fault_under_a_domains_spin_lock_is_recovered() -> Result<(), String> {
     domain.stop();
     check!(!domain.memory().alive, "the domain's heap is still there");
 
+    // Waiting with the lock held is a bug that shows at once.
+    domain.restart();
+    let outcome = domain.call(|| -> u32 {
+        let lock = alloc::boxed::Box::new(SpinLock::new(0u32));
+        let _value = lock.lock();
+        loop {
+            kestrel_core::task::park();
+        }
+    });
+    check!(
+        matches!(&outcome, Err(DomainError::Fault(fault)) if fault.message().contains("tried to block")),
+        "blocking with a lock held was not recovered: {:?}",
+        outcome
+    );
+
     // Hanging with the lock held: nothing else runs on this CPU, so the
     // call has to notice by itself that its time is up.
     domain.restart();

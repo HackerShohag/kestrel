@@ -611,6 +611,13 @@ pub fn park() {
     if current_of(cpu).notified.swap(false, Ordering::SeqCst) {
         return;
     }
+    if current_of(cpu).no_preempt.load(Ordering::Relaxed) != 0 {
+        // `switch` would refuse as well, but from there nothing can be
+        // recovered: a domain that blocks with a lock of its own held is
+        // to fail alone.
+        drop(irq);
+        panic!("a task tried to block while it held a preemption guard");
+    }
     switch(&irq, After::Park);
     // A token left by the `unpark` that woke the task is stale: whatever it
     // announced happened before the caller looks at its condition again.
