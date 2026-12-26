@@ -17,7 +17,8 @@
 //!   QEMU board (`q35`, `virt`). `x86_64` and `aarch64` are accepted too.
 //! - `--release`: a release build, whatever `CONFIG_DEBUG_KERNEL` says.
 //! - `--cmdline TEXT`: the kernel command line, instead of `CONFIG_CMDLINE`.
-//! - For QEMU: `--smp N`, `--mem MIB`, `--kvm`, `--cpu MODEL`.
+//! - For QEMU: `--smp N`, `--mem MIB`, `--kvm`, `--cpu MODEL`,
+//!   `--timeout SECONDS` (how long one boot of a test may take).
 
 mod audit;
 mod bench;
@@ -116,7 +117,8 @@ impl Arch {
 }
 
 const PASS_MARKER: &str = "KESTREL-SELFTEST: PASS";
-const TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Seconds a test boot may take, unless `--timeout` says otherwise.
+const TEST_TIMEOUT: u32 = 120;
 /// First line the loader prints.
 const LOADER_MARKER: &str = "kestrel-boot: started";
 /// How long the firmware gets to start the loader. OVMF under KVM
@@ -143,6 +145,8 @@ struct Options {
     /// Features of the kernel's crates that the configuration turns on.
     features: Vec<&'static str>,
     smp: u32,
+    /// Seconds one boot of a test may take.
+    timeout: u32,
     memory_mib: u32,
     kvm: bool,
     /// QEMU CPU model, for example `max,-x2apic`.
@@ -291,6 +295,7 @@ Cleaning:
 Options for the targets that build (make: XTASKFLAGS=\"...\", or ARCH=):
   --defconfig NAME | --arch x86|arm64   configure this command only
   --release   --cmdline TEXT   --initrd FILE   --smp N   --mem MIB   --kvm   --cpu MODEL
+  --timeout SECONDS (of one test boot)
   --packed    the virtio devices use packed rings
 
 Documentation/kbuild/kconfig.md describes all of it."
@@ -310,6 +315,7 @@ impl Default for Options {
             usb_console: false,
             features: Vec::new(),
             smp: 4,
+            timeout: TEST_TIMEOUT,
             memory_mib: 512,
             kvm: false,
             cpu: None,
@@ -336,6 +342,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--packed" => options.packed = true,
             "--smp" => options.smp = number("--smp")?,
             "--mem" => options.memory_mib = number("--mem")?,
+            "--timeout" => options.timeout = number("--timeout")?,
             "--cpu" => options.cpu = Some(args.next().ok_or("--cpu needs a model")?),
             "--cmdline" => options.cmdline = Some(args.next().ok_or("--cmdline needs text")?),
             "--initrd" => options.initrd = Some(args.next().ok_or("--initrd needs a file")?.into()),
@@ -994,7 +1001,7 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         if !loader_seen && started.elapsed() > FIRMWARE_TIMEOUT {
             break Err(Boot::FirmwareStalled);
         }
-        if started.elapsed() > TEST_TIMEOUT {
+        if started.elapsed() > Duration::from_secs(options.timeout.into()) {
             break Err(Boot::TimedOut);
         }
         thread::sleep(Duration::from_millis(50));
@@ -1049,7 +1056,7 @@ fn test(mut options: Options) -> Result<()> {
             .to_string(),
     );
     let image = build(&options)?;
-    boot_until(&options, &image, PASS_MARKER)?;
+    boot_until(&options, &image, &[PASS_MARKER])?;
     if cmdline.split(' ').any(|word| word.starts_with("selftest=")) {
         println!("xtask: the tests picked with `selftest=` passed; nothing else ran");
         return Ok(());
@@ -1064,13 +1071,22 @@ fn test(mut options: Options) -> Result<()> {
         );
         return Ok(());
     }
-    options.cmdline = Some(
-        format!("{cmdline} root=/dev/vda init={}", disk::ROOT_TEST)
-            .trim()
-            .to_string(),
-    );
-    let image = build(&options)?;
-    let booted = boot_until(&options, &image, ROOT_MARKER);
+    // Once more with drivers that keep failing: the script must not
+    // notice.
+    let mut boots = vec![(String::new(), ROOT_MARKER)];
+    if options.features.contains(&"fault-injection") {
+        boots.push((format!(" driver_faults={FAULT_PERIOD}"), RESTART_MARKER));
+    }
+    let mut booted = Ok(());
+    for (faults, marker) in boots {
+        options.cmdline = Some(
+            format!("{cmdline} root=/dev/vda init={}{faults}", disk::ROOT_TEST)
+                .trim()
+                .to_string(),
+        );
+        let image = build(&options)?;
+        booted = booted.and_then(|()| boot_until(&options, &image, &[ROOT_MARKER, marker]));
+    }
     // Leave the self-test's command line behind in the boot image.
     options.cmdline = Some(format!("{cmdline} typist {IP_CONFIG}").trim().to_string());
     build(&options)?;
@@ -1082,18 +1098,25 @@ fn test(mut options: Options) -> Result<()> {
 /// What the script on the disk prints when it ran as init and every check
 /// held.
 const ROOT_MARKER: &str = "KESTREL-ROOT: PASS";
-/// Boot `image` and require that the kernel prints `marker` and stops
+/// What the kernel prints when a driver that failed is back.
+const RESTART_MARKER: &str = "driver restarted";
+/// How often drivers fail in the last boot of a test, in points
+/// (`kestrel_domain::inject`): more than a probe passes (1258 for the
+/// network card), and few enough for several faults during the script.
+const FAULT_PERIOD: u32 = 2000;
+
+/// Boot `image` and require that the kernel prints all `markers` and stops
 /// with the success status; a firmware that stalls is given a few tries.
-fn boot_until(options: &Options, image: &Path, marker: &str) -> Result<()> {
+fn boot_until(options: &Options, image: &Path, markers: &[&str]) -> Result<()> {
     for attempt in 1..=FIRMWARE_ATTEMPTS {
         match boot_once(options, image)? {
             Boot::FirmwareStalled => println!(
                 "\nxtask: the firmware did not start the loader within {} s (attempt {attempt} of {FIRMWARE_ATTEMPTS})",
                 FIRMWARE_TIMEOUT.as_secs()
             ),
-            Boot::TimedOut => return Err(format!("timed out after {} s", TEST_TIMEOUT.as_secs())),
+            Boot::TimedOut => return Err(format!("timed out after {} s", options.timeout)),
             Boot::Exited(status, output) => {
-                if !output.contains(marker) {
+                if let Some(marker) = markers.iter().find(|marker| !output.contains(**marker)) {
                     return Err(format!("the kernel did not print `{marker}` ({status})"));
                 }
                 let success = options.arch.qemu_status(KERNEL_SUCCESS);

@@ -44,6 +44,15 @@ echo \"written on the disk at boot\" > /tmp/written || fail \"cannot write\"
 sync
 grep -q \"at boot\" /tmp/written || fail \"cannot read back\"
 rm /tmp/written
+# More than a few requests, for the boot whose disk driver keeps failing.
+i=0
+while [ $i -lt 4 ]; do
+    dd if=/dev/urandom of=/tmp/a bs=64k count=16 2>/dev/null || fail \"cannot write a file\"
+    cp /tmp/a /tmp/b && sync || fail \"cannot copy a file\"
+    cmp /tmp/a /tmp/b || fail \"a copy differs\"
+    rm /tmp/a /tmp/b
+    i=$((i + 1))
+done
 echo \"KESTREL-ROOT: $(busybox | head -n 1)\"
 echo \"KESTREL-ROOT: PASS\"
 ";
