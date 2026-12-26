@@ -546,22 +546,30 @@ impl<B: BusType> Bus<B> {
             };
             let entry = &mut state.devices[at];
             entry.probing = false;
-            // A driver whose domain failed right after it bound has been
-            // forgotten already, or will be when the hold on it goes.
-            if let Some((driver, binding)) = bound
-                && !binding.life().is_some_and(Life::has_ended)
-            {
-                crate::print::print(
-                    Level::Info,
-                    B::NAME,
-                    format_args!(
-                        "{}: bound to {}\n",
-                        crate::fmt::Adapter(device.name()),
-                        driver
-                    ),
-                );
-                entry.bound = Some((driver, binding));
-                progress = true;
+            // A driver whose domain failed right after it bound may have been
+            // forgotten already. One that fails from here on will be: its
+            // life is over before `forget` asks for the lock held here.
+            let mut late = None;
+            if let Some((driver, binding)) = bound {
+                if binding.life().is_some_and(Life::is_over) {
+                    late = Some(binding);
+                } else {
+                    crate::print::print(
+                        Level::Info,
+                        B::NAME,
+                        format_args!(
+                            "{}: bound to {}\n",
+                            crate::fmt::Adapter(device.name()),
+                            driver
+                        ),
+                    );
+                    entry.bound = Some((driver, binding));
+                    progress = true;
+                }
+            }
+            drop(state);
+            if let Some(binding) = late {
+                binding.forget();
             }
         }
         progress
