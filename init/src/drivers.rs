@@ -161,31 +161,51 @@ fn fail_drivers() {
 }
 
 /// Linux's `ip=` (`net/ipv4/ipconfig.c`), once the network drivers have
-/// their devices: a static address, the default route and the host's
-/// name. Addresses from DHCP, BOOTP or RARP are not supported yet.
+/// their devices: an address, the default route and the host's name, from
+/// the command line or from a DHCP server. BOOTP and RARP are not there.
 fn ip_config() {
     use kestrel_net::ipconfig::{self, Config};
     let Some(value) = crate::option("ip=") else {
         return;
     };
-    let config = match ipconfig::parse(value) {
+    let stack = kestrel_linux::socket::stack();
+    let (protocol, config, mtu) = match ipconfig::parse(value) {
         Config::Off => return,
-        Config::Dynamic(protocol) => {
+        Config::Dynamic(dynamic) if !dynamic.is_dhcp() => {
+            let protocol = dynamic.protocol;
             kestrel_core::warn!("IP-Config: {protocol} is not supported; ip= ignored");
             return;
         }
-        Config::Static(config) => config,
+        Config::Dynamic(dynamic) => {
+            let lease = match dhcp(&dynamic) {
+                Ok(lease) => lease,
+                Err(why) => {
+                    kestrel_core::warn!("IP-Config: {why}; no address");
+                    return;
+                }
+            };
+            let mtu = lease.mtu;
+            (Some("DHCP"), dynamic.with(lease), mtu)
+        }
+        Config::Static(config) => (None, config, None),
     };
     let dotted = |a: [u8; 4]| alloc::format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
-    match ipconfig::apply(kestrel_linux::socket::stack(), &config) {
+    match ipconfig::apply(stack, &config) {
         Ok(interface) => {
+            if let Some(mtu) = mtu
+                && interface.set_mtu(mtu.into()).is_err()
+            {
+                kestrel_core::warn!("IP-Config: {}: no MTU of {mtu}", interface.name());
+            }
+            *kestrel_linux::netdev::PNP.lock() = ipconfig::summary(protocol, &config);
             let own = interface.address().expect("just set");
             kestrel_core::info!(
-                "IP-Config: {}: address {}/{}, gateway {}",
+                "IP-Config: {}: address {}/{}, gateway {}{}",
                 interface.name(),
                 dotted(own.address),
                 own.prefix,
-                config.gateway.map_or("none".into(), dotted)
+                config.gateway.map_or("none".into(), dotted),
+                protocol.map_or("", |_| ", from DHCP")
             );
             if config.hostname.is_some() || config.domain.is_some() {
                 kestrel_linux::namespace::Set::initial()
@@ -198,6 +218,51 @@ fn ip_config() {
         }
         Err(error) => kestrel_core::warn!("IP-Config: {error:?}; ip= ignored"),
     }
+}
+
+/// Ask for an address for the interface `dynamic` is for, once it has a
+/// carrier. The boot waits, as Linux's does: for two minutes for the
+/// carrier, for some 70 seconds for the server.
+fn dhcp(
+    dynamic: &kestrel_net::ipconfig::Dynamic,
+) -> Result<kestrel_net::dhcp::Lease, alloc::string::String> {
+    use core::time::Duration;
+    use kestrel_core::time::now;
+    use kestrel_net::dhcp::{Attempt, Progress};
+    const CARRIER: Duration = Duration::from_secs(120);
+    let stack = kestrel_linux::socket::stack();
+    let interface = kestrel_net::ipconfig::interface(stack, &dynamic.given)
+        .map_err(|error| alloc::format!("{error:?}"))?;
+    let name = interface.name();
+    let failed = |error| alloc::format!("{name}: {error:?}");
+    let was_up = interface.is_up();
+    interface.set_up(true).map_err(failed)?;
+    let step = || kestrel_sched::sleep(Duration::from_millis(10));
+    let start = now();
+    let result = loop {
+        if interface.is_running() {
+            let [a, b, c, d, ..] = kernel::net::eth_random_addr();
+            let random = now().subsec_nanos() ^ u32::from_be_bytes([a, b, c, d]);
+            let mut attempt = Attempt::new(stack, &interface, random).map_err(failed)?;
+            break loop {
+                match attempt.poll(now()) {
+                    Progress::Waiting => step(),
+                    Progress::Done(lease) => break Ok(lease),
+                    Progress::Failed => {
+                        break Err(alloc::format!("{name}: no DHCP server answers"));
+                    }
+                }
+            };
+        }
+        if now().saturating_sub(start) > CARRIER {
+            break Err(alloc::format!("{name} has no carrier"));
+        }
+        step();
+    };
+    if result.is_err() && !was_up {
+        let _ = interface.set_up(false);
+    }
+    result
 }
 
 /// What Linux does in its late initcalls, once the drivers built in have

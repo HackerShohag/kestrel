@@ -44,6 +44,10 @@ echo \"written on the disk at boot\" > /tmp/written || fail \"cannot write\"
 sync
 grep -q \"at boot\" /tmp/written || fail \"cannot read back\"
 rm /tmp/written
+# The kernel asked QEMU's DHCP server (ip=...:dhcp).
+ifconfig eth0 | grep -q \"inet addr:10.0.2.15 \" || fail \"no address from DHCP\"
+grep -q \"PROTO: DHCP\" /proc/net/pnp || fail \"no DHCP in /proc/net/pnp\"
+grep -q \"nameserver 10.0.2.3\" /proc/net/pnp || fail \"no name server from DHCP\"
 # More than a few requests, for the boot whose disk driver keeps failing.
 i=0
 while [ $i -lt 4 ]; do

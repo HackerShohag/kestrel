@@ -12,6 +12,7 @@
 //!   sockets that see whole frames.
 //! - [`iface`]: interfaces on drivers' links, routes and ARP;
 //!   [`device`]: the devices drivers register.
+//! - [`ipconfig`]: the `ip=` boot option, and [`dhcp`] for it.
 //! - [`Stack`]: loopback, the interfaces, the connection tables and
 //!   ports; [`Socket`]: what a program holds.
 //!
@@ -37,6 +38,7 @@
 extern crate alloc;
 
 pub mod device;
+pub mod dhcp;
 pub mod ether;
 pub mod iface;
 pub mod ipconfig;

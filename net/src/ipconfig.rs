@@ -12,8 +12,8 @@
 //! Fields may be empty or missing; `ip=off` and `ip=none` turn it off. As
 //! in Linux, a client address makes the configuration static, whatever
 //! `autoconf` says; without one, `autoconf` (or the whole value) names a
-//! protocol (`dhcp`, `bootp`, `rarp`, `both`, `on`, `any`), which Kestrel
-//! does not speak yet.
+//! protocol (`dhcp`, `bootp`, `rarp`, `both`, `on`, `any`). Of these
+//! Kestrel speaks DHCP ([`crate::dhcp`]), also when any will do.
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use kestrel_vfs::Errno;
 
 use crate::Stack;
+use crate::dhcp::Lease;
 use crate::iface::{IfAddress, Interface, Route, class_prefix, prefix_of};
 
 /// What `ip=` asks for.
@@ -29,9 +30,61 @@ use crate::iface::{IfAddress, Interface, Route, class_prefix, prefix_of};
 pub enum Config {
     /// Nothing.
     Off,
-    /// An address from a server, by this protocol.
-    Dynamic(String),
+    /// An address from a server.
+    Dynamic(Dynamic),
     Static(Static),
+}
+
+/// What to ask a server for, and where.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Dynamic {
+    /// The protocol's name; `any` if there was none.
+    pub protocol: String,
+    /// What was given besides: the interface and the host's name.
+    pub given: Static,
+}
+
+impl Dynamic {
+    /// Whether DHCP is among what it names.
+    pub fn is_dhcp(&self) -> bool {
+        matches!(self.protocol.as_str(), "on" | "any") || self.protocol.starts_with("dhcp")
+    }
+
+    /// The configuration that `lease` makes of it. As in Linux, what the
+    /// command line says of the host's name stays.
+    pub fn with(self, lease: Lease) -> Static {
+        let given = self.given;
+        Static {
+            address: lease.address,
+            server: Some(lease.server),
+            gateway: lease.gateway,
+            netmask: lease.netmask,
+            hostname: given.hostname.or(lease.hostname),
+            domain: given.domain.or(lease.domain),
+            device: given.device,
+            nameservers: lease.nameservers,
+        }
+    }
+}
+
+/// Linux's `/proc/net/pnp`: how the address was got (`protocol`, or `None`
+/// for by hand), the domain, the name servers and the boot server.
+pub fn summary(protocol: Option<&str>, config: &Static) -> String {
+    let dotted = |a: &[u8; 4]| alloc::format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    let mut text = match protocol {
+        Some(protocol) => alloc::format!("#PROTO: {protocol}\n"),
+        None => "#MANUAL\n".to_string(),
+    };
+    if let Some(domain) = &config.domain {
+        text += &alloc::format!("domain {domain}\n");
+    }
+    for server in &config.nameservers {
+        text += &alloc::format!("nameserver {}\n", dotted(server));
+    }
+    if let Some(server) = &config.server {
+        text += &alloc::format!("bootserver {}\n", dotted(server));
+    }
+    text
 }
 
 /// A static configuration.
@@ -68,8 +121,14 @@ fn address(text: &str) -> Option<[u8; 4]> {
 
 /// Decode the value of `ip=`.
 pub fn parse(value: &str) -> Config {
+    let dynamic = |protocol: &str, given: Static| {
+        Config::Dynamic(Dynamic {
+            protocol: protocol.to_string(),
+            given,
+        })
+    };
     if protocol(value) {
-        return Config::Dynamic(value.to_string());
+        return dynamic(value, Static::default());
     }
     if value.is_empty() || value == "off" || value == "none" {
         return Config::Off;
@@ -105,10 +164,10 @@ pub fn parse(value: &str) -> Config {
             Config::Static(config)
         }
         None => match autoconf {
-            Some(name) if protocol(name) => Config::Dynamic(name.to_string()),
+            Some(name) if protocol(name) => dynamic(name, config),
             Some(_) => Config::Off,
             // Linux tries every protocol it has.
-            None => Config::Dynamic("any".to_string()),
+            None => dynamic("any", config),
         },
     }
 }
@@ -126,15 +185,20 @@ pub enum Error {
     Link(Errno),
 }
 
+/// The interface `config` is for.
+pub fn interface(stack: &Stack, config: &Static) -> Result<Arc<Interface>, Error> {
+    match &config.device {
+        Some(name) => stack.interface(name),
+        None => stack.interfaces().into_iter().next(),
+    }
+    .ok_or(Error::NoDevice)
+}
+
 /// Give `config`'s interface on `stack` its address, bring it up and add
 /// the default route through the gateway (Linux's `ic_setup_if` and
 /// `ic_setup_routes`). The interface it configured.
 pub fn apply(stack: &Stack, config: &Static) -> Result<Arc<Interface>, Error> {
-    let interface = match &config.device {
-        Some(name) => stack.interface(name),
-        None => stack.interfaces().into_iter().next(),
-    }
-    .ok_or(Error::NoDevice)?;
+    let interface = interface(stack, config)?;
     let prefix = match config.netmask {
         Some(mask) => prefix_of(mask),
         None => class_prefix(config.address),
@@ -210,11 +274,11 @@ mod tests {
         assert_eq!(parse("off"), Config::Off);
         assert_eq!(parse("none"), Config::Off);
         assert_eq!(parse(""), Config::Off);
-        assert_eq!(parse("dhcp"), Config::Dynamic("dhcp".into()));
-        assert_eq!(parse("on"), Config::Dynamic("on".into()));
-        assert_eq!(parse("::::::dhcp"), Config::Dynamic("dhcp".into()));
+        assert_eq!(parse("dhcp"), dynamic("dhcp", None));
+        assert_eq!(parse("on"), dynamic("on", None));
+        assert_eq!(parse("::::::dhcp"), dynamic("dhcp", None));
         assert_eq!(parse(":::::eth0:off"), Config::Off);
-        assert_eq!(parse(":::::eth0"), Config::Dynamic("any".into()));
+        assert_eq!(parse(":::::eth0"), dynamic("any", Some("eth0")));
         assert_eq!(
             parse("10.0.2.15:10.0.2.4:10.0.2.2:255.255.255.0:box.example.org:eth0:off:10.0.2.3"),
             Config::Static(Static {
@@ -239,7 +303,55 @@ mod tests {
             Config::Static(fixed([192, 168, 1, 9]))
         );
         assert_eq!(parse("1.2.3:::::eth0:off"), Config::Off);
-        assert_eq!(parse("1.2.3.4.5"), Config::Dynamic("any".into()));
+        assert_eq!(parse("1.2.3.4.5"), dynamic("any", None));
+    }
+
+    fn dynamic(protocol: &str, device: Option<&str>) -> Config {
+        Config::Dynamic(Dynamic {
+            protocol: protocol.into(),
+            given: Static {
+                device: device.map(Into::into),
+                ..Static::default()
+            },
+        })
+    }
+
+    #[test]
+    fn a_lease_fills_in_what_was_not_given() {
+        let Config::Dynamic(dynamic) = parse("::::box:eth0:dhcp") else {
+            panic!("a dynamic configuration");
+        };
+        assert!(dynamic.is_dhcp());
+        let lease = Lease {
+            address: [10, 0, 0, 7],
+            netmask: Some([255, 255, 255, 0]),
+            nameservers: alloc::vec![[10, 0, 0, 1], [10, 0, 0, 2]],
+            hostname: Some("theirs".into()),
+            domain: Some("lan".into()),
+            server: [10, 0, 0, 1],
+            ..Lease::default()
+        };
+        let config = dynamic.with(lease);
+        assert_eq!(config.hostname.as_deref(), Some("box"));
+        assert_eq!(config.device.as_deref(), Some("eth0"));
+        assert_eq!(config.address, [10, 0, 0, 7]);
+        assert_eq!(
+            summary(Some("DHCP"), &config),
+            "#PROTO: DHCP\ndomain lan\nnameserver 10.0.0.1\nnameserver 10.0.0.2\n\
+             bootserver 10.0.0.1\n"
+        );
+        assert_eq!(summary(None, &Static::default()), "#MANUAL\n");
+        for (value, dhcp) in [
+            ("on", true),
+            ("dhcp4", true),
+            ("bootp", false),
+            ("both", false),
+        ] {
+            let Config::Dynamic(dynamic) = parse(value) else {
+                panic!("a dynamic configuration");
+            };
+            assert_eq!(dynamic.is_dhcp(), dhcp, "{value}");
+        }
     }
 
     #[test]

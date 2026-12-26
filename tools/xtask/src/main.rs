@@ -766,6 +766,8 @@ fn virtio(options: &Options, device: &str) -> String {
 /// The self-test's static address on the user network, as Linux's `ip=`
 /// gives it.
 const IP_CONFIG: &str = "ip=10.0.2.15::10.0.2.2:255.255.255.0:kestrel:eth0:off";
+/// The same address from QEMU's DHCP server, for the boots from the disk.
+const DHCP_CONFIG: &str = "ip=::::kestrel:eth0:dhcp";
 
 /// QEMU's `virt` machine with a version 3 interrupt controller, loading
 /// the kernel image itself. Semihosting is how the kernel ends the run.
@@ -1082,9 +1084,12 @@ fn test(mut options: Options) -> Result<()> {
     let mut booted = Ok(());
     for (faults, marker) in boots {
         options.cmdline = Some(
-            format!("{cmdline} root=/dev/vda init={}{faults}", disk::ROOT_TEST)
-                .trim()
-                .to_string(),
+            format!(
+                "{cmdline} {DHCP_CONFIG} root=/dev/vda init={}{faults}",
+                disk::ROOT_TEST
+            )
+            .trim()
+            .to_string(),
         );
         let image = build(&options)?;
         booted = booted.and_then(|()| boot_until(&options, &image, &[ROOT_MARKER, marker]));

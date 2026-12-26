@@ -19,6 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write;
 
+use kestrel_core::sync::SpinLock;
 use kestrel_net::iface::{IfAddress, Route, class_prefix, prefix_of};
 use kestrel_net::{Interface, Stack};
 use kestrel_vfs::{Errno, Result};
@@ -46,6 +47,10 @@ pub const SIOCDELRT: u32 = 0x890c;
 
 /// The size of `struct ifreq`: a name, then a union of 24 bytes.
 pub const IFREQ_SIZE: usize = 40;
+
+/// `/proc/net/pnp`: what the kernel configured by itself at boot
+/// ([`kestrel_net::ipconfig::summary`]).
+pub static PNP: SpinLock<String> = SpinLock::new(String::new());
 
 const NAME: &[u8] = b"lo";
 const INDEX: i32 = 1;
