@@ -440,7 +440,9 @@ impl ConfigSpace<'_> {
             .expect("a bound device's function is claimed")
     }
 
+    /// The checks before every access.
     fn offset(offset: usize, width: usize) -> u16 {
+        crate::isolation::point();
         assert!(
             offset + width <= 256 && offset.is_multiple_of(width),
             "configuration space access at {offset:#x} is outside it or unaligned"

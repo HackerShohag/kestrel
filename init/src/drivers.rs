@@ -87,6 +87,8 @@ pub fn start() {
     if crate::option("driver_domains=") == Some("off") {
         kernel::isolation::domains::set_enabled(false);
     }
+    #[cfg(feature = "fault-injection")]
+    fail_drivers();
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
     // A driver that failed right at the start is being restarted.
@@ -129,6 +131,24 @@ pub fn start() {
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
     }
     late_cleanup();
+}
+
+/// `driver_faults=N`: every driver in a domain fails at about every Nth
+/// point from now on. Choose N well above the points a probe passes (over
+/// a thousand for the network card's), or no probe ends.
+#[cfg(feature = "fault-injection")]
+fn fail_drivers() {
+    use core::time::Duration;
+    let Some(period) = crate::option("driver_faults=").and_then(|n| n.parse().ok()) else {
+        return;
+    };
+    kernel::isolation::domains::set_policy(kestrel_domain::Policy {
+        deadline: Some(Duration::from_millis(500)),
+        max_restarts: usize::MAX,
+        window: Duration::from_secs(60),
+    });
+    kestrel_domain::inject::every(period);
+    kestrel_core::info!("drivers fail at about every {period}th point");
 }
 
 /// Linux's `ip=` (`net/ipv4/ipconfig.c`), once the network drivers have

@@ -53,6 +53,7 @@ use super::feature;
 use crate::dma::{Coherent, DmaAddress, DmaDevice};
 use crate::error::{EBUSY, EINVAL, EIO, ENOSPC, Result};
 use crate::irq::IrqReturn;
+use crate::isolation::{Slip, slip};
 use crate::str::CStr;
 
 /// This descriptor continues the chain in `next`.
@@ -119,6 +120,14 @@ impl Sg {
     /// All of `memory`.
     pub fn whole<T: ?Sized>(memory: &Coherent<T>) -> Result<Sg> {
         Sg::new(memory, 0, memory.size())
+    }
+
+    /// As long, and where no device has memory: for [`Slip::WildAddress`].
+    fn astray(&self) -> Sg {
+        Sg {
+            addr: 0x7000_0000,
+            len: self.len,
+        }
     }
 
     /// Its length in bytes.
@@ -604,6 +613,20 @@ impl Virtqueue {
         if total == 0 {
             return Err(EINVAL);
         }
+        // Mistakes on purpose.
+        let wild;
+        let (out, inp) = match slip() {
+            None => (out, inp),
+            Some(Slip::Forget) => return Ok(()),
+            Some(Slip::WildAddress) => {
+                wild = [out, inp]
+                    .concat()
+                    .iter()
+                    .map(Sg::astray)
+                    .collect::<Vec<_>>();
+                wild.split_at(out.len())
+            }
+        };
         let mut state = self.0.state.lock();
         // If the device supports indirect descriptor tables, and we have
         // multiple buffers, then go indirect.

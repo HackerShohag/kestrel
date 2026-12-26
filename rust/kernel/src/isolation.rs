@@ -32,9 +32,24 @@ use crate::error::{ENOMEM, Result};
 pub mod domains;
 
 #[cfg(target_os = "none")]
-pub use kestrel_core::recover::outside;
-#[cfg(target_os = "none")]
 pub use kestrel_domain::Life;
+#[cfg(target_os = "none")]
+pub(crate) use kestrel_domain::inject::{Slip, point, slip};
+
+/// Run `action` as the kernel, on behalf of the driver whose code calls
+/// this ([`kestrel_core::recover::outside`]); from the kernel's own code,
+/// just run it.
+///
+/// What it returns is lost if the driver fails right then. An object that
+/// has to be given back is therefore put into the driver's life inside
+/// ([`Owned::make`]).
+#[cfg(target_os = "none")]
+pub fn outside<R>(action: impl FnOnce() -> R) -> R {
+    point();
+    let result = kestrel_core::recover::outside(action);
+    point();
+    result
+}
 
 /// The host has no domains: nothing is ever in a life.
 #[cfg(not(target_os = "none"))]
@@ -95,6 +110,23 @@ mod host {
         }
     }
 
+    /// See `kestrel_domain::inject::Slip`.
+    #[allow(dead_code)]
+    pub enum Slip {
+        WildAddress,
+        Forget,
+    }
+
+    /// Nothing fails on purpose.
+    #[inline(always)]
+    pub fn point() {}
+
+    /// No mistakes on purpose.
+    #[inline(always)]
+    pub fn slip() -> Option<Slip> {
+        None
+    }
+
     /// Run `action`: everything is outside.
     pub fn outside<R>(action: impl FnOnce() -> R) -> R {
         action()
@@ -105,6 +137,8 @@ mod host {
 use host::Kept;
 #[cfg(not(target_os = "none"))]
 pub use host::{Life, outside};
+#[cfg(not(target_os = "none"))]
+pub(crate) use host::{Slip, point, slip};
 #[cfg(target_os = "none")]
 use kestrel_domain::Kept;
 

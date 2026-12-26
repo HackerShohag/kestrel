@@ -114,6 +114,7 @@ impl Arch {
         }
     }
 }
+
 const PASS_MARKER: &str = "KESTREL-SELFTEST: PASS";
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// First line the loader prints.
@@ -139,6 +140,8 @@ struct Options {
     selftest: bool,
     /// Whether the USB debug console is built in (`CONFIG_USB_CONSOLE`).
     usb_console: bool,
+    /// Features of the kernel's crates that the configuration turns on.
+    features: Vec<&'static str>,
     smp: u32,
     memory_mib: u32,
     kvm: bool,
@@ -305,6 +308,7 @@ impl Default for Options {
             config_file: None,
             selftest: true,
             usb_console: false,
+            features: Vec::new(),
             smp: 4,
             memory_mib: 512,
             kvm: false,
@@ -366,6 +370,11 @@ fn configure(root: &Path, options: &mut Options) -> Result<()> {
     options.release = !setup.config.enabled("DEBUG_KERNEL");
     options.selftest = setup.config.enabled("SELFTEST");
     options.usb_console = setup.config.enabled("USB_CONSOLE");
+    options.features = FEATURES
+        .iter()
+        .filter(|(option, _)| setup.config.enabled(option))
+        .map(|&(_, feature)| feature)
+        .collect();
     if options.cmdline.is_none() && !setup.config.get("CMDLINE").is_empty() {
         options.cmdline = Some(setup.config.get("CMDLINE").to_string());
     }
@@ -412,13 +421,17 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Options that crates below the kernel image need to know, whose build
+/// scripts do not read the configuration, and the image's features for them.
+const FEATURES: [(&str, &str); 1] = [("FAULT_INJECTION", "fault-injection")];
+
 fn cargo_build(
     package: &str,
     target: &str,
     release: bool,
     config_file: Option<&Path>,
 ) -> Result<()> {
-    cargo_build_with(package, target, release, config_file, &[])
+    cargo_build_with(package, target, release, config_file, &[], &[])
 }
 
 fn cargo_build_with(
@@ -427,6 +440,7 @@ fn cargo_build_with(
     release: bool,
     config_file: Option<&Path>,
     environment: &[(&str, &Path)],
+    features: &[&str],
 ) -> Result<()> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
@@ -442,6 +456,9 @@ fn cargo_build_with(
     }
     if release {
         command.arg("--release");
+    }
+    if !features.is_empty() {
+        command.args(["--features", &features.join(",")]);
     }
     let status = command
         .status()
@@ -482,6 +499,7 @@ fn build(options: &Options) -> Result<PathBuf> {
         options.release,
         options.config_file.as_deref(),
         &[("KESTREL_TIER2_IMAGE", &tier2)],
+        &options.features,
     )?;
 
     let kernel = target.join(kernel_target).join(profile).join("kestrel");
@@ -1064,7 +1082,6 @@ fn test(mut options: Options) -> Result<()> {
 /// What the script on the disk prints when it ran as init and every check
 /// held.
 const ROOT_MARKER: &str = "KESTREL-ROOT: PASS";
-
 /// Boot `image` and require that the kernel prints `marker` and stops
 /// with the success status; a firmware that stalls is given a few tries.
 fn boot_until(options: &Options, image: &Path, marker: &str) -> Result<()> {

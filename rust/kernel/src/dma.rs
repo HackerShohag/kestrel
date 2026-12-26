@@ -620,6 +620,7 @@ mod backend {
     use super::Context;
     use crate::device::{self, Bound};
     use crate::error::{EBUSY, ENODEV, ENOMEM, Error, Result};
+    use crate::isolation::point;
 
     fn error(why: IoError) -> Error {
         match why {
@@ -658,6 +659,7 @@ mod backend {
 
     impl Buffer {
         pub(super) fn new(context: Arc<Context>, size: usize) -> Result<Buffer> {
+            point();
             let buffer = context
                 .space
                 .allocate(size, true)
@@ -680,10 +682,12 @@ mod backend {
         }
 
         pub(super) fn read(&self, offset: usize, bytes: &mut [u8]) {
+            point();
             self.buffer.read(offset, bytes);
         }
 
         pub(super) fn write(&self, offset: usize, bytes: &[u8]) {
+            point();
             self.buffer.write(offset, bytes);
         }
 

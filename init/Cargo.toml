@@ -17,6 +17,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Set by xtask for `CONFIG_FAULT_INJECTION`, which the crates below cannot see.
+fault-injection = ["kestrel-domain/fault-injection"]
+
 [dependencies]
 kestrel-core.workspace = true
 kestrel-sched.workspace = true

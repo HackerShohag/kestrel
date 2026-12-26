@@ -15,6 +15,10 @@ publish.workspace = true
 test = false
 doctest = false
 
+[features]
+# `CONFIG_FAULT_INJECTION`: the points of `inject`.
+fault-injection = []
+
 [dependencies]
 kestrel-core.workspace = true
 kestrel-sched.workspace = true

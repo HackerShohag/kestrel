@@ -506,6 +506,18 @@ const TESTS: &[(&str, Test)] = &[
         driver_domains::a_disk_driver_that_fails_loses_nothing,
     ),
     (
+        "driver domains: a disk driver may fail at any point",
+        driver_domains::a_disk_driver_may_fail_at_any_point,
+    ),
+    (
+        "driver domains: a network driver may fail at any point",
+        driver_domains::a_network_driver_may_fail_at_any_point,
+    ),
+    (
+        "driver domains: mistakes that only the device sees",
+        driver_domains::mistakes_that_only_the_device_sees,
+    ),
+    (
         "phy: Linux's Asix driver links a PHY up, and firmware loads",
         phy::an_asix_phy_links_up_and_firmware_loads,
     ),

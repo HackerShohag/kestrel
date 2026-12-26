@@ -17,7 +17,7 @@
 //! device's registers, interrupts and DMA memory away, and offers the
 //! function to its driver again, whose probe resets the device.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::SpinLock;
@@ -53,6 +53,12 @@ pub const POLICY: Policy = Policy {
     max_restarts: 10,
     window: Duration::from_secs(60),
 };
+
+/// What is allowed now.
+static ALLOWED: SpinLock<Policy> = SpinLock::new(POLICY);
+
+/// [`STUCK`] in milliseconds, unless a test says otherwise.
+static STUCK_MS: AtomicU64 = AtomicU64::new(STUCK.as_millis() as u64);
 
 /// Whether drivers get domains (not with `driver_domains=off` on the
 /// command line).
@@ -120,7 +126,7 @@ pub(crate) fn life_for(base: &PciBase) -> Option<Life> {
         *supervisor = Supervisor::start(PERIOD);
     }
     // Without a task to watch over it, it would fail for good.
-    supervisor.as_ref()?.watch(&own, POLICY);
+    supervisor.as_ref()?.watch(&own, policy());
     drop(supervisor);
     own.alarm_at_end();
     DOMAINS.lock().push(own.clone());
@@ -211,7 +217,8 @@ impl Supervised for DriverDomain {
             kestrel_core::warn!("{}: the driver hangs; stopping it", self.domain.name());
         }
         stopped += usize::from(self.stop_if_blocked());
-        if self.domain.is_alive() && kestrel_blk::shell::stuck(self.domain.id(), STUCK) {
+        let stuck = Duration::from_millis(STUCK_MS.load(Ordering::Relaxed));
+        if self.domain.is_alive() && kestrel_blk::shell::stuck(self.domain.id(), stuck) {
             kestrel_core::warn!(
                 "{}: a disk request does not end; stopping the driver",
                 self.domain.name()
@@ -291,6 +298,7 @@ pub fn settle() -> bool {
 /// Treat all drivers by `policy` from now on, [`POLICY`] unless a test
 /// needs another; one that was given up is tried again.
 pub fn set_policy(policy: Policy) {
+    *ALLOWED.lock() = policy;
     for own in DOMAINS.lock().iter() {
         own.given_up.store(false, Ordering::SeqCst);
     }
@@ -298,6 +306,18 @@ pub fn set_policy(policy: Policy) {
         supervisor.set_policy(policy);
         supervisor.alarm().ring();
     }
+}
+
+/// What is allowed now ([`set_policy`]).
+pub fn policy() -> Policy {
+    *ALLOWED.lock()
+}
+
+/// Take a driver to have lost a disk's request after `limit`, instead of
+/// [`STUCK`] or, with `None`, again after that: for tests.
+pub fn set_stuck(limit: Option<Duration>) {
+    let limit = limit.unwrap_or(STUCK).as_millis() as u64;
+    STUCK_MS.store(limit, Ordering::Relaxed);
 }
 
 /// What the supervisor has done so far.

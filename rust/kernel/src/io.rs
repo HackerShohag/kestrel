@@ -14,6 +14,7 @@
 //! In host tests, devices are simulated by [`fake`] regions.
 
 use crate::error::{EINVAL, Result};
+use crate::isolation::point;
 
 pub mod mem;
 pub mod poll;
@@ -164,27 +165,35 @@ impl RawIo {
     }
 
     fn read8(&self, offset: usize) -> u8 {
+        point();
         self.mem.read8(offset)
     }
     fn read16(&self, offset: usize) -> u16 {
+        point();
         self.mem.read16(offset)
     }
     fn read32(&self, offset: usize) -> u32 {
+        point();
         self.mem.read32(offset)
     }
     fn read64(&self, offset: usize) -> u64 {
+        point();
         self.mem.read64(offset)
     }
     fn write8(&self, offset: usize, value: u8) {
+        point();
         self.mem.write8(offset, value)
     }
     fn write16(&self, offset: usize, value: u16) {
+        point();
         self.mem.write16(offset, value)
     }
     fn write32(&self, offset: usize, value: u32) {
+        point();
         self.mem.write32(offset, value)
     }
     fn write64(&self, offset: usize, value: u64) {
+        point();
         self.mem.write64(offset, value)
     }
 }

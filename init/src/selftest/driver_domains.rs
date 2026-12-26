@@ -35,12 +35,24 @@ const TEST_POLICY: Policy = Policy {
     window: Duration::from_secs(60),
 };
 
-/// Puts the usual policy back.
-struct UsualPolicy;
+/// Puts back the policy that was there.
+struct UsualPolicy(Policy);
+
+impl UsualPolicy {
+    /// Allow what `policy` does until this is dropped.
+    fn replaced_by(policy: Policy) -> UsualPolicy {
+        let usual = UsualPolicy(domains::policy());
+        domains::set_policy(policy);
+        usual
+    }
+}
 
 impl Drop for UsualPolicy {
     fn drop(&mut self) {
-        domains::set_policy(domains::POLICY);
+        #[cfg(feature = "fault-injection")]
+        inject::disarm();
+        domains::set_stuck(None);
+        domains::set_policy(self.0);
     }
 }
 
@@ -77,6 +89,20 @@ fn fail(domain: &Arc<Domain>, kind: Injected, stale: &Stale) -> Result<(), Strin
     Ok(())
 }
 
+/// Fetch the test page of the host's HTTP server.
+fn fetch(server: &str) -> Result<(), String> {
+    let script = alloc::format!("wget -q -T 20 -O - http://{server}/hello; exit 3");
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", script.as_bytes()];
+    let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    check!(
+        exit == Exit::Code(3) && text == "hello from the host\n",
+        "the script ended with {:?} and {:?}",
+        exit,
+        text
+    );
+    Ok(())
+}
+
 pub fn a_network_driver_that_fails_comes_back() -> Result<(), String> {
     let Some(domain) = domain_of(0x1041) else {
         kestrel_core::kprintln!("        (no network driver in a domain; not exercised)");
@@ -89,22 +115,12 @@ pub fn a_network_driver_that_fails_comes_back() -> Result<(), String> {
     if !busybox::present() {
         return Ok(());
     }
-    let _usual = UsualPolicy;
-    domains::set_policy(TEST_POLICY);
+    let _usual = UsualPolicy::replaced_by(TEST_POLICY);
     let stale = Stale::new();
     let faults = domain.fault_count();
     for kind in Injected::ALL {
         fail(&domain, kind, &stale)?;
-        let script = alloc::format!("wget -q -T 20 -O - http://{server}/hello; exit 3");
-        let arguments: [&[u8]; 3] = [b"sh", b"-c", script.as_bytes()];
-        let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
-        check!(
-            exit == Exit::Code(3) && text == "hello from the host\n",
-            "after {:?} the script ended with {:?} and {:?}",
-            kind,
-            exit,
-            text
-        );
+        fetch(server).map_err(|why| alloc::format!("after {kind:?}: {why}"))?;
     }
     check!(
         domain.fault_count() >= faults + 5,
@@ -125,14 +141,14 @@ fn pattern(round: u32, block: u64) -> u8 {
     (round as u8).wrapping_mul(31).wrapping_add(block as u8) | 1
 }
 
-/// Write the area by `round`'s pattern, in requests of several sizes, and
-/// read it back.
-fn use_disk(disk: &Disk, round: u32) -> Result<(), String> {
+/// Write the first `area` blocks of the area by `round`'s pattern, in
+/// requests of several sizes, and read them back.
+fn use_disk(disk: &Disk, round: u32, area: u64) -> Result<(), String> {
     let error = |what: &'static str| move |error| alloc::format!("{what}: {error:?}");
     let mut pending = Vec::new();
     let mut at = 0;
-    while at < AREA {
-        let blocks = (1 + (at * 7) % 40).min(AREA - at);
+    while at < area {
+        let blocks = (1 + (at * 7) % 40).min(area - at);
         let data: Vec<u8> = (at..at + blocks)
             .flat_map(|block| core::iter::repeat_n(pattern(round, block), BLOCK_SIZE))
             .collect();
@@ -149,9 +165,9 @@ fn use_disk(disk: &Disk, round: u32) -> Result<(), String> {
     }
     disk.flush().map_err(error("a flush"))?;
     let bytes = disk
-        .read(AREA_START, AREA as usize)
+        .read(AREA_START, area as usize)
         .map_err(error("a read"))?;
-    for (block, bytes) in (0..AREA).zip(bytes.chunks(BLOCK_SIZE)) {
+    for (block, bytes) in (0..area).zip(bytes.chunks(BLOCK_SIZE)) {
         let expected = pattern(round, block);
         check!(
             bytes.iter().all(|&byte| byte == expected),
@@ -172,8 +188,7 @@ pub fn a_disk_driver_that_fails_loses_nothing() -> Result<(), String> {
         kestrel_core::kprintln!("        (no disk driver in a domain; not exercised)");
         return Ok(());
     };
-    let _usual = UsualPolicy;
-    domains::set_policy(TEST_POLICY);
+    let _usual = UsualPolicy::replaced_by(TEST_POLICY);
     let stale = Stale::new();
     let disk = Arc::new(Disk::new(entry.device));
     let replayed = || -> u64 {
@@ -192,7 +207,7 @@ pub fn a_disk_driver_that_fails_loses_nothing() -> Result<(), String> {
         kestrel_sched::spawn("disk user", move || {
             while !stop.load(Ordering::SeqCst) {
                 let round = rounds.fetch_add(1, Ordering::SeqCst);
-                if let Err(why) = use_disk(&disk, round) {
+                if let Err(why) = use_disk(&disk, round, AREA) {
                     *failed.lock() = Some(why);
                     return;
                 }
@@ -217,11 +232,165 @@ pub fn a_disk_driver_that_fails_loses_nothing() -> Result<(), String> {
         return Err(why);
     }
     // Whatever it was in the middle of, the driver works.
-    use_disk(&disk, 1000)?;
+    use_disk(&disk, 1000, AREA)?;
     kestrel_core::kprintln!(
         "        (20 faults in {} rounds; {} requests done again)",
         rounds.load(Ordering::SeqCst),
         replayed() - before
     );
+    Ok(())
+}
+
+/// The kinds of fault in the order a sweep uses them: those that a deadline
+/// ends take long, and are rarer.
+#[cfg(feature = "fault-injection")]
+const SWEEP: [Injected; 8] = [
+    Injected::Panic,
+    Injected::WildPointer,
+    Injected::OutOfMemory,
+    Injected::Hang,
+    Injected::Panic,
+    Injected::WildPointer,
+    Injected::OutOfMemory,
+    Injected::Block,
+];
+
+/// Have the driver in `domain` fail at one point after the other of what it
+/// does during `exercise`, which must work each time. `faults` of them,
+/// evenly spread, or all with `selftest.sweep=all`.
+#[cfg(feature = "fault-injection")]
+fn sweep(
+    domain: &Arc<Domain>,
+    what: &str,
+    faults: u64,
+    exercise: &dyn Fn(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    use kestrel_domain::Life;
+    // Once with a fault before measuring: caches fill up.
+    inject::arm(domain.id(), 0, Injected::Panic);
+    exercise(0)?;
+    domains::settle();
+    inject::count(domain.id());
+    exercise(1)?;
+    domains::settle();
+    let points = inject::seen();
+    check!(points > 0, "{}: the driver passed no point", what);
+    let step = match crate::option("selftest.sweep=") {
+        Some("all") => 1,
+        _ => points.div_ceil(faults).max(1),
+    };
+    let usage = || (Life::records(), kestrel_core::mm::frame::stats().free);
+    let (records, frames) = usage();
+    let start = kestrel_core::time::now();
+    let mut fired = 0;
+    for (turn, at) in (0..points).step_by(step as usize).enumerate() {
+        let kind = SWEEP[turn % SWEEP.len()];
+        inject::arm(domain.id(), at, kind);
+        exercise(turn as u32 + 2)
+            .map_err(|why| alloc::format!("{what}, {kind:?} at point {at} of {points}: {why}"))?;
+        check!(
+            domains::settle(),
+            "{}, {:?} at point {} of {}: the driver was given up",
+            what,
+            kind,
+            at,
+            points
+        );
+        fired += inject::fired();
+    }
+    inject::disarm();
+    let (records_after, frames_after) = usage();
+    kestrel_core::kprintln!(
+        "        ({what}: {fired} faults at {points} points in {} ms; {} records, {} frames gone)",
+        (kestrel_core::time::now() - start).as_millis(),
+        records_after as i64 - records as i64,
+        frames as i64 - frames_after as i64
+    );
+    check!(
+        records_after <= records,
+        "{}: {} lives left their record behind",
+        what,
+        records_after - records
+    );
+    // Caches come and go; a leak at every fault would be more.
+    check!(
+        frames_after + 512 > frames,
+        "{}: {} frames did not come back",
+        what,
+        frames - frames_after
+    );
+    Ok(())
+}
+
+/// Have the driver in `domain` start afresh.
+#[cfg(feature = "fault-injection")]
+fn start_again(domain: &Arc<Domain>) -> Result<(), String> {
+    domain.stop();
+    check!(domains::settle(), "the driver was given up");
+    Ok(())
+}
+
+/// The disk's driver fails at any point of its probe, and of what it does
+/// for a few requests.
+pub fn a_disk_driver_may_fail_at_any_point() -> Result<(), String> {
+    #[cfg(feature = "fault-injection")]
+    if let (Some(domain), Some(entry)) = (domain_of(0x1042), kestrel_blk::genhd::find("vda")) {
+        let _usual = UsualPolicy::replaced_by(TEST_POLICY);
+        let disk = Disk::new(entry.device);
+        sweep(&domain, "probe", 16, &|round| {
+            start_again(&domain)?;
+            use_disk(&disk, round, 1)
+        })?;
+        return sweep(&domain, "requests", 16, &|round| use_disk(&disk, round, 30));
+    }
+    kestrel_core::kprintln!("        (no disk driver in a domain; not exercised)");
+    Ok(())
+}
+
+/// The same for the network card's driver.
+pub fn a_network_driver_may_fail_at_any_point() -> Result<(), String> {
+    #[cfg(feature = "fault-injection")]
+    if let (Some(domain), Some(server), true) = (
+        domain_of(0x1041),
+        crate::option("selftest.http="),
+        busybox::present(),
+    ) {
+        let _usual = UsualPolicy::replaced_by(TEST_POLICY);
+        sweep(&domain, "probe", 16, &|_| start_again(&domain))?;
+        return sweep(&domain, "a download", 8, &|_| fetch(server));
+    }
+    kestrel_core::kprintln!("        (no network driver in a domain; not exercised)");
+    Ok(())
+}
+
+/// The disk's driver gives its device addresses that are not its own, which
+/// the IOMMU reports, and forgets requests, which nothing reports.
+pub fn mistakes_that_only_the_device_sees() -> Result<(), String> {
+    #[cfg(feature = "fault-injection")]
+    if let (Some(domain), Some(entry)) = (domain_of(0x1042), kestrel_blk::genhd::find("vda")) {
+        use kestrel_domain::inject::Slip;
+        let _usual = UsualPolicy::replaced_by(TEST_POLICY);
+        domains::set_stuck(Some(Duration::from_millis(300)));
+        let disk = Disk::new(entry.device);
+        for (turn, slip) in [Slip::WildAddress, Slip::Forget].into_iter().enumerate() {
+            for at in [0, 3] {
+                let generation = domain.generation();
+                inject::arm_slip(domain.id(), at, slip);
+                use_disk(&disk, (turn * 4 + at as usize) as u32, 30)
+                    .map_err(|why| alloc::format!("{slip:?} with request {at}: {why}"))?;
+                check!(domains::settle(), "{:?}: the driver was given up", slip);
+                check!(
+                    inject::fired() == 1 && domain.generation() == generation + 1,
+                    "{:?} with request {}: {} mistakes, {} restarts",
+                    slip,
+                    at,
+                    inject::fired(),
+                    domain.generation() - generation
+                );
+            }
+        }
+        return Ok(());
+    }
+    kestrel_core::kprintln!("        (no disk driver in a domain; not exercised)");
     Ok(())
 }

@@ -22,6 +22,17 @@ config LOCKUP_DETECTOR
 	  a non-maskable interrupt and prints where it is. Costs two
 	  interrupts per CPU per second, also on idle CPUs.
 
+config FAULT_INJECTION
+	bool "Make drivers fail on purpose"
+	depends on DEBUG_KERNEL
+	default y
+	help
+	  Every call of a driver in a domain of its own to the kernel or to
+	  its device becomes a point where the self-test can make the driver
+	  fail, to see that it comes back and that nobody notices. With
+	  `driver_faults=N` on the command line, drivers fail at about every
+	  Nth point all the time. Costs one comparison per call.
+
 config SELFTEST
 	bool "Run the self-test at boot"
 	default y
