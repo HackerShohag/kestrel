@@ -6,11 +6,13 @@
 //!
 //! Linux's `kernel::dma`, on Kestrel's DMA spaces. A device reaches memory
 //! only through the IOMMU, and only the [`Coherent`] allocations made for
-//! it: the first allocation for a device claims its streams (the device
-//! tree's `iommus`) from the core and points them at an IO address space
-//! of the device's own, which lives as long as an allocation does. With
-//! no IOMMU that confines the device there is no DMA (`ENODEV`), because
-//! an unconfined device reaches all of memory.
+//! it and the program's memory a request brings along
+//! ([`Request::map_data`](crate::block::mq::Request::map_data)): the first
+//! allocation for a device claims its streams (the device tree's `iommus`)
+//! from the core and points them at an IO address space of the device's
+//! own, which lives as long as an allocation does. With no IOMMU that
+//! confines the device there is no DMA (`ENODEV`), because an unconfined
+//! device reaches all of memory.
 //!
 //! Where Kestrel differs (see the crate documentation):
 //!
@@ -560,6 +562,64 @@ impl DmaDevice {
     }
 }
 
+/// Where a device finds memory that is not an allocation of its own but
+/// was mapped for one request, as
+/// [`Request::map_data`](crate::block::mq::Request::map_data) says it. Only
+/// a name: the mapping goes with the request.
+#[derive(Clone, Copy, Debug)]
+pub struct Mapped {
+    address: DmaAddress,
+    len: usize,
+}
+
+impl Mapped {
+    /// The address that the device uses for the first byte.
+    pub fn dma_address(&self) -> DmaAddress {
+        self.address
+    }
+
+    /// The size in bytes.
+    pub fn size(&self) -> usize {
+        self.len
+    }
+}
+
+/// The mapping of a program's memory for one request; the memory is the
+/// device's to use until this is dropped.
+pub(crate) struct SpanMapping(backend::Buffer);
+
+impl SpanMapping {
+    /// Map `span` for `dma`'s device, to write if `writable`.
+    pub(crate) fn new(
+        dma: &DmaDevice,
+        span: &kestrel_blk::Span,
+        writable: bool,
+    ) -> Result<SpanMapping> {
+        let buffer = backend::Buffer::map(dma.context.clone(), span, writable)?;
+        let mask = dma.dev.dma_masks().0.load(Ordering::Acquire);
+        if buffer.address() > mask || span.len() as u64 - 1 > mask - buffer.address() {
+            return Err(ENOMEM);
+        }
+        Ok(SpanMapping(buffer))
+    }
+
+    pub(crate) fn mapped(&self) -> Mapped {
+        Mapped {
+            address: self.0.address(),
+            len: self.0.size(),
+        }
+    }
+}
+
+/// Whether devices can reach a program's memory in place: if they snoop
+/// the CPU's caches, through which the program sees it.
+pub fn maps_in_place() -> bool {
+    #[cfg(target_os = "none")]
+    return kestrel_core::dma::coherent();
+    #[cfg(not(target_os = "none"))]
+    true
+}
+
 /// What a device's allocations share: its streams, claimed from the core,
 /// and the IO address space they are attached to. The device keeps a
 /// weak reference, so the claim lasts while an allocation does. A PCI
@@ -673,6 +733,23 @@ mod backend {
             })
         }
 
+        /// A program's memory instead of an allocation.
+        pub(super) fn map(
+            context: Arc<Context>,
+            span: &kestrel_blk::Span,
+            writable: bool,
+        ) -> Result<Buffer> {
+            point();
+            let buffer = context
+                .space
+                .map(span.pages(), span.offset(), span.len(), writable)
+                .map_err(error)?;
+            Ok(Buffer {
+                buffer,
+                _context: context,
+            })
+        }
+
         pub(super) fn address(&self) -> u64 {
             self.buffer.io_address()
         }
@@ -710,9 +787,10 @@ mod backend {
     use rust_alloc::vec;
 
     use super::Context;
-    use super::fake::{self, Memory};
+    use super::fake::{self, Bytes, Memory};
     use crate::device::{self, Bound};
     use crate::error::{ENODEV, ENOMEM, Result};
+    use kestrel_core::sync::SpinLock;
 
     pub(super) fn context(dev: &device::Device<Bound>) -> Result<Context> {
         let node = dev.fwnode().ok_or(ENODEV)?;
@@ -733,9 +811,27 @@ mod backend {
             if size > super::MAX_MAPPING_SIZE {
                 return Err(ENOMEM);
             }
-            let memory = fake::add(vec![0; size]);
+            let memory = fake::add(Bytes::Own(SpinLock::new(vec![0; size])));
             Ok(Buffer {
                 memory,
+                _context: context,
+            })
+        }
+
+        pub(super) fn map(
+            context: Arc<Context>,
+            span: &kestrel_blk::Span,
+            writable: bool,
+        ) -> Result<Buffer> {
+            // What the core refuses.
+            if span.is_empty() || span.len() > super::MAX_MAPPING_SIZE {
+                return Err(ENODEV);
+            }
+            if writable && !span.is_written() {
+                return Err(ENODEV);
+            }
+            Ok(Buffer {
+                memory: fake::add(Bytes::Program(span.clone(), writable)),
                 _context: context,
             })
         }
@@ -745,15 +841,15 @@ mod backend {
         }
 
         pub(super) fn size(&self) -> usize {
-            self.memory.bytes.lock().len()
+            self.memory.bytes.len()
         }
 
         pub(super) fn read(&self, offset: usize, bytes: &mut [u8]) {
-            bytes.copy_from_slice(&self.memory.bytes.lock()[offset..offset + bytes.len()]);
+            self.memory.bytes.read(offset, bytes);
         }
 
         pub(super) fn write(&self, offset: usize, bytes: &[u8]) {
-            self.memory.bytes.lock()[offset..offset + bytes.len()].copy_from_slice(bytes);
+            self.memory.bytes.write(offset, bytes);
         }
     }
 
@@ -773,10 +869,47 @@ pub mod fake {
     use rust_alloc::sync::Arc;
     use rust_alloc::vec::Vec;
 
-    /// One allocation as the device sees it.
+    /// One allocation or mapping as the device sees it.
     pub(super) struct Memory {
         pub(super) address: u64,
-        pub(super) bytes: SpinLock<Vec<u8>>,
+        pub(super) bytes: Bytes,
+    }
+
+    pub(super) enum Bytes {
+        Own(SpinLock<Vec<u8>>),
+        /// A program's memory, and whether the device may write it.
+        Program(kestrel_blk::Span, bool),
+    }
+
+    impl Bytes {
+        pub(super) fn len(&self) -> usize {
+            match self {
+                Bytes::Own(bytes) => bytes.lock().len(),
+                Bytes::Program(span, _) => span.len(),
+            }
+        }
+
+        pub(super) fn read(&self, offset: usize, out: &mut [u8]) {
+            match self {
+                Bytes::Own(bytes) => {
+                    out.copy_from_slice(&bytes.lock()[offset..offset + out.len()]);
+                }
+                Bytes::Program(span, _) => span.read(offset, out),
+            }
+        }
+
+        pub(super) fn write(&self, offset: usize, data: &[u8]) {
+            match self {
+                Bytes::Own(bytes) => {
+                    bytes.lock()[offset..offset + data.len()].copy_from_slice(data);
+                }
+                Bytes::Program(span, _) => span.write(offset, data),
+            }
+        }
+
+        fn is_writable(&self) -> bool {
+            !matches!(self, Bytes::Program(_, false))
+        }
     }
 
     static MEMORY: SpinLock<Vec<Arc<Memory>>> = SpinLock::new(Vec::new());
@@ -789,12 +922,19 @@ pub mod fake {
         MADE.load(Ordering::Relaxed)
     }
 
-    pub(super) fn add(bytes: Vec<u8>) -> Arc<Memory> {
+    /// How many of the mappings are of a program's memory, for tests of
+    /// drivers that map it.
+    pub fn mapped_in_place() -> usize {
+        let in_place = |memory: &&Arc<Memory>| matches!(memory.bytes, Bytes::Program(..));
+        MEMORY.lock().iter().filter(in_place).count()
+    }
+
+    pub(super) fn add(bytes: Bytes) -> Arc<Memory> {
         MADE.fetch_add(1, Ordering::Relaxed);
         let pages = bytes.len().div_ceil(4096) as u64 + 1;
         let memory = Arc::new(Memory {
             address: NEXT.fetch_add(pages * 4096, Ordering::Relaxed),
-            bytes: SpinLock::new(bytes),
+            bytes,
         });
         MEMORY.lock().push(memory.clone());
         memory
@@ -808,8 +948,7 @@ pub mod fake {
         let memory = MEMORY.lock();
         memory.iter().find_map(|memory| {
             let offset = usize::try_from(address.checked_sub(memory.address)?).ok()?;
-            (offset.checked_add(len)? <= memory.bytes.lock().len())
-                .then(|| (memory.clone(), offset))
+            (offset.checked_add(len)? <= memory.bytes.len()).then(|| (memory.clone(), offset))
         })
     }
 
@@ -817,8 +956,9 @@ pub mod fake {
     /// holds all of it (the IOMMU would block the request).
     pub fn device_read(address: u64, len: usize) -> Option<Vec<u8>> {
         let (memory, offset) = find(address, len)?;
-        let bytes = memory.bytes.lock();
-        Some(bytes[offset..offset + len].to_vec())
+        let mut bytes = rust_alloc::vec![0; len];
+        memory.bytes.read(offset, &mut bytes);
+        Some(bytes)
     }
 
     /// The device writes `bytes` at `address`; `false` if no allocation
@@ -827,7 +967,10 @@ pub mod fake {
         let Some((memory, offset)) = find(address, bytes.len()) else {
             return false;
         };
-        memory.bytes.lock()[offset..offset + bytes.len()].copy_from_slice(bytes);
+        if !memory.bytes.is_writable() {
+            return false;
+        }
+        memory.bytes.write(offset, bytes);
         true
     }
 }

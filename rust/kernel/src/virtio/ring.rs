@@ -50,7 +50,7 @@ use rust_alloc::vec;
 use rust_alloc::vec::Vec;
 
 use super::feature;
-use crate::dma::{Coherent, DmaAddress, DmaDevice};
+use crate::dma::{Coherent, DmaAddress, DmaDevice, Mapped};
 use crate::error::{EBUSY, EINVAL, EIO, ENOSPC, Result};
 use crate::irq::IrqReturn;
 use crate::isolation::{Slip, slip};
@@ -113,6 +113,20 @@ impl Sg {
         }
         Ok(Sg {
             addr: memory.dma_address() + offset as u64,
+            len: u32::try_from(len).map_err(|_| EINVAL)?,
+        })
+    }
+
+    /// `len` bytes from byte `offset` of a request's data, where
+    /// [`Request::map_data`](crate::block::mq::Request::map_data) mapped
+    /// it. `EINVAL` as [`Sg::new`].
+    pub fn mapped(data: &Mapped, offset: usize, len: usize) -> Result<Sg> {
+        let end = offset.checked_add(len).ok_or(EINVAL)?;
+        if len == 0 || end > data.size() {
+            return Err(EINVAL);
+        }
+        Ok(Sg {
+            addr: data.dma_address() + offset as u64,
             len: u32::try_from(len).map_err(|_| EINVAL)?,
         })
     }

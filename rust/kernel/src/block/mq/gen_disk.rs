@@ -64,6 +64,7 @@ pub struct GenDiskBuilder {
     max_hw_sectors: u32,
     max_segments: u32,
     max_segment_size: u32,
+    max_mapped_size: usize,
     max_hw_discard_sectors: u32,
     discard_granularity: u32,
     max_write_zeroes_sectors: u32,
@@ -81,6 +82,7 @@ impl Default for GenDiskBuilder {
             max_hw_sectors: 0,
             max_segments: 0,
             max_segment_size: 0,
+            max_mapped_size: 0,
             max_hw_discard_sectors: 0,
             discard_granularity: 0,
             max_write_zeroes_sectors: 0,
@@ -169,6 +171,15 @@ impl GenDiskBuilder {
         self
     }
 
+    /// The driver maps the data of a request where it is
+    /// ([`Request::map_data`]), as long as that is at most `bytes`
+    /// (Kestrel's, as every driver of Linux's does that). 0, the default,
+    /// if it copies, and then all its requests bring their data along.
+    pub fn max_mapped_size(mut self, bytes: usize) -> GenDiskBuilder {
+        self.max_mapped_size = bytes;
+        self
+    }
+
     /// The most sectors the hardware discards in one request (Kestrel's,
     /// for Linux's `queue_limits.max_hw_discard_sectors`; 0, the default,
     /// for no discards).
@@ -226,7 +237,13 @@ impl GenDiskBuilder {
                 self.max_segments,
                 self.logical_block_size,
             ),
-            max_blocks_in_place: 0,
+            // The IOMMU makes one segment of the pages, but requests are
+            // split as Linux's are.
+            max_blocks_in_place: (self.max_mapped_size / BLOCK_SIZE).min(max_pages(
+                u32::MAX,
+                self.max_segments,
+                self.logical_block_size,
+            )),
             read_only: self.read_only,
             write_cache: self.write_cache,
             max_discard_sectors: self.max_hw_discard_sectors,
@@ -329,7 +346,14 @@ impl<T: Operations + 'static> Queue<T> {
         // There is one, unless another disk shares them: the block layer
         // has no more requests on a queue than that has tags.
         let tag = tags.get();
-        let shared = Shared::new(what, parcel.data, queue as u32, tags, tag, ticket);
+        let shared = Shared::new(
+            what,
+            (parcel.data, parcel.span),
+            queue as u32,
+            tags,
+            tag,
+            ticket,
+        );
         let rq = Request::<T>::new(shared.clone());
         match T::queue_rq(T::QueueData::borrow(&self.queue_data), rq, true) {
             Ok(()) => {

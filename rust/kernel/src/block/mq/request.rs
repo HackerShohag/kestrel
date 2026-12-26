@@ -9,11 +9,12 @@ use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
 
 use kestrel_blk::shell::Ticket;
-use kestrel_blk::{Data, Memory};
+use kestrel_blk::{Data, Memory, Span};
 use kestrel_core::exchange::View;
 
 use super::Operations;
 use super::tag_set::Tags;
+use crate::dma::{DmaDevice, Mapped, SpanMapping};
 use crate::error::Result;
 use crate::error::code::{EINVAL, EIO};
 use crate::isolation::{is_isolated, outside};
@@ -60,6 +61,10 @@ pub(crate) struct Shared {
     tags: Arc<Tags>,
     /// What to write.
     write: Option<View<Vec<u8>>>,
+    /// Where the data is instead, if it is to be moved in place.
+    span: Option<View<Span>>,
+    /// The device's way to `span`, once the driver asked for one.
+    mapping: SpinLock<Option<SpanMapping>>,
     /// What was read, if the driver copies it.
     filled: SpinLock<Vec<u8>>,
     /// What was read, if the driver lends it, and where it starts.
@@ -70,10 +75,11 @@ pub(crate) struct Shared {
 
 impl Shared {
     #[allow(clippy::too_many_arguments)]
-    /// A request of `bytes` bytes, moving `write` if it is a write.
+    /// A request of `bytes` bytes, moving `write` if it is a write, or
+    /// what is or is to be in `span`.
     pub(crate) fn new(
         (op, sector, bytes, nounmap): (ReqOp, u64, u32, bool),
-        write: Option<View<Vec<u8>>>,
+        (write, span): (Option<View<Vec<u8>>>, Option<View<Span>>),
         hw_queue: u32,
         tags: Arc<Tags>,
         tag: u32,
@@ -88,6 +94,8 @@ impl Shared {
             tag,
             tags,
             write,
+            span,
+            mapping: SpinLock::__new(None),
             filled: SpinLock::__new(Vec::new()),
             lent: SpinLock::__new(None),
             ticket,
@@ -134,8 +142,22 @@ impl Shared {
         // request has ended.
         self.tags.put(self.tag);
         let result = result.map_err(crate::scsi::to_errno);
+        // Before the submitter hears of it: the device must not reach the
+        // program's memory any more when that has it back.
+        let mapping = self.mapping.lock().take();
+        let in_place = mapping.is_some();
+        drop(mapping);
         let lent = self.lent.lock().take();
-        let filled = core::mem::take(&mut *self.filled.lock());
+        let mut filled = core::mem::take(&mut *self.filled.lock());
+        if self.span.is_some()
+            && !in_place
+            && self.op == ReqOp::Read
+            && lent.is_none()
+            && filled.is_empty()
+        {
+            // The driver put nothing anywhere: zeros, as for any read.
+            filled = rust_alloc::vec![0; self.bytes as usize];
+        }
         if is_isolated() {
             #[cfg(target_os = "none")]
             if result.is_err() {
@@ -325,8 +347,34 @@ impl<T: Operations> Request<T> {
     /// Run `action` on the data of a write, [`bytes`](Request::bytes)
     /// long. `EIO` if the request has none, or has ended.
     pub fn with_data<R>(&self, action: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        if let (ReqOp::Write, Some(span)) = (self.op(), &self.shared().span) {
+            let mut bytes = rust_alloc::vec![0; self.bytes() as usize];
+            span.try_with(|span| span.read(0, &mut bytes)).ok_or(EIO)?;
+            return Ok(action(&bytes));
+        }
         let write = self.shared().write.as_ref().ok_or(EIO)?;
         write.try_with(|data| action(data)).ok_or(EIO)
+    }
+
+    /// Map the request's data for `dma`'s device where it is, in a
+    /// program's memory, if it is there (what `blk_rq_map_sg` and
+    /// `dma_map_sg` do in Linux; Kestrel's IOMMU makes one range of it).
+    /// The mapping ends with the request. `None` if the data has to be
+    /// copied: it is not in place ([`GenDiskBuilder::max_mapped_size`]
+    /// says who gets such requests), or cannot be mapped now.
+    ///
+    /// [`GenDiskBuilder::max_mapped_size`]: super::GenDiskBuilder::max_mapped_size
+    pub fn map_data(&self, dma: &DmaDevice) -> Option<Mapped> {
+        let shared = self.shared();
+        let read = self.op() == ReqOp::Read;
+        let mapping = shared
+            .span
+            .as_ref()?
+            .try_with(|span| SpanMapping::new(dma, span, read))?
+            .ok()?;
+        let mapped = mapping.mapped();
+        *shared.mapping.lock() = Some(mapping);
+        Some(mapped)
     }
 
     /// Have `action` fill the data of a read, [`bytes`](Request::bytes)
