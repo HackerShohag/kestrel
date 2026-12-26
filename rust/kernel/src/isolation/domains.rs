@@ -54,8 +54,9 @@ pub const POLICY: Policy = Policy {
     window: Duration::from_secs(60),
 };
 
-/// Whether drivers get domains (`driver_domains=on` on the command line).
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether drivers get domains (not with `driver_domains=off` on the
+/// command line).
+static ENABLED: AtomicBool = AtomicBool::new(true);
 
 static DOMAINS: SpinLock<Vec<Arc<DriverDomain>>> = SpinLock::new(Vec::new());
 

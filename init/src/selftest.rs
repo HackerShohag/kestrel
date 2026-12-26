@@ -498,6 +498,10 @@ const TESTS: &[(&str, Test)] = &[
         driver_domains::a_network_driver_that_fails_comes_back,
     ),
     (
+        "driver domains: a disk driver that fails loses nothing",
+        driver_domains::a_disk_driver_that_fails_loses_nothing,
+    ),
+    (
         "phy: Linux's Asix driver links a PHY up, and firmware loads",
         phy::an_asix_phy_links_up_and_firmware_loads,
     ),

@@ -84,11 +84,15 @@ pub fn start() {
     kernel::module::init(kestrel_virtio::MODULES);
     kernel::module::init(kestrel_block_drivers::MODULES);
     kernel::module::init(kestrel_net_drivers::MODULES);
-    if let Some(value) = crate::option("driver_domains=") {
-        kernel::isolation::domains::set_enabled(value == "on");
+    if crate::option("driver_domains=") == Some("off") {
+        kernel::isolation::domains::set_enabled(false);
     }
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
+    // A driver that failed right at the start is being restarted.
+    if !kernel::isolation::domains::settle() {
+        kestrel_core::warn!("a driver keeps failing; its device is not used");
+    }
     open_partitions_for_writes();
     // The disks found so far, as block devices under Linux's numbers;
     // those that come later (rnull's) get theirs when they come.

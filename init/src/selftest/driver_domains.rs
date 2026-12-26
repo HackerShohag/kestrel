@@ -10,9 +10,13 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use kernel::isolation::domains;
+use kestrel_blk::{BLOCK_SIZE, Disk, Operation, Request};
+use kestrel_core::sync::SpinLock;
 use kestrel_domain::inject::{self, Injected, Stale};
 use kestrel_domain::{Domain, Policy};
 use kestrel_linux::file::MemoryDevice;
@@ -106,6 +110,118 @@ pub fn a_network_driver_that_fails_comes_back() -> Result<(), String> {
         domain.fault_count() >= faults + 5,
         "only {} faults were counted",
         domain.fault_count() - faults
+    );
+    Ok(())
+}
+
+/// How much of the disk's test area (`xtask` leaves 1 MiB after the file
+/// system) a round writes: in blocks.
+const AREA: u64 = 256;
+/// Where that starts.
+const AREA_START: u64 = 67_108_864 / BLOCK_SIZE as u64;
+
+/// What round `round` writes to block `block` of the area.
+fn pattern(round: u32, block: u64) -> u8 {
+    (round as u8).wrapping_mul(31).wrapping_add(block as u8) | 1
+}
+
+/// Write the area by `round`'s pattern, in requests of several sizes, and
+/// read it back.
+fn use_disk(disk: &Disk, round: u32) -> Result<(), String> {
+    let error = |what: &'static str| move |error| alloc::format!("{what}: {error:?}");
+    let mut pending = Vec::new();
+    let mut at = 0;
+    while at < AREA {
+        let blocks = (1 + (at * 7) % 40).min(AREA - at);
+        let data: Vec<u8> = (at..at + blocks)
+            .flat_map(|block| core::iter::repeat_n(pattern(round, block), BLOCK_SIZE))
+            .collect();
+        let request = Request {
+            operation: Operation::Write,
+            block: AREA_START + at,
+            data,
+        };
+        pending.push(disk.submit(request).map_err(error("a write"))?);
+        at += blocks;
+    }
+    for done in pending {
+        done.wait().map_err(error("a write"))?;
+    }
+    disk.flush().map_err(error("a flush"))?;
+    let bytes = disk
+        .read(AREA_START, AREA as usize)
+        .map_err(error("a read"))?;
+    for (block, bytes) in (0..AREA).zip(bytes.chunks(BLOCK_SIZE)) {
+        let expected = pattern(round, block);
+        check!(
+            bytes.iter().all(|&byte| byte == expected),
+            "round {}: block {} reads as {:#x}, not {:#x}",
+            round,
+            block,
+            bytes[0],
+            expected
+        );
+    }
+    Ok(())
+}
+
+/// The disk's driver fails in every way there is while a task writes
+/// and reads the disk. No request fails and no block is wrong.
+pub fn a_disk_driver_that_fails_loses_nothing() -> Result<(), String> {
+    let (Some(domain), Some(entry)) = (domain_of(0x1042), kestrel_blk::genhd::find("vda")) else {
+        kestrel_core::kprintln!("        (no disk driver in a domain; not exercised)");
+        return Ok(());
+    };
+    let _usual = UsualPolicy;
+    domains::set_policy(TEST_POLICY);
+    let stale = Stale::new();
+    let disk = Arc::new(Disk::new(entry.device));
+    let replayed = || -> u64 {
+        kestrel_blk::shell::of(domain.id())
+            .iter()
+            .map(|shell| shell.replayed())
+            .sum()
+    };
+    let before = replayed();
+    let stop = Arc::new(AtomicBool::new(false));
+    let rounds = Arc::new(AtomicU32::new(0));
+    let failed: Arc<SpinLock<Option<String>>> = Arc::new(SpinLock::new(None));
+    let user = {
+        let (disk, stop, rounds, failed) =
+            (disk.clone(), stop.clone(), rounds.clone(), failed.clone());
+        kestrel_sched::spawn("disk user", move || {
+            while !stop.load(Ordering::SeqCst) {
+                let round = rounds.fetch_add(1, Ordering::SeqCst);
+                if let Err(why) = use_disk(&disk, round) {
+                    *failed.lock() = Some(why);
+                    return;
+                }
+            }
+        })
+        .ok_or("out of memory")?
+    };
+    let result = (|| -> Result<(), String> {
+        for turn in 0..4 {
+            for kind in Injected::ALL {
+                // At another moment of what the disk is doing each time.
+                kestrel_sched::sleep(Duration::from_micros(1300 * (turn + 1)));
+                fail(&domain, kind, &stale)?;
+            }
+        }
+        Ok(())
+    })();
+    stop.store(true, Ordering::SeqCst);
+    user.join();
+    result?;
+    if let Some(why) = failed.lock().take() {
+        return Err(why);
+    }
+    // Whatever it was in the middle of, the driver works.
+    use_disk(&disk, 1000)?;
+    kestrel_core::kprintln!(
+        "        (20 faults in {} rounds; {} requests done again)",
+        rounds.load(Ordering::SeqCst),
+        replayed() - before
     );
     Ok(())
 }
