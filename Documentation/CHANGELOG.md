@@ -109,6 +109,24 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-26: milestone 5.16, the virtio drivers in supervised domains
+
+- The driver of every PCI virtio device runs in a Tier 1 domain of its own: its code, bus binding, queues and handlers live in the domain's heap, its device reaches only the memory it was given. When the driver panics, touches memory that is not there, runs out of memory, hangs, waits for ever, or lets its device go astray, the supervisor waits until the last call has left, takes the device's registers, interrupts and DMA memory away and offers the function to its driver again, whose probe resets the device. `driver_domains=off` on the command line runs the drivers in the kernel proper as before.
+- Nobody else notices. A disk (`kestrel_blk::shell`) keeps every request with its data until its driver has finished it, and gives what a failed driver left to the next one; a request that five drivers in a row did not survive fails with `EIO`. A network interface keeps its name, addresses and routes and has no carrier meanwhile; TCP repeats what was lost.
+- What it is built on: `Life` (`kestrel-domain`), the name of one incarnation of a domain, through which the kernel enters a driver again and again and which refuses once the driver has failed; `recover::outside`, for services of the kernel that a driver calls and that are finished even when it is being stopped; `isolation` in `kestrel-rfl`, where the two sides of a driver meet; leases of DMA memory, so that data a disk has read outlives the driver that read it.
+- Fault injection (`CONFIG_FAULT_INJECTION`, on in debug builds): every call of a driver to the kernel or its device is a numbered point, and the self-test makes the disk's and the network card's drivers fail at one after the other, in turn by each kind of fault, while they are used and while they start. Mistakes only the device sees (a wrong address in a descriptor, a request never passed on) are tried as well. `selftest.sweep=all` tries every point, `driver_faults=N` makes drivers fail all the time, and `cargo xtask test` boots once more from a disk whose driver does, with a script that writes, copies and compares files. `--timeout SECONDS` gives test boots more time.
+- What the injected faults brought to light, all fixed:
+  - A call stopped from outside at the very moment it began or returned went back to a stack frame that was not there yet or not any more, and the kernel went on with whatever lay there. This was in the core since Stage 3. And a stop that ended a call inside the call that was meant did not end that one.
+  - A driver that blocked with a lock of its own held brought down the kernel, not only itself.
+  - A probe that hung hung the supervisor, and with it the recovery of every other driver.
+  - A driver that failed right after its probe stayed on the bus as bound, for ever.
+  - Kernel objects made for a driver were lost if it failed before it had stored them.
+  - Closing a socket ran the network driver under the spin lock of the process's file table.
+- Routes of an interface stay while it has no carrier, as on Linux; `connect` failed with `ENETUNREACH` before.
+- A complete sweep (`selftest.sweep=all`): 2090 faults on x86 and 1828 on AArch64, every one recovered, with no request lost and no life's record left behind.
+- `cargo xtask difftrace` still finds no difference to Linux on x86 with KVM, with split and with packed rings, and on AArch64.
+- The domains cost nothing that can be measured: `cargo xtask bench --arch x86 --kvm --release`, now with `--cmdline driver_domains=on` or `off` for Kestrel, three runs of each in turn, the best in MB/s with domains, without, and of Linux in the same session: disk reads of 1 MiB 1053, 1078 and 1255, of 4 KiB 50, 49 and 26; disk writes of 1 MiB 336, 325 and 337, of 4 KiB 43, 36 and 24; TCP receive 236, 237 and 214, send 96, 96 and 38. The host was slower than for 5.15's numbers, and single runs varied by up to a third, those of 1 MiB disk transfers by more.
+
 #### 2026-12-25: milestone 5.15, the virtio drivers traced against Linux's, and benchmarks
 
 - `cargo xtask difftrace --arch x86|arm64 [--kvm] [--packed]` builds Linux 7.3.5 with its C virtio drivers, boots it and Kestrel on the same QEMU machine with the same BusyBox workload (disk reads, writes, a flush, discards and zeroing, ARP, ping, TCP, receive modes, a new hardware address), has QEMU trace what the devices see and compares the two: each driver's register session with its device, the features offered and taken, the disk requests, the frames, the card's receive filter and what the workload printed. It fails if anything differs. The traces match on x86 (with KVM) and on AArch64, with split rings and with packed ones.
