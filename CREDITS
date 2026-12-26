@@ -332,4 +332,18 @@ E: balbi@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget
 D: rust/kernel/src/usb/gadget.rs is translated in part from Linux 7.3.5's
 D: drivers/usb/gadget/udc/core.c (Copyright (C) 2010 Texas Instruments) and
-D: epautoconf.c (Copyright (C) 2004 David Brownell).
+D: epautoconf.c (Copyright (C) 2004 David Brownell), and
+D: drivers/usb/gadget/src/composite.rs from drivers/usb/gadget/composite.c
+D: (Copyright (C) 2006-2008 David Brownell).
+
+N: Al Borchers, David Brownell, Nokia, Samsung (Michal Nazarewicz) and the other authors of Linux's USB gadget serial driver
+E: alborchers@steinerpoint.com
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget/function/u_serial.c
+D: drivers/usb/gadget/src/u_serial.rs, f_acm.rs and serial.rs are
+D: translated in part from Linux 7.3.5's
+D: drivers/usb/gadget/function/u_serial.c, function/f_acm.c and
+D: legacy/serial.c. Copyright (C) 2003 Al Borchers; Copyright (C) 2008
+D: David Brownell; Copyright (C) 2008 Nokia Corporation; Copyright (C)
+D: 2009 Samsung Electronics; u_serial.c borrows from usbserial.c,
+D: Copyright (C) 1999 - 2002 Greg Kroah-Hartman, Copyright (C) 2000 Peter
+D: Berger, Copyright (C) 2000 Al Borchers.

@@ -82,6 +82,7 @@ check:
 	cargo test -p kestrel-virtio
 	cargo test -p kestrel-block-drivers
 	cargo test -p kestrel-net-drivers
+	cargo test -p kestrel-usb-gadget
 	cargo test -p xtask
 
 clean:

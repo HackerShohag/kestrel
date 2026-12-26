@@ -248,6 +248,7 @@ drivers/
   ufs/                  kestrel-ufs: UFS host controllers (the core, PCI glue for QEMU, platform glue, Qualcomm's)
   thermal/qcom/         kestrel-qcom-thermal: Qualcomm temperature sensors (TSENS v2)
   cpufreq/              kestrel-cpufreq: CPU frequency drivers (Qualcomm CPUFreq HW; Linux's Rust cpufreq-dt as a test)
+  usb/gadget/           kestrel-usb-gadget: USB gadget drivers (composite devices, the CDC-ACM serial function, g_serial)
   video/fbdev/          kestrel-fbdev: framebuffer drivers (simple-framebuffer's clocks, supplies and power domains)
   virtio/               kestrel-virtio: virtio transports (the modern PCI transport)
   block/                kestrel-block-drivers: block drivers (virtio-blk; Linux's Rust rnull, unchanged)
@@ -564,6 +565,17 @@ UFS storage, translated from Linux 7.3.5 onto `kestrel-rfl` in part:
 `init/src/drivers.rs` starts both after the other drivers, then offers the PCI functions to `kernel::pci`'s drivers (`pci::BUS.populate()`), which is when QEMU's controller binds.
 
 The host tests (`cargo test -p kestrel-ufs -p kestrel-qcom-phy`) run the drivers against a simulated UFSHCI with a device behind it, and a simulated PHY, on the fake I/O, DMA and interrupts of `kestrel-rfl`. `cargo xtask test` gives both QEMU machines a UFS controller with a GPT disk (`tools/xtask/src/gpt.rs`): `kestrel-data` holds a known pattern, `kestrel-scratch` is written and read back by the self-test. On the phone the self-test checks that every logical unit is read-only, reads it and finds its partitions. One partition of a read-only host may still be written: `scsi::sd::allow_partition_writes(label)` opens the partition with that GPT label (exactly one, on an `sd` disk) for writes, the unit gets a write window (`ScsiDevice::allow_writes`) through which the midlayer passes WRITE(10)/(16) commands that lie wholly inside it and SYNCHRONIZE CACHE (`allowed_in_windows`), and the disk tells the block layer which ranges it takes (`Device::writable`). `init` opens what `rw_partitions=NAME,...` names, and only `userdata`, which the phone's boot loader recreates (`fastboot -w`); with it the phone's self-test writes three blocks of `userdata`, reads them back through the partition and the whole disk and restores them.
+
+### drivers/usb/gadget (kestrel-usb-gadget)
+
+What a machine is to the USB host it is plugged into, translated from Linux's `drivers/usb/gadget` onto `kernel::usb::gadget`:
+
+- `composite` (`composite.c`): devices put together from functions: descriptors, strings, configurations and the standard control requests. A function answers its control requests with `Setup::Reply` or `Setup::Receive`.
+- `f_acm` (`function/f_acm.c`): the CDC-ACM serial function, which Linux, Windows and macOS drive without a driver of their own.
+- `u_serial` (`function/u_serial.c`): what serial functions share: the ports `ttyGS0` and up, serial ports of `kernel::serial`. The host is made to wait while nobody reads.
+- `serial` (`legacy/serial.c`): `g_serial`, a device that is one or more serial ports (0525:a4a7).
+
+`cargo test -p kestrel-usb-gadget` runs them against the simulated controller of `kernel::usb::gadget::fake`.
 
 ### drivers/virtio (kestrel-virtio)
 

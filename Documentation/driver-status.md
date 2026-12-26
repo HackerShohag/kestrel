@@ -43,7 +43,8 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | virtio | `kernel::virtio` (Kestrel's, shaped like Linux's C virtio API: the bus, drivers, feature negotiation, configuration reads) and `kernel::virtio::ring` (the split ring, translated from `virtio_ring.c`) | 5.12, 5.15 | done, drives QEMU's virtio-rng in the self-test. Only virtio 1.0 devices behind the IOMMU. Split and packed rings, indirect descriptors, one queue reset alone, shutdown before the machine goes down (5.15) |
 | Block (multi-queue) API of `kestrel-rfl` | For `rnull` and later NVMe: `kernel::block::mq` (Linux's Rust API on `kestrel-blk`), with `kernel::configfs` and `module!` for `rnull` | 5.13 | done: virtio-blk and Linux's `rnull` run on it |
 | Network PHY API | For Linux's Rust PHY drivers: `kernel::net::phy` on a translation of phylib's generic code, Kestrel's MDIO bus side | 5.14 | done, in host tests and the self-test (no machine of ours has an MDIO bus). Left out: EEE, BASE-T1, master/slave, cable tests, paged access, PHY interrupts, SFP |
-| USB stack, gadget, Type-C | The phone's USB, which replaces the USB console in the core | after 5.16 | later |
+| USB gadget | `kernel::usb::gadget` (Kestrel's, shaped like Linux's C gadget API: controllers, endpoints, owned requests, gadget drivers) and `kestrel-usb-gadget` (composite devices, CDC-ACM, `g_serial`, translated from `drivers/usb/gadget`) | 5.17 | done, in host tests. Left out: streams, isochronous endpoints, scatter lists, SuperSpeed, OTG, OS descriptors, configfs and sysfs files, the other functions |
+| USB host stack, Type-C | Devices plugged into the phone, and its port's role | after 5.17 | later |
 | DRM/KMS | Display, and the GPU drivers (Nova, Tyr) | after 5.16 | later |
 
 ## OnePlus 6 (SDM845): boots, usable from a shell

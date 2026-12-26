@@ -395,6 +395,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-usb-gadget"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-usr-linux-test"
 version = "0.1.0"
 
