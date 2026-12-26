@@ -42,7 +42,7 @@ use crate::exchange::{Loaned, View};
 use crate::io::{Claim, IoError};
 use crate::mm::iova::Ranges;
 use crate::mm::pinned::PinnedPages;
-use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, kspace, phys_to_virt};
+use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, kspace, phys_to_virt, shared};
 use crate::pci::PciFunction;
 pub use crate::streams::Stream;
 use crate::streams::streams_of;
@@ -263,7 +263,7 @@ impl Pages {
             // `self` keeps, and which hold no Rust object; the target is
             // inside `bytes`. The copy is opaque, so a device or a program
             // writing at the same time is not a data race in Rust's sense.
-            unsafe { crate::arch::copy_bytes(target.add(done), source as *const u8, len) }
+            unsafe { shared::read(target.add(done), source as *const u8, len) }
         });
     }
 
@@ -271,7 +271,7 @@ impl Pages {
         let source = bytes.as_ptr();
         self.pieces(offset, bytes.len(), |target, done, len| {
             // SAFETY: as in `read`, the other way round.
-            unsafe { crate::arch::copy_bytes(target as *mut u8, source.add(done), len) }
+            unsafe { shared::write(target as *mut u8, source.add(done), len) }
         });
     }
 }
@@ -865,7 +865,8 @@ impl DmaBuffer {
         bytes.copy_from_slice(&small[..len]);
     }
 
-    /// Write `bytes` at `offset`. Panics if they do not all fit or the
+    /// Write `bytes` at `offset`: an aligned number of 2, 4 or 8 bytes all
+    /// at once, as the device sees it. Panics if they do not all fit or the
     /// buffer is gone.
     pub fn write(&self, offset: usize, bytes: &[u8]) {
         check_range(offset, bytes.len(), self.len);

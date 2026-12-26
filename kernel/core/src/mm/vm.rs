@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use super::kspace::{self, DirectMap};
 use super::page_table::{MapError, Mapper, PageSize, PteFlags};
-use super::{PAGE_SIZE, frame, phys_to_virt};
+use super::{PAGE_SIZE, frame, phys_to_virt, shared};
 use crate::arch::{self, intc};
 use crate::cpu::{self, CpuLocal};
 use crate::sync::{IrqGuard, SpinLock};
@@ -194,7 +194,8 @@ impl UFrame {
         }
     }
 
-    /// Copy bytes out of the frame, starting at `offset`.
+    /// Copy bytes out of the frame, starting at `offset`: an aligned number
+    /// of 2, 4 or 8 bytes as it was at one moment.
     pub fn read_bytes(&self, offset: usize, buffer: &mut [u8]) -> Result<(), VmError> {
         Self::check(offset, buffer.len())?;
         let source = (phys_to_virt(self.0.paddr) + offset) as *const u8;
@@ -202,7 +203,7 @@ impl UFrame {
         // and mapped by the direct map; the destination is a valid slice.
         // The copy is done by an opaque instruction, so concurrent writes by
         // user code only make the copied bytes unpredictable.
-        unsafe { arch::copy_bytes(buffer.as_mut_ptr(), source, buffer.len()) };
+        unsafe { shared::read(buffer.as_mut_ptr(), source, buffer.len()) };
         Ok(())
     }
 
@@ -231,13 +232,14 @@ impl UFrame {
         Ok(word.compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst))
     }
 
-    /// Copy bytes into the frame, starting at `offset`.
+    /// Copy bytes into the frame, starting at `offset`: an aligned number of
+    /// 2, 4 or 8 bytes all at once, for whoever else looks.
     pub fn write_bytes(&self, offset: usize, data: &[u8]) -> Result<(), VmError> {
         Self::check(offset, data.len())?;
         let target = (phys_to_virt(self.0.paddr) + offset) as *mut u8;
         // SAFETY: as in `read_bytes`, with the frame as the destination. No
         // Rust reference to the frame's contents exists anywhere.
-        unsafe { arch::copy_bytes(target, data.as_ptr(), data.len()) };
+        unsafe { shared::write(target, data.as_ptr(), data.len()) };
         Ok(())
     }
 }

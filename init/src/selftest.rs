@@ -249,6 +249,10 @@ const TESTS: &[(&str, Test)] = &[
         "dma: copies arrive whole at any offset and length",
         pci::dma_copies_arrive_whole,
     ),
+    (
+        "dma: numbers are never seen half written",
+        direct::numbers_are_never_seen_half_written,
+    ),
     ("pci: a device's MSI arrives", pci::msi_arrives),
     (
         "pci: a device's legacy interrupt arrives",

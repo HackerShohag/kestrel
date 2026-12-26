@@ -9,11 +9,14 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
 
 use kestrel_core::dma::{self, DmaSpace};
 use kestrel_core::io::IoError;
 use kestrel_core::mm::PAGE_SIZE;
-use kestrel_core::mm::vm::VmPerms;
+use kestrel_core::mm::pinned::PinnedPages;
+use kestrel_core::mm::vm::{UFrame, VmPerms};
 use kestrel_core::pci::PciFunction;
 use kestrel_linux::file::MemoryDevice;
 use kestrel_linux::memory::{Memory, Protection};
@@ -111,7 +114,7 @@ pub fn a_device_moves_a_programs_pages() -> Result<(), String> {
     let registers = function.bar(0).map_err(error("BAR 0"))?;
     let requester = info.address.requester_id();
     let blocked = || {
-        wait_until(core::time::Duration::from_secs(1), || {
+        wait_until(Duration::from_secs(1), || {
             !dma::faults_of(requester).is_empty()
         })
     };
@@ -192,6 +195,86 @@ pub fn a_device_moves_a_programs_pages() -> Result<(), String> {
         bytes(&mut memory, to, len)? == alloc::vec![0; len],
         "the device wrote pages after their mapping was gone"
     );
+    Ok(())
+}
+
+/// A number of 2, 4 or 8 bytes that is written to memory shared with a device
+/// or a program is there whole or not at all, and is read as it was at one
+/// moment: a ring's index of which the device sees one byte sends it off to
+/// entries that nobody filled in.
+pub fn numbers_are_never_seen_half_written() -> Result<(), String> {
+    if kestrel_core::cpu::online_count() < 2 {
+        kestrel_core::kprintln!("        (one CPU; not exercised)");
+        return Ok(());
+    }
+    type Access = Arc<dyn Fn(&mut [u8]) + Send + Sync>;
+    let frame = UFrame::alloc_zeroed().ok_or("out of memory")?;
+    let (reads, writes) = (frame.clone(), frame.clone());
+    let program_reads: Access = Arc::new(move |bytes| reads.read_bytes(64, bytes).unwrap());
+    let program_writes: Access = Arc::new(move |bytes| writes.write_bytes(64, bytes).unwrap());
+    let mut ways = alloc::vec![(
+        "a program's memory",
+        program_writes.clone(),
+        program_reads.clone()
+    )];
+    // The same page as memory for DMA: a device, unlike another CPU, does
+    // not wait for the lock of the handle.
+    let space = DmaSpace::new().ok();
+    if let Some(space) = &space
+        && let Ok(buffer) = space.map(
+            &PinnedPages::new(alloc::vec![frame.clone()], true),
+            0,
+            PAGE_SIZE,
+            true,
+        )
+    {
+        let buffer = Arc::new(buffer);
+        let other = buffer.clone();
+        ways.push((
+            "a write for a device",
+            Arc::new(move |bytes| buffer.write(64, bytes)),
+            program_reads,
+        ));
+        ways.push((
+            "a read of what a device writes",
+            program_writes,
+            Arc::new(move |bytes| other.read(64, bytes)),
+        ));
+    }
+    for (what, write, read) in ways {
+        for size in [2, 4, 8] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (write, stopped) = (write.clone(), stop.clone());
+            write(&mut [0; 8]);
+            let writer = kestrel_sched::spawn_on(1, "writer", move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    write(&mut [0xFF; 8][..size]);
+                    write(&mut [0; 8][..size]);
+                }
+            })
+            .ok_or("out of memory")?;
+            let (read, stopped) = (read.clone(), stop.clone());
+            let torn = Arc::new(AtomicU64::new(0));
+            let found = torn.clone();
+            let reader = kestrel_sched::spawn_on(0, "reader", move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let mut bytes = [0; 8];
+                    read(&mut bytes[..size]);
+                    if bytes[..size].iter().any(|&byte| byte != bytes[0]) {
+                        found.store(u64::from_ne_bytes(bytes), Ordering::Relaxed);
+                    }
+                }
+            });
+            if reader.is_some() {
+                kestrel_sched::sleep(Duration::from_millis(30));
+            }
+            stop.store(true, Ordering::Relaxed);
+            writer.join();
+            reader.ok_or("out of memory")?.join();
+            let torn = torn.load(Ordering::Relaxed);
+            check!(torn == 0, "{what}: {size} bytes were seen as {torn:#x}");
+        }
+    }
     Ok(())
 }
 
