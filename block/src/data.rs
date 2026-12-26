@@ -29,6 +29,13 @@ pub trait Memory: Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The same memory in a form that does not depend on the driver, for a
+    /// driver that may fail while the reader has it. `None` if there is no
+    /// such form, and the data has to be copied.
+    fn lease(&self) -> Option<Arc<dyn Memory>> {
+        None
+    }
 }
 
 enum Piece {

@@ -21,4 +21,5 @@ kestrel-vfs.workspace = true
 # Waiting for a device needs the machine; the host tests use devices that
 # finish at once.
 [target.'cfg(target_os = "none")'.dependencies]
+kestrel-sched.workspace = true
 kestrel-sync.workspace = true

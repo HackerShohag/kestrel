@@ -15,6 +15,7 @@ name = "kestrel-blk"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "kestrel-sched",
  "kestrel-sync",
  "kestrel-vfs",
 ]

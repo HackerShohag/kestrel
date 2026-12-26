@@ -11,6 +11,7 @@
 //!   device's size and puts it on the queue of the CPU it is made on, so
 //!   CPUs never share a block-layer lock.
 //! - [`cache::Cache`]: the page cache, write-back, in shards.
+//! - [`shell`]: the part of a disk that outlives its driver.
 //! - [`partitions`]: partition tables (GPT), and partitions as devices.
 //! - `ramdisk::RamDisk`: a device in memory (machine only).
 //!
@@ -29,6 +30,7 @@ pub mod genhd;
 pub mod partitions;
 #[cfg(target_os = "none")]
 pub mod ramdisk;
+pub mod shell;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
