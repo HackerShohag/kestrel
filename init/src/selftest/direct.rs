@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Self-tests of direct I/O: devices that read and write a program's own
+//! pages. QEMU's `edu` device plays the device where the IOMMU matters;
+//! what `fork` and copy-on-write do to such pages is tested without one.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use kestrel_core::dma::{self, DmaSpace};
+use kestrel_core::io::IoError;
+use kestrel_core::mm::PAGE_SIZE;
+use kestrel_core::mm::vm::VmPerms;
+use kestrel_core::pci::PciFunction;
+use kestrel_linux::memory::{Memory, Protection};
+use kestrel_vfs::Errno;
+
+use super::pci::{copy, edu, find_edu, no_iommu};
+use super::wait_until;
+
+/// Where the test's program has its memory.
+const START: u64 = 0x40_0000;
+const PAGE: u64 = PAGE_SIZE as u64;
+
+fn refused(what: &'static str) -> impl Fn(Errno) -> String {
+    move |error| alloc::format!("{what}: {error:?}")
+}
+
+/// A program's memory: `pages` pages at [`START`] full of `byte`.
+fn program(pages: u64, byte: u8) -> Result<Memory, String> {
+    let mut memory = Memory::new().map_err(refused("an address space"))?;
+    memory
+        .add(
+            START,
+            START + pages * PAGE,
+            Protection::of(VmPerms::READ_WRITE),
+        )
+        .map_err(refused("a region"))?;
+    memory
+        .write(START, &alloc::vec![byte; (pages * PAGE) as usize])
+        .map_err(refused("filling it"))?;
+    Ok(memory)
+}
+
+fn bytes(memory: &mut Memory, at: u64, len: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = alloc::vec![0; len];
+    memory.read(at, &mut bytes).map_err(refused("reading"))?;
+    Ok(bytes)
+}
+
+/// A device reaches the pages it was given, wherever the bytes start in
+/// them, as it was allowed to, and only until the mapping goes; the pages
+/// last as long, whatever the program does.
+pub fn a_device_moves_a_programs_pages() -> Result<(), String> {
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    if !dma::available() {
+        return no_iommu();
+    }
+    let mut memory = program(4, 0x11)?;
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    let len = PAGE_SIZE;
+    // Across the border of two pages.
+    let to = START + PAGE + 512;
+    let pages = memory.pin(to, len, true).map_err(refused("pinning"))?;
+    if !dma::coherent() {
+        check!(
+            space.map(&pages, 512, len, true).err() == Some(IoError::Unsupported),
+            "a device that does not snoop the caches got a program's pages"
+        );
+        return Ok(());
+    }
+    let to_read = memory
+        .pin(START, len, false)
+        .map_err(refused("pinning to read"))?;
+    check!(
+        space.map(&to_read, 0, len, true).err() == Some(IoError::BadRange),
+        "pages held for reading were mapped to be written"
+    );
+    check!(
+        space.map(&pages, 512, 2 * len, true).err() == Some(IoError::BadRange),
+        "more was mapped than is held"
+    );
+    let target = space
+        .map(&pages, 512, len, true)
+        .map_err(error("mapping the pages"))?;
+    let source = space
+        .map(&to_read, 0, len, false)
+        .map_err(error("mapping pages to read"))?;
+    // Never used by the device: QEMU's VT-d applies the permissions of a
+    // translation it has cached without recording a fault.
+    let untouched = space
+        .map(&to_read, 0, len, false)
+        .map_err(error("mapping them once more"))?;
+    drop((pages, to_read));
+
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    space
+        .attach(&function)
+        .map_err(error("attaching the device"))?;
+    function
+        .set_bus_master(true)
+        .map_err(error("bus mastering"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    let requester = info.address.requester_id();
+    let blocked = || {
+        wait_until(core::time::Duration::from_secs(1), || {
+            !dma::faults_of(requester).is_empty()
+        })
+    };
+    let _ = dma::faults_of(requester);
+
+    // From the program's memory to the device and back to another place.
+    let pattern: Vec<u8> = (0..len).map(|index| (index * 7 % 251) as u8).collect();
+    memory.write(START, &pattern).map_err(refused("writing"))?;
+    check!(
+        copy(&registers, source.io_address(), edu::BUFFER, PAGE, false)
+            && copy(&registers, edu::BUFFER, target.io_address(), PAGE, true),
+        "the device did not finish copying"
+    );
+    check!(
+        bytes(&mut memory, to, len)? == pattern,
+        "the program does not see what the device wrote"
+    );
+    check!(
+        bytes(&mut memory, START + PAGE, 512)? == [0x11; 512]
+            && bytes(&mut memory, to + PAGE, 512)? == [0x11; 512],
+        "the device wrote beside what it was given"
+    );
+
+    // What it may read it may not write.
+    check!(
+        copy(&registers, edu::BUFFER, untouched.io_address(), PAGE, true) && blocked(),
+        "a write to pages mapped for reading was not reported"
+    );
+    // The device's buffer holds the pattern: something else must be in the
+    // pages to tell whether it wrote them.
+    memory
+        .write(START, &alloc::vec![0x22; len])
+        .map_err(refused("writing"))?;
+    check!(
+        copy(&registers, edu::BUFFER, untouched.io_address(), PAGE, true)
+            && copy(&registers, edu::BUFFER, source.io_address(), PAGE, true),
+        "the device did not finish"
+    );
+    check!(
+        bytes(&mut memory, START, len)? == [0x22; PAGE_SIZE],
+        "pages mapped for reading were written"
+    );
+
+    // The program unmaps the pages and gets others there: the device still
+    // has the old ones, and nobody else does.
+    memory
+        .add(
+            START + PAGE,
+            START + 3 * PAGE,
+            Protection::of(VmPerms::READ_WRITE),
+        )
+        .map_err(refused("mapping anew"))?;
+    check!(
+        copy(&registers, edu::BUFFER, target.io_address(), PAGE, true),
+        "the device did not finish"
+    );
+    check!(
+        bytes(&mut memory, to, len)? == alloc::vec![0; len],
+        "the device wrote pages it was not given"
+    );
+    let mut old = alloc::vec![0; len];
+    target.read(0, &mut old);
+    check!(old == pattern, "the pages went while the device had them");
+
+    // And after the mapping is gone it reaches nothing.
+    let pages = memory.pin(to, len, true).map_err(refused("pinning"))?;
+    let again = space
+        .map(&pages, 512, len, true)
+        .map_err(error("mapping the new pages"))?;
+    drop(pages);
+    let stale = again.io_address();
+    drop(again);
+    check!(
+        copy(&registers, edu::BUFFER, stale, PAGE, true) && blocked(),
+        "a write to pages no longer mapped was not reported"
+    );
+    check!(
+        bytes(&mut memory, to, len)? == alloc::vec![0; len],
+        "the device wrote pages after their mapping was gone"
+    );
+    Ok(())
+}
+
+/// The program gets what a device writes to its pages, whatever happens to
+/// its address space meanwhile, and a child of `fork` does not.
+pub fn fork_leaves_a_devices_pages_alone() -> Result<(), String> {
+    let mut memory = program(2, 1)?;
+    // Shared copy-on-write from an earlier `fork` when the I/O starts.
+    let mut elder = memory.duplicate().map_err(refused("a fork"))?;
+    let pages = memory
+        .pin(START, 2 * PAGE_SIZE, true)
+        .map_err(refused("pinning"))?;
+    let mut child = memory
+        .duplicate()
+        .map_err(refused("a fork during the I/O"))?;
+    // The program writes beside what the device writes: with a copy of the
+    // page it would miss the rest.
+    memory
+        .write(START + 100, &[2])
+        .map_err(refused("writing"))?;
+    child
+        .write(START + 200, &[3])
+        .map_err(refused("the child writing"))?;
+    pages.write(0, &[9; 50]);
+    check!(
+        bytes(&mut memory, START, 50)? == [9; 50] && bytes(&mut memory, START + 100, 1)? == [2],
+        "the program missed what the device wrote after a fork"
+    );
+    // The same when the page was read-only for a while.
+    memory
+        .protect(START, PAGE, Protection::from_bits(1))
+        .map_err(refused("mprotect"))?;
+    memory
+        .protect(START, PAGE, Protection::from_bits(3))
+        .map_err(refused("mprotect back"))?;
+    memory
+        .write(START + 101, &[4])
+        .map_err(refused("writing"))?;
+    // A debugger's way in.
+    memory
+        .fill(START + 102, &[5])
+        .map_err(refused("filling in"))?;
+    pages.write(PAGE_SIZE - 10, &[8; 20]);
+    check!(
+        bytes(&mut memory, START + PAGE - 10, 20)? == [8; 20]
+            && bytes(&mut memory, START + 100, 3)? == [2, 4, 5],
+        "the program missed what the device wrote after mprotect"
+    );
+    check!(
+        bytes(&mut child, START, 100)? == [1; 100]
+            && bytes(&mut child, START + PAGE - 10, 20)? == [1; 20]
+            && bytes(&mut elder, START, 2 * PAGE_SIZE)? == alloc::vec![1; 2 * PAGE_SIZE],
+        "a child sees what a device wrote for its parent"
+    );
+    drop(pages);
+
+    // Afterwards the pages are like any others.
+    let mut late = memory.duplicate().map_err(refused("a fork after it"))?;
+    memory.write(START, &[6]).map_err(refused("writing"))?;
+    check!(
+        bytes(&mut late, START, 1)? == [9] && bytes(&mut memory, START, 1)? == [6],
+        "copy-on-write does not work after the I/O"
+    );
+
+    // Only what the program may write itself, and only what is there.
+    check!(
+        memory.pin(START + PAGE, 2 * PAGE_SIZE, true).err() == Some(Errno::EFAULT),
+        "memory the program does not have was pinned"
+    );
+    memory
+        .protect(START, PAGE, Protection::from_bits(1))
+        .map_err(refused("mprotect"))?;
+    check!(
+        memory.pin(START, 10, true).err() == Some(Errno::EFAULT)
+            && memory.pin(START, 10, false).is_ok(),
+        "read-only memory was pinned for a device to write, or not for one to read"
+    );
+    // Memory never touched has pages by the time a device gets it.
+    let mut fresh = Memory::new().map_err(refused("an address space"))?;
+    fresh
+        .add(START, START + 3 * PAGE, Protection::of(VmPerms::READ_WRITE))
+        .map_err(refused("a region"))?;
+    let pages = fresh
+        .pin(START + 512, PAGE_SIZE, true)
+        .map_err(refused("pinning fresh memory"))?;
+    pages.write(512, &[7; PAGE_SIZE]);
+    check!(
+        pages.len() == 2 * PAGE_SIZE
+            && bytes(&mut fresh, START + 512, PAGE_SIZE)? == [7; PAGE_SIZE],
+        "fresh memory missed what a device wrote"
+    );
+    Ok(())
+}

@@ -155,7 +155,13 @@ pub fn functions_end_with_their_domain() -> Result<(), String> {
 
 /// Have the device copy `count` bytes from `source` to `destination` (one
 /// of them its own buffer) and wait until it is done.
-fn copy(registers: &IoMem, source: u64, destination: u64, count: u64, to_memory: bool) -> bool {
+pub(super) fn copy(
+    registers: &IoMem,
+    source: u64,
+    destination: u64,
+    count: u64,
+    to_memory: bool,
+) -> bool {
     registers.write64(edu::DMA_SOURCE, source);
     registers.write64(edu::DMA_DESTINATION, destination);
     registers.write64(edu::DMA_COUNT, count);
@@ -166,7 +172,7 @@ fn copy(registers: &IoMem, source: u64, destination: u64, count: u64, to_memory:
     })
 }
 
-fn no_iommu() -> Result<(), String> {
+pub(super) fn no_iommu() -> Result<(), String> {
     kestrel_core::kprintln!("        (no IOMMU on this machine; not exercised)");
     Ok(())
 }

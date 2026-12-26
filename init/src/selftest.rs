@@ -490,6 +490,14 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::disks_discard_and_zero,
     ),
     (
+        "direct I/O: a device moves a program's pages",
+        direct::a_device_moves_a_programs_pages,
+    ),
+    (
+        "direct I/O: fork leaves a device's pages alone",
+        direct::fork_leaves_a_devices_pages_alone,
+    ),
+    (
         "init: root= takes a disk's name, not a boot loader's PARTUUID=",
         virtio_blk::root_names_only_a_disk,
     ),
@@ -619,6 +627,7 @@ mod cpufreq;
 #[cfg_attr(target_arch = "x86_64", path = "../../arch/x86/selftest/device.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "../../arch/arm64/selftest/device.rs")]
 mod device;
+mod direct;
 mod domains;
 mod driver;
 mod driver_domains;

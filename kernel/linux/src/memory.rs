@@ -16,13 +16,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kestrel_core::mm::PAGE_SIZE;
+use kestrel_core::mm::pinned::PinnedPages;
 use kestrel_core::mm::vm::{Access, UFrame, USER_END, VmError, VmPerms, VmSpace};
 use kestrel_vfs::{Errno, Result};
 
 use crate::file::File;
 use crate::pagecache::Pages;
 
-const PAGE: u64 = PAGE_SIZE as u64;
+pub const PAGE: u64 = PAGE_SIZE as u64;
 
 /// The top of the stack, and how far it may grow.
 pub const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
@@ -202,7 +203,9 @@ impl Memory {
             // A shared mapping's page is the same frame in the child.
             let page = if region.shared.is_some() {
                 (frame, perms)
-            } else if region.pinned {
+            } else if region.pinned || frame.is_pinned() {
+                // Or a device writes to it: what it writes is the
+                // parent's, which must not lose the page to a copy.
                 (frame.duplicate().ok_or(Errno::ENOMEM)?, perms)
             } else {
                 if perms.write {
@@ -738,6 +741,33 @@ impl Memory {
             .query(page)
             .map(|(frame, _)| frame)
             .ok_or(Errno::EFAULT)
+    }
+
+    /// Hold the pages of `len` bytes from `address` on for a device, which
+    /// writes to them if `written`, as far as the program could: the
+    /// program's own pages then, not shared copy-on-write.
+    pub fn pin(&mut self, address: u64, len: usize, written: bool) -> Result<Arc<PinnedPages>> {
+        let first = page_down(address);
+        let end = address
+            .checked_add(len as u64)
+            .and_then(page_up)
+            .filter(|&end| end > first && end <= USER_END as u64)
+            .ok_or(Errno::EFAULT)?;
+        let count = ((end - first) / PAGE) as usize;
+        let mut frames = self.vm.frames(first as usize, count, written);
+        if frames.is_none() {
+            for page in (first..end).step_by(PAGE as usize) {
+                let there = self.vm.query(page as usize).map(|(_, perms)| perms);
+                if there.is_none() && !self.fault(page, Access::Read) {
+                    return Err(Errno::EFAULT);
+                }
+                if written && !self.fault(page, Access::Write) {
+                    return Err(Errno::EFAULT);
+                }
+            }
+            frames = self.vm.frames(first as usize, count, written);
+        }
+        Ok(PinnedPages::new(frames.ok_or(Errno::EFAULT)?, written))
     }
 
     /// Copy from the program's memory, as the program could read it.
