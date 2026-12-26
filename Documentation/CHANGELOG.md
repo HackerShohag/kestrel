@@ -120,6 +120,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - Fixed: a call that came into a driver's domain just as its life ended was counted as a second fault of the driver. It is refused now.
 - The wait for a VT-d flush looks at memory before it reads the unit's status register, which costs a virtual machine an exit, about 10 µs a flush.
 - `cargo xtask bench --arch x86 --kvm --release`, three runs of 5.16's kernel and of this one in turn, the best in MB/s of this one, of 5.16's and of Linux (six runs) in the same session: disk reads of 1 MiB 1548, 1118 and 1573, of 4 KiB 53, 51 and 28; disk writes of 1 MiB 341, 334 and 367, of 4 KiB 45, 41 and 24; TCP receive 239, 239 and 207, send 96, 96 and 37. The host was busy with other things: Linux's 1 MiB reads ranged from 685 to 1573 and its 1 MiB writes from 88 to 367, so the two are level there, where 5.16 read at about 0.7 of Linux's best.
+- Phone run (on slot a): self-test passes, 169 checks, and the phone returns to its boot loader. Its disk copies as before; the run shows that the changed core works on the hardware.
 
 #### 2026-12-26: milestone 5.16, the virtio drivers in supervised domains
 
