@@ -41,7 +41,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::pin::pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
@@ -51,6 +51,7 @@ use crate::dma::DmaDevice;
 use crate::driver::bus::{AnyDriver, BusType};
 use crate::driver::{Binding, report};
 use crate::error::{EBUSY, EINVAL, ENODEV, ENOENT, Error, Result};
+use crate::ida::Ida;
 use crate::init::PinInit;
 use crate::str::{CStr, CString};
 use crate::sync::aref::{ARef, AlwaysRefCounted};
@@ -263,7 +264,7 @@ struct ConfigState {
 type ConfigChanged = Arc<dyn Fn() + Send + Sync>;
 
 struct VirtioInner {
-    index: u32,
+    index: Index,
     id: DeviceId,
     ops: Arc<dyn ConfigOps>,
     dma: DmaDevice,
@@ -370,7 +371,7 @@ impl<Ctx: DeviceContext> Device<Ctx> {
 
     /// Its number, as in its name.
     pub fn index(&self) -> u32 {
-        self.inner().index
+        self.inner().index.0
     }
 
     /// The negotiated features.
@@ -601,7 +602,17 @@ impl fmt::Debug for Device {
     }
 }
 
-static NEXT_INDEX: AtomicU32 = AtomicU32::new(0);
+/// Device numbers in use (Linux's `virtio_index_ida`).
+static INDEX_IDA: Ida = Ida::new();
+
+/// The number of a device, given back with it.
+struct Index(u32);
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        INDEX_IDA.free(self.0);
+    }
+}
 
 /// A device a transport registered; it is removed, its driver unbound
 /// first, when this is dropped (Linux's `unregister_virtio_device`).
@@ -629,8 +640,8 @@ impl Registration {
         id: DeviceId,
         ops: Arc<dyn ConfigOps>,
     ) -> Result<Registration> {
-        let index = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
-        let name = CString::try_from_fmt(format_args!("virtio{index}"))?;
+        let index = Index(INDEX_IDA.alloc()?);
+        let name = CString::try_from_fmt(format_args!("virtio{}", index.0))?;
         let inner = Arc::new(VirtioInner {
             index,
             id,

@@ -26,7 +26,6 @@
 //! the sysfs attributes and freezing.
 
 use alloc::collections::BTreeMap;
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use kernel::block::SECTOR_SHIFT;
@@ -35,6 +34,7 @@ use kernel::block::mq::{Operations, ReqOp, Request, TagSet};
 use kernel::device::Core;
 use kernel::dma::Coherent;
 use kernel::error::code::{EBUSY, EINVAL, EIO, ENOMEM, ENOSPC, EOPNOTSUPP};
+use kernel::ida::Ida;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{Arc, ArcBorrow, SpinLock};
@@ -121,7 +121,7 @@ const VQ_NAMES: [&CStr; 16] = [
 ];
 
 /// Disk indices in use (Linux's `vd_index_ida`).
-static VD_INDEX_IDA: SpinLock<BTreeSet<u32>> = SpinLock::__new(BTreeSet::new());
+static VD_INDEX_IDA: Ida = Ida::new();
 
 /// How many bytes of finished requests' buffers a disk keeps for the
 /// next ones.
@@ -244,7 +244,7 @@ struct VirtioBlkData {
 
 impl Drop for VirtioBlkData {
     fn drop(&mut self) {
-        VD_INDEX_IDA.lock().remove(&self.index);
+        VD_INDEX_IDA.free(self.index);
     }
 }
 
@@ -675,12 +675,7 @@ impl Driver for VirtioBlk {
 }
 
 fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
-    let index = {
-        let mut ida = VD_INDEX_IDA.lock();
-        let index = (0..).find(|index| !ida.contains(index)).ok_or(ENOSPC)?;
-        ida.insert(index);
-        index
-    };
+    let index = VD_INDEX_IDA.alloc()?;
     // Given back by the data's drop from here on.
     let data = VirtioBlkData {
         index,

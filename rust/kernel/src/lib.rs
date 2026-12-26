@@ -59,6 +59,7 @@ pub mod firmware;
 pub mod fmt;
 pub mod gpio;
 pub mod i2c;
+pub mod ida;
 pub mod init;
 pub mod input;
 pub mod io;

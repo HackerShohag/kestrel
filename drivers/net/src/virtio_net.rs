@@ -295,10 +295,6 @@ struct VirtnetData {
     registration: SpinLock<Option<Registration>>,
 }
 
-/// Bound devices by their virtio index, for configuration changes, which
-/// come without the driver's data.
-static DEVICES: SpinLock<BTreeMap<u32, Arc<VirtnetInfo>>> = SpinLock::__new(BTreeMap::new());
-
 /// Post a receive buffer (Linux's `add_recvbuf_small` and
 /// `add_recvbuf_mergeable`, the buffer made by the caller).
 fn add_recvbuf(
@@ -795,11 +791,10 @@ impl Driver for VirtioNet {
         kernel::init::pin_init_from_fn(move || virtnet_probe(vdev))
     }
 
-    fn unbind(vdev: &Device<Core<'_>>, this: Pin<&VirtnetData>) {
+    fn unbind(_vdev: &Device<Core<'_>>, this: Pin<&VirtnetData>) {
         // virtnet_remove: the work items stop, the interface goes, then
         // the NAPI task. The bus resets the device next, and the buffers
         // go with the data.
-        DEVICES.lock().remove(&vdev.index());
         this.info.config_work.disable_sync();
         this.info.rx_mode_work.disable_sync();
         drop(this.registration.lock().take());
@@ -810,8 +805,7 @@ impl Driver for VirtioNet {
     /// `virtnet_config_changed`: in a work item, as the announcement's
     /// acknowledgement waits for the device.
     fn config_changed(vdev: &Device) {
-        let info = DEVICES.lock().get(&vdev.index()).cloned();
-        if let Some(info) = info {
+        if let Some(info) = vdev.as_ref().shared::<VirtnetInfo>() {
             info.config_work.schedule();
         }
     }
@@ -940,7 +934,8 @@ fn virtnet_probe(vdev: &Device<Core<'_>>) -> Result<VirtnetData> {
         Mac(&mac)
     );
     *info.dev.lock() = Some(registration.device().clone());
-    DEVICES.lock().insert(vdev.index(), info.clone());
+    // For configuration changes, which come without the driver's data.
+    vdev.as_ref().share(info.clone());
 
     // No configuration changes until the device is open.
     vdev.config_driver_disable();
@@ -952,7 +947,6 @@ fn virtnet_probe(vdev: &Device<Core<'_>>) -> Result<VirtnetData> {
         && !info.virtnet_send_command(ctrl::MAC, ctrl::MAC_ADDR_SET, &[&mac])
     {
         pr_debug!("virtio_net: setting MAC address failed\n");
-        DEVICES.lock().remove(&vdev.index());
         drop(registration);
         return Err(EINVAL);
     }
