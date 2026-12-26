@@ -57,6 +57,7 @@ Driver translation is deliberately the last stage. Until then the kernel uses on
 | 5.14 | virtio-net, a real network interface; Linux's Rust PHY drivers | done |
 | 5.15 | Differential traces against Linux's C virtio drivers | done |
 | 5.16 | Translated drivers as supervised Tier 1 domains (with 5.13 to 5.15: the exit gate) | done |
+| 5.17 | Phone: USB device mode in safe drivers, the kernel console on it; the USB console out of the core | done |
 
 **Stages 1, 2, 3 and 4 are complete.** Stage 4's milestones put the path to the exit gate first; the gate itself (4.5, BusyBox's shell) passes on both architectures in QEMU:
 

@@ -109,6 +109,18 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-27: milestone 5.17, the phone's USB port in safe drivers
+
+- The OnePlus 6 is a USB serial device through drivers translated from Linux 7.3.5: the QUSB2 PHY with its calibration fuse (`qfprom`, on a small nvmem framework), the DWC3 controller with Qualcomm's glue, the gadget core, composite devices, the CDC-ACM function and `g_serial` (`CONFIG_USB_G_SERIAL`). The controller's DMA goes through the SMMU, to its driver's buffers and nothing else.
+- `console=ttyGS0` puts the kernel console on it, for reading and typing. The option works for any serial port, with Linux's settings (`console=ttyMSM0,115200n8`). Text waits in memory for a port that comes late or goes away.
+- The temporary USB console is gone from the trusted core: `kernel/core/src/usbcon.rs`, `CONFIG_USB_CONSOLE`, the `usbcon` option and its device tree file. The core is 775 lines smaller and has no USB driver any more. On the command line `console=ttyGS0` replaces `usbcon`. Two things are different: a kernel that stops before its drivers have started, and a panic, show why on the screen only.
+- The core's console can have several outputs besides the serial port, each of which starts with the last 64 KiB of the log.
+- `panic=SECONDS` restarts the machine after a panic. `fs/pstore` keeps the console log in memory that survives a restart, as Linux's `ramoops`; the OnePlus 6's firmware cuts the power to memory for a moment, so it does not help there yet.
+- Clocks get the rates the device tree assigns (`assigned-clock-rates`) before a driver's probe.
+- Serial ports: a sender that can wait is made to while nobody reads, the last close waits until the output is sent, and who had a port open before gets its input back when the latest user closes it.
+- `cargo test -p kestrel-dwc3` runs the controller's driver against a simulated controller with a host at the other end of the cable, `cargo test -p kestrel-usb-gadget` the gadgets against a simulated computer.
+- Phone: the self-test passes (172 checks) with its log read over the new driver. A shell on `/dev/ttyACM0` takes typing and pasted text without loss, and 20 MiB written to `/dev/ttyGS0` arrive complete at 24.8 to 29.1 MB/s.
+
 #### 2026-12-27: direct I/O in the program's own pages
 
 - Large reads and writes of a disk (whole blocks, 512 KiB or more, from an address on a 512-byte boundary) go between the device and the program's pages without a copy, as Linux's direct I/O does. Smaller ones are copied as before: having the IOMMU forget a mapping takes about as long as copying a few hundred KiB in a virtual machine. Files of a file system, and machines whose devices do not snoop the caches (the phone), copy as before too.
