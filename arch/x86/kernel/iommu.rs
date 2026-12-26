@@ -234,16 +234,22 @@ impl Unit {
         let status = phys_to_virt(self.status) as *const u32;
         let sequence = self.sequence;
         self.wait(|unit| {
-            if unit.read32(FSTS) & QUEUE_ERROR != 0 {
-                panic!("VT-d refused an invalidation descriptor");
-            }
             if !unit.coherent {
                 flush_lines(status as usize, 4);
             }
             // SAFETY: the status word is in a frame this unit allocated,
             // in the direct map; the unit writes it with the wait
             // descriptor.
-            unsafe { status.read_volatile() == sequence }
+            if unsafe { status.read_volatile() } == sequence {
+                return true;
+            }
+            // Only then: reading a register is slow, very much so in a
+            // virtual machine, and a unit that found an error does not get
+            // to the wait descriptor.
+            if unit.read32(FSTS) & QUEUE_ERROR != 0 {
+                panic!("VT-d refused an invalidation descriptor");
+            }
+            false
         });
     }
 
