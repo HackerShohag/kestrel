@@ -16,6 +16,7 @@ members = [
     "drivers/ufs",
     "drivers/input",
     "drivers/mfd",
+    "drivers/nvmem",
     "drivers/phy/qualcomm",
     "drivers/pinctrl/qcom",
     "drivers/pmdomain/qcom",
@@ -85,6 +86,7 @@ kestrel-qcom-soc = { path = "drivers/soc/qcom" }
 kestrel-qcom-clk = { path = "drivers/clk/qcom" }
 kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }
 kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
+kestrel-nvmem = { path = "drivers/nvmem" }
 kestrel-qcom-phy = { path = "drivers/phy/qualcomm" }
 kestrel-qcom-thermal = { path = "drivers/thermal/qcom" }
 kestrel-cpufreq = { path = "drivers/cpufreq" }

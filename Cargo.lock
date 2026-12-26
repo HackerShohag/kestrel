@@ -154,6 +154,7 @@ dependencies = [
  "kestrel-mfd",
  "kestrel-net",
  "kestrel-net-drivers",
+ "kestrel-nvmem",
  "kestrel-power-reset",
  "kestrel-pstore",
  "kestrel-qcom-clk",
@@ -227,6 +228,14 @@ dependencies = [
  "kestrel-net",
  "kestrel-rfl",
  "kestrel-vfs",
+]
+
+[[package]]
+name = "kestrel-nvmem"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
 ]
 
 [[package]]

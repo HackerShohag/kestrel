@@ -314,3 +314,11 @@ E: tglx@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/lib/reed_solomon
 D: fs/pstore/src/reed_solomon.rs is translated from Linux 7.3.5's
 D: lib/reed_solomon (Copyright 2002, Phil Karn, KA9Q).
+
+N: Srinivas Kandagatla and Maxime Ripard
+E: srinivas.kandagatla@linaro.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/nvmem
+D: rust/kernel/src/nvmem.rs is translated in part from Linux 7.3.5's
+D: drivers/nvmem/core.c (Copyright (C) 2015 Srinivas Kandagatla, Copyright
+D: (C) 2013 Maxime Ripard), and drivers/nvmem/src/qfprom.rs from
+D: drivers/nvmem/qfprom.c (Copyright (C) 2015 Srinivas Kandagatla).

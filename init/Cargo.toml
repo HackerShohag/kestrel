@@ -36,6 +36,7 @@ kestrel-pstore.workspace = true
 kestrel-qcom-soc.workspace = true
 kestrel-i2c.workspace = true
 kestrel-ufs.workspace = true
+kestrel-nvmem.workspace = true
 kestrel-qcom-phy.workspace = true
 kestrel-qcom-thermal.workspace = true
 kestrel-cpufreq.workspace = true

@@ -67,6 +67,7 @@ pub mod irq;
 pub mod isolation;
 pub mod module;
 pub mod net;
+pub mod nvmem;
 pub mod of;
 pub mod opp;
 pub mod page;

@@ -64,6 +64,7 @@ check:
 	cargo test -p kestrel-pstore
 	cargo test -p kestrel-qcom-soc
 	cargo test -p kestrel-qcom-clk
+	cargo test -p kestrel-nvmem
 	cargo test -p kestrel-qcom-phy
 	cargo test -p kestrel-qcom-pinctrl
 	cargo test -p kestrel-qcom-pmdomain
