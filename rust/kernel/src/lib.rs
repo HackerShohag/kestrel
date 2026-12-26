@@ -98,6 +98,7 @@ pub mod time;
 pub mod transmute;
 pub mod types;
 pub mod uapi;
+pub mod usb;
 pub mod virtio;
 pub mod workqueue;
 

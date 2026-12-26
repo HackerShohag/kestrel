@@ -326,3 +326,10 @@ D: rust/kernel/src/nvmem.rs is translated in part from Linux 7.3.5's
 D: drivers/nvmem/core.c (Copyright (C) 2015 Srinivas Kandagatla, Copyright
 D: (C) 2013 Maxime Ripard), and drivers/nvmem/src/qfprom.rs from
 D: drivers/nvmem/qfprom.c (Copyright (C) 2015 Srinivas Kandagatla).
+
+N: Felipe Balbi and David Brownell
+E: balbi@kernel.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget
+D: rust/kernel/src/usb/gadget.rs is translated in part from Linux 7.3.5's
+D: drivers/usb/gadget/udc/core.c (Copyright (C) 2010 Texas Instruments) and
+D: epautoconf.c (Copyright (C) 2004 David Brownell).
