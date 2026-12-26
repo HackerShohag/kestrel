@@ -28,6 +28,7 @@ use core::time::Duration;
 use kestrel_core::sync::SpinLock;
 use kestrel_core::task::Task;
 use kestrel_core::time;
+use kestrel_sync::WaitQueue;
 
 use crate::tier2::Tier2;
 use crate::{DomainError, Service, in_kernel_heap};
@@ -64,6 +65,9 @@ pub trait Supervised: Send + Sync {
     fn stop_overdue(&self, deadline: Duration) -> usize;
     fn restart(&self) -> Result<u64, DomainError>;
     fn set_supervised(&self, supervised: bool);
+    /// It has failed too often, and stays down: whoever waits for it to
+    /// come back must be told that it does not.
+    fn given_up(&self) {}
 }
 
 impl<S: Send + 'static> Supervised for Service<S> {
@@ -113,7 +117,7 @@ impl Supervised for Tier2 {
 struct Watched {
     service: Weak<dyn Supervised>,
     policy: Policy,
-    /// When the restarts within the window happened.
+    /// When the restarts within the window were tried.
     restarts: Vec<Duration>,
     given_up: bool,
 }
@@ -131,10 +135,28 @@ pub struct SupervisorStats {
 
 struct Inner {
     watched: SpinLock<Vec<Watched>>,
+    /// Rung to have the next look now.
+    bell: WaitQueue,
+    rung: AtomicBool,
     stop: AtomicBool,
     restarts: AtomicU64,
     stopped: AtomicU64,
     given_up: AtomicU64,
+}
+
+/// Wakes a [`Supervisor`] before its period is over, see
+/// [`Supervisor::alarm`].
+#[derive(Clone)]
+pub struct Alarm(Weak<Inner>);
+
+impl Alarm {
+    /// Something failed: look now.
+    pub fn ring(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.rung.store(true, Ordering::SeqCst);
+            inner.bell.wake_all();
+        }
+    }
 }
 
 /// A task that watches services and restarts them. Dropping it stops it.
@@ -149,6 +171,8 @@ impl Supervisor {
         let inner = in_kernel_heap(|| {
             Arc::new(Inner {
                 watched: SpinLock::new(Vec::new()),
+                bell: WaitQueue::new(),
+                rung: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 restarts: AtomicU64::new(0),
                 stopped: AtomicU64::new(0),
@@ -159,7 +183,9 @@ impl Supervisor {
         let task = kestrel_sched::spawn("supervisor", move || {
             while !state.stop.load(Ordering::Acquire) {
                 state.round();
-                kestrel_sched::sleep(period);
+                state.bell.wait_until_timeout(period, || {
+                    state.rung.swap(false, Ordering::SeqCst).then_some(())
+                });
             }
         })?;
         Some(Supervisor {
@@ -181,6 +207,23 @@ impl Supervisor {
         in_kernel_heap(|| self.inner.watched.lock().push(watched));
     }
 
+    /// Treat everything watched by `policy` from now on. What happened
+    /// before does not count any more, and a service it had given up on
+    /// gets another chance.
+    pub fn set_policy(&self, policy: Policy) {
+        for entry in self.inner.watched.lock().iter_mut() {
+            entry.policy = policy;
+            entry.restarts.clear();
+            entry.given_up = false;
+        }
+    }
+
+    /// For telling it that something has failed, so that it need not find
+    /// out by itself at the end of its period.
+    pub fn alarm(&self) -> Alarm {
+        Alarm(Arc::downgrade(&self.inner))
+    }
+
     pub fn stats(&self) -> SupervisorStats {
         SupervisorStats {
             restarts: self.inner.restarts.load(Ordering::Relaxed),
@@ -193,6 +236,7 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.inner.stop.store(true, Ordering::Release);
+        self.alarm().ring();
         if let Some(task) = self.task.take() {
             task.join();
         }
@@ -240,6 +284,9 @@ impl Inner {
                     entry.given_up = true;
                     false
                 } else {
+                    // Every attempt counts, or a service whose start fails
+                    // would be started forever.
+                    in_kernel_heap(|| entry.restarts.push(now));
                     true
                 }
             };
@@ -249,14 +296,11 @@ impl Inner {
                     "supervisor: {} failed too often; leaving it down",
                     service.name()
                 );
+                service.given_up();
                 continue;
             }
             if service.restart().is_ok() {
                 self.restarts.fetch_add(1, Ordering::Relaxed);
-                let mut watched = self.watched.lock();
-                if let Some(entry) = watched.get_mut(index) {
-                    in_kernel_heap(|| entry.restarts.push(now));
-                }
             }
         }
     }

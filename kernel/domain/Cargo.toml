@@ -18,3 +18,4 @@ doctest = false
 [dependencies]
 kestrel-core.workspace = true
 kestrel-sched.workspace = true
+kestrel-sync.workspace = true
