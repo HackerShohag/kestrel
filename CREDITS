@@ -336,6 +336,21 @@ D: epautoconf.c (Copyright (C) 2004 David Brownell), and
 D: drivers/usb/gadget/src/composite.rs from drivers/usb/gadget/composite.c
 D: (Copyright (C) 2006-2008 David Brownell).
 
+N: Felipe Balbi and Sebastian Andrzej Siewior
+E: balbi@ti.com
+E: bigeasy@linutronix.de
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/dwc3
+D: drivers/usb/dwc3/src/dwc3.rs, gadget.rs, ep0.rs and regs.rs are
+D: translated in part from Linux 7.3.5's drivers/usb/dwc3/core.c,
+D: gadget.c, ep0.c, core.h and gadget.h, Copyright (C) 2010-2011 Texas
+D: Instruments Incorporated.
+
+N: The Linux Foundation
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/dwc3/dwc3-qcom-legacy.c
+D: drivers/usb/dwc3/src/dwc3_qcom.rs is translated in part from Linux
+D: 7.3.5's drivers/usb/dwc3/dwc3-qcom-legacy.c, Copyright (c) 2018, The
+D: Linux Foundation.
+
 N: Al Borchers, David Brownell, Nokia, Samsung (Michal Nazarewicz) and the other authors of Linux's USB gadget serial driver
 E: alborchers@steinerpoint.com
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget/function/u_serial.c

@@ -80,6 +80,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-dwc3"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+ "kestrel-usb-gadget",
+]
+
+[[package]]
 name = "kestrel-ext2"
 version = "0.1.0"
 dependencies = [

@@ -14,6 +14,7 @@ members = [
     "drivers/gpio",
     "drivers/i2c",
     "drivers/ufs",
+    "drivers/usb/dwc3",
     "drivers/usb/gadget",
     "drivers/input",
     "drivers/mfd",

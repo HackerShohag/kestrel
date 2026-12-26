@@ -82,6 +82,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 | Simple framebuffer | `drivers/video/fbdev/simplefb.c` (in part: the clocks, supplies and power domains it holds) | Keeps the boot loader's display powered once unused regulators are turned off | 5.11 | done, works on the phone (holds the panel's three supplies, which Kestrel's own device tree file names on the framebuffer) |
 | Console log across a restart (ramoops) | `fs/pstore/ram.c`, `ram_core.c`, `lib/reed_solomon` | What the console showed before a crash | 5.17 | done, in host tests. On the phone the log does not survive: the firmware's restart cuts the power to memory. Console zone only |
 | USB high-speed PHY | `drivers/phy/qualcomm/phy-qcom-qusb2.c` | The USB controller | 5.17 | done, in host tests (SDM845 table). Left out: runtime suspend with wake-up interrupts |
+| USB controller (DWC3), as a device | `drivers/usb/dwc3/core.c`, `gadget.c`, `ep0.c`, `dwc3-qcom-legacy.c` | The phone as a USB device | 5.17 | done, in host tests on a simulated controller. Left out: host mode, SuperSpeed, streams, isochronous endpoints, scatter lists, runtime suspend, wake-up interrupts, extcon, interconnect votes |
 | USB serial console | Own, in the core (`kernel/core/src/usbcon.rs`), debugging only | Console over USB until the USB stack exists | port | done (to be removed) |
 | Watchdog pet | Own (`init/src/board.rs`) | Keeps the boot loader's watchdog quiet | port | done |
 
@@ -89,7 +90,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 
 | Driver | Linux source | Tier | State |
 | --- | --- | --- | --- |
-| DWC3 USB controller, QUSB2 and QMP USB PHYs, USB gadget (CDC-ACM, ECM) | `drivers/usb/dwc3/`, `drivers/phy/qualcomm/` | usable device | later |
+| DWC3 host mode, QMP USB PHY (SuperSpeed), more USB gadget functions (ECM) | `drivers/usb/dwc3/`, `drivers/phy/qualcomm/`, `drivers/usb/gadget/function/` | usable device | later |
 | USB Type-C role switching | `drivers/usb/typec/` | usable device | later |
 | Touch screen (Synaptics RMI4) | `drivers/input/rmi4/` | usable device | later |
 | Battery and charger (PMI8998) | `drivers/power/supply/qcom_*` | usable device | later |

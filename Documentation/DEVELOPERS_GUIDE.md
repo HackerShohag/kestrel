@@ -248,6 +248,7 @@ drivers/
   ufs/                  kestrel-ufs: UFS host controllers (the core, PCI glue for QEMU, platform glue, Qualcomm's)
   thermal/qcom/         kestrel-qcom-thermal: Qualcomm temperature sensors (TSENS v2)
   cpufreq/              kestrel-cpufreq: CPU frequency drivers (Qualcomm CPUFreq HW; Linux's Rust cpufreq-dt as a test)
+  usb/dwc3/             kestrel-dwc3: the DesignWare USB3 controller as a USB device, and Qualcomm's glue around it
   usb/gadget/           kestrel-usb-gadget: USB gadget drivers (composite devices, the CDC-ACM serial function, g_serial)
   video/fbdev/          kestrel-fbdev: framebuffer drivers (simple-framebuffer's clocks, supplies and power domains)
   virtio/               kestrel-virtio: virtio transports (the modern PCI transport)
@@ -565,6 +566,17 @@ UFS storage, translated from Linux 7.3.5 onto `kestrel-rfl` in part:
 `init/src/drivers.rs` starts both after the other drivers, then offers the PCI functions to `kernel::pci`'s drivers (`pci::BUS.populate()`), which is when QEMU's controller binds.
 
 The host tests (`cargo test -p kestrel-ufs -p kestrel-qcom-phy`) run the drivers against a simulated UFSHCI with a device behind it, and a simulated PHY, on the fake I/O, DMA and interrupts of `kestrel-rfl`. `cargo xtask test` gives both QEMU machines a UFS controller with a GPT disk (`tools/xtask/src/gpt.rs`): `kestrel-data` holds a known pattern, `kestrel-scratch` is written and read back by the self-test. On the phone the self-test checks that every logical unit is read-only, reads it and finds its partitions. One partition of a read-only host may still be written: `scsi::sd::allow_partition_writes(label)` opens the partition with that GPT label (exactly one, on an `sd` disk) for writes, the unit gets a write window (`ScsiDevice::allow_writes`) through which the midlayer passes WRITE(10)/(16) commands that lie wholly inside it and SYNCHRONIZE CACHE (`allowed_in_windows`), and the disk tells the block layer which ranges it takes (`Device::writable`). `init` opens what `rw_partitions=NAME,...` names, and only `userdata`, which the phone's boot loader recreates (`fastboot -w`); with it the phone's self-test writes three blocks of `userdata`, reads them back through the partition and the whole disk and restores them.
+
+### drivers/usb/dwc3 (kestrel-dwc3)
+
+The DesignWare USB3 controller (DWC_usb3, release 2.50a and later) as a USB device at high or full speed, translated from Linux's `drivers/usb/dwc3` onto `kernel::usb::gadget`, one module per Linux file:
+
+- `dwc3` (`core.c`): the registers, starting and stopping the controller and its PHY, and the driver for `snps,dwc3`.
+- `gadget` (`gadget.c`): endpoints, requests and events. Every endpoint but endpoint zero has a ring of transfer blocks in DMA memory, started when the endpoint is enabled; a request adds blocks and tells the controller to look again. The data of a request is copied to and from DMA memory made with the request, because the controller reaches nothing else. The state is behind one lock, let go around every call into the gadget driver (`Locked::unlocked`). When the controller and the driver no longer agree on the events, a work item starts the controller again.
+- `ep0` (`ep0.c`): control transfers. The driver answers the requests about the controller's own state (address, halts, test modes) and leaves the others to the gadget driver.
+- `dwc3_qcom` (`dwc3-qcom-legacy.c`): Qualcomm's glue, `qcom,dwc3`: clocks, reset, the USB 2 PHY's clock in place of a SuperSpeed PHY's, and telling the controller that there is a cable. The controller is its child device.
+
+There is no DWC3 device in QEMU. `cargo test -p kestrel-dwc3` runs the driver on a simulated controller with a host at the other end of the cable (`src/tests/sim.rs`), which fails a test when the driver does what the databook forbids; the serial gadget enumerates and moves data over it.
 
 ### drivers/usb/gadget (kestrel-usb-gadget)
 

@@ -143,8 +143,9 @@ pub struct EpCaps {
 pub trait EpOps: Send + Sync {
     /// Make the endpoint work as `desc` says.
     fn enable(&self, ep: &Arc<Ep>, desc: &EndpointDescriptor) -> Result;
-    /// Stop it; its requests come back with `ESHUTDOWN` before this
-    /// returns.
+    /// Stop it; its requests come back with `ESHUTDOWN`, normally before
+    /// this returns. A controller that cannot stop a transfer now gives
+    /// them back when it has.
     fn disable(&self, ep: &Arc<Ep>) -> Result;
     /// What the driver keeps with a request of `length` bytes at most. May
     /// sleep.
