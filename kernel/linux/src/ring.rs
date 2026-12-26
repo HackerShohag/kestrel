@@ -34,7 +34,7 @@ use kestrel_core::time;
 use kestrel_vfs::{Errno, FileType, Metadata, Result};
 
 use crate::family;
-use crate::file::{File, Files};
+use crate::file::{File, FileTable};
 use crate::io::{self, Mode};
 use crate::kq::{self, Cqe, ENTER_GETEVENTS, Layout, Op, Sqe};
 use crate::memory::Memory;
@@ -152,7 +152,7 @@ impl Kq {
         &self,
         caller: u32,
         memory: &Mutex<Memory>,
-        files: &SpinLock<Files>,
+        files: &FileTable,
         to_submit: u32,
         min_complete: u32,
         flags: u64,
@@ -173,7 +173,7 @@ impl Kq {
         &self,
         state: &mut State,
         memory: &Mutex<Memory>,
-        files: &SpinLock<Files>,
+        files: &FileTable,
         to_submit: u32,
         min_complete: u32,
         flags: u64,
@@ -206,7 +206,7 @@ impl Kq {
         &self,
         state: &mut State,
         memory: &Mutex<Memory>,
-        files: &SpinLock<Files>,
+        files: &FileTable,
         count: u32,
     ) -> Result<u64> {
         let tail = self.load(kq::SQ_TAIL);
@@ -266,7 +266,7 @@ impl Kq {
     }
 
     /// Post what overflowed, end expired timeouts, retry what waits.
-    fn progress(&self, state: &mut State, memory: &Mutex<Memory>, files: &SpinLock<Files>) {
+    fn progress(&self, state: &mut State, memory: &Mutex<Memory>, files: &FileTable) {
         while self.outstanding(state) < self.layout.cq_entries {
             let Some(cqe) = state.overflow.pop_front() else {
                 break;
@@ -292,7 +292,7 @@ impl Kq {
 
     /// Wait until a waiting operation may go on: its file became ready, a
     /// timeout passed, or a signal came.
-    fn wait(&self, state: &State, files: &SpinLock<Files>) {
+    fn wait(&self, state: &State, files: &FileTable) {
         let now = time::now();
         let next = state
             .waiting

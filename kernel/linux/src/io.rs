@@ -12,9 +12,9 @@
 
 use kestrel_vfs::{Errno, FileType, Result};
 
-use kestrel_core::sync::{Mutex, SpinLock};
+use kestrel_core::sync::Mutex;
 
-use crate::file::Files;
+use crate::file::FileTable;
 use crate::kq::Op;
 use crate::memory::Memory;
 
@@ -38,7 +38,7 @@ pub enum Mode {
 /// step: never while the operation waits.
 pub fn execute(
     memory: &Mutex<Memory>,
-    files: &SpinLock<Files>,
+    files: &FileTable,
     op: &Op,
     mode: Mode,
 ) -> Option<Result<u64>> {
@@ -82,7 +82,7 @@ fn whole_count(file: &dyn crate::file::File) -> bool {
 
 fn read(
     memory: &Mutex<Memory>,
-    files: &SpinLock<Files>,
+    files: &FileTable,
     fd: u64,
     address: u64,
     len: u32,
@@ -123,7 +123,7 @@ fn read(
 
 fn write(
     memory: &Mutex<Memory>,
-    files: &SpinLock<Files>,
+    files: &FileTable,
     fd: u64,
     address: u64,
     len: u32,

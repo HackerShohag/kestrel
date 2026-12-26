@@ -28,7 +28,7 @@ use kestrel_sync::WaitQueue;
 use kestrel_vfs::{Errno, Result};
 
 use crate::family;
-use crate::file::{File, Files};
+use crate::file::{File, FileTable};
 
 /// Waits that see every change.
 static CHANGED: WaitQueue = WaitQueue::new();
@@ -171,11 +171,7 @@ fn check(file: &dyn File, events: u16) -> u16 {
 
 /// Fill in `fds`' results, waiting up to `timeout` (for ever if `None`)
 /// until one has something. How many have; `EINTR` if a signal came first.
-pub fn poll(
-    files: &SpinLock<Files>,
-    fds: &mut [PollFd],
-    timeout: Option<Duration>,
-) -> Result<usize> {
+pub fn poll(files: &FileTable, fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
     let files = files.lock().clone();
     // The files are looked up once, as Linux does: closing one meanwhile
     // does not change what this poll waits for.

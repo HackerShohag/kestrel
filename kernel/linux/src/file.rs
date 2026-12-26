@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use kestrel_core::sync::SpinLock;
+use kestrel_core::sync::{SpinLock, SpinLockGuard};
 use kestrel_vfs::{DirEntry, Errno, FileType, Metadata, OpenFile, Result, Whence};
 
 /// An open file of any kind: a file of the VFS, a device, a pipe.
@@ -625,6 +625,49 @@ pub struct Files {
     entries: Vec<Option<Entry>>,
     /// `RLIMIT_NOFILE`: descriptors are below it.
     limit: usize,
+    /// Files that were closed under the table's lock, to be let go of
+    /// without it ([`FilesGuard`]).
+    closed: Vec<Arc<dyn File>>,
+}
+
+/// The descriptor table of a process, shared by its threads.
+pub struct FileTable(SpinLock<Files>);
+
+impl FileTable {
+    pub fn new(files: Files) -> FileTable {
+        FileTable(SpinLock::new(files))
+    }
+
+    pub fn lock(&self) -> FilesGuard<'_> {
+        FilesGuard(Some(self.0.lock()))
+    }
+}
+
+/// A locked [`FileTable`]. The files that were closed in it go after the
+/// lock: the last reference to a socket says goodbye to its peer, through a
+/// network driver's domain, and that to a file on a disk may write.
+pub struct FilesGuard<'a>(Option<SpinLockGuard<'a, Files>>);
+
+impl core::ops::Deref for FilesGuard<'_> {
+    type Target = Files;
+
+    fn deref(&self) -> &Files {
+        self.0.as_ref().expect("locked until it is dropped")
+    }
+}
+
+impl core::ops::DerefMut for FilesGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Files {
+        self.0.as_mut().expect("locked until it is dropped")
+    }
+}
+
+impl Drop for FilesGuard<'_> {
+    fn drop(&mut self) {
+        let closed = core::mem::take(&mut self.closed);
+        drop(self.0.take());
+        drop(closed);
+    }
 }
 
 impl Default for Files {
@@ -632,6 +675,7 @@ impl Default for Files {
         Files {
             entries: Vec::new(),
             limit: MAX_FILES,
+            closed: Vec::new(),
         }
     }
 }
@@ -654,9 +698,12 @@ impl Files {
         file: Arc<dyn File>,
         close_on_exec: bool,
     ) -> Result<usize> {
-        let free = (from..self.limit)
-            .find(|&fd| self.entries.get(fd).is_none_or(Option::is_none))
-            .ok_or(Errno::EMFILE)?;
+        let Some(free) =
+            (from..self.limit).find(|&fd| self.entries.get(fd).is_none_or(Option::is_none))
+        else {
+            self.closed.push(file);
+            return Err(Errno::EMFILE);
+        };
         self.set(free, file, close_on_exec)?;
         Ok(free)
     }
@@ -668,16 +715,18 @@ impl Files {
     /// Put `file` at `fd`, closing what was there.
     pub fn set(&mut self, fd: usize, file: Arc<dyn File>, close_on_exec: bool) -> Result<()> {
         if fd >= self.limit {
+            self.closed.push(file);
             return Err(Errno::EBADF);
         }
         if self.entries.len() <= fd {
             self.entries.resize(fd + 1, None);
         }
-        self.entries[fd] = Some(Entry {
+        let old = self.entries[fd].replace(Entry {
             file,
             close_on_exec,
             nonblocking: Arc::new(AtomicBool::new(false)),
         });
+        self.closed.extend(old.map(|old| old.file));
         Ok(())
     }
 
@@ -730,7 +779,9 @@ impl Files {
             .ok()
             .and_then(|fd| self.entries.get_mut(fd))
             .ok_or(Errno::EBADF)?;
-        slot.take().map(|_| ()).ok_or(Errno::EBADF)
+        let entry = slot.take().ok_or(Errno::EBADF)?;
+        self.closed.push(entry.file);
+        Ok(())
     }
 
     /// Every open descriptor and its file.
@@ -745,9 +796,8 @@ impl Files {
     /// `execve`: close every descriptor marked close-on-exec.
     pub fn close_on_exec_all(&mut self) {
         for slot in &mut self.entries {
-            if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
-                *slot = None;
-            }
+            let entry = slot.take_if(|entry| entry.close_on_exec);
+            self.closed.extend(entry.map(|entry| entry.file));
         }
     }
 

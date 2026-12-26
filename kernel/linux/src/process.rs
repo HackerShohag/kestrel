@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use kestrel_core::arch::user::{ReturnReason, UserContext};
 use kestrel_core::mm::vm::{self, VmPerms, VmSpace};
-use kestrel_core::sync::{Mutex, MutexGuard, SpinLock, SpinLockGuard};
+use kestrel_core::sync::{Mutex, MutexGuard, SpinLock};
 use kestrel_core::time;
 use kestrel_vfs::{Change, Credentials, Errno, FileType, Inode, Location, Result, Vfs, Whence};
 
@@ -31,7 +31,7 @@ pub static TRACE: AtomicBool = AtomicBool::new(false);
 use crate::elf;
 use crate::events::{self, Epoll, EventFd, TimerFd};
 use crate::family::{self, Shared, Thread};
-use crate::file::{File, Files, VfsFile, open_device};
+use crate::file::{File, FileTable, Files, FilesGuard, VfsFile, open_device};
 use crate::futex;
 use crate::io::{self, Mode};
 use crate::kq::{self, Op};
@@ -431,7 +431,7 @@ pub struct Group {
     /// Its memory: its own, or (`CLONE_VM` without `CLONE_THREAD`, as
     /// `vfork` and `posix_spawn` do) its parent's, until it runs a program.
     memory: SpinLock<Arc<Mutex<Memory>>>,
-    files: SpinLock<Files>,
+    files: FileTable,
     cwd: SpinLock<Arc<Location>>,
     /// Its root directory (`chroot`), `None` for the file system's.
     root: SpinLock<Option<kestrel_vfs::Root>>,
@@ -513,7 +513,7 @@ impl Group {
         Arc::new(Group {
             vfs: SpinLock::new(vfs),
             memory: SpinLock::new(memory),
-            files: SpinLock::new(files),
+            files: FileTable::new(files),
             cwd: SpinLock::new(cwd),
             root: SpinLock::new(None),
             actions: SpinLock::new(actions),
@@ -1166,7 +1166,7 @@ impl Process {
         self.memory.lock()
     }
 
-    fn files(&self) -> SpinLockGuard<'_, Files> {
+    fn files(&self) -> FilesGuard<'_> {
         self.group.files.lock()
     }
 
