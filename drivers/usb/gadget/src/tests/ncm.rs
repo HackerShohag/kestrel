@@ -243,11 +243,13 @@ struct Net {
     udc: Udc,
     interface: Arc<Interface>,
     subnet: u8,
+    _turn: Turn,
 }
 
 impl Net {
     /// A gadget whose interface has the address 10.0.`subnet`.1.
     fn new(name: &str, subnet: u8) -> Net {
+        let turn = turn();
         let home = home();
         let udc = Udc::new(name);
         let mut options = cdc2::Options {
@@ -269,6 +271,7 @@ impl Net {
             udc,
             interface,
             subnet,
+            _turn: turn,
         }
     }
 

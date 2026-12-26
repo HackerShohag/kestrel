@@ -5,33 +5,28 @@
 //! Gadgets made with files, through a file system with configfs in it, and
 //! what the simulated host then finds.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
 use kestrel_vfs::{Errno, FileType, OpenOptions, Vfs, ramfs};
 
 use super::*;
 use crate::configfs;
 
-/// There is one `usb_gadget`, so one test at a time.
-static ONE: Mutex<()> = Mutex::new(());
-
 struct Shell {
     vfs: Vfs,
     _subsystem: configfs::GadgetSubsystem,
-    _one: MutexGuard<'static, ()>,
+    _turn: Turn,
 }
 
 type Done = Result<(), Errno>;
 
 impl Shell {
     fn new() -> Shell {
-        let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn = turn();
         ncm::home();
         let vfs = Vfs::new(ramfs::new());
         let shell = Shell {
             vfs,
             _subsystem: configfs::load().unwrap(),
-            _one: one,
+            _turn: turn,
         };
         let root = shell.vfs.root();
         for path in ["/config", "/sys"] {
@@ -215,6 +210,11 @@ fn a_gadget_made_with_files_is_what_the_host_finds() {
     assert_eq!(sh.echo("udc.files", "g2/UDC"), Err(Errno::EBUSY));
     assert_eq!(sh.cat("g2/UDC"), "\n");
     assert_eq!(sh.echo("udc.files", "g1/UDC"), Err(Errno::EBUSY));
+    // Nor does the device move to one that is free.
+    let free = Udc::new("udc.free");
+    assert_eq!(sh.echo("udc.free", "g1/UDC"), Err(Errno::EBUSY));
+    assert_eq!(sh.cat("g1/UDC"), "udc.files\n");
+    assert!(udc.is_pulled_up() && !free.is_pulled_up());
 
     // What the function had stays for the next time.
     let port = sh.cat("g1/functions/acm.tty/port_num");
@@ -306,6 +306,8 @@ fn nonsense_in_files_is_refused() {
     assert_eq!(sh.mkdir("g1/strings/1033"), Err(Errno::EEXIST));
     sh.mkdir("g1/strings/0x407").unwrap();
     assert_eq!(sh.mkdir("g1/strings/0x40c"), Err(Errno::EOVERFLOW));
+    sh.rmdir("g1/strings/0x407").unwrap();
+    sh.mkdir("g1/strings/0x40c").unwrap();
 
     sh.rm("g1/configs/c.1/ncm.net").unwrap();
     let long = "x".repeat(126);

@@ -253,7 +253,6 @@ impl Attempt {
                 Some(None) => {
                     self.tries = 0;
                     self.wait = FIRST_WAIT;
-                    self.due = now;
                 }
                 None => {}
             }
@@ -433,7 +432,12 @@ mod tests {
         attempt.poll(Duration::ZERO);
         host.answer(&host.sent()[0], SERVER, OFFER, &[255]);
         attempt.poll(Duration::ZERO);
-        host.answer(&host.sent()[0], SERVER, NAK, &[255]);
+        let sent = host.sent();
+        // Another server's refusal is about its own offer.
+        host.answer(&sent[0], [10, 0, 0, 9], NAK, &[255]);
+        assert_eq!(attempt.poll(Duration::ZERO), Progress::Waiting);
+        assert_eq!(host.sent().len(), 0);
+        host.answer(&sent[0], SERVER, NAK, &[255]);
         attempt.poll(Duration::ZERO);
         let sent = host.sent();
         assert_eq!(sent.len(), 1);

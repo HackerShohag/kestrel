@@ -7,6 +7,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use kernel::error::{EINVAL, EPIPE};
 use kernel::serial::UartPort;
@@ -71,21 +72,36 @@ fn string(udc: &Udc, id: u8) -> String {
     String::from_utf16(&words).unwrap()
 }
 
+type Turn = MutexGuard<'static, ()>;
+
+/// One test at a time: they share the eight serial ports there can be, and
+/// the one `usb_gadget`.
+fn turn() -> Turn {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Setup {
     // The device goes before its controller.
     gadget: Gadget,
     udc: Udc,
+    _turn: Turn,
 }
 
 impl Setup {
     fn new(name: &str, options: Options) -> Setup {
+        let turn = turn();
         let udc = Udc::new(name);
         let gadget = load(Options {
             udc: Some(name.into()),
             ..options
         })
         .unwrap();
-        Setup { gadget, udc }
+        Setup {
+            gadget,
+            udc,
+            _turn: turn,
+        }
     }
 
     fn uart(&self) -> Arc<UartPort> {

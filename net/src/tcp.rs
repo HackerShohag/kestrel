@@ -3633,6 +3633,30 @@ mod tests {
     }
 
     #[test]
+    fn data_that_reaches_into_a_kept_block_is_taken_once() {
+        let mut link = connected(0);
+        let start = link.b.rcv_nxt;
+        let data = pattern(200);
+        for range in [50..200, 0..80] {
+            let segment = Segment {
+                source_port: 40000,
+                destination_port: 80,
+                seq: start.wrapping_add(range.start as u32),
+                ack: link.a.rcv_nxt,
+                flags: ACK,
+                window: 1000,
+                payload: data[range].to_vec(),
+                ..Segment::default()
+            };
+            link.b.input(&segment, link.now);
+        }
+        assert_eq!(link.b.rcv_nxt, start.wrapping_add(200));
+        let mut buffer = [0u8; 300];
+        assert_eq!(link.b.recv(&mut buffer, false).unwrap().0, 200);
+        assert_eq!(buffer[..200], data);
+    }
+
+    #[test]
     fn segments_out_of_order_are_kept_and_acknowledged_selectively() {
         let mut link = connected(0);
         let now = link.now;

@@ -948,6 +948,20 @@ fn two_interfaces() -> (Host, Arc<Port>, Arc<Interface>) {
     (a, other.port, second)
 }
 
+#[test]
+fn a_packet_socket_hears_only_the_interface_it_is_bound_to() {
+    let (a, _, second) = two_interfaces();
+    let any = PacketSocket::new(a.stack.clone(), Style::Raw, ETH_P_ALL);
+    let bound = PacketSocket::new(a.stack.clone(), Style::Raw, ETH_P_ALL);
+    bound.bind(second.index(), 0).unwrap();
+    let frame = ether::encode(BROADCAST, MAC_B, 0x88b5, &[0; 46]);
+    a.stack.receive_frame(&a.interface, &frame);
+    assert!(next(&any).is_some());
+    assert_eq!(next(&bound), None);
+    a.stack.receive_frame(&second, &frame);
+    assert!(next(&any).is_some() && next(&bound).is_some());
+}
+
 fn udp(stack: &Arc<Stack>, device: u32, address: [u8; 4], port: u16) -> Result<Socket> {
     let socket = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
     socket.set_reuse_address(true);
