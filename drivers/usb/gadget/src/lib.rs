@@ -16,9 +16,12 @@
 
 extern crate alloc;
 
+pub mod cdc2;
 pub mod composite;
 pub mod f_acm;
+pub mod f_ncm;
 pub mod serial;
+pub mod u_ether;
 pub mod u_serial;
 
 #[cfg(test)]

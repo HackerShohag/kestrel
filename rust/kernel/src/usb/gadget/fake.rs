@@ -356,9 +356,14 @@ impl Udc {
     /// Send `data`, one packet at most, to the device's endpoint at
     /// `address`. False if the device has no request for it (a NAK).
     pub fn write(&self, address: u8, data: &[u8]) -> bool {
+        assert!(data.len() <= usize::from(self.ep(address).maxpacket()));
+        self.write_transfer(address, data)
+    }
+
+    /// Send `data` in as many packets as it takes, all for one request.
+    pub fn write_transfer(&self, address: u8, data: &[u8]) -> bool {
         assert!(address & USB_DIR_IN == 0);
         let ep = self.ep(address);
-        assert!(data.len() <= usize::from(ep.maxpacket()));
         let request = {
             let mut model = self.hardware.0.lock();
             model

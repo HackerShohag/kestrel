@@ -16,6 +16,8 @@ use kernel::usb::gadget::fake::Udc;
 
 use crate::serial::{Gadget, Options, load};
 
+mod ncm;
+
 const SET_LINE_CODING: (u8, u8) = (0x21, 0x20);
 const GET_LINE_CODING: (u8, u8) = (0xa1, 0x21);
 const SET_CONTROL_LINE_STATE: (u8, u8) = (0x21, 0x22);

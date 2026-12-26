@@ -410,6 +410,7 @@ name = "kestrel-usb-gadget"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "kestrel-net",
  "kestrel-rfl",
 ]
 

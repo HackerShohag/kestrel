@@ -65,6 +65,9 @@ pub const USB_BESL_SUPPORT: u32 = 1 << 2;
 // Device and interface classes.
 pub const USB_CLASS_COMM: u8 = 2;
 pub const USB_CLASS_CDC_DATA: u8 = 0x0a;
+/// With subclass 2 and protocol 1: a device whose functions have
+/// interface association descriptors.
+pub const USB_CLASS_MISC: u8 = 0xef;
 pub const USB_CLASS_VENDOR_SPEC: u8 = 0xff;
 
 // Attributes of a configuration.
