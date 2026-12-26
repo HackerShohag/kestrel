@@ -17,12 +17,14 @@
 //! 3. **Restart.** The supervisor makes a new incarnation from the
 //!    service's `init`, unless the service has failed more often than its
 //!    [`Policy`] allows; then it stays down, and the supervisor says so.
+//!    The start may fail or hang like any other call: it is made by a task
+//!    of its own, and the supervisor goes on watching.
 //! 4. **Replay.** Callers that still hold their request make it again
 //!    (`Service::call_replaying`).
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::SpinLock;
@@ -115,7 +117,11 @@ impl Supervised for Tier2 {
 }
 
 struct Watched {
+    /// Names the entry while the list is not locked.
+    key: u64,
     service: Weak<dyn Supervised>,
+    /// A task is restarting it.
+    restarting: bool,
     policy: Policy,
     /// When the restarts within the window were tried.
     restarts: Vec<Duration>,
@@ -135,6 +141,9 @@ pub struct SupervisorStats {
 
 struct Inner {
     watched: SpinLock<Vec<Watched>>,
+    next_key: AtomicU64,
+    /// Restarts under way.
+    under_way: AtomicUsize,
     /// Rung to have the next look now.
     bell: WaitQueue,
     rung: AtomicBool,
@@ -171,6 +180,8 @@ impl Supervisor {
         let inner = in_kernel_heap(|| {
             Arc::new(Inner {
                 watched: SpinLock::new(Vec::new()),
+                next_key: AtomicU64::new(0),
+                under_way: AtomicUsize::new(0),
                 bell: WaitQueue::new(),
                 rung: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
@@ -181,8 +192,10 @@ impl Supervisor {
         });
         let state = inner.clone();
         let task = kestrel_sched::spawn("supervisor", move || {
-            while !state.stop.load(Ordering::Acquire) {
-                state.round();
+            // A restart under way may hang: watch it to its end.
+            while !state.stop.load(Ordering::Acquire) || state.under_way.load(Ordering::Acquire) > 0
+            {
+                Inner::round(&state);
                 state.bell.wait_until_timeout(period, || {
                     state.rung.swap(false, Ordering::SeqCst).then_some(())
                 });
@@ -199,7 +212,9 @@ impl Supervisor {
         let service: Arc<dyn Supervised> = service.clone();
         service.set_supervised(true);
         let watched = Watched {
+            key: self.inner.next_key.fetch_add(1, Ordering::Relaxed),
             service: Arc::downgrade(&service),
+            restarting: false,
             policy,
             restarts: Vec::new(),
             given_up: false,
@@ -250,33 +265,35 @@ impl Drop for Supervisor {
 
 impl Inner {
     /// Look at every service once.
-    fn round(&self) {
+    fn round(self: &Arc<Self>) {
         // The services are handled outside the lock: restarting one runs
         // code in its domain, which may take a while.
-        let services: Vec<(usize, Arc<dyn Supervised>, Policy)> = in_kernel_heap(|| {
+        let services: Vec<(u64, Arc<dyn Supervised>, Policy)> = in_kernel_heap(|| {
             let mut watched = self.watched.lock();
             watched.retain(|entry| entry.service.strong_count() > 0);
             watched
                 .iter()
-                .enumerate()
-                .filter(|(_, entry)| !entry.given_up)
-                .filter_map(|(index, entry)| Some((index, entry.service.upgrade()?, entry.policy)))
+                .filter(|entry| !entry.given_up)
+                .filter_map(|entry| Some((entry.key, entry.service.upgrade()?, entry.policy)))
                 .collect()
         });
-        for (index, service, policy) in services {
+        for (key, service, policy) in services {
             if let Some(deadline) = policy.deadline {
                 let stopped = service.stop_overdue(deadline);
                 self.stopped.fetch_add(stopped as u64, Ordering::Relaxed);
             }
-            if service.is_alive() {
+            if service.is_alive() || self.stop.load(Ordering::Acquire) {
                 continue;
             }
             let now = time::now();
             let allowed = {
                 let mut watched = self.watched.lock();
-                let Some(entry) = watched.get_mut(index) else {
+                let Some(entry) = watched.iter_mut().find(|entry| entry.key == key) else {
                     continue;
                 };
+                if entry.restarting {
+                    continue;
+                }
                 entry
                     .restarts
                     .retain(|&at| now.saturating_sub(at) < policy.window);
@@ -287,6 +304,7 @@ impl Inner {
                     // Every attempt counts, or a service whose start fails
                     // would be started forever.
                     in_kernel_heap(|| entry.restarts.push(now));
+                    entry.restarting = true;
                     true
                 }
             };
@@ -299,9 +317,31 @@ impl Inner {
                 service.given_up();
                 continue;
             }
-            if service.restart().is_ok() {
-                self.restarts.fetch_add(1, Ordering::Relaxed);
+            self.under_way.fetch_add(1, Ordering::AcqRel);
+            let supervisor = self.clone();
+            let started = kestrel_sched::spawn("restart", move || {
+                if service.restart().is_ok() {
+                    supervisor.restarts.fetch_add(1, Ordering::Relaxed);
+                }
+                drop(service);
+                supervisor.restarted(key);
+            });
+            if started.is_none() {
+                // Out of memory: again at the next look.
+                self.restarted(key);
             }
         }
+    }
+
+    /// The restart of entry `key` is over, and may have failed.
+    fn restarted(&self, key: u64) {
+        let mut watched = self.watched.lock();
+        if let Some(entry) = watched.iter_mut().find(|entry| entry.key == key) {
+            entry.restarting = false;
+        }
+        drop(watched);
+        self.under_way.fetch_sub(1, Ordering::AcqRel);
+        self.rung.store(true, Ordering::SeqCst);
+        self.bell.wake_all();
     }
 }

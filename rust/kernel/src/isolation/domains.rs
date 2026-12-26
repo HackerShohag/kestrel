@@ -63,6 +63,10 @@ static DOMAINS: SpinLock<Vec<Arc<DriverDomain>>> = SpinLock::new(Vec::new());
 /// Started with the first domain, and never stopped.
 static SUPERVISOR: crate::sync::Mutex<Option<Supervisor>> = crate::sync::Mutex::__new(None);
 
+/// The bus offers every unbound function to the drivers: one restart at a
+/// time, or one would find its function taken by another's offer.
+static OFFERING: crate::sync::Mutex<()> = crate::sync::Mutex::__new(());
+
 /// The domain of one function's driver.
 struct DriverDomain {
     domain: Arc<Domain>,
@@ -219,6 +223,7 @@ impl Supervised for DriverDomain {
             // Until its driver is there again.
             self.missing.store(true, Ordering::SeqCst);
             let generation = self.renew(&life)?;
+            let _offering = OFFERING.lock();
             // Whoever saw the driver fail may still be on the way out of
             // its probe.
             let dev = self.base.inner();
