@@ -5,14 +5,14 @@
 //! Kernel console and logging macros.
 
 use core::fmt::{self, Write};
-use core::str;
 
 use crate::arch::serial::Serial;
+use crate::logring::LogRing;
 use crate::sync::{Once, SpinLock};
 
 /// Somewhere else console output goes, besides the serial port: a
-/// framebuffer, for instance. Implemented by safe code and registered with
-/// [`set_sink`].
+/// framebuffer or a USB cable, for instance. Implemented by safe code and
+/// registered with [`add_sink`].
 pub trait ConsoleSink: Sync {
     /// Show `text`.
     ///
@@ -24,17 +24,20 @@ pub trait ConsoleSink: Sync {
     fn write(&self, text: &str);
 }
 
-static SINK: Once<&'static dyn ConsoleSink> = Once::new();
+/// The registered sinks, filled from the front. They stay for good: one
+/// that has nowhere to write to any more ignores what it gets.
+static SINKS: [Once<&'static dyn ConsoleSink>; 8] = [const { Once::new() }; 8];
 
-/// How much of the output from before a sink existed is kept for it.
-const EARLY_LOG_SIZE: usize = 16 * 1024;
+fn sinks() -> impl Iterator<Item = &'static dyn ConsoleSink> {
+    SINKS.iter().map_while(|sink| sink.get().copied())
+}
+
+/// How much of the output is kept for sinks that come later.
+const LOG_SIZE: usize = 64 * 1024;
 
 struct Console {
     serial: Serial,
-    /// Output printed before a sink was registered, as far as it fits.
-    /// Whole strings only, so the contents are always valid UTF-8.
-    early: [u8; EARLY_LOG_SIZE],
-    early_len: usize,
+    log: LogRing<LOG_SIZE>,
 }
 
 impl Write for Console {
@@ -42,15 +45,9 @@ impl Write for Console {
         self.serial.write_str(text)?;
         #[cfg(target_arch = "aarch64")]
         crate::usbcon::feed(text.as_bytes());
-        match SINK.get() {
-            Some(sink) => sink.write(text),
-            None => {
-                let end = self.early_len + text.len();
-                if let Some(room) = self.early.get_mut(self.early_len..end) {
-                    room.copy_from_slice(text.as_bytes());
-                    self.early_len = end;
-                }
-            }
+        self.log.push(text);
+        for sink in sinks() {
+            sink.write(text);
         }
         Ok(())
     }
@@ -58,31 +55,25 @@ impl Write for Console {
 
 static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     serial: Serial,
-    early: [0; EARLY_LOG_SIZE],
-    early_len: 0,
+    log: LogRing::new(),
 });
 
 pub(crate) fn init() {
     CONSOLE.lock().serial.init();
 }
 
-/// Send console output to `sink` as well, starting with what was printed
-/// since boot. Only the first call has an effect; returns whether this
-/// call was it.
-pub fn set_sink(sink: &'static dyn ConsoleSink) -> bool {
+/// Send console output to `sink` as well, starting with the last 64 KiB
+/// of what was printed since boot. False if there are too many sinks.
+pub fn add_sink(sink: &'static dyn ConsoleSink) -> bool {
     // With the console locked, nothing is printed between the replay and
-    // the registration.
+    // the registration, and nobody else registers.
     let console = CONSOLE.lock();
-    let mut first = false;
-    SINK.call_once(|| {
-        first = true;
-        sink
-    });
-    if first {
-        let early = &console.early[..console.early_len];
-        sink.write(str::from_utf8(early).unwrap_or(""));
-    }
-    first
+    let Some(free) = SINKS.iter().find(|slot| slot.get().is_none()) else {
+        return false;
+    };
+    console.log.replay(|text| sink.write(text));
+    free.call_once(|| sink);
+    true
 }
 
 #[doc(hidden)]
@@ -146,7 +137,7 @@ impl Write for Emergency {
         Serial.write_str(text)?;
         #[cfg(target_arch = "aarch64")]
         crate::usbcon::feed_emergency(text.as_bytes());
-        if let Some(sink) = SINK.get() {
+        for sink in sinks() {
             sink.write(text);
         }
         Ok(())

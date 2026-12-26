@@ -25,6 +25,7 @@ pub use kestrel_bootinfo as bootinfo;
 
 pub mod acpi;
 pub mod fdt;
+pub mod logring;
 pub mod mm;
 pub mod pci;
 pub mod streams;

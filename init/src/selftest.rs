@@ -16,8 +16,9 @@ use core::time::Duration;
 use kestrel_core::bootinfo::{KERNEL_BASE, PHYS_MAP_BASE};
 use kestrel_core::mm::page_table::{PageSize, PteFlags};
 use kestrel_core::mm::{PAGE_SIZE, frame, kspace};
+use kestrel_core::sync::SpinLock;
 use kestrel_core::task::{self, Task};
-use kestrel_core::{arch, boot, cpu, kprintln, time};
+use kestrel_core::{arch, boot, console, cpu, kprintln, time};
 
 type Test = fn() -> Result<(), String>;
 
@@ -30,6 +31,7 @@ const TESTS: &[(&str, Test)] = &[
     ("kernel address space layout", address_space),
     ("clock and timer tick", clock),
     ("every CPU is online", cpus_online),
+    ("console: a late sink gets the log", console_sinks),
     (
         "tasks run before a scheduling policy exists",
         tasks_without_policy,
@@ -846,6 +848,41 @@ fn clock() -> Result<(), String> {
     let elapsed = time::ticks() - ticks;
     check!(elapsed >= 5, "only {} timer ticks in 100 ms", elapsed);
     check!(elapsed <= 1000, "{} timer ticks in 100 ms", elapsed);
+    Ok(())
+}
+
+/// A sink that registers late gets what was printed before, then what is
+/// printed from there on, each once.
+fn console_sinks() -> Result<(), String> {
+    struct Keep(SpinLock<Option<String>>);
+    impl console::ConsoleSink for Keep {
+        fn write(&self, text: &str) {
+            // Not from the panic path of a CPU that stopped in here.
+            if let Some(mut kept) = self.0.try_lock()
+                && let Some(kept) = kept.as_mut()
+                && kept.capacity() - kept.len() >= text.len()
+            {
+                kept.push_str(text);
+            }
+        }
+    }
+    static KEEP: Keep = Keep(SpinLock::new(None));
+    // Room for the whole log: a sink must not allocate.
+    *KEEP.0.lock() = Some(String::with_capacity(96 * 1024));
+    let before = "        (this line is from before the sink)";
+    let after = "        (and this one from after it)";
+    kprintln!("{before}");
+    let added = console::add_sink(&KEEP);
+    kprintln!("{after}");
+    let kept = KEEP.0.lock().take().unwrap_or_default();
+    check!(added, "there is no room for another sink");
+    let found = |text: &str| kept.matches(text).count();
+    check!(
+        found(before) == 1 && found(after) == 1 && kept.find(before) < kept.find(after),
+        "the sink got the lines {} and {} times",
+        found(before),
+        found(after)
+    );
     Ok(())
 }
 

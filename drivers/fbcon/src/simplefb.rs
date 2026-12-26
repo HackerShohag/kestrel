@@ -236,7 +236,7 @@ pub fn init() -> Result<(usize, usize), Error> {
     let size = (console.columns(), console.rows());
     // The console lives as long as the kernel does.
     let sink: &'static Sink = Box::leak(Box::new(Sink(console)));
-    if !console::set_sink(sink) {
+    if !console::add_sink(sink) {
         return Err(Error::ConsoleTaken);
     }
     Ok(size)
