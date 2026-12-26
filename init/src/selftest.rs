@@ -127,6 +127,10 @@ const TESTS: &[(&str, Test)] = &[
         "recovery: kernel work inside a domain is finished",
         isolation::kernel_work_inside_a_domain_is_finished,
     ),
+    (
+        "recovery: a stop just as a call begins or ends",
+        isolation::a_stop_as_a_call_begins_or_ends,
+    ),
     ("domains contain faults", domains::domains_contain_faults),
     (
         "domains: a life ends with its last call",

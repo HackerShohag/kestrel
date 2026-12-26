@@ -268,6 +268,40 @@ pub fn kernel_work_inside_a_domain_is_finished() -> Result<(), String> {
     Ok(())
 }
 
+/// A stop that is asked for just as a call begins or ends: the call has a
+/// gate then, but is not on its own stack yet, or not any more. The one that
+/// is stopped here does nothing but make calls, so it is often there.
+pub fn a_stop_as_a_call_begins_or_ends() -> Result<(), String> {
+    for turn in 0..500u64 {
+        let token = AbortToken::new();
+        let stopper = token.clone();
+        let inside = Arc::new(AtomicBool::new(false));
+        let ready = inside.clone();
+        let task = kestrel_sched::spawn("stopper", move || {
+            while !ready.load(Ordering::Acquire) {
+                kestrel_core::task::yield_now();
+            }
+            let start = time::now();
+            while time::now() - start < Duration::from_nanos(turn * 137 % 20_000) {
+                core::hint::spin_loop();
+            }
+            stopper.abort();
+        })
+        .ok_or("out of memory")?;
+        let outcome = catch_abortable(&token, move || {
+            inside.store(true, Ordering::Release);
+            // Ends only if the request is not lost on the way either.
+            loop {
+                let _ = catch(|| ());
+            }
+        });
+        task.join();
+        let outcome: Result<(), _> = outcome;
+        check!(outcome.is_err(), "turn {}: the call went on", turn);
+    }
+    Ok(())
+}
+
 /// What the hooks of a life saw, in order.
 type Seen = Arc<SpinLock<Vec<&'static str>>>;
 

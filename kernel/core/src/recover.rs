@@ -140,8 +140,15 @@ impl Write for Report {
 /// The point a panic returns to. Lives in the frame of the `catch` call it
 /// belongs to; the task records its innermost one.
 pub(crate) struct Gate {
-    /// Stack pointer of the `catch` frame while its closure runs.
+    /// Stack pointer of the `catch` frame. Means something only while the
+    /// gate is `open`.
     saved_sp: usize,
+    /// Set by the closure's own side, first and last thing on its stack.
+    /// The gate is the task's innermost one for a moment before that stack
+    /// is entered and after it has been left, when `saved_sp` is not stored
+    /// yet, or names a frame that is gone: nothing can go back to it then.
+    /// Read by interrupts of the task itself.
+    open: AtomicBool,
     /// Set when a panic has started to use this gate, so that a second
     /// panic on the way out is not recovered as well.
     aborting: bool,
@@ -326,10 +333,21 @@ pub fn outside<R>(action: impl FnOnce() -> R) -> R {
     result
 }
 
-extern "C" fn trampoline<B: FnMut()>(body: *mut u8) {
-    // SAFETY: `run_on` passes a pointer to a live `B` that nothing else
-    // uses while this call runs.
-    unsafe { (*body.cast::<B>())() }
+/// What [`run_on`] hands to the other stack.
+struct Entry<'a, B> {
+    open: &'a AtomicBool,
+    body: &'a mut B,
+}
+
+extern "C" fn trampoline<B: FnMut()>(entry: *mut u8) {
+    // SAFETY: `run_on` passes a pointer to a live `Entry<B>` that nothing
+    // else uses while this call runs.
+    let entry = unsafe { &mut *entry.cast::<Entry<B>>() };
+    entry.open.store(true, Ordering::SeqCst);
+    // Whoever asked for a stop while the gate was closed was not heard.
+    check_abort();
+    (entry.body)();
+    entry.open.store(false, Ordering::SeqCst);
 }
 
 /// Run `body` on the stack ending at `stack_top`. Returns whether it was
@@ -340,14 +358,18 @@ extern "C" fn trampoline<B: FnMut()>(body: *mut u8) {
 /// returned, must never be used again; and nothing outside the frames
 /// `body` creates may rely on their destructors running.
 unsafe fn run_on<B: FnMut()>(gate: &mut Gate, stack_top: usize, body: &mut B) -> bool {
-    // SAFETY: forwarded from the caller; `gate.saved_sp` and `body` outlive
+    let mut entry = Entry {
+        open: &gate.open,
+        body,
+    };
+    // SAFETY: forwarded from the caller; `gate.saved_sp` and `entry` outlive
     // the call.
     let outcome = unsafe {
         gate_enter(
             &raw mut gate.saved_sp,
             stack_top,
             trampoline::<B>,
-            core::ptr::from_mut(body).cast(),
+            (&raw mut entry).cast(),
         )
     };
     outcome != 0
@@ -401,11 +423,24 @@ fn run_gated<R>(
     abort: Option<Arc<TokenState>>,
     heap: Option<&DomainHeap>,
 ) -> Result<R, Fault> {
+    let result = run_in_gate(action, abort, heap);
+    // A call further out that is to stop: the request may have come while
+    // this call's gate was closed, or have ended this call only.
+    check_abort();
+    result
+}
+
+fn run_in_gate<R>(
+    action: impl FnOnce() -> R + 'static,
+    abort: Option<Arc<TokenState>>,
+    heap: Option<&DomainHeap>,
+) -> Result<R, Fault> {
     let Some(stack) = KStack::new() else {
         return Err(Fault::new("no memory for a recovery stack"));
     };
     let mut gate = Gate {
         saved_sp: 0,
+        open: AtomicBool::new(false),
         aborting: false,
         report: None,
         abort,
@@ -469,8 +504,9 @@ pub(crate) fn abort_to_gate(info: &PanicInfo) {
     // a `catch` call further up this task's stack that has not returned,
     // so it is alive; only this task touches it.
     let gate = unsafe { &mut *gate };
-    if gate.aborting {
-        // A panic while reporting a panic. Do not try again.
+    if gate.aborting || !gate.open.load(Ordering::SeqCst) {
+        // A panic while reporting a panic, which is not tried again, or one
+        // of the gate's own code, when there is no frame to go back to.
         return;
     }
     gate.aborting = true;
@@ -479,8 +515,9 @@ pub(crate) fn abort_to_gate(info: &PanicInfo) {
         None => Report::new(format_args!("{}", info.message())),
     });
     // SAFETY: `saved_sp` was stored by the `gate_enter` of that `catch`
-    // call, which is still in progress on this task. Abandoning the frames
-    // above it is what `catch` is for; its own safety argument covers it.
+    // call, which is still in progress on this task, as the gate is open.
+    // Abandoning the frames above it is what `catch` is for; its own safety
+    // argument covers it.
     unsafe { gate_abort(gate.saved_sp) }
 }
 
@@ -498,7 +535,7 @@ pub(crate) fn landing_for_fault() -> Option<usize> {
     let gate = task::current_gate();
     // SAFETY: as in `abort_to_gate`: a non-null gate of the running task
     // is alive and touched by this task only.
-    if gate.is_null() || unsafe { (*gate).aborting } {
+    if gate.is_null() || unsafe { (*gate).aborting || !(*gate).open.load(Ordering::SeqCst) } {
         return None;
     }
     Some(fault_landing as extern "C" fn(usize) -> ! as usize)
@@ -512,7 +549,8 @@ extern "C" fn fault_landing(address: usize) -> ! {
 /// Whether the running task is inside a call that has been asked to stop,
 /// at a point where it may be stopped: no preemption guard held except
 /// those of spin locks in domain heaps, no panic already on its way out,
-/// and not in [`outside`].
+/// not in [`outside`], and not on the way into a call or out of one, when
+/// its gate leads nowhere.
 fn abort_wanted() -> bool {
     if task::firm_preempt_guards() > 0 {
         return false;
@@ -523,7 +561,7 @@ fn abort_wanted() -> bool {
         // further up its stacks that have not returned, so they are
         // alive; only this task touches them.
         let current = unsafe { &*gate };
-        if current.aborting || current.shielded {
+        if current.aborting || current.shielded || !current.open.load(Ordering::SeqCst) {
             return false;
         }
         if current
