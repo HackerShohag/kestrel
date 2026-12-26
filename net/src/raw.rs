@@ -20,13 +20,13 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kestrel_core::sync::SpinLock;
 use kestrel_vfs::{Errno, Result};
 
 use crate::wire::{Address, PROTOCOL_ICMP, PROTOCOL_ICMPV6, Packet, checksum, checksum_with, v4};
-use crate::{ANY4, Endpoint, Family, MTU, Stack, is_any};
+use crate::{ANY4, Endpoint, Family, MTU, Out, Stack, is_any, on_device, takers};
 
 /// The protocol of a raw socket that only sends whole IPv4 packets.
 pub const IPPROTO_RAW: u8 = 255;
@@ -47,6 +47,8 @@ pub(crate) struct Raw {
     /// The address it is bound to (only packets for it come, unless it is
     /// any) and its connected peer (only packets from it come).
     pub(crate) filter: SpinLock<(Address, Option<Address>)>,
+    /// The interface it is bound to, or 0.
+    pub(crate) device: AtomicU32,
     pub(crate) header_included: AtomicBool,
     /// ICMP message types it does not take, a bit each: `ICMP_FILTER`
     /// (the first word, IPv4) or `ICMP6_FILTER`.
@@ -55,8 +57,9 @@ pub(crate) struct Raw {
 }
 
 impl Raw {
-    fn takes(&self, ip: &Packet) -> bool {
-        if self.protocol != ip.protocol
+    fn takes(&self, ip: &Packet, from: u32) -> bool {
+        if !on_device(self.device.load(Ordering::Relaxed), from)
+            || self.protocol != ip.protocol
             || self.protocol == IPPROTO_RAW
             || (self.family == Family::V4) != ip.is_v4()
         {
@@ -149,6 +152,7 @@ impl Stack {
             family,
             protocol,
             filter: SpinLock::new((any, None)),
+            device: AtomicU32::new(0),
             header_included: AtomicBool::new(protocol == IPPROTO_RAW),
             blocked: SpinLock::new([0; 8]),
             queue: SpinLock::new(VecDeque::new()),
@@ -158,12 +162,12 @@ impl Stack {
     }
 
     /// A copy of `packet` for each raw socket that takes it.
-    pub(crate) fn raw_input(&self, ip: &Packet, packet: &[u8]) {
+    pub(crate) fn raw_input(&self, ip: &Packet, packet: &[u8], from: u32) {
         let sockets: Vec<Arc<Raw>> = self
             .raw
             .lock()
             .values()
-            .filter(|raw| raw.takes(ip))
+            .filter(|raw| raw.takes(ip, from))
             .cloned()
             .collect();
         for raw in sockets {
@@ -181,7 +185,7 @@ impl Stack {
 
     /// An ICMP message for this host: an echo request is answered, an echo
     /// reply goes to the ping socket whose identifier it carries.
-    pub(crate) fn icmp_input(&self, ip: &Packet) -> Vec<Vec<u8>> {
+    pub(crate) fn icmp_input(&self, ip: &Packet, device: u32) -> Vec<Out> {
         let message = &ip.payload;
         if message.len() < 8 || icmp_checksum(ip.source, ip.destination, message) != 0 {
             return Vec::new();
@@ -205,21 +209,18 @@ impl Stack {
                 ecn: crate::wire::NOT_ECT,
                 payload: answer,
             };
-            return alloc::vec![packet.encode(self.id() as u16)];
+            return alloc::vec![Out {
+                packet: packet.encode(self.id() as u16),
+                device: 0,
+            }];
         }
         if message[0] == reply {
             let ident = u16::from_be_bytes([message[4], message[5]]);
-            let socket = self
-                .ping
-                .lock()
-                .get(&ident)
-                .filter(|socket| socket.accepts.takes(&ip.destination))
-                .cloned();
-            if let Some(socket) = socket {
-                let from = Endpoint {
-                    address: ip.source,
-                    port: 0,
-                };
+            let from = Endpoint {
+                address: ip.source,
+                port: 0,
+            };
+            for socket in takers(&self.ping, ident, &from, &ip.destination, device, false) {
                 socket.deliver(from, message.clone());
             }
         }
@@ -229,6 +230,7 @@ impl Stack {
     /// Send `data` from raw socket `raw` to `peer`, an address on this host
     /// of the socket's family.
     pub(crate) fn send_raw(&self, raw: &Raw, data: &[u8], peer: Address) -> Result<usize> {
+        let device = raw.device.load(Ordering::Relaxed);
         let packet = if raw.sends_headers() {
             let header_len = Packet::v4_header_len(data);
             if data.len() < 20 || header_len < 20 || header_len > data.len() {
@@ -243,7 +245,7 @@ impl Stack {
                 packet[4..6].copy_from_slice(&(self.id() as u16).to_be_bytes());
             }
             if packet[12..16] == [0; 4] {
-                let source = self.source_for(ANY4, peer)?;
+                let source = self.source_for(ANY4, peer, device)?;
                 packet[12..16].copy_from_slice(&source[12..]);
             }
             packet[10..12].copy_from_slice(&[0, 0]);
@@ -256,7 +258,7 @@ impl Stack {
                 return Err(Errno::EMSGSIZE);
             }
             let local = raw.filter.lock().0;
-            let source = self.source_for(local, peer)?;
+            let source = self.source_for(local, peer, device)?;
             let mut payload = data.to_vec();
             // ICMPv6 is checksummed by the stack, whoever sends it.
             if raw.protocol == PROTOCOL_ICMPV6 && raw.family == Family::V6 {
@@ -276,7 +278,7 @@ impl Stack {
             }
             .encode(self.id() as u16)
         };
-        self.transmit(alloc::vec![packet]);
+        self.transmit(alloc::vec![Out { packet, device }]);
         Ok(data.len())
     }
 }

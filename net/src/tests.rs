@@ -781,3 +781,32 @@ fn a_bound_port_takes_over_its_quad_in_time_wait_with_timestamps() {
     let fourth = bound(&stack, 41000, true).unwrap();
     assert_eq!(fourth.connect(at(8090)), Err(Errno::EADDRINUSE));
 }
+
+/// Linux's `udp_lib_lport_inuse`.
+#[test]
+fn udp_sockets_share_a_port_when_no_packet_is_for_both() {
+    let stack = stack();
+    let bind = |address: Address, family, only: bool, reuse: bool| {
+        let socket = Socket::new(stack.clone(), family, Kind::Datagram);
+        socket.set_reuse_address(reuse);
+        if only {
+            socket.set_v6_only(true).unwrap();
+        }
+        socket.bind(Endpoint { address, port: 53 }).map(|()| socket)
+    };
+    let taken = Some(Errno::EADDRINUSE);
+    let one = bind(LOOPBACK, Family::V4, false, false).unwrap();
+    let other = mapped([127, 0, 0, 2]);
+    let two = bind(other, Family::V4, false, false).unwrap();
+    assert_eq!(bind(other, Family::V4, false, false).err(), taken);
+    assert_eq!(bind(ANY4, Family::V4, false, true).err(), taken);
+    assert_eq!(bind(ANY, Family::V6, false, false).err(), taken);
+    let six = bind(ANY, Family::V6, true, false).unwrap();
+    assert_eq!(bind(LOOPBACK6, Family::V6, false, false).err(), taken);
+    // Both have to agree to share, at any time.
+    two.set_reuse_address(true);
+    assert_eq!(bind(other, Family::V4, false, false).err(), taken);
+    bind(other, Family::V4, false, true).unwrap();
+    drop((one, two, six));
+    bind(ANY, Family::V6, false, false).unwrap();
+}

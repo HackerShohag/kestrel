@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].gateway, Some([10, 0, 0, 2]));
         // Beyond the subnet goes through the gateway.
-        match stack.route(mapped([10, 9, 9, 9])) {
+        match stack.route(mapped([10, 9, 9, 9]), 0) {
             Some(Via::Out {
                 next_hop, source, ..
             }) => {

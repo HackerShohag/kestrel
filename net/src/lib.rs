@@ -153,6 +153,21 @@ impl Accepts {
             *destination == self.address
         }
     }
+
+    /// Whether some packet could be for both.
+    fn overlaps(&self, other: &Accepts) -> bool {
+        let families = |one: &Accepts| {
+            if is_any(one.address) {
+                (one.v4, one.v6)
+            } else {
+                let v4 = v4(&one.address).is_some();
+                (v4, !v4)
+            }
+        };
+        let (one, two) = (families(self), families(other));
+        (one.0 && two.0 || one.1 && two.1)
+            && (is_any(self.address) || is_any(other.address) || self.address == other.address)
+    }
 }
 
 /// What the stack needs from the kernel.
@@ -170,6 +185,20 @@ pub struct Hooks {
 /// Local address and port, remote address and port.
 type Quad = (Address, u16, Address, u16);
 
+/// A packet on its way out, and the interface it has to take, of a socket
+/// bound to one, or 0.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Out {
+    pub(crate) packet: Vec<u8>,
+    pub(crate) device: u32,
+}
+
+/// Whether a socket bound to the interface `device` (0: to none) has to do
+/// with what came from `from`.
+fn on_device(device: u32, from: u32) -> bool {
+    device == 0 || device == from
+}
+
 /// A connection in `TIME_WAIT` a new one replaces, and the sequence
 /// number the new one starts at.
 type TakenOver = (Arc<Connection>, u32);
@@ -182,6 +211,8 @@ struct Connection {
     /// Its claim on its local port: its own when it connected, a share of
     /// the listener's when it was accepted.
     claim: u64,
+    /// The interface it is bound to, or 0.
+    device: AtomicU32,
 }
 
 /// One user of a TCP port: a bound or listening socket, or a connection.
@@ -211,6 +242,8 @@ struct Listener {
     /// The options its connections start with.
     options: SpinLock<tcp::Options>,
     accepts: Accepts,
+    /// The interface it is bound to, or 0.
+    device: AtomicU32,
     /// The family of the sockets it hands out.
     family: Family,
     backlog: usize,
@@ -226,12 +259,51 @@ struct Udp {
     queue: SpinLock<(Datagrams, usize)>,
     /// `SO_RCVBUF`.
     rcv_buf: AtomicUsize,
+    /// `SO_REUSEADDR`.
+    reuse: AtomicBool,
+    /// The interface it is bound to, or 0.
+    device: AtomicU32,
+    /// Who it is connected to: it takes nothing from others.
+    peer: SpinLock<Option<Endpoint>>,
 }
+
+/// The UDP sockets, or ping sockets, of each port.
+type Ports = BTreeMap<u16, Vec<Arc<Udp>>>;
 
 /// Datagrams waiting to be read, with where they came from.
 type Datagrams = VecDeque<(Endpoint, Vec<u8>)>;
 
 impl Udp {
+    /// Whether it takes a datagram from `from` to `destination` that came
+    /// by the interface `device`, and how well it fits: a socket with the
+    /// address first, then one with the peer, then one with the interface
+    /// (Linux's `compute_score`).
+    fn fits(&self, from: &Endpoint, destination: &Address, device: u32) -> Option<u32> {
+        let bound = self.device.load(Ordering::Relaxed);
+        let peer = *self.peer.lock();
+        if !self.accepts.takes(destination)
+            || !on_device(bound, device)
+            || peer.is_some_and(|peer| peer != *from)
+        {
+            return None;
+        }
+        Some(
+            u32::from(!is_any(self.accepts.address)) * 4
+                + u32::from(peer.is_some()) * 2
+                + u32::from(bound != 0),
+        )
+    }
+
+    /// Linux's `udp_lib_lport_inuse`: `self` and a new socket cannot share
+    /// the port, unless both have `SO_REUSEADDR`, they are bound to
+    /// different interfaces or no packet could be for both.
+    fn conflicts(&self, reuse: bool, device: u32, accepts: &Accepts) -> bool {
+        let bound = self.device.load(Ordering::Relaxed);
+        !(reuse && self.reuse.load(Ordering::Relaxed))
+            && (bound == 0 || device == 0 || bound == device)
+            && self.accepts.overlaps(accepts)
+    }
+
     /// Queue a datagram, if the buffer has room. It takes its length and
     /// an allowance for what holding it costs; one always fits in an
     /// empty buffer, as on Linux.
@@ -251,9 +323,9 @@ impl Udp {
 pub struct Stack {
     shards: Vec<SpinLock<BTreeMap<Quad, Arc<Connection>>>>,
     listeners: SpinLock<BTreeMap<u16, Arc<Listener>>>,
-    udp: SpinLock<BTreeMap<u16, Arc<Udp>>>,
+    udp: SpinLock<Ports>,
     /// Ping sockets, by the identifier of their echo requests.
-    ping: SpinLock<BTreeMap<u16, Arc<Udp>>>,
+    ping: SpinLock<Ports>,
     raw: SpinLock<BTreeMap<u32, Arc<raw::Raw>>>,
     next_raw: AtomicU32,
     /// Whether loopback is up: a stack made for a new network namespace
@@ -486,61 +558,83 @@ impl Stack {
         }
     }
 
-    fn encode_tcp(&self, quad: &Quad, segments: Vec<Segment>) -> Vec<Vec<u8>> {
+    /// The packets for what `connection` sends.
+    fn encode_for(&self, connection: &Connection, segments: Vec<Segment>) -> Vec<Out> {
+        let device = connection.device.load(Ordering::Relaxed);
+        self.encode_tcp(&connection.quad, device, segments)
+    }
+
+    fn encode_tcp(&self, quad: &Quad, device: u32, segments: Vec<Segment>) -> Vec<Out> {
         segments
             .into_iter()
-            .map(|segment| {
-                Packet {
+            .map(|segment| Out {
+                device,
+                packet: Packet {
                     source: quad.0,
                     destination: quad.2,
                     protocol: PROTOCOL_TCP,
                     ecn: segment.ecn,
                     payload: segment.encode(quad.0, quad.2),
                 }
-                .encode(self.id() as u16)
+                .encode(self.id() as u16),
             })
             .collect()
     }
 
     /// Send packets: out of their interfaces, or, for this host, to its
     /// own input, with whatever they cause in turn, to completion.
-    fn transmit(&self, packets: Vec<Vec<u8>>) {
+    fn transmit(&self, packets: Vec<Out>) {
         if packets.is_empty() {
             return;
         }
-        let mut queue: VecDeque<Vec<u8>> = self.output(packets).into();
-        while let Some(packet) = queue.pop_front() {
-            let replies = self.receive(&packet);
+        let mut queue: VecDeque<Out> = self.output(packets).into();
+        while let Some(Out { packet, device }) = queue.pop_front() {
+            // As Linux, one from a socket bound to an interface counts as
+            // come from there.
+            let from = if device == 0 {
+                iface::LOOPBACK_INDEX
+            } else {
+                device
+            };
+            let replies = self.receive(&packet, from);
             queue.extend(self.output(replies));
         }
         (self.hooks.changed)();
         (self.hooks.timer_armed)();
     }
 
-    /// A packet for this host arrived: what it sends back.
-    fn receive(&self, packet: &[u8]) -> Vec<Vec<u8>> {
+    /// A packet arrived over loopback, from a packet socket.
+    pub(crate) fn receive_loopback(&self, packet: &[u8]) {
+        let replies = self.receive(packet, iface::LOOPBACK_INDEX);
+        self.transmit(replies);
+        (self.hooks.changed)();
+    }
+
+    /// A packet for this host arrived by the interface `from`: what it
+    /// sends back.
+    fn receive(&self, packet: &[u8], from: u32) -> Vec<Out> {
         let Some(ip) = Packet::decode(packet) else {
-            return self.reassemble(packet);
+            return self.reassemble(packet, from);
         };
         if !self.takes_destination(ip.destination) {
             return Vec::new();
         }
-        self.raw_input(&ip, packet);
+        self.raw_input(&ip, packet, from);
         match ip.protocol {
-            PROTOCOL_TCP => self.tcp_input(&ip),
+            PROTOCOL_TCP => self.tcp_input(&ip, from),
             PROTOCOL_UDP => {
-                self.udp_input(&ip);
+                self.udp_input(&ip, from);
                 Vec::new()
             }
-            PROTOCOL_ICMP if ip.is_v4() => self.icmp_input(&ip),
-            PROTOCOL_ICMPV6 if !ip.is_v4() => self.icmp_input(&ip),
+            PROTOCOL_ICMP if ip.is_v4() => self.icmp_input(&ip, from),
+            PROTOCOL_ICMPV6 if !ip.is_v4() => self.icmp_input(&ip, from),
             _ => Vec::new(),
         }
     }
 
     /// A piece of an IPv4 packet for this host arrived: once the packet
     /// is whole, it is received as if it had come so.
-    fn reassemble(&self, packet: &[u8]) -> Vec<Vec<u8>> {
+    fn reassemble(&self, packet: &[u8], from: u32) -> Vec<Out> {
         let Some(fragment) = wire::Fragment::decode(packet) else {
             return Vec::new();
         };
@@ -550,7 +644,7 @@ impl Stack {
         let now = self.now();
         let whole = self.reassembly.lock().insert(fragment, now);
         match whole {
-            Some(whole) => self.receive(&whole),
+            Some(whole) => self.receive(&whole, from),
             None => {
                 // The piece may have started a packet, and its timer.
                 (self.hooks.timer_armed)();
@@ -562,7 +656,7 @@ impl Stack {
     /// ICMP "fragment reassembly time exceeded" (type 11, code 1) to the
     /// sender of each packet whose pieces ran out of time, quoting its
     /// first piece's header and first 8 bytes.
-    fn reassembly_timeouts(&self, now: Duration) -> Vec<Vec<u8>> {
+    fn reassembly_timeouts(&self, now: Duration) -> Vec<Out> {
         let quoted = self.reassembly.lock().expire(now);
         quoted
             .into_iter()
@@ -573,19 +667,20 @@ impl Stack {
                 message.extend_from_slice(&quote);
                 let sum = wire::checksum(&[&message]);
                 message[2..4].copy_from_slice(&sum.to_be_bytes());
-                Packet {
+                let packet = Packet {
                     source,
                     destination,
                     protocol: PROTOCOL_ICMP,
                     ecn: crate::wire::NOT_ECT,
                     payload: message,
                 }
-                .encode(self.id() as u16)
+                .encode(self.id() as u16);
+                Out { packet, device: 0 }
             })
             .collect()
     }
 
-    fn tcp_input(&self, ip: &Packet) -> Vec<Vec<u8>> {
+    fn tcp_input(&self, ip: &Packet, from: u32) -> Vec<Out> {
         let Some(mut segment) = Segment::decode(&ip.payload, ip.source, ip.destination) else {
             return Vec::new();
         };
@@ -597,7 +692,12 @@ impl Stack {
             ip.source,
             segment.source_port,
         );
-        let found = self.shard(&quad).lock().get(&quad).cloned();
+        let found = self
+            .shard(&quad)
+            .lock()
+            .get(&quad)
+            .filter(|connection| on_device(connection.device.load(Ordering::Relaxed), from))
+            .cloned();
         if let Some(connection) = found {
             let (out, established, finished) = {
                 let mut tcb = connection.tcb.lock();
@@ -610,7 +710,7 @@ impl Stack {
             if finished {
                 self.forget(&connection);
             }
-            return self.encode_tcp(&quad, out);
+            return self.encode_for(&connection, out);
         }
         let opening = segment.has(wire::SYN) && !segment.has(wire::ACK);
         let listener = self
@@ -618,6 +718,7 @@ impl Stack {
             .lock()
             .get(&segment.destination_port)
             .filter(|listener| listener.accepts.takes(&ip.destination))
+            .filter(|listener| on_device(listener.device.load(Ordering::Relaxed), from))
             .cloned();
         if let (true, Some(listener)) = (opening, listener) {
             let waiting =
@@ -626,7 +727,8 @@ impl Stack {
                 // A full backlog drops the SYN; the peer tries again.
                 return Vec::new();
             }
-            let mss = self.mss_for(ip.source);
+            let device = listener.device.load(Ordering::Relaxed);
+            let mss = self.mss_for(ip.source, device);
             let options = *listener.options.lock();
             let (mut tcb, syn_ack) = Tcb::accept(
                 segment.destination_port,
@@ -643,10 +745,11 @@ impl Stack {
                 tcb: SpinLock::new(tcb),
                 listener: SpinLock::new(Some(Arc::downgrade(&listener))),
                 claim,
+                device: AtomicU32::new(device),
             });
             listener.embryonic.fetch_add(1, Ordering::Relaxed);
             self.shard(&quad).lock().insert(quad, connection);
-            return self.encode_tcp(&quad, alloc::vec![syn_ack]);
+            return self.encode_tcp(&quad, device, alloc::vec![syn_ack]);
         }
         let reply = (
             ip.destination,
@@ -654,7 +757,7 @@ impl Stack {
             ip.source,
             segment.source_port,
         );
-        self.encode_tcp(&reply, Tcb::reset_for(&segment).into_iter().collect())
+        self.encode_tcp(&reply, 0, Tcb::reset_for(&segment).into_iter().collect())
     }
 
     /// A connection finished its handshake: into its listener's queue.
@@ -691,24 +794,19 @@ impl Stack {
         }
     }
 
-    fn udp_input(&self, ip: &Packet) {
+    fn udp_input(&self, ip: &Packet, device: u32) {
         let Some(datagram) = Datagram::decode(&ip.payload, ip.source, ip.destination) else {
-            return;
-        };
-        let Some(socket) = self
-            .udp
-            .lock()
-            .get(&datagram.destination_port)
-            .filter(|socket| socket.accepts.takes(&ip.destination))
-            .cloned()
-        else {
             return;
         };
         let from = Endpoint {
             address: ip.source,
             port: datagram.source_port,
         };
-        socket.deliver(from, datagram.payload);
+        let all = self.is_broadcast(ip.destination);
+        let port = datagram.destination_port;
+        for socket in takers(&self.udp, port, &from, &ip.destination, device, all) {
+            socket.deliver(from, datagram.payload.clone());
+        }
     }
 
     /// Run every connection's timers. Returns when to run them next.
@@ -724,7 +822,7 @@ impl Stack {
                     let out = tcb.timer(now);
                     (out, tcb.finished(), tcb.deadline())
                 };
-                packets.extend(self.encode_tcp(&connection.quad, out));
+                packets.extend(self.encode_for(&connection, out));
                 if finished {
                     self.forget(&connection);
                 }
@@ -741,6 +839,32 @@ impl Stack {
         }
         next
     }
+}
+
+/// The sockets of `ports` at `port` that take a datagram from `from` to
+/// `destination`: all of them for a broadcast, else the one that fits
+/// best, of these the latest.
+fn takers(
+    ports: &SpinLock<Ports>,
+    port: u16,
+    from: &Endpoint,
+    destination: &Address,
+    device: u32,
+    all: bool,
+) -> Vec<Arc<Udp>> {
+    let ports = ports.lock();
+    let fitting = ports.get(&port).into_iter().flatten().filter_map(|socket| {
+        let fit = socket.fits(from, destination, device)?;
+        Some((fit, socket))
+    });
+    if all {
+        return fitting.map(|(_, socket)| socket.clone()).collect();
+    }
+    fitting
+        .max_by_key(|(fit, _)| *fit)
+        .map(|(_, socket)| socket.clone())
+        .into_iter()
+        .collect()
 }
 
 /// The address family a socket was made in: `AF_INET` or `AF_INET6`.
@@ -773,10 +897,7 @@ enum SocketState {
     Listening(Arc<Listener>),
     Connected(Arc<Connection>),
     /// A UDP port or a ping identifier.
-    Udp {
-        socket: Arc<Udp>,
-        peer: Option<Endpoint>,
-    },
+    Udp(Arc<Udp>),
     Raw(Arc<raw::Raw>),
     Closed,
 }
@@ -802,6 +923,10 @@ pub struct Socket {
     pending: SpinLock<Option<(Option<Endpoint>, Vec<u8>)>>,
     /// `SO_REUSEADDR`.
     reuse: AtomicBool,
+    /// `SO_BROADCAST`.
+    broadcast: AtomicBool,
+    /// The interface it is bound to (`SO_BINDTODEVICE`), or 0.
+    device: AtomicU32,
     /// The claim on the port a stream is bound to, until a listener or a
     /// connection takes it over.
     claim: SpinLock<Option<u64>>,
@@ -834,6 +959,8 @@ impl Socket {
             state: SpinLock::new(state),
             pending: SpinLock::new(None),
             reuse: AtomicBool::new(false),
+            broadcast: AtomicBool::new(false),
+            device: AtomicU32::new(0),
             claim: SpinLock::new(None),
             options: SpinLock::new(options),
         }
@@ -901,7 +1028,7 @@ impl Socket {
     }
 
     /// The table of ports a datagram or ping socket takes one from.
-    fn ports(&self) -> &SpinLock<BTreeMap<u16, Arc<Udp>>> {
+    fn ports(&self) -> &SpinLock<Ports> {
         if self.kind == Kind::Ping {
             &self.stack.ping
         } else {
@@ -930,9 +1057,7 @@ impl Socket {
         let state = self.state.lock();
         let peer = match &*state {
             SocketState::Connected(connection) => connection.quad.2,
-            SocketState::Udp {
-                peer: Some(peer), ..
-            } => peer.address,
+            SocketState::Udp(socket) => socket.peer.lock().ok_or(Errno::ENOTCONN)?.address,
             _ => return Err(Errno::ENOTCONN),
         };
         if v4(&peer).is_none() {
@@ -981,6 +1106,8 @@ impl Socket {
             state: SpinLock::new(SocketState::Connected(connection)),
             pending: SpinLock::new(None),
             reuse: AtomicBool::new(listener.reuse),
+            broadcast: AtomicBool::new(false),
+            device: AtomicU32::new(listener.device.load(Ordering::Relaxed)),
             claim: SpinLock::new(None),
             options: SpinLock::new(*listener.options.lock()),
         }
@@ -993,7 +1120,10 @@ impl Socket {
                 Errno::ENETUNREACH => Errno::EINVAL,
                 error => error,
             })?;
-        if !is_any(endpoint.address) && !self.stack.is_own(endpoint.address) {
+        if !is_any(endpoint.address)
+            && !self.stack.is_own(endpoint.address)
+            && (self.kind.is_stream() || !self.stack.is_broadcast(endpoint.address))
+        {
             return Err(Errno::EADDRNOTAVAIL);
         }
         let mut state = self.state.lock();
@@ -1016,16 +1146,23 @@ impl Socket {
             }
             Kind::Datagram | Kind::Ping => {
                 let socket = self.bind_udp(endpoint)?;
-                *state = SocketState::Udp { socket, peer: None };
+                *state = SocketState::Udp(socket);
             }
         }
         Ok(())
     }
 
     fn bind_udp(&self, endpoint: Endpoint) -> Result<Arc<Udp>> {
+        let accepts = self.accepts(endpoint.address);
+        let reuse = self.reuse.load(Ordering::Relaxed);
+        let device = self.device();
         let mut table = self.ports().lock();
         let port = if endpoint.port != 0 {
-            if table.contains_key(&endpoint.port) {
+            let users = table.get(&endpoint.port).into_iter().flatten();
+            if users
+                .into_iter()
+                .any(|other| other.conflicts(reuse, device, &accepts))
+            {
                 return Err(Errno::EADDRINUSE);
             }
             endpoint.port
@@ -1038,12 +1175,62 @@ impl Socket {
         };
         let socket = Arc::new(Udp {
             local: Endpoint { port, ..endpoint },
-            accepts: self.accepts(endpoint.address),
+            accepts,
             queue: SpinLock::new((VecDeque::new(), 0)),
             rcv_buf: AtomicUsize::new(self.options.lock().rcv_buf),
+            reuse: AtomicBool::new(reuse),
+            device: AtomicU32::new(device),
+            peer: SpinLock::new(None),
         });
-        table.insert(port, socket.clone());
+        table.entry(port).or_default().push(socket.clone());
         Ok(socket)
+    }
+
+    /// `SO_BROADCAST`: whether it may send to broadcast addresses.
+    pub fn broadcast(&self) -> bool {
+        self.broadcast.load(Ordering::Relaxed)
+    }
+
+    pub fn set_broadcast(&self, on: bool) {
+        self.broadcast.store(on, Ordering::Relaxed);
+    }
+
+    /// The index of the interface it is bound to, or 0.
+    pub fn device(&self) -> u32 {
+        self.device.load(Ordering::Relaxed)
+    }
+
+    /// Bind it to the interface with this index, or, with 0, to none
+    /// (`SO_BINDTODEVICE`): it sends by that interface and takes only what
+    /// comes from there.
+    pub fn set_device(&self, index: u32) -> Result<()> {
+        if index != 0 && self.stack.name_of(index).is_none() {
+            return Err(Errno::ENODEV);
+        }
+        let state = self.state.lock();
+        self.device.store(index, Ordering::Relaxed);
+        match &*state {
+            SocketState::Listening(listener) => listener.device.store(index, Ordering::Relaxed),
+            SocketState::Connected(connection) => {
+                connection.device.store(index, Ordering::Relaxed);
+            }
+            SocketState::Udp(socket) => socket.device.store(index, Ordering::Relaxed),
+            SocketState::Raw(raw) => raw.device.store(index, Ordering::Relaxed),
+            SocketState::Fresh { .. } | SocketState::Closed => {}
+        }
+        Ok(())
+    }
+
+    /// Whether there is a way to `peer`, and it may be taken: broadcasts
+    /// need `SO_BROADCAST`.
+    fn may_reach(&self, peer: Address) -> Result<()> {
+        if !self.stack.reachable(peer, self.device()) {
+            return Err(Errno::ENETUNREACH);
+        }
+        if self.stack.is_broadcast(peer) && !self.broadcast() {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
     }
 
     /// Accept connections: `listen`. An unbound socket gets a port.
@@ -1076,6 +1263,7 @@ impl Socket {
             reuse,
             options: SpinLock::new(*self.options.lock()),
             accepts: self.accepts(address),
+            device: AtomicU32::new(self.device()),
             family: self.family(),
             backlog: backlog.clamp(1, 4096),
             queue: SpinLock::new(VecDeque::new()),
@@ -1112,9 +1300,8 @@ impl Socket {
     pub fn connect(&self, peer: Endpoint) -> Result<()> {
         self.check_family(peer.address)?;
         let peer = to_this_host(peer);
-        if !self.stack.reachable(peer.address) {
-            return Err(Errno::ENETUNREACH);
-        }
+        self.may_reach(peer.address)?;
+        let device = self.device();
         let mut state = self.state.lock();
         if let SocketState::Raw(raw) = &*state {
             raw.filter.lock().1 = Some(peer.address);
@@ -1122,18 +1309,17 @@ impl Socket {
         }
         if !self.kind.is_stream() {
             let socket = match &*state {
-                SocketState::Udp { socket, .. } => socket.clone(),
+                SocketState::Udp(socket) => socket.clone(),
                 SocketState::Fresh { bound: None } => self.bind_udp(Endpoint {
                     address: self.any(),
                     port: 0,
                 })?,
                 _ => return Err(Errno::EINVAL),
             };
-            self.stack.source_for(socket.local.address, peer.address)?;
-            *state = SocketState::Udp {
-                socket,
-                peer: Some(peer),
-            };
+            self.stack
+                .source_for(socket.local.address, peer.address, device)?;
+            *socket.peer.lock() = Some(peer);
+            *state = SocketState::Udp(socket);
             return Ok(());
         }
         match &*state {
@@ -1152,9 +1338,11 @@ impl Socket {
             SocketState::Fresh { bound } => bound,
             _ => None,
         };
-        let local_address = self
-            .stack
-            .source_for(bound.map_or(ANY, |bound| bound.address), peer.address)?;
+        let local_address = self.stack.source_for(
+            bound.map_or(ANY, |bound| bound.address),
+            peer.address,
+            device,
+        )?;
         let options = *self.options.lock();
         let (local_port, claim, mut taken_over) = match bound {
             Some(endpoint) => (
@@ -1193,7 +1381,7 @@ impl Socket {
             }
             None => self.stack.id(),
         };
-        let mss = self.stack.mss_for(peer.address);
+        let mss = self.stack.mss_for(peer.address, device);
         let (mut tcb, syn) = Tcb::connect(local_port, peer.port, iss, mss, &options, now);
         tcb.set_time_wait(time_wait(peer.address));
         let connection = Arc::new(Connection {
@@ -1201,6 +1389,7 @@ impl Socket {
             tcb: SpinLock::new(tcb),
             listener: SpinLock::new(None),
             claim,
+            device: AtomicU32::new(device),
         });
         {
             let mut shard = self.stack.shard(&quad).lock();
@@ -1219,7 +1408,7 @@ impl Socket {
         *state = SocketState::Connected(connection);
         drop(state);
         self.stack
-            .transmit(self.stack.encode_tcp(&quad, alloc::vec![syn]));
+            .transmit(self.stack.encode_tcp(&quad, device, alloc::vec![syn]));
         // On loopback the handshake is over by now.
         self.connect_status().unwrap_or(Err(Errno::EINPROGRESS))
     }
@@ -1255,8 +1444,7 @@ impl Socket {
         let connection = self.connection().map_err(|_| Errno::EPIPE)?;
         let now = self.stack.now();
         let (taken, out) = connection.tcb.lock().send(data, more, now)?;
-        self.stack
-            .transmit(self.stack.encode_tcp(&connection.quad, out));
+        self.stack.transmit(self.stack.encode_for(&connection, out));
         Ok(taken)
     }
 
@@ -1269,8 +1457,7 @@ impl Socket {
         }
         let connection = self.connection()?;
         let (len, out) = connection.tcb.lock().recv(buffer, peek)?;
-        self.stack
-            .transmit(self.stack.encode_tcp(&connection.quad, out));
+        self.stack.transmit(self.stack.encode_for(&connection, out));
         Ok(len)
     }
 
@@ -1321,9 +1508,7 @@ impl Socket {
                 .map(|peer| to_this_host(peer).address)
                 .or(connected)
                 .ok_or(Errno::EDESTADDRREQ)?;
-            if !self.stack.reachable(peer) {
-                return Err(Errno::ENETUNREACH);
-            }
+            self.may_reach(peer)?;
             return self.stack.send_raw(&raw, data, peer);
         }
         if let SocketState::Fresh { bound: None } = *state {
@@ -1331,20 +1516,18 @@ impl Socket {
                 address: self.any(),
                 port: 0,
             })?;
-            *state = SocketState::Udp { socket, peer: None };
+            *state = SocketState::Udp(socket);
         }
-        let SocketState::Udp {
-            socket,
-            peer: connected,
-        } = &*state
-        else {
+        let SocketState::Udp(socket) = &*state else {
             return Err(Errno::EINVAL);
         };
-        let peer = to_this_host(peer.or(*connected).ok_or(Errno::EDESTADDRREQ)?);
-        if !self.stack.reachable(peer.address) {
-            return Err(Errno::ENETUNREACH);
-        }
-        let source = self.stack.source_for(socket.local.address, peer.address)?;
+        let connected = *socket.peer.lock();
+        let peer = to_this_host(peer.or(connected).ok_or(Errno::EDESTADDRREQ)?);
+        self.may_reach(peer.address)?;
+        let device = self.device();
+        let source = self
+            .stack
+            .source_for(socket.local.address, peer.address, device)?;
         let most = if v4(&peer.address).is_some() {
             MAX_DATAGRAM
         } else {
@@ -1372,7 +1555,7 @@ impl Socket {
         }
         .encode(self.stack.id() as u16);
         drop(state);
-        self.stack.transmit(alloc::vec![packet]);
+        self.stack.transmit(alloc::vec![Out { packet, device }]);
         Ok(data.len())
     }
 
@@ -1397,7 +1580,7 @@ impl Socket {
                 },
             ));
         }
-        let SocketState::Udp { socket, .. } = &*state else {
+        let SocketState::Udp(socket) = &*state else {
             return match self.kind {
                 Kind::Stream => Err(Errno::EOPNOTSUPP),
                 _ => Err(Errno::EAGAIN),
@@ -1436,6 +1619,9 @@ impl Socket {
     /// as on Linux, where the flag is read when the port is.
     pub fn set_reuse_address(&self, on: bool) {
         self.reuse.store(on, Ordering::Relaxed);
+        if let SocketState::Udp(socket) = &*self.state.lock() {
+            socket.reuse.store(on, Ordering::Relaxed);
+        }
     }
 
     /// The socket's options: of its connection when it has one, of its
@@ -1460,11 +1646,10 @@ impl Socket {
                 drop(state);
                 let now = self.stack.now();
                 let out = connection.tcb.lock().set_options(options, now);
-                self.stack
-                    .transmit(self.stack.encode_tcp(&connection.quad, out));
+                self.stack.transmit(self.stack.encode_for(&connection, out));
             }
             SocketState::Listening(listener) => *listener.options.lock() = options,
-            SocketState::Udp { socket, .. } => {
+            SocketState::Udp(socket) => {
                 socket.rcv_buf.store(options.rcv_buf, Ordering::Relaxed);
             }
             _ => {}
@@ -1482,7 +1667,7 @@ impl Socket {
             SocketState::Connected(connection) => {
                 let mut info = connection.tcb.lock().info(self.stack.now());
                 // The route's MTU, as the segment size came from it.
-                info.pmtu = (self.stack.mss_for(connection.quad.2) + 40) as u32;
+                info.pmtu = (self.stack.mss_for(connection.quad.2, self.device()) + 40) as u32;
                 Some(info)
             }
             SocketState::Listening(listener) => {
@@ -1514,8 +1699,7 @@ impl Socket {
         if write {
             let now = self.stack.now();
             let out = connection.tcb.lock().shutdown(now);
-            self.stack
-                .transmit(self.stack.encode_tcp(&connection.quad, out));
+            self.stack.transmit(self.stack.encode_for(&connection, out));
         }
         Ok(())
     }
@@ -1528,8 +1712,7 @@ impl Socket {
         for connection in waiting {
             let out = connection.tcb.lock().abort();
             self.stack.forget(&connection);
-            self.stack
-                .transmit(self.stack.encode_tcp(&connection.quad, out));
+            self.stack.transmit(self.stack.encode_for(&connection, out));
         }
     }
 
@@ -1538,8 +1721,8 @@ impl Socket {
     /// forgets its peer and keeps its port.
     pub fn disconnect(&self) -> Result<()> {
         let mut state = self.state.lock();
-        if let SocketState::Udp { peer, .. } = &mut *state {
-            *peer = None;
+        if let SocketState::Udp(socket) = &*state {
+            *socket.peer.lock() = None;
             return Ok(());
         }
         let old = match &*state {
@@ -1558,8 +1741,7 @@ impl Socket {
                     out
                 };
                 self.stack.forget(&connection);
-                self.stack
-                    .transmit(self.stack.encode_tcp(&connection.quad, out));
+                self.stack.transmit(self.stack.encode_for(&connection, out));
             }
             SocketState::Listening(listener) => self.stop_listening(&listener),
             _ => {}
@@ -1583,7 +1765,7 @@ impl Socket {
                 address: connection.quad.0,
                 port: connection.quad.1,
             },
-            SocketState::Udp { socket, .. } => socket.local,
+            SocketState::Udp(socket) => socket.local,
             // Linux shows a raw socket's protocol as its port.
             SocketState::Raw(raw) => Endpoint {
                 address: raw.filter.lock().0,
@@ -1600,9 +1782,7 @@ impl Socket {
                 address: connection.quad.2,
                 port: connection.quad.3,
             }),
-            SocketState::Udp {
-                peer: Some(peer), ..
-            } => Ok(*peer),
+            SocketState::Udp(socket) => socket.peer.lock().ok_or(Errno::ENOTCONN),
             SocketState::Raw(raw) => raw
                 .filter
                 .lock()
@@ -1632,7 +1812,7 @@ impl Socket {
                 writable: true,
                 hangup: false,
             },
-            SocketState::Udp { socket, .. } => Readiness {
+            SocketState::Udp(socket) => Readiness {
                 readable: !socket.queue.lock().0.is_empty(),
                 writable: true,
                 hangup: false,
@@ -1676,14 +1856,19 @@ impl Drop for Socket {
                     tcb.release();
                     (out, tcb.finished())
                 };
-                self.stack
-                    .transmit(self.stack.encode_tcp(&connection.quad, out));
+                self.stack.transmit(self.stack.encode_for(&connection, out));
                 if finished || connection.tcb.lock().finished() {
                     self.stack.forget(&connection);
                 }
             }
-            SocketState::Udp { socket, .. } => {
-                self.ports().lock().remove(&socket.local.port);
+            SocketState::Udp(socket) => {
+                let mut ports = self.ports().lock();
+                if let Some(users) = ports.get_mut(&socket.local.port) {
+                    users.retain(|other| !Arc::ptr_eq(other, &socket));
+                    if users.is_empty() {
+                        ports.remove(&socket.local.port);
+                    }
+                }
             }
             SocketState::Raw(raw) => {
                 self.stack.raw.lock().remove(&raw.id);

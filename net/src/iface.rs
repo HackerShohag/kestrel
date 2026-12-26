@@ -46,7 +46,7 @@ use kestrel_vfs::{Errno, Result};
 
 use crate::ether::{self, ARP_REPLY, ARP_REQUEST, Arp, BROADCAST, Frame, Mac};
 use crate::wire::{Address, mapped, v4};
-use crate::{LOOPBACK, LOOPBACK6, MSS, Stack, is_local};
+use crate::{LOOPBACK, LOOPBACK6, MSS, Out, Stack, is_local};
 
 /// Packets that wait for one neighbour's address.
 pub const UNRESOLVED_QUEUE: usize = 3;
@@ -739,7 +739,24 @@ impl Stack {
             .cloned()
     }
 
-    fn interface_by_index(&self, index: u32) -> Option<Arc<Interface>> {
+    /// The index of the interface called `name`, loopback's too.
+    pub fn index_of(&self, name: &str) -> Option<u32> {
+        if name == "lo" {
+            return Some(LOOPBACK_INDEX);
+        }
+        self.interface(name).map(|interface| interface.index)
+    }
+
+    /// The name of the interface `index`, loopback's too.
+    pub fn name_of(&self, index: u32) -> Option<String> {
+        if index == LOOPBACK_INDEX {
+            return Some(String::from("lo"));
+        }
+        self.interface_by_index(index)
+            .map(|interface| interface.name.clone())
+    }
+
+    pub(crate) fn interface_by_index(&self, index: u32) -> Option<Arc<Interface>> {
         self.interfaces
             .lock()
             .iter()
@@ -892,10 +909,28 @@ impl Stack {
         })
     }
 
-    /// Where a packet for `destination` goes, if anywhere.
-    pub(crate) fn route(&self, destination: Address) -> Option<Via> {
+    /// Whether `address` is a broadcast address: everyone's, or that of a
+    /// subnet of an interface that is up.
+    pub(crate) fn is_broadcast(&self, address: Address) -> bool {
+        let Some(address) = v4(&address) else {
+            return false;
+        };
+        address == [255; 4]
+            || self
+                .interfaces
+                .lock()
+                .iter()
+                .any(|interface| interface.is_up() && interface.is_broadcast(address))
+    }
+
+    /// Where a packet for `destination` goes, if anywhere. By the interface
+    /// `device`, if that is not 0: then there does not have to be a route,
+    /// and what has none is on the link (Linux's
+    /// `ip_route_output_key_hash_rcu`), nor an own address yet, for a DHCP
+    /// client's broadcasts.
+    pub(crate) fn route(&self, destination: Address, device: u32) -> Option<Via> {
         if is_local(destination) {
-            return self.is_up().then_some(Via::Local);
+            return (self.is_up() && matches!(device, 0 | LOOPBACK_INDEX)).then_some(Via::Local);
         }
         let destination = v4(&destination)?;
         let interfaces = self.interfaces();
@@ -905,10 +940,30 @@ impl Stack {
         {
             return Some(Via::Local);
         }
+        let bound = match device {
+            0 => None,
+            _ => Some(
+                interfaces
+                    .iter()
+                    .find(|interface| interface.index == device && interface.is_up())?,
+            ),
+        };
+        let on_link = |interface: &Arc<Interface>| Via::Out {
+            interface: interface.clone(),
+            next_hop: destination,
+            source: interface.address().map_or([0; 4], |own| own.address),
+        };
+        if let Some(interface) = bound
+            && destination == [255; 4]
+        {
+            return Some(on_link(interface));
+        }
         let routes = self.routes.lock();
         let mut best: Option<(&Route, &Arc<Interface>)> = None;
         for route in routes.iter() {
-            if !matches(destination, route.destination, route.prefix) {
+            if !matches(destination, route.destination, route.prefix)
+                || device != 0 && route.interface != device
+            {
                 continue;
             }
             // Also without a carrier, as on Linux (`ignore_routes_with_linkdown`
@@ -927,7 +982,9 @@ impl Stack {
                 best = Some((route, interface));
             }
         }
-        let (route, interface) = best?;
+        let Some((route, interface)) = best else {
+            return bound.map(on_link);
+        };
         let source = interface.address()?.address;
         Some(Via::Out {
             interface: interface.clone(),
@@ -937,14 +994,14 @@ impl Stack {
     }
 
     /// Whether a packet for `address` gets anywhere.
-    pub(crate) fn reachable(&self, address: Address) -> bool {
-        self.route(address).is_some()
+    pub(crate) fn reachable(&self, address: Address, device: u32) -> bool {
+        self.route(address, device).is_some()
     }
 
     /// The source address for sending to `peer` from a socket bound to
     /// `bound`: the route's, unless the socket is bound to an address. An
     /// address of the other family cannot reach it.
-    pub(crate) fn source_for(&self, bound: Address, peer: Address) -> Result<Address> {
+    pub(crate) fn source_for(&self, bound: Address, peer: Address, device: u32) -> Result<Address> {
         let peer_v4 = v4(&peer).is_some();
         if !crate::is_any(bound) {
             return if v4(&bound).is_some() == peer_v4 {
@@ -953,7 +1010,7 @@ impl Stack {
                 Err(Errno::ENETUNREACH)
             };
         }
-        match self.route(peer) {
+        match self.route(peer, device) {
             Some(Via::Out { source, .. }) => Ok(mapped(source)),
             // To one of its own addresses, a host speaks from that address.
             Some(Via::Local) if !is_local(peer) => Ok(peer),
@@ -962,8 +1019,8 @@ impl Stack {
     }
 
     /// The TCP segment size for a connection to `peer`.
-    pub(crate) fn mss_for(&self, peer: Address) -> usize {
-        match self.route(peer) {
+    pub(crate) fn mss_for(&self, peer: Address, device: u32) -> usize {
+        match self.route(peer, device) {
             Some(Via::Out { interface, .. }) => interface.mtu() - 40,
             _ => MSS,
         }
@@ -971,16 +1028,16 @@ impl Stack {
 
     /// Send `packets` off this host; those for it come back for its own
     /// input.
-    pub(crate) fn output(&self, packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    pub(crate) fn output(&self, packets: Vec<Out>) -> Vec<Out> {
         let now = self.now();
         let mut local = Vec::new();
         let mut out: Vec<(Arc<Interface>, Vec<Vec<u8>>)> = Vec::new();
-        for packet in packets {
+        for Out { packet, device } in packets {
             let Some(destination) = destination_of(&packet) else {
                 continue;
             };
-            match self.route(destination) {
-                Some(Via::Local) => local.push(packet),
+            match self.route(destination, device) {
+                Some(Via::Local) => local.push(Out { packet, device }),
                 Some(Via::Out {
                     interface,
                     next_hop,
@@ -1025,7 +1082,7 @@ impl Stack {
                     .get(2..4)
                     .map_or(0, |len| usize::from(u16::from_be_bytes([len[0], len[1]])));
                 let packet = &payload[..total.min(payload.len())];
-                let replies = self.receive(packet);
+                let replies = self.receive(packet, interface.index);
                 self.transmit(replies);
             }
             _ => {

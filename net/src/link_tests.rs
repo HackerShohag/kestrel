@@ -9,7 +9,7 @@ use super::*;
 use crate::ether::{
     ARP_REPLY, ARP_REQUEST, Arp, BROADCAST, ETHERTYPE_ARP, ETHERTYPE_IPV4, Frame, Mac,
 };
-use crate::iface::ALL_HOSTS;
+use crate::iface::{ALL_HOSTS, LOOPBACK_INDEX};
 use core::cell::Cell;
 
 std::thread_local! {
@@ -679,4 +679,185 @@ fn a_link_starts_and_stops_with_its_interface() {
     port.broken.store(false, Ordering::Relaxed);
     interface.change_flags(true, false, false).unwrap();
     assert_eq!(state(), (true, true, 3));
+}
+
+/// A host with a second interface, `eth1`, that has no address.
+fn two_interfaces() -> (Host, Arc<Port>, Arc<Interface>) {
+    let a = host(MAC_A, A);
+    let other = host(MAC_B, B);
+    let second = a.stack.attach("eth1", other.port.clone());
+    second.set_up(true).unwrap();
+    (a, other.port, second)
+}
+
+fn udp(stack: &Arc<Stack>, device: u32, address: [u8; 4], port: u16) -> Result<Socket> {
+    let socket = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+    socket.set_reuse_address(true);
+    socket.set_broadcast(true);
+    socket.set_device(device)?;
+    socket.bind(at(address, port))?;
+    Ok(socket)
+}
+
+/// A datagram as a host without an address sends it to everyone.
+fn broadcast(source: [u8; 4], ports: (u16, u16), payload: &[u8]) -> Vec<u8> {
+    let (source, destination) = (mapped(source), mapped([255; 4]));
+    let datagram = Datagram {
+        source_port: ports.0,
+        destination_port: ports.1,
+        payload: payload.to_vec(),
+    };
+    let packet = Packet {
+        source,
+        destination,
+        protocol: PROTOCOL_UDP,
+        ecn: wire::NOT_ECT,
+        payload: datagram.encode(source, destination),
+    };
+    ether::encode(BROADCAST, MAC_B, ETHERTYPE_IPV4, &packet.encode(1))
+}
+
+fn got(socket: &Socket) -> Option<Vec<u8>> {
+    let mut buffer = [0; 100];
+    let len = socket.recv(&mut buffer, false).ok()?;
+    Some(buffer[..len].to_vec())
+}
+
+/// A DHCP server on each interface, as BusyBox's udhcpd makes them.
+#[test]
+fn sockets_bound_to_interfaces_share_a_port() {
+    let (a, second_port, second) = two_interfaces();
+    let (one, two) = (a.interface.index(), second.index());
+    assert_eq!(udp(&a.stack, 9, [0; 4], 67).err(), Some(Errno::ENODEV));
+    let first = udp(&a.stack, one, [0; 4], 67).unwrap();
+    let other = udp(&a.stack, two, [0; 4], 67).unwrap();
+    assert_eq!((first.device(), other.device()), (one, two));
+    let request = broadcast([0; 4], (68, 67), b"discover");
+    a.stack.receive_frame(&second, &request);
+    assert_eq!((got(&first), got(&other)), (None, Some(b"discover".into())));
+    a.stack.receive_frame(&a.interface, &request);
+    assert_eq!((got(&first), got(&other)), (Some(b"discover".into()), None));
+
+    // The answers go by their interfaces, from no address if it has none,
+    // and to other subnets too.
+    a.port.sent.lock().clear();
+    second_port.sent.lock().clear();
+    let sent = |port: &Port| {
+        let frames = core::mem::take(&mut *port.sent.lock());
+        frames
+            .iter()
+            .map(|frame| (frame[..6].try_into().unwrap(), frame[26..30].to_vec()))
+            .collect::<Vec<(Mac, Vec<u8>)>>()
+    };
+    let everyone = Some(at([255; 4], 68));
+    first.send_to(b"offer", everyone, false).unwrap();
+    assert_eq!(sent(&a.port), [(BROADCAST, A.to_vec())]);
+    other.send_to(b"offer", everyone, false).unwrap();
+    assert_eq!(sent(&second_port), [(BROADCAST, vec![0; 4])]);
+    assert_eq!(sent(&a.port), []);
+    first
+        .send_to(b"offer", Some(at([192, 168, 7, 7], 68)), false)
+        .unwrap();
+    // An ARP request, on the link.
+    assert_eq!(a.port.sent.lock().len(), 1);
+    assert_eq!(
+        arp_of(&a.port.sent.lock()[0]).unwrap().target_ip,
+        [192, 168, 7, 7]
+    );
+
+    // Bound to none it has no way there.
+    first.set_device(0).unwrap();
+    assert_eq!(first.send_to(b"", everyone, false), Err(Errno::ENETUNREACH));
+    assert_eq!(first.set_device(9), Err(Errno::ENODEV));
+    // An interface that is down is no way either.
+    second.set_up(false).unwrap();
+    assert_eq!(other.send_to(b"", everyone, false), Err(Errno::ENETUNREACH));
+}
+
+#[test]
+fn broadcasts_need_permission_and_reach_all() {
+    let (a, b) = pair();
+    let sender = Socket::new(a.stack.clone(), Family::V4, Kind::Datagram);
+    let subnet = at([10, 0, 2, 255], 99);
+    assert_eq!(
+        sender.send_to(b"x", Some(subnet), false),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(sender.connect(subnet), Err(Errno::EACCES));
+    assert!(!sender.broadcast());
+    sender.set_broadcast(true);
+    sender.connect(subnet).unwrap();
+    let any = udp(&b.stack, 0, [0; 4], 99).unwrap();
+    let again = udp(&b.stack, 0, [0; 4], 99).unwrap();
+    let bound = udp(&b.stack, 0, B, 99).unwrap();
+    let only = udp(&b.stack, 0, [10, 0, 2, 255], 99).unwrap();
+    sender.send(b"all").unwrap();
+    pump(&a, &b);
+    let all = Some(b"all".to_vec());
+    assert_eq!((got(&any), got(&again)), (all.clone(), all.clone()));
+    assert_eq!((got(&bound), got(&only)), (None, all));
+
+    // One datagram for one host goes to one socket: that with the
+    // address, or the latest.
+    let one = Socket::new(a.stack.clone(), Family::V4, Kind::Datagram);
+    one.send_to(b"one", Some(at(B, 99)), false).unwrap();
+    pump(&a, &b);
+    assert_eq!(got(&bound), Some(b"one".to_vec()));
+    drop((bound, only));
+    one.send_to(b"two", Some(at(B, 99)), false).unwrap();
+    pump(&a, &b);
+    assert_eq!((got(&any), got(&again)), (None, Some(b"two".to_vec())));
+    // A connected socket has its peer's, and only those.
+    any.connect(at(A, one.local().port)).unwrap();
+    again.connect(at(A, 1)).unwrap();
+    one.send_to(b"three", Some(at(B, 99)), false).unwrap();
+    pump(&a, &b);
+    assert_eq!((got(&any), got(&again)), (Some(b"three".to_vec()), None));
+}
+
+#[test]
+fn tcp_keeps_to_the_interface_it_is_bound_to() {
+    let (a, b) = pair();
+    let second = b.stack.attach("eth1", b.port.clone());
+    second.set_up(true).unwrap();
+    let listener = Socket::new(b.stack.clone(), Family::V4, Kind::Stream);
+    listener.bind(at([0; 4], 80)).unwrap();
+    listener.set_device(second.index()).unwrap();
+    listener.listen(5).unwrap();
+    let connect = |socket: &Socket| {
+        let _ = socket.connect(at(B, 80));
+        pump(&a, &b);
+        socket.connect_status()
+    };
+    let client = Socket::new(a.stack.clone(), Family::V4, Kind::Stream);
+    assert_eq!(connect(&client), Some(Err(Errno::ECONNREFUSED)));
+    listener.set_device(b.interface.index()).unwrap();
+    let client = Socket::new(a.stack.clone(), Family::V4, Kind::Stream);
+    client.set_device(a.interface.index()).unwrap();
+    assert_eq!(connect(&client), Some(Ok(())));
+    let (accepted, _) = listener.accept().unwrap();
+    assert_eq!(accepted.device(), b.interface.index());
+    accepted.send(b"hello").unwrap();
+    pump(&a, &b);
+    assert_eq!(got(&client), Some(b"hello".to_vec()));
+    // Bound elsewhere, the connection hears no more.
+    client.set_device(LOOPBACK_INDEX).unwrap();
+    accepted.send(b"more").unwrap();
+    pump(&a, &b);
+    assert_eq!(got(&client), None);
+}
+
+#[test]
+fn a_raw_socket_bound_to_an_interface_hears_only_that() {
+    let (a, _, second) = two_interfaces();
+    let raw = Socket::new(a.stack.clone(), Family::V4, Kind::Raw(PROTOCOL_UDP));
+    raw.set_device(second.index()).unwrap();
+    let datagram = broadcast(B, (1, 2), b"x");
+    a.stack.receive_frame(&a.interface, &datagram);
+    assert_eq!(got(&raw), None);
+    a.stack.receive_frame(&second, &datagram);
+    assert_eq!(got(&raw).unwrap(), datagram[14..]);
+    // To this host itself it counts as come from the interface.
+    raw.send_to(b"y", Some(at(A, 0)), false).unwrap();
+    assert!(got(&raw).unwrap().ends_with(b"y"));
 }
