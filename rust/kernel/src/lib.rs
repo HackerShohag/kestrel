@@ -63,6 +63,7 @@ pub mod init;
 pub mod input;
 pub mod io;
 pub mod irq;
+pub mod isolation;
 pub mod module;
 pub mod net;
 pub mod of;

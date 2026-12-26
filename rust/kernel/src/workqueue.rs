@@ -16,12 +16,17 @@
 //! (`disable_work_sync`) and let run again (`enable_work`). Linux's Rust
 //! `Work<T, ID>` with `impl_has_work!` is not here yet.
 //!
+//! An item of a driver in a domain runs in the domain; the queue and its
+//! task are the kernel's.
+//!
 //! On the host there are no tasks: an item runs at once, on the caller.
 
+use kestrel_core::exchange::Loaned;
 use rust_alloc::boxed::Box;
 use rust_alloc::sync::Arc;
 
 use crate::alloc::{AllocError, Flags};
+use crate::isolation::{Held, Life, Visit, lend, outside};
 use crate::sync::{SpinLock, WaitQueue};
 
 /// An item of a queue.
@@ -59,7 +64,17 @@ impl Queue {
         _flags: Flags,
         func: T,
     ) -> Result<(), AllocError> {
-        self.push(Box::new(func))
+        match Life::current() {
+            None => self.push(Box::new(func)),
+            life => {
+                let func = Held::new(func, life);
+                outside(|| {
+                    self.push(Box::new(move || {
+                        func.enter(|func| func());
+                    }))
+                })
+            }
+        }
     }
 
     #[cfg(target_os = "none")]
@@ -132,23 +147,31 @@ impl WorkInner {
 /// before what the function uses goes.
 pub struct Work {
     inner: Arc<WorkInner>,
+    /// What the queue runs it through; `None` if there was no memory, and
+    /// it never runs then.
+    lent: Option<Loaned<Arc<WorkInner>>>,
 }
 
 impl Work {
     /// Work that runs `func` (`INIT_WORK`).
     pub fn new(func: impl Fn() + Send + Sync + 'static) -> Work {
+        let inner = Arc::new(WorkInner {
+            func: Box::new(func),
+            state: SpinLock::__new(WorkState::default()),
+            idle: WaitQueue::new(),
+        });
         Work {
-            inner: Arc::new(WorkInner {
-                func: Box::new(func),
-                state: SpinLock::__new(WorkState::default()),
-                idle: WaitQueue::new(),
-            }),
+            lent: lend(inner.clone()).ok(),
+            inner,
         }
     }
 
     /// Have it run (`schedule_work`): false if it is queued already, or
     /// disabled. Callable from an interrupt callback.
     pub fn schedule(&self) -> bool {
+        let Some(lent) = &self.lent else {
+            return false;
+        };
         {
             let mut state = self.inner.state.lock();
             if state.pending || state.disabled > 0 {
@@ -156,11 +179,13 @@ impl Work {
             }
             state.pending = true;
         }
-        let inner = self.inner.clone();
-        if system()
-            .try_spawn(crate::alloc::flags::GFP_ATOMIC, move || inner.run())
-            .is_err()
-        {
+        let work = Visit::to(lent);
+        let queued = outside(|| {
+            system().push(Box::new(move || {
+                work.visit(|inner| inner.run());
+            }))
+        });
+        if queued.is_err() {
             self.inner.state.lock().pending = false;
             return false;
         }

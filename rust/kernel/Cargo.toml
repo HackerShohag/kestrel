@@ -25,5 +25,6 @@ macros = { package = "kestrel-rfl-macros", path = "../macros" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 kestrel-async.workspace = true
+kestrel-domain.workspace = true
 kestrel-sched.workspace = true
 kestrel-sync.workspace = true

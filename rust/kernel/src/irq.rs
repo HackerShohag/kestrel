@@ -15,10 +15,15 @@
 //! Unlike Linux, handlers own what they use (`'static`): they run in
 //! another task, which cannot borrow from the driver. Dropping a
 //! registration stops the handler and waits for a running call to end.
+//!
+//! The task is the kernel's. The handler of a driver in a domain runs in
+//! the domain, by a call for each interrupt ([`crate::isolation`]); when
+//! the driver fails, its interrupts are revoked, which ends the task.
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use kestrel_core::exchange::Loaned;
 use kestrel_core::sync::SpinLock;
 use rust_alloc::sync::Arc;
 
@@ -26,6 +31,7 @@ use crate::device::property::FwNode;
 use crate::device::{Bound, Device};
 use crate::error::{Error, Result};
 use crate::init::PinInit;
+use crate::isolation::{Owned, lend, outside};
 use crate::str::CStr;
 
 pub mod domain;
@@ -240,13 +246,11 @@ impl<T: ThreadedHandler + Send + 'static> Dispatch for Threaded<T> {
     }
 }
 
-/// What a registration and its task share.
+/// The handler's side of a registration, in the driver's domain.
 struct Shared<D> {
     dispatch: D,
     stop: AtomicBool,
     running: AtomicBool,
-    line: SpinLock<Option<backend::Line>>,
-    waker: SpinLock<Option<core::task::Waker>>,
 }
 
 impl<D: Dispatch> Shared<D> {
@@ -262,23 +266,48 @@ impl<D: Dispatch> Shared<D> {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+    fn synchronize(&self) {
+        while self.running.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// The kernel's side of a registration: the interrupt, which its task waits
+/// for.
+struct Wire {
+    /// `None` once the registration is dropped, which ends the task.
+    line: SpinLock<Option<backend::Line>>,
+    /// Of the task, to tell it.
+    waker: SpinLock<Option<core::task::Waker>>,
+}
+
+impl Wire {
+    fn cut(&self) {
         let line = self.line.lock().take();
         drop(line);
         let waker = self.waker.lock().take();
         if let Some(waker) = waker {
             waker.wake();
         }
-        while self.running.load(Ordering::SeqCst) {
-            core::hint::spin_loop();
-        }
     }
+}
 
-    fn synchronize(&self) {
-        while self.running.load(Ordering::SeqCst) {
-            core::hint::spin_loop();
-        }
+/// A registration of either kind.
+struct Request<D: Dispatch> {
+    shared: Arc<Shared<D>>,
+    /// What the task runs the handler through (the simulated interrupts of
+    /// host tests call it directly).
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    lent: Loaned<Arc<Shared<D>>>,
+    wire: Owned<Arc<Wire>>,
+}
+
+impl<D: Dispatch> Drop for Request<D> {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.wire.with(|wire| wire.cut());
+        self.shared.synchronize();
     }
 }
 
@@ -288,23 +317,34 @@ fn start<D: Dispatch>(
     name: &'static CStr,
     dispatch: D,
     threaded: bool,
-) -> Result<Arc<Shared<D>>> {
+) -> Result<Request<D>> {
+    // Claimed by the driver's domain, so that the interrupt is taken away
+    // from it if it fails.
     let line = backend::Line::claim(source, flags.as_raw() & domain::IRQ_TYPE_SENSE_MASK)?;
+    let wire = outside(|| {
+        Arc::new(Wire {
+            line: SpinLock::new(Some(line)),
+            waker: SpinLock::new(None),
+        })
+    });
     let shared = Arc::new(Shared {
         dispatch,
         stop: AtomicBool::new(false),
         running: AtomicBool::new(false),
-        line: SpinLock::new(Some(line)),
-        waker: SpinLock::new(None),
     });
-    backend::run(&shared, name, threaded)?;
-    Ok(shared)
+    let request = Request {
+        lent: lend(shared.clone())?,
+        wire: Owned::new(outside(|| wire.clone()))?,
+        shared,
+    };
+    backend::run(&request, wire, name, threaded)?;
+    Ok(request)
 }
 
 /// An interrupt handler registration. The handler runs until it is
 /// dropped.
 pub struct Registration<'a, T: Handler + Send + 'static> {
-    shared: Arc<Shared<Hard<T>>>,
+    request: Request<Hard<T>>,
     _device: PhantomData<&'a ()>,
 }
 
@@ -320,7 +360,7 @@ impl<'a, T: Handler + Send + 'static> Registration<'a, T> {
         crate::init::pin_init_from_fn(move || {
             let handler = handler.__pinned_init()?;
             Ok(Registration {
-                shared: start(request.source, flags, name, Hard(handler), false)?,
+                request: start(request.source, flags, name, Hard(handler), false)?,
                 _device: PhantomData,
             })
         })
@@ -328,24 +368,18 @@ impl<'a, T: Handler + Send + 'static> Registration<'a, T> {
 
     /// The handler.
     pub fn handler(&self) -> &T {
-        &self.shared.dispatch.0
+        &self.request.shared.dispatch.0
     }
 
     /// Wait until a call of the handler that is running has ended.
     pub fn synchronize(&self) {
-        self.shared.synchronize()
-    }
-}
-
-impl<T: Handler + Send + 'static> Drop for Registration<'_, T> {
-    fn drop(&mut self) {
-        self.shared.stop();
+        self.request.shared.synchronize()
     }
 }
 
 /// A threaded interrupt handler registration.
 pub struct ThreadedRegistration<'a, T: ThreadedHandler + Send + 'static> {
-    shared: Arc<Shared<Threaded<T>>>,
+    request: Request<Threaded<T>>,
     _device: PhantomData<&'a ()>,
 }
 
@@ -360,7 +394,7 @@ impl<'a, T: ThreadedHandler + Send + 'static> ThreadedRegistration<'a, T> {
         crate::init::pin_init_from_fn(move || {
             let handler = handler.__pinned_init()?;
             Ok(ThreadedRegistration {
-                shared: start(request.source, flags, name, Threaded(handler), true)?,
+                request: start(request.source, flags, name, Threaded(handler), true)?,
                 _device: PhantomData,
             })
         })
@@ -368,18 +402,12 @@ impl<'a, T: ThreadedHandler + Send + 'static> ThreadedRegistration<'a, T> {
 
     /// The handler.
     pub fn handler(&self) -> &T {
-        &self.shared.dispatch.0
+        &self.request.shared.dispatch.0
     }
 
     /// Wait until a call of the handler that is running has ended.
     pub fn synchronize(&self) {
-        self.shared.synchronize()
-    }
-}
-
-impl<T: ThreadedHandler + Send + 'static> Drop for ThreadedRegistration<'_, T> {
-    fn drop(&mut self) {
-        self.shared.stop();
+        self.request.shared.synchronize()
     }
 }
 
@@ -389,11 +417,12 @@ mod backend {
     use core::task::Poll;
 
     use kestrel_core::irq::IrqLine;
-    use rust_alloc::sync::{Arc, Weak};
+    use rust_alloc::sync::Arc;
 
     use super::domain::VirqDesc;
-    use super::{Dispatch, Shared, Source};
+    use super::{Dispatch, Request, Source, Wire};
     use crate::error::{ENXIO, Result};
+    use crate::isolation::{Visit, outside};
     use crate::str::CStr;
 
     pub(super) enum Line {
@@ -430,10 +459,12 @@ mod backend {
             }
         }
 
-        fn poll_wait(&self, context: &mut core::task::Context<'_>) -> Poll<u64> {
+        /// Ready at the next interrupt: whether there was one, rather
+        /// than the line taken away from its domain.
+        fn poll_next(&self, context: &mut core::task::Context<'_>) -> Poll<bool> {
             match self {
-                Line::Core(line) => line.poll_wait(context),
-                Line::Virtual(desc) => desc.poll_wait(context),
+                Line::Core(line) => line.poll_next(context).map(|count| count.is_some()),
+                Line::Virtual(desc) => desc.poll_wait(context).map(|_| true),
             }
         }
     }
@@ -447,47 +478,45 @@ mod backend {
     }
 
     /// Wait for the next interrupt; false once the registration is gone.
-    /// The task holds its registration weakly, so that dropping the
-    /// registration frees what the handler owns at once.
-    async fn next<D: Dispatch>(shared: &Weak<Shared<D>>) -> bool {
+    async fn next(wire: &Wire) -> bool {
         poll_fn(|context| {
-            let Some(shared) = shared.upgrade() else {
-                return Poll::Ready(false);
-            };
-            if shared.stop.load(core::sync::atomic::Ordering::SeqCst) {
-                return Poll::Ready(false);
-            }
-            *shared.waker.lock() = Some(context.waker().clone());
-            match &*shared.line.lock() {
+            // The driver's task may have cut the wire already and found no
+            // waker; the line it took says so.
+            *wire.waker.lock() = Some(context.waker().clone());
+            match &*wire.line.lock() {
                 None => Poll::Ready(false),
-                Some(line) => line.poll_wait(context).map(|_| true),
+                Some(line) => line.poll_next(context),
             }
         })
         .await
     }
 
     pub(super) fn run<D: Dispatch>(
-        shared: &Arc<Shared<D>>,
+        request: &Request<D>,
+        wire: Arc<Wire>,
         name: &'static CStr,
         threaded: bool,
     ) -> Result {
-        let weak = Arc::downgrade(shared);
-        let task = async move {
-            while next(&weak).await {
-                match weak.upgrade() {
-                    Some(shared) => shared.fire(),
-                    None => break,
+        // The task looks at the handler and does not hold it, so that
+        // dropping the registration frees what the handler owns at once.
+        let handler = Visit::to(&request.lent);
+        outside(move || {
+            let task = async move {
+                while next(&wire).await {
+                    if handler.visit(|shared| shared.fire()).is_none() {
+                        break;
+                    }
                 }
+            };
+            if threaded {
+                let name = name.to_str().unwrap_or("irq");
+                kestrel_sched::spawn(name, move || kestrel_async::block_on(task))
+                    .ok_or(crate::error::ENOMEM)?;
+            } else {
+                drop(kestrel_async::spawn(task));
             }
-        };
-        if threaded {
-            let name = name.to_str().unwrap_or("irq");
-            kestrel_sched::spawn(name, move || kestrel_async::block_on(task))
-                .ok_or(crate::error::ENOMEM)?;
-        } else {
-            drop(kestrel_async::spawn(task));
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -496,7 +525,7 @@ mod backend {
     use rust_alloc::sync::Arc;
 
     use super::domain::VirqDesc;
-    use super::{Dispatch, Shared, Source, fake};
+    use super::{Dispatch, Request, Shared, Source, Wire, fake};
     use crate::error::{EBUSY, ENXIO, Result};
     use crate::str::CStr;
 
@@ -546,17 +575,13 @@ mod backend {
     }
 
     pub(super) fn run<D: Dispatch>(
-        shared: &Arc<Shared<D>>,
+        request: &Request<D>,
+        wire: Arc<Wire>,
         _name: &'static CStr,
         _threaded: bool,
     ) -> Result {
-        let irq = shared
-            .line
-            .lock()
-            .as_ref()
-            .map(|line| line.0)
-            .ok_or(ENXIO)?;
-        let weak: rust_alloc::sync::Weak<dyn fake::Raise> = Arc::downgrade(shared) as _;
+        let irq = wire.line.lock().as_ref().map(|line| line.0).ok_or(ENXIO)?;
+        let weak: rust_alloc::sync::Weak<dyn fake::Raise> = Arc::downgrade(&request.shared) as _;
         let mut lines = fake::LINES.lock();
         for entry in lines.iter_mut().filter(|(taken, _)| *taken == irq) {
             entry.1 = weak.clone();
