@@ -15,7 +15,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use super::kspace::{self, DirectMap};
 use super::page_table::{MapError, Mapper, PageSize, PteFlags};
@@ -97,6 +97,9 @@ impl VmPerms {
 
 struct FrameOwner {
     paddr: usize,
+    /// How many of its holders are [`PinnedPages`](super::pinned) that a
+    /// device writes.
+    pins: AtomicU32,
 }
 
 impl Drop for FrameOwner {
@@ -127,7 +130,10 @@ impl UFrame {
         let paddr = frame::alloc_zeroed(0)?;
         // Address spaces keep frames alive: the record is the kernel's.
         Some(UFrame(super::in_kernel_heap(|| {
-            Arc::new(FrameOwner { paddr })
+            Arc::new(FrameOwner {
+                paddr,
+                pins: AtomicU32::new(0),
+            })
         })))
     }
 
@@ -151,6 +157,34 @@ impl UFrame {
     /// Physical address of the frame.
     pub fn paddr(&self) -> usize {
         self.0.paddr
+    }
+
+    /// Count a pin for writing, which holds the frame.
+    pub(super) fn pin(&self) {
+        self.0.pins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The pin goes, and lets go of the frame after this.
+    pub(super) fn unpin(&self) {
+        self.0.pins.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Whether a device may be writing to it
+    /// ([`PinnedPages`](super::pinned::PinnedPages)).
+    pub fn is_pinned(&self) -> bool {
+        self.0.pins.load(Ordering::Relaxed) > 0
+    }
+
+    /// Whether this is its only holder, apart from pins for writing.
+    ///
+    /// A pin that goes meanwhile can only make a frame look shared that is
+    /// not: it is off the count of pins before it lets go of the frame
+    /// (with release ordering, as `Arc` drops), and is looked for there
+    /// after the holders were counted.
+    fn is_alone(&self) -> bool {
+        let holders = Arc::strong_count(&self.0);
+        fence(Ordering::Acquire);
+        holders == 1 + self.0.pins.load(Ordering::Relaxed) as usize
     }
 
     fn check(offset: usize, len: usize) -> Result<(), VmError> {
@@ -405,7 +439,8 @@ impl VmSpace {
     /// keeping their frames, with one round of flush requests for all of
     /// them. `perms` is told each page's permissions now and whether its
     /// frame is held only by this mapping: no other address space maps it
-    /// and nobody else has a handle to it. That is what copy-on-write needs:
+    /// and nobody else has a handle to it, but for the pins of devices that
+    /// write it for this one. That is what copy-on-write needs:
     /// a page shared after `fork` is mapped read-only on both sides, and the
     /// side that writes it may take it back writable once it is the sole
     /// holder, or else has to copy it.
@@ -429,7 +464,7 @@ impl VmSpace {
                 };
                 // The tables' lock is held: no handle can be taken from
                 // this mapping meanwhile, so a count of one stays one.
-                let alone = Arc::strong_count(&frame.0) == 1;
+                let alone = frame.is_alone();
                 let new = perms(*now, alone);
                 if new == *now {
                     continue;
@@ -469,6 +504,24 @@ impl VmSpace {
             .frames
             .get(&super::align_down(vaddr, PAGE_SIZE))
             .cloned()
+    }
+
+    /// The frames of the `count` pages from `vaddr` on, if all are mapped,
+    /// and writable if `writable`.
+    pub fn frames(&self, vaddr: usize, count: usize, writable: bool) -> Option<Vec<UFrame>> {
+        Self::check_page(vaddr).ok()?;
+        let end = count.checked_mul(PAGE_SIZE)?.checked_add(vaddr)?;
+        let mut frames = Vec::with_capacity(count.min(1024));
+        let tables = self.inner.tables.lock();
+        frames.extend(
+            tables
+                .frames
+                .range(vaddr..end)
+                .filter(|(_, (_, perms))| perms.write || !writable)
+                .map(|(_, (frame, _))| frame.clone())
+                .take(count),
+        );
+        (frames.len() == count).then_some(frames)
     }
 
     /// Copy bytes out of user memory starting at `vaddr`. Fails with

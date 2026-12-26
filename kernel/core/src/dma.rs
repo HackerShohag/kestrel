@@ -8,9 +8,10 @@
 //! Without an IOMMU it reaches all of physical memory, so the core lets a
 //! PCI function master the bus only while its requests are translated by
 //! an IOMMU through an address space of the core's, a [`DmaSpace`]. What a
-//! space maps are [`DmaBuffer`]s, memory the core allocated for that and
-//! nothing else: whatever its driver tells it, a device cannot reach a Rust
-//! object, a page table or another domain's memory. A request for an
+//! space maps are [`DmaBuffer`]s: memory the core allocated for that, or
+//! pages of a program's that are to be read or written ([`PinnedPages`]),
+//! which hold no Rust object either. Whatever its driver tells it, a device
+//! cannot reach a Rust object, a page table or another domain's memory. A request for an
 //! address the space does not map is blocked and recorded ([`faults`]).
 //!
 //! The handles are names. Spaces and buffers live in tables of the core's,
@@ -40,6 +41,7 @@ use crate::arch::iommu;
 use crate::exchange::{Loaned, View};
 use crate::io::{Claim, IoError};
 use crate::mm::iova::Ranges;
+use crate::mm::pinned::PinnedPages;
 use crate::mm::{PAGE_SIZE, frame, in_kernel_heap, kspace, phys_to_virt};
 use crate::pci::PciFunction;
 pub use crate::streams::Stream;
@@ -101,8 +103,8 @@ impl IoTable {
         (address >> (12 + 9 * level)) as usize & 511
     }
 
-    /// Map the page at `address` to the frame at `paddr`.
-    fn map(&mut self, address: u64, paddr: usize, writable: bool) -> Option<()> {
+    /// The last-level table for `address`, made if it is not there.
+    fn last_table(&mut self, address: u64) -> Option<usize> {
         let mut table = self.root;
         for level in (1..self.levels).rev() {
             let index = Self::index(address, level);
@@ -116,26 +118,56 @@ impl IoTable {
                 next
             };
         }
-        Self::write(
-            table,
-            Self::index(address, 0),
-            iommu::leaf_entry(paddr, writable),
-        );
+        Some(table)
+    }
+
+    /// Map the pages from `address` on to the frames `paddrs`. On `None`,
+    /// for want of memory, some of them are mapped.
+    fn map(
+        &mut self,
+        address: u64,
+        paddrs: impl Iterator<Item = usize>,
+        writable: bool,
+    ) -> Option<()> {
+        let mut table = 0;
+        for (page, paddr) in paddrs.enumerate() {
+            let at = address + (page * PAGE_SIZE) as u64;
+            let index = Self::index(at, 0);
+            if page == 0 || index == 0 {
+                table = self.last_table(at)?;
+            }
+            Self::write(table, index, iommu::leaf_entry(paddr, writable));
+        }
         Some(())
     }
 
-    /// Unmap the page at `address`. The IOMMU may still have it cached
-    /// until the space is flushed.
-    fn unmap(&mut self, address: u64) {
+    /// Unmap the `pages` pages from `address` on. The IOMMU may still have
+    /// them cached until the space is flushed.
+    fn unmap(&mut self, address: u64, pages: usize) {
+        let mut table = None;
+        for page in 0..pages {
+            let at = address + (page * PAGE_SIZE) as u64;
+            let index = Self::index(at, 0);
+            if page == 0 || index == 0 {
+                table = self.find_last_table(at);
+            }
+            if let Some(table) = table {
+                Self::write(table, index, 0);
+            }
+        }
+    }
+
+    /// The last-level table for `address`, if it is there.
+    fn find_last_table(&self, address: u64) -> Option<usize> {
         let mut table = self.root;
         for level in (1..self.levels).rev() {
             let entry = Self::read(table, Self::index(address, level));
             if entry & 1 == 0 {
-                return;
+                return None;
             }
             table = (entry & iommu::ADDRESS_MASK) as usize;
         }
-        Self::write(table, Self::index(address, 0), 0);
+        Some(table)
     }
 
     /// Free the tables. Nothing may use them any more.
@@ -159,6 +191,7 @@ impl IoTable {
 
 struct Buffer {
     generation: u64,
+    /// Where its first page is mapped.
     address: u64,
     /// How many pages it has.
     count: usize,
@@ -167,12 +200,23 @@ struct Buffer {
     memory: Loaned<Arc<Pages>>,
 }
 
-/// The memory of a buffer. It is freed when the buffer, everybody copying
-/// to or from it and every [`DmaLease`] are gone. The buffer lets go of it
-/// only when no device reaches it any more.
-struct Pages(Vec<Page>);
+/// The memory of a buffer. The buffer lets go of it only when no device
+/// reaches it any more.
+enum Pages {
+    Own(OwnPages),
+    /// A program's, from byte `offset` of them on. The program may have
+    /// unmapped them since: they are held here.
+    Program {
+        pages: Arc<PinnedPages>,
+        offset: usize,
+    },
+}
 
-impl Drop for Pages {
+/// Memory allocated for a buffer. It is freed when the buffer, everybody
+/// copying to or from it and every [`DmaLease`] are gone.
+struct OwnPages(Vec<Page>);
+
+impl Drop for OwnPages {
     fn drop(&mut self) {
         for &page in &self.0 {
             if page.vaddr == phys_to_virt(page.paddr) {
@@ -194,12 +238,20 @@ impl Pages {
     /// length of each piece of the `len` bytes at `offset`, which must be
     /// inside.
     fn pieces(&self, offset: usize, len: usize, mut each: impl FnMut(usize, usize, usize)) {
+        let start = match self {
+            Pages::Own(_) => offset,
+            Pages::Program { offset: first, .. } => first + offset,
+        };
         let mut done = 0;
         while done < len {
-            let at = offset + done;
+            let at = start + done;
             let within = at % PAGE_SIZE;
             let chunk = (PAGE_SIZE - within).min(len - done);
-            each(self.0[at / PAGE_SIZE].vaddr + within, done, chunk);
+            let page = match self {
+                Pages::Own(own) => own.0[at / PAGE_SIZE].vaddr,
+                Pages::Program { pages, .. } => pages.vaddr(at / PAGE_SIZE),
+            };
+            each(page + within, done, chunk);
             done += chunk;
         }
     }
@@ -207,10 +259,10 @@ impl Pages {
     fn read(&self, offset: usize, bytes: &mut [u8]) {
         let target = bytes.as_mut_ptr();
         self.pieces(offset, bytes.len(), |source, done, len| {
-            // SAFETY: the source is inside the buffer's frame, which `self`
-            // keeps; the target is inside `bytes`. The copy is opaque, so a
-            // device writing at the same time is not a data race in Rust's
-            // sense.
+            // SAFETY: the source is inside one of the buffer's frames, which
+            // `self` keeps, and which hold no Rust object; the target is
+            // inside `bytes`. The copy is opaque, so a device or a program
+            // writing at the same time is not a data race in Rust's sense.
             unsafe { crate::arch::copy_bytes(target.add(done), source as *const u8, len) }
         });
     }
@@ -269,6 +321,15 @@ fn alloc_page() -> Option<Page> {
         return None;
     };
     Some(Page { paddr, vaddr })
+}
+
+/// What to map for a buffer.
+struct Mapping<I> {
+    paddrs: I,
+    writable: bool,
+    /// Where the buffer starts in the first page.
+    offset: usize,
+    len: usize,
 }
 
 struct Space {
@@ -529,60 +590,124 @@ impl DmaSpace {
             let mut spaces = SPACES.lock();
             let space = space(&mut spaces, self.slot, self.generation)
                 .expect("this DMA space was destroyed");
-            // An unmapped page after each buffer catches a device that
-            // runs past its end.
-            let size = (pages as u64 + 1) * PAGE_SIZE as u64;
-            let address = space.free.take(size).ok_or(IoError::OutOfMemory)?;
-            let mut taken = Pages(Vec::with_capacity(pages));
-            for page in 0..pages {
-                let mapped = alloc_page().and_then(|got| {
-                    taken.0.push(got);
-                    space
-                        .table
-                        .map(address + (page * PAGE_SIZE) as u64, got.paddr, writable)
-                });
-                if mapped.is_none() {
-                    unmap(space, address, taken.0.len());
-                    space.free.give(address, size);
-                    return Err(IoError::OutOfMemory);
-                }
+            let mut own = OwnPages(Vec::with_capacity(pages));
+            for _ in 0..pages {
+                own.0.push(alloc_page().ok_or(IoError::OutOfMemory)?);
             }
-            let memory = match Loaned::try_new(Arc::new(taken)) {
-                Ok(memory) => memory,
-                Err(taken) => {
-                    unmap(space, address, pages);
-                    space.free.give(address, size);
-                    drop(taken);
-                    return Err(IoError::OutOfMemory);
-                }
-            };
-            let view = memory.view();
-            let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
-            let buffer = Buffer {
-                generation,
-                address,
-                count: pages,
-                memory,
-            };
-            let slot = match space.buffers.iter().position(Option::is_none) {
-                Some(slot) => {
-                    space.buffers[slot] = Some(buffer);
-                    slot
-                }
-                None => {
-                    space.buffers.push(Some(buffer));
-                    space.buffers.len() - 1
-                }
-            };
-            Ok(DmaBuffer {
-                space: self.slot,
-                space_generation: self.generation,
-                slot,
-                generation,
-                address,
+            let paddrs: Vec<usize> = own.0.iter().map(|page| page.paddr).collect();
+            let mapping = Mapping {
+                paddrs: paddrs.into_iter(),
+                writable,
+                offset: 0,
                 len,
-                memory: view,
-            })
+            };
+            self.insert(space, mapping, Pages::Own(own))
+        })
+    }
+
+    /// Map `len` bytes of a program's memory from byte `offset` of `pages`
+    /// on, for the space's devices to read, and to write if `writable`,
+    /// until the buffer is dropped or the space is destroyed. A device
+    /// reaches whole pages, so also what the program has beside those
+    /// bytes in the first and the last.
+    ///
+    /// `Unsupported` where devices do not snoop the CPU's caches, through
+    /// which the program sees its memory. `BadRange` if the bytes are not
+    /// all inside, are more than [`MAX_BUFFER`] or none, or are to be
+    /// written but were not pinned for that.
+    pub fn map(
+        &self,
+        pages: &Arc<PinnedPages>,
+        offset: usize,
+        len: usize,
+        writable: bool,
+    ) -> Result<DmaBuffer, IoError> {
+        if !iommu::coherent() {
+            return Err(IoError::Unsupported);
+        }
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end <= pages.len())
+            .ok_or(IoError::BadRange)?;
+        if len == 0 || len > MAX_BUFFER || (writable && !pages.is_written()) {
+            return Err(IoError::BadRange);
+        }
+        in_kernel_heap(|| {
+            let mut spaces = SPACES.lock();
+            let space = space(&mut spaces, self.slot, self.generation)
+                .expect("this DMA space was destroyed");
+            let mapping = Mapping {
+                paddrs: (offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE)).map(|page| pages.paddr(page)),
+                writable,
+                offset: offset % PAGE_SIZE,
+                len,
+            };
+            let held = Pages::Program {
+                pages: pages.clone(),
+                offset,
+            };
+            self.insert(space, mapping, held)
+        })
+    }
+
+    /// Map a buffer over `memory` in `space`, which this names.
+    fn insert(
+        &self,
+        space: &mut Space,
+        mapping: Mapping<impl ExactSizeIterator<Item = usize>>,
+        memory: Pages,
+    ) -> Result<DmaBuffer, IoError> {
+        let Mapping {
+            paddrs,
+            writable,
+            offset,
+            len,
+        } = mapping;
+        let count = paddrs.len();
+        // An unmapped page after each buffer catches a device that runs
+        // past its end.
+        let size = (count as u64 + 1) * PAGE_SIZE as u64;
+        let address = space.free.take(size).ok_or(IoError::OutOfMemory)?;
+        let mapped = space.table.map(address, paddrs, writable);
+        let memory = match mapped {
+            Some(()) => Loaned::try_new(Arc::new(memory)),
+            None => Err(Arc::new(memory)),
+        };
+        let memory = match memory {
+            Ok(memory) => memory,
+            Err(memory) => {
+                unmap(space, address, count);
+                space.free.give(address, size);
+                drop(memory);
+                return Err(IoError::OutOfMemory);
+            }
+        };
+        let view = memory.view();
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let buffer = Buffer {
+            generation,
+            address,
+            count,
+            memory,
+        };
+        let slot = match space.buffers.iter().position(Option::is_none) {
+            Some(slot) => {
+                space.buffers[slot] = Some(buffer);
+                slot
+            }
+            None => {
+                space.buffers.push(Some(buffer));
+                space.buffers.len() - 1
+            }
+        };
+        Ok(DmaBuffer {
+            space: self.slot,
+            space_generation: self.generation,
+            slot,
+            generation,
+            address: address + offset as u64,
+            len,
+            memory: view,
         })
     }
 
@@ -663,9 +788,7 @@ fn destroy(slot: usize, generation: u64) {
 /// Unmap the `pages` pages at `address`. When this returns, no device
 /// reaches them.
 fn unmap(space: &mut Space, address: u64, pages: usize) {
-    for page in 0..pages {
-        space.table.unmap(address + (page * PAGE_SIZE) as u64);
-    }
+    space.table.unmap(address, pages);
     iommu::flush(space.hardware);
 }
 
@@ -863,12 +986,8 @@ impl IdentitySpace {
     pub(crate) fn map(&self, paddr: usize, len: usize, writable: bool) -> bool {
         let mut spaces = SPACES.lock();
         let space = space(&mut spaces, self.slot, self.generation).expect("identity spaces stay");
-        let mapped = in_kernel_heap(|| {
-            (0..len.div_ceil(PAGE_SIZE)).all(|page| {
-                let at = paddr + page * PAGE_SIZE;
-                space.table.map(at as u64, at, writable).is_some()
-            })
-        });
+        let frames = (0..len.div_ceil(PAGE_SIZE)).map(|page| paddr + page * PAGE_SIZE);
+        let mapped = in_kernel_heap(|| space.table.map(paddr as u64, frames, writable).is_some());
         iommu::flush(space.hardware);
         mapped
     }

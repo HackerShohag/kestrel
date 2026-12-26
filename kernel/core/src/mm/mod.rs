@@ -19,6 +19,8 @@ pub mod frame;
 pub(crate) mod heap;
 #[cfg(target_os = "none")]
 pub mod kspace;
+#[cfg_attr(not(target_os = "none"), path = "pinned_host.rs")]
+pub mod pinned;
 #[cfg(target_os = "none")]
 pub mod vm;
 
