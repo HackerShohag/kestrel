@@ -187,7 +187,8 @@ pub struct Tier2 {
     generation: AtomicU64,
     faults: AtomicU64,
     last_fault: SpinLock<Option<String>>,
-    /// The call running, and when it began: what a supervisor stops.
+    /// The call running, and when it began, later by what the kernel spent
+    /// on it since: what a supervisor stops.
     running: SpinLock<Option<(AbortToken, Duration)>>,
     pub(crate) supervised: AtomicBool,
 }
@@ -289,7 +290,11 @@ impl Tier2 {
     /// reply it gave with that.
     fn run(&self, process: &mut Process) -> Result<[u64; 4], String> {
         let token = AbortToken::new();
-        in_kernel_heap(|| *self.running.lock() = Some((token.clone(), time::now())));
+        let counted = |started| {
+            in_kernel_heap(|| *self.running.lock() = Some((token.clone(), started)));
+        };
+        let mut started = time::now();
+        counted(started);
         let outcome = loop {
             match process.context.execute(&process.vm) {
                 ReturnReason::Syscall => {
@@ -299,6 +304,10 @@ impl Tier2 {
                             break Ok([arguments[0], arguments[1], arguments[2], arguments[3]]);
                         }
                         LOG => {
+                            // The kernel's time, not the program's: a
+                            // console may take longer than its deadline.
+                            let since = time::now();
+                            *self.running.lock() = None;
                             let length = (arguments[1] as usize).min(256);
                             let mut text = alloc::vec![0; length];
                             let shown =
@@ -308,6 +317,8 @@ impl Tier2 {
                                 };
                             kestrel_core::info!("[{}] {}", self.name, shown);
                             process.context.set_syscall_result(0);
+                            started += time::now().saturating_sub(since);
+                            counted(started);
                         }
                         EXIT => {
                             break Err(alloc::format!(
