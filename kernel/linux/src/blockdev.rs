@@ -20,8 +20,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use kestrel_blk::{BLOCK_SIZE, Disk, SECTOR_SIZE, ZeroFlags, genhd};
+use kestrel_blk::{BLOCK_SIZE, Disk, SECTOR_SIZE, Span, ZeroFlags, genhd};
 use kestrel_core::sync::{Mutex, SpinLock};
 use kestrel_vfs::{Errno, FileType, Metadata, OpenFile, Result, Whence};
 
@@ -208,6 +209,21 @@ pub fn open(rdev: (u32, u32), node: OpenFile) -> Result<Arc<dyn File>> {
     }))
 }
 
+/// The shortest transfer that is done in place. The IOMMU has to forget
+/// the mapping after each one, which takes about as long as copying a few
+/// hundred KiB in a virtual machine: with KVM and QEMU's VT-d, reads broke
+/// even at 512 KiB and writes at 384 KiB, and 1 MiB took 0.55 ms in place
+/// against 0.95 ms copied.
+const MIN_IN_PLACE: usize = 512 << 10;
+
+/// Bytes disks have moved in place, for tests.
+static IN_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes disks have moved to and from programs' memory in place.
+pub fn moved_in_place() -> u64 {
+    IN_PLACE.load(Ordering::Relaxed)
+}
+
 pub struct BlockFile {
     disk: Arc<Disk>,
     /// The node it was opened through, which `fstat` reports.
@@ -265,6 +281,21 @@ impl BlockFile {
         };
         self.disk.write(first, blocks)?;
         Ok(len)
+    }
+
+    /// How many of the `len` bytes at `offset` the device can move in
+    /// place: whole blocks, inside the disk, and enough of them that
+    /// mapping the memory for the device costs less than a copy.
+    fn blocks_in_place(&self, offset: u64, len: usize) -> usize {
+        let left = self.size().saturating_sub(offset);
+        let len = (len as u64).min(left) as usize / BLOCK_SIZE * BLOCK_SIZE;
+        if self.disk.max_blocks_in_place() == 0
+            || !offset.is_multiple_of(BLOCK_SIZE as u64)
+            || len < MIN_IN_PLACE
+        {
+            return 0;
+        }
+        len
     }
 
     /// Whether it was opened for writing (`BLK_OPEN_WRITE`).
@@ -434,6 +465,35 @@ impl File for BlockFile {
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         self.write_bytes(offset, data)
+    }
+
+    fn in_place(&self, offset: Option<u64>, len: usize) -> usize {
+        let offset = offset.unwrap_or_else(|| *self.position.lock());
+        self.blocks_in_place(offset, len)
+    }
+
+    fn transfer(&self, write: bool, offset: Option<u64>, span: &Span) -> Option<Result<()>> {
+        let block = BLOCK_SIZE as u64;
+        let fits = |offset| self.blocks_in_place(offset, span.len()) == span.len();
+        let move_at = |offset| {
+            let result = self.disk.transfer(write, offset / block, span);
+            if result.is_ok() {
+                IN_PLACE.fetch_add(span.len() as u64, Ordering::Relaxed);
+            }
+            result
+        };
+        if let Some(offset) = offset {
+            return fits(offset).then(|| move_at(offset));
+        }
+        let mut position = self.position.lock();
+        if !fits(*position) {
+            return None;
+        }
+        let result = move_at(*position);
+        if result.is_ok() {
+            *position += span.len() as u64;
+        }
+        Some(result)
     }
 
     fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {

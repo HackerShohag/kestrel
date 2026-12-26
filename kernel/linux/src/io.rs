@@ -10,13 +10,13 @@
 //! operation to try again later, so that one slow file does not hold up
 //! the rest of the queue.
 
-use kestrel_vfs::{Errno, FileType, Result};
-
+use kestrel_blk::Span;
 use kestrel_core::sync::Mutex;
+use kestrel_vfs::{Errno, FileType, Result};
 
 use crate::file::FileTable;
 use crate::kq::Op;
-use crate::memory::Memory;
+use crate::memory::{Memory, PAGE};
 
 /// The most one operation moves at a time through a kernel buffer. A
 /// pipe, socket or terminal moves one such piece and returns a short
@@ -80,6 +80,31 @@ fn whole_count(file: &dyn crate::file::File) -> bool {
     )
 }
 
+/// The part of a transfer that the device can do in place, in the
+/// program's own pages: how much, or `None` if the next piece has to be
+/// copied. That is right for everything unusual, also for memory the
+/// program does not have, for which the copy knows what to say.
+fn in_place(
+    memory: &Mutex<Memory>,
+    file: &dyn crate::file::File,
+    write: bool,
+    address: u64,
+    len: usize,
+    offset: Option<u64>,
+) -> Option<Result<usize>> {
+    // As Linux has it for direct I/O (`dma_alignment`).
+    if !address.is_multiple_of(512) {
+        return None;
+    }
+    let len = file.in_place(offset, len.min(MAX_TRANSFER));
+    if len == 0 {
+        return None;
+    }
+    let pages = memory.lock().pin(address, len, !write).ok()?;
+    let span = Span::new(pages, (address % PAGE) as usize, len).ok()?;
+    Some(file.transfer(write, offset, &span)?.map(|()| len))
+}
+
 fn read(
     memory: &Mutex<Memory>,
     files: &FileTable,
@@ -92,10 +117,24 @@ fn read(
     let file = files.lock().get(fd)?;
     let whole = whole_count(&*file);
     let len = len as usize;
-    let mut buffer = alloc::vec![0; len.min(MAX_TRANSFER)];
+    let mut buffer = alloc::vec::Vec::new();
     let mut done = 0;
     while done < len {
-        let piece = &mut buffer[..(len - done).min(MAX_TRANSFER)];
+        let at = address + done as u64;
+        let from = offset.map(|offset| offset + done as u64);
+        if whole && let Some(moved) = in_place(memory, &*file, false, at, len - done, from) {
+            match moved {
+                Ok(moved) => done += moved,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+        let most = (len - done).min(MAX_TRANSFER);
+        if buffer.len() < most {
+            buffer = alloc::vec![0; most];
+        }
+        let piece = &mut buffer[..most];
         let read = match (offset, mode) {
             (Some(at), _) => file.read_at(at + done as u64, piece),
             (None, Mode::Wait) => file.read(piece),
@@ -133,10 +172,24 @@ fn write(
     let file = files.lock().get(fd)?;
     let whole = whole_count(&*file);
     let len = len as usize;
-    let mut buffer = alloc::vec![0; len.min(MAX_TRANSFER)];
+    let mut buffer = alloc::vec::Vec::new();
     let mut done = 0;
     while done < len {
-        let piece = &mut buffer[..(len - done).min(MAX_TRANSFER)];
+        let at = address + done as u64;
+        let from = offset.map(|offset| offset + done as u64);
+        if whole && let Some(moved) = in_place(memory, &*file, true, at, len - done, from) {
+            match moved {
+                Ok(moved) => done += moved,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+        let most = (len - done).min(MAX_TRANSFER);
+        if buffer.len() < most {
+            buffer = alloc::vec![0; most];
+        }
+        let piece = &mut buffer[..most];
         if let Err(error) = memory.lock().read(address + done as u64, piece) {
             if done > 0 {
                 break;

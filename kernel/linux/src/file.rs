@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use kestrel_blk::Span;
 use kestrel_core::sync::{SpinLock, SpinLockGuard};
 use kestrel_vfs::{DirEntry, Errno, FileType, Metadata, OpenFile, Result, Whence};
 
@@ -28,6 +29,21 @@ pub trait File: Send + Sync {
 
     fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
         Err(Errno::ESPIPE)
+    }
+
+    /// How many of the next `len` bytes from `offset` on (the file's
+    /// position if `None`) can go to or from the caller's memory in place,
+    /// with [`transfer`](File::transfer); 0 if none can, as for every file
+    /// that is not a disk. A guess: the position may move meanwhile.
+    fn in_place(&self, _offset: Option<u64>, _len: usize) -> usize {
+        0
+    }
+
+    /// Read into (or, if `write`, write from) `span` in place, at `offset`
+    /// or at the file's position, which moves on: all of it. `None` if it
+    /// cannot be done like that and has to be copied.
+    fn transfer(&self, _write: bool, _offset: Option<u64>, _span: &Span) -> Option<Result<()>> {
+        None
     }
 
     /// Like [`read`](File::read), but `EAGAIN` instead of waiting. Files

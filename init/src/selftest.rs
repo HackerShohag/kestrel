@@ -498,6 +498,10 @@ const TESTS: &[(&str, Test)] = &[
         direct::fork_leaves_a_devices_pages_alone,
     ),
     (
+        "direct I/O: a program's disk reads and writes in place",
+        direct::a_program_reads_and_writes_a_disk_in_place,
+    ),
+    (
         "init: root= takes a disk's name, not a boot loader's PARTUUID=",
         virtio_blk::root_names_only_a_disk,
     ),

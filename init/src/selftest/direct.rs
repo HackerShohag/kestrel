@@ -7,6 +7,7 @@
 //! what `fork` and copy-on-write do to such pages is tested without one.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kestrel_core::dma::{self, DmaSpace};
@@ -14,11 +15,13 @@ use kestrel_core::io::IoError;
 use kestrel_core::mm::PAGE_SIZE;
 use kestrel_core::mm::vm::VmPerms;
 use kestrel_core::pci::PciFunction;
+use kestrel_linux::file::MemoryDevice;
 use kestrel_linux::memory::{Memory, Protection};
+use kestrel_linux::process::Exit;
 use kestrel_vfs::Errno;
 
 use super::pci::{copy, edu, find_edu, no_iommu};
-use super::wait_until;
+use super::{busybox, wait_until};
 
 /// Where the test's program has its memory.
 const START: u64 = 0x40_0000;
@@ -279,6 +282,44 @@ pub fn fork_leaves_a_devices_pages_alone() -> Result<(), String> {
         pages.len() == 2 * PAGE_SIZE
             && bytes(&mut fresh, START + 512, PAGE_SIZE)? == [7; PAGE_SIZE],
         "fresh memory missed what a device wrote"
+    );
+    Ok(())
+}
+
+/// The last 1 MiB of the disk, which `xtask` leaves free, is written and
+/// read back 1 MiB at a time. The second read starts in the middle of a
+/// block, so it is copied.
+const SCRIPT: &str = "cd /tmp && head -c 1048576 /bin/busybox > d1 && \
+                      dd if=d1 of=/dev/vda bs=1048576 seek=64 conv=notrunc 2>/dev/null && sync && \
+                      dd if=/dev/vda of=d2 bs=1048576 skip=64 2>/dev/null && cmp d1 d2 && echo same; \
+                      tail -c +513 d1 > d3; \
+                      dd if=/dev/vda bs=1048064 count=1 skip=67109376 iflag=skip_bytes 2>/dev/null \
+                      | cmp - d3 && echo same; rm d1 d2 d3; exit 5";
+
+/// A program's large reads and writes of a disk go to and from its own
+/// pages, and move the right bytes.
+pub fn a_program_reads_and_writes_a_disk_in_place() -> Result<(), String> {
+    if kestrel_blk::genhd::find("vda").is_none() {
+        kestrel_core::kprintln!("        (no virtio disk on this machine; not exercised)");
+        return Ok(());
+    }
+    if !busybox::present() {
+        return Ok(());
+    }
+    let before = kestrel_linux::blockdev::moved_in_place();
+    let arguments: [&[u8]; 3] = [b"sh", b"-c", SCRIPT.as_bytes()];
+    let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
+    if exit != Exit::Code(5) || text != "same\nsame\n" {
+        for line in text.lines() {
+            kestrel_core::kprintln!("        | {line}");
+        }
+        return Err(alloc::format!("the script ended with {exit:?}"));
+    }
+    let moved = kestrel_linux::blockdev::moved_in_place() - before;
+    let expected = if dma::coherent() { 2 << 20 } else { 0 };
+    check!(
+        moved == expected,
+        "{moved} bytes were moved in place, not {expected}"
     );
     Ok(())
 }
