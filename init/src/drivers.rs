@@ -84,6 +84,9 @@ pub fn start() {
     kernel::module::init(kestrel_virtio::MODULES);
     kernel::module::init(kestrel_block_drivers::MODULES);
     kernel::module::init(kestrel_net_drivers::MODULES);
+    if let Some(value) = crate::option("driver_domains=") {
+        kernel::isolation::domains::set_enabled(value == "on");
+    }
     let functions = kernel::pci::BUS.populate();
     kestrel_core::info!("pci: {functions} functions offered to drivers");
     open_partitions_for_writes();

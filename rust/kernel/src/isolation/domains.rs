@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! The domains of PCI drivers and their supervisor.
+//!
+//! Each function whose driver is made for it ([`crate::pci::Driver::ISOLATED`])
+//! gets a [linked](Domain::linked) domain when the driver is first offered
+//! the function, and keeps it: a restart is a new life of the same domain,
+//! by which the kernel's side finds the disks and interfaces that belong to
+//! the driver ([`Life::home`]).
+//!
+//! The supervisor stops a domain whose device asks for memory it has no
+//! business with, or in which a call hangs. When a life is over, for these
+//! or for a fault, it waits until the last call has left, which takes the
+//! device's registers, interrupts and DMA memory away, and offers the
+//! function to its driver again, whose probe resets the device.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+
+use kestrel_core::sync::SpinLock;
+use kestrel_core::time;
+use kestrel_domain::supervisor::{Supervised, SupervisorStats};
+use kestrel_domain::{Domain, DomainError, Policy, Supervisor};
+use rust_alloc::string::String;
+use rust_alloc::sync::Arc;
+use rust_alloc::vec::Vec;
+
+use super::{Life, outside};
+use crate::pci::{BUS, PciBase};
+
+/// How much memory a driver may use. DMA buffers do not count.
+const MEMORY_LIMIT: usize = 16 << 20;
+
+/// How often the supervisor looks for what nobody tells it of: calls that
+/// hang and blocked DMA.
+const PERIOD: Duration = Duration::from_millis(100);
+
+/// How long the calls of a life that is over get to leave, and a probe
+/// that is running already to end.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What is allowed unless a test says otherwise.
+pub const POLICY: Policy = Policy {
+    // Longer than any wait of a driver for its device that ends well.
+    deadline: Some(Duration::from_secs(5)),
+    max_restarts: 10,
+    window: Duration::from_secs(60),
+};
+
+/// Whether drivers get domains (`driver_domains=on` on the command line).
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+static DOMAINS: SpinLock<Vec<Arc<DriverDomain>>> = SpinLock::new(Vec::new());
+
+/// Started with the first domain, and never stopped.
+static SUPERVISOR: crate::sync::Mutex<Option<Supervisor>> = crate::sync::Mutex::__new(None);
+
+/// The domain of one function's driver.
+struct DriverDomain {
+    domain: Arc<Domain>,
+    base: PciBase,
+    /// Its driver did not come back at the last attempt.
+    missing: AtomicBool,
+    /// Nobody tries any more.
+    given_up: AtomicBool,
+}
+
+/// Whether drivers bound from now on get domains.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
+}
+
+/// See [`set_enabled`].
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+fn find(base: &PciBase) -> Option<Arc<DriverDomain>> {
+    DOMAINS
+        .lock()
+        .iter()
+        .find(|own| Arc::ptr_eq(own.base.inner(), base.inner()))
+        .cloned()
+}
+
+/// The life that a driver of the function `base` runs in, if drivers get
+/// domains.
+pub(crate) fn life_for(base: &PciBase) -> Option<Life> {
+    if !enabled() {
+        return None;
+    }
+    if let Some(own) = find(base) {
+        return Some(own.domain.life());
+    }
+    let name = base
+        .inner()
+        .name()
+        .to_str()
+        .map_or_else(|_| String::from("driver"), String::from);
+    let own = Arc::new(DriverDomain {
+        domain: Domain::linked(&name, MEMORY_LIMIT),
+        base: base.clone(),
+        missing: AtomicBool::new(false),
+        given_up: AtomicBool::new(false),
+    });
+    let mut supervisor = SUPERVISOR.lock();
+    if supervisor.is_none() {
+        *supervisor = Supervisor::start(PERIOD);
+    }
+    // Without a task to watch over it, it would fail for good.
+    supervisor.as_ref()?.watch(&own, POLICY);
+    drop(supervisor);
+    own.alarm_at_end();
+    DOMAINS.lock().push(own.clone());
+    Some(own.domain.life())
+}
+
+/// The driver of the function `base` was unbound, or did not bind: what is
+/// left in its domain goes, and the next driver finds it as new.
+pub(crate) fn vacated(base: &PciBase) {
+    let Some(own) = find(base) else {
+        return;
+    };
+    let life = own.domain.life();
+    if life.is_over() {
+        // It failed on its way out: the supervisor's.
+        return;
+    }
+    // Nobody is to come back for it.
+    own.missing.store(false, Ordering::SeqCst);
+    let _ = own.renew(&life);
+}
+
+impl DriverDomain {
+    /// Have the supervisor look as soon as the current life is over.
+    fn alarm_at_end(&self) {
+        let alarm = SUPERVISOR.lock().as_ref().map(Supervisor::alarm);
+        if let Some(alarm) = alarm {
+            self.domain.life().on_over(move || alarm.ring());
+        }
+    }
+
+    /// End `life` and begin the next.
+    fn renew(&self, life: &Life) -> Result<u64, DomainError> {
+        life.stop();
+        if !wait(|| life.has_ended()) {
+            return Err(DomainError::Refused("a call does not leave the domain"));
+        }
+        let generation = self.domain.restart();
+        self.alarm_at_end();
+        Ok(generation)
+    }
+}
+
+/// Wait until `condition` is true, for as long as is reasonable; whether it
+/// is.
+fn wait(condition: impl Fn() -> bool) -> bool {
+    let start = time::now();
+    while !condition() {
+        if time::now().saturating_sub(start) > PATIENCE {
+            return false;
+        }
+        kestrel_sched::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+impl Supervised for DriverDomain {
+    fn name(&self) -> &str {
+        self.domain.name()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.domain.is_alive() && !self.missing.load(Ordering::SeqCst)
+    }
+
+    fn stop_overdue(&self, deadline: Duration) -> usize {
+        let mut stopped = self.domain.stop_overdue(deadline);
+        if stopped > 0 {
+            kestrel_core::warn!("{}: the driver hangs; stopping it", self.domain.name());
+        }
+        // A device that was cut off may still have been on its way to
+        // memory it had: only what happens to a living driver is its fault.
+        let faults = kestrel_core::dma::faults_of(self.base.requester());
+        if let Some(fault) = faults.first()
+            && self.domain.is_alive()
+        {
+            kestrel_core::warn!(
+                "{}: blocked DMA {} {:#x}; stopping the driver",
+                self.domain.name(),
+                if fault.write { "write to" } else { "read of" },
+                fault.address
+            );
+            self.domain.stop();
+            stopped += 1;
+        }
+        stopped
+    }
+
+    fn restart(&self) -> Result<u64, DomainError> {
+        outside(|| {
+            let life = self.domain.life();
+            // Until its driver is there again.
+            self.missing.store(true, Ordering::SeqCst);
+            let generation = self.renew(&life)?;
+            // Whoever saw the driver fail may still be on the way out of
+            // its probe.
+            let dev = self.base.inner();
+            wait(|| BUS.is_bound(dev).is_some());
+            BUS.reprobe();
+            if BUS.is_bound(dev) != Some(true) {
+                return Err(DomainError::Refused("the driver did not bind"));
+            }
+            self.missing.store(false, Ordering::SeqCst);
+            kestrel_core::info!(
+                "{}: driver restarted ({})",
+                self.domain.name(),
+                self.domain
+                    .last_fault()
+                    .unwrap_or_else(|| String::from("stopped"))
+            );
+            Ok(generation)
+        })
+    }
+
+    fn set_supervised(&self, _supervised: bool) {}
+
+    fn given_up(&self) {
+        self.given_up.store(true, Ordering::SeqCst);
+        crate::net::abandon(self.domain.id());
+    }
+}
+
+/// Wait until every driver that failed is back, or given up: whoever is
+/// about to look for a disk. Whether all are back.
+pub fn settle() -> bool {
+    let down = |own: &Arc<DriverDomain>| !own.is_alive() && !own.given_up.load(Ordering::SeqCst);
+    let domains = DOMAINS.lock().clone();
+    while domains.iter().any(down) {
+        kestrel_sched::sleep(Duration::from_millis(1));
+    }
+    domains.iter().all(|own| own.is_alive())
+}
+
+/// Treat all drivers by `policy` from now on, [`POLICY`] unless a test
+/// needs another; one that was given up is tried again.
+pub fn set_policy(policy: Policy) {
+    for own in DOMAINS.lock().iter() {
+        own.given_up.store(false, Ordering::SeqCst);
+    }
+    if let Some(supervisor) = SUPERVISOR.lock().as_ref() {
+        supervisor.set_policy(policy);
+        supervisor.alarm().ring();
+    }
+}
+
+/// What the supervisor has done so far.
+pub fn stats() -> SupervisorStats {
+    SUPERVISOR
+        .lock()
+        .as_ref()
+        .map_or_else(SupervisorStats::default, Supervisor::stats)
+}
+
+/// The domain of the driver of the PCI function called `name`
+/// (`0000:00:03.0`): for tests.
+pub fn domain(name: &str) -> Option<Arc<Domain>> {
+    DOMAINS
+        .lock()
+        .iter()
+        .find(|own| own.domain.name() == name)
+        .map(|own| own.domain.clone())
+}

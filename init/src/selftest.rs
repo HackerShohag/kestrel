@@ -494,6 +494,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_net::the_card_takes_receive_modes_and_addresses,
     ),
     (
+        "driver domains: a network driver that fails comes back",
+        driver_domains::a_network_driver_that_fails_comes_back,
+    ),
+    (
         "phy: Linux's Asix driver links a PHY up, and firmware loads",
         phy::an_asix_phy_links_up_and_firmware_loads,
     ),
@@ -593,6 +597,7 @@ mod cpufreq;
 mod device;
 mod domains;
 mod driver;
+mod driver_domains;
 mod exchange;
 mod fs;
 mod futures;

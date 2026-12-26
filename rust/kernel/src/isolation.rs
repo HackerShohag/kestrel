@@ -29,6 +29,9 @@ use kestrel_core::exchange::{Loaned, View};
 use crate::error::{ENOMEM, Result};
 
 #[cfg(target_os = "none")]
+pub mod domains;
+
+#[cfg(target_os = "none")]
 pub use kestrel_core::recover::outside;
 #[cfg(target_os = "none")]
 pub use kestrel_domain::Life;

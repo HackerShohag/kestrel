@@ -240,6 +240,7 @@ impl pci::Driver for VirtioPciDriver {
     type IdInfo = ();
     type Data<'bound> = VirtioPci<'bound>;
     const ID_TABLE: pci::IdTable<()> = &PCI_TABLE;
+    const ISOLATED: bool = true;
 
     fn probe<'bound>(
         pdev: &'bound pci::Device<Core<'_>>,

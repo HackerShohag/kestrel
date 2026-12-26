@@ -697,6 +697,11 @@ pub trait Driver {
     /// The identifiers the driver supports.
     const ID_TABLE: IdTable<Self::IdInfo>;
 
+    /// Whether the driver runs in a domain of its own for each device
+    /// ([`isolation`](crate::isolation)), and is started again when it
+    /// fails there. Not in Linux.
+    const ISOLATED: bool = false;
+
     /// Take over `dev`, which matched the entry with `id_info`.
     fn probe<'bound>(
         dev: &'bound Device<Core<'_>>,
@@ -719,6 +724,32 @@ impl BusType for Pci {
     type Base = PciBase;
     fn device(base: &PciBase) -> &Arc<DeviceInner> {
         &base.dev
+    }
+
+    #[cfg(target_os = "none")]
+    fn life(base: &PciBase) -> Option<crate::isolation::Life> {
+        crate::isolation::domains::life_for(base)
+    }
+
+    #[cfg(target_os = "none")]
+    fn vacated(base: &PciBase) {
+        crate::isolation::domains::vacated(base);
+    }
+
+    fn failed(base: &PciBase) {
+        // Its claim on the function goes with the domain.
+        core::mem::forget(base.pci.function.lock().take());
+    }
+}
+
+#[cfg(target_os = "none")]
+impl PciBase {
+    pub(crate) fn inner(&self) -> &Arc<DeviceInner> {
+        &self.dev
+    }
+
+    pub(crate) fn requester(&self) -> u16 {
+        self.pci.info.address.requester_id()
     }
 }
 
@@ -745,6 +776,10 @@ impl<T: Driver + 'static> AnyDriver<Pci> for Adapter<T> {
 
     fn match_node(&self, _node: &crate::device::property::FwNode) -> Option<usize> {
         None
+    }
+
+    fn isolated(&self) -> bool {
+        T::ISOLATED
     }
 
     fn match_name(&self, _name: &CStr) -> bool {

@@ -306,6 +306,12 @@ fn unlist(which: impl Fn(&Listed) -> bool) {
     drop(gone);
 }
 
+/// The driver domain `home` is given up: its interfaces go.
+#[cfg(target_os = "none")]
+pub(crate) fn abandon(home: u64) {
+    unlist(|entry| entry.home == Some(home));
+}
+
 /// The kernel's side of a [`NetDevice`].
 struct Inner {
     adapter: Arc<Adapter>,
