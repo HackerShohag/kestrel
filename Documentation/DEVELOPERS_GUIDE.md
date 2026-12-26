@@ -1220,7 +1220,7 @@ A translated file is a derived work of the C it comes from. It starts with the S
 
 Adding an in-kernel test: write a `fn name() -> Result<(), String>` in `selftest.rs` (the `check!` macro returns an error with a formatted message) and add it to the `TESTS` table. A test must pass on both architectures; if it needs machine code or a particular device, put that part into the per-architecture files next to `user.rs` and `device.rs`.
 
-`cargo xtask test` also types: it puts `typist` on the kernel command line and answers every `KESTREL-TYPE` line the self-test prints by typing the next of a fixed list of inputs (`TYPED` in `tools/xtask/src/main.rs`) into the serial console. A test that needs input prints the marker and reads; without `typist` it says it was not exercised. It answers `KESTREL-POWERDOWN` likewise, with `system_powerdown` on a QEMU monitor socket of the run's own (`target/qemu-monitor-PID.sock`): on `virt` that presses the power button.
+`cargo xtask test` also types: it puts `typist` on the kernel command line and answers every `KESTREL-TYPE N` line the self-test prints by typing number N of a fixed list of inputs (`TYPED` in `tools/xtask/src/main.rs`) into the serial console. A test that needs input prints the marker and reads; without `typist` it says it was not exercised. It answers `KESTREL-POWERDOWN` likewise, with `system_powerdown` on a QEMU monitor socket of the run's own (`target/qemu-monitor-PID.sock`): on `virt` that presses the power button.
 
 **LTP.** The Linux Test Project's system call tests measure how much of Linux's behaviour Kestrel has, as a pass rate:
 

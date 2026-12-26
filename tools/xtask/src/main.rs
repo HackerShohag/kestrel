@@ -891,19 +891,31 @@ enum Boot {
     TimedOut,
 }
 
-/// What the self-test asks to have typed on its serial console, in turn:
-/// each line `KESTREL-TYPE` it prints is answered with the next of these.
+/// What the self-test asks to have typed on its serial console: a line
+/// `KESTREL-TYPE N` it prints is answered with the one of this number. By
+/// number, as a partial run does not ask for all of them.
 const TYPED: &[&[u8]] = &[
     b"hello, kestrel\r",
     b"abc\x7f\x7fx\r",
     b"from the keyboard\r",
     b"echo typed $((6*7)); exit 5\r",
 ];
-/// The line that asks for them.
-const TYPE_MARKER: &str = "KESTREL-TYPE\n";
+/// The line that asks for one, up to its number.
+const TYPE_MARKER: &str = "KESTREL-TYPE ";
 /// The line that asks for the machine's power button to be pressed:
 /// answered with `system_powerdown` on QEMU's monitor.
 const POWERDOWN_MARKER: &str = "KESTREL-POWERDOWN\n";
+
+/// Which of [`TYPED`] the `console` asks for, in this order. A line that
+/// is not complete yet does not count.
+fn asked_to_type(console: &str) -> Vec<usize> {
+    console
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .filter_map(|line| line.trim_end().split_once(TYPE_MARKER)?.1.parse().ok())
+        .filter(|&line| line < TYPED.len())
+        .collect()
+}
 
 /// Boot the image once and echo its console, typing on it what the
 /// self-test asks for.
@@ -949,9 +961,9 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         }
         let console = text(&output);
         loader_seen = loader_seen || console.contains(options.arch.started_marker());
-        let asked = console.replace('\r', "").matches(TYPE_MARKER).count();
-        while typed < asked && typed < TYPED.len() {
-            let _ = keyboard.write_all(TYPED[typed]);
+        let asked = asked_to_type(&console);
+        while let Some(&line) = asked.get(typed) {
+            let _ = keyboard.write_all(TYPED[line]);
             let _ = keyboard.flush();
             typed += 1;
         }

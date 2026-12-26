@@ -4,7 +4,7 @@
 
 //! Self-tests for the console as a terminal. They need somebody to type:
 //! `cargo xtask test` does (it puts `typist` on the command line and
-//! answers every `KESTREL-TYPE` line); without that they say so and pass.
+//! answers every `KESTREL-TYPE N` line); without that they say so and pass.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -27,13 +27,13 @@ pub(super) fn typist() -> bool {
         .any(|word| word == "typist")
 }
 
-/// Ask for the next line of typing, and read it as a program would.
-fn ask_and_read() -> Result<Option<String>, String> {
+/// Ask for line `number` of what the typist has, and read it as a program would.
+fn ask_and_read(number: usize) -> Result<Option<String>, String> {
     if !typist() {
         kestrel_core::kprintln!("        (nobody types on this console; not exercised)");
         return Ok(None);
     }
-    kestrel_core::kprintln!("KESTREL-TYPE");
+    kestrel_core::kprintln!("KESTREL-TYPE {number}");
     let mut line = [0u8; 128];
     let read = console::console()
         .read_timeout(&mut line, Duration::from_secs(20))
@@ -42,7 +42,7 @@ fn ask_and_read() -> Result<Option<String>, String> {
 }
 
 pub fn typed_lines_are_read() -> Result<(), String> {
-    let Some(line) = ask_and_read()? else {
+    let Some(line) = ask_and_read(0)? else {
         return Ok(());
     };
     check!(line == "hello, kestrel\n", "read {:?}", line);
@@ -51,7 +51,7 @@ pub fn typed_lines_are_read() -> Result<(), String> {
 
 pub fn lines_can_be_edited() -> Result<(), String> {
     // "abc", two erases, "x", return.
-    let Some(line) = ask_and_read()? else {
+    let Some(line) = ask_and_read(1)? else {
         return Ok(());
     };
     check!(line == "ax\n", "read {:?}", line);
@@ -82,7 +82,7 @@ pub fn a_program_reads_the_terminal() -> Result<(), String> {
         files,
     };
     let process = Process::start(vfs, vfs.root(), program).map_err(error)?;
-    kestrel_core::kprintln!("KESTREL-TYPE");
+    kestrel_core::kprintln!("KESTREL-TYPE 2");
     let exit = process.run();
     let text = String::from_utf8_lossy(&output.contents()).into_owned();
     check!(

@@ -51,7 +51,7 @@ pub(super) fn shell(arguments: &[&[u8]], input: Arc<dyn File>) -> Result<(Exit, 
     let process = Process::start(vfs, vfs.root(), program)
         .map_err(|error| alloc::format!("starting {SHELL}: {error:?}"))?;
     if arguments.contains(&b"-i".as_slice()) {
-        kestrel_core::kprintln!("KESTREL-TYPE");
+        kestrel_core::kprintln!("KESTREL-TYPE 3");
     }
     let exit = process.run();
     Ok((
