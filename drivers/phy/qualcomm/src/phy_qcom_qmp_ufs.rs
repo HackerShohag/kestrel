@@ -29,19 +29,19 @@ use alloc::vec::Vec;
 use kernel::clk::{self, Clk};
 use kernel::device::Core;
 use kernel::device::property::FwNode;
-use kernel::io::Io;
-use kernel::io::mem::DevresIoMem;
 use kernel::io::poll::read_poll_timeout;
 use kernel::of;
 use kernel::phy::{self, Phy, PhyMode, PhyOps};
 use kernel::platform;
 use kernel::prelude::*;
-use kernel::regulator::{Disabled, Enabled, Regulator};
+use kernel::regulator::{Disabled, Regulator};
 use kernel::reset::ResetControl;
 use kernel::str::CStr;
 use kernel::sync::Mutex;
 use kernel::time::Delta;
 use kestrel_core::sync::SpinLock;
+
+use crate::common::{MmioRegs, Regs, Supply, bulk_disable, bulk_enable, supplies};
 
 /// `phy-qcom-qmp-qserdes-com-v3.h`.
 pub mod qserdes_v3_com {
@@ -132,13 +132,6 @@ const SW_PWRDN: u32 = 1 << 0;
 
 const PCS_READY: u32 = 1 << 0;
 const PHY_INIT_COMPLETE_TIMEOUT_US: i64 = 10_000;
-
-/// The registers of a QMP PHY, as the driver maps them. Accesses fail
-/// once the driver is unbound.
-pub trait Regs: Send + Sync {
-    fn readl(&self, offset: usize) -> Result<u32>;
-    fn writel(&self, value: u32, offset: usize) -> Result;
-}
 
 /// One register write of an initialisation table, for the lanes in
 /// `lane_mask` (Linux's `struct qmp_phy_init_tbl`).
@@ -333,53 +326,6 @@ pub static SDM845_UFSPHY_CFG: QmpPhyCfg = QmpPhyCfg {
     no_pcs_sw_reset: true,
 };
 
-/// A supply, on or off (the handle changes type when it is switched).
-enum Supply {
-    Off(Regulator<Disabled>),
-    On(Regulator<Enabled>),
-}
-
-/// Linux's `regulator_bulk_enable`: all on, or none of those this turned
-/// on.
-fn bulk_enable(supplies: &mut [Option<Supply>]) -> Result {
-    for index in 0..supplies.len() {
-        let result = match supplies[index].take() {
-            Some(Supply::Off(regulator)) => match regulator.try_into_enabled() {
-                Ok(on) => {
-                    supplies[index] = Some(Supply::On(on));
-                    Ok(())
-                }
-                Err(error) => {
-                    supplies[index] = Some(Supply::Off(error.regulator));
-                    Err(error.error)
-                }
-            },
-            other => {
-                supplies[index] = other;
-                Ok(())
-            }
-        };
-        if let Err(error) = result {
-            bulk_disable(&mut supplies[..index]);
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
-/// Linux's `regulator_bulk_disable`.
-fn bulk_disable(supplies: &mut [Option<Supply>]) {
-    for supply in supplies.iter_mut().rev() {
-        *supply = match supply.take() {
-            Some(Supply::On(regulator)) => match regulator.try_into_disabled() {
-                Ok(off) => Some(Supply::Off(off)),
-                Err(error) => Some(Supply::On(error.regulator)),
-            },
-            other => other,
-        };
-    }
-}
-
 /// A QMP UFS PHY (Linux's `struct qmp_ufs`).
 pub struct QmpUfs {
     name: String,
@@ -413,28 +359,10 @@ impl QmpUfs {
             regs,
             node,
             clks,
-            vregs: Mutex::__new(
-                vregs
-                    .into_iter()
-                    .map(|vreg| Some(Supply::Off(vreg)))
-                    .collect(),
-            ),
+            vregs: Mutex::__new(supplies(vregs)),
             ufs_reset: Mutex::__new(None),
             mode: SpinLock::new((PhyMode::Invalid, 0)),
         }
-    }
-
-    fn setbits(&self, offset: usize, bits: u32) -> Result {
-        let value = self.regs.readl(offset)?;
-        self.regs.writel(value | bits, offset)?;
-        // Make sure that the write has gone out.
-        self.regs.readl(offset).map(|_| ())
-    }
-
-    fn clrbits(&self, offset: usize, bits: u32) -> Result {
-        let value = self.regs.readl(offset)?;
-        self.regs.writel(value & !bits, offset)?;
-        self.regs.readl(offset).map(|_| ())
     }
 
     /// `qmp_configure_lane`: the writes of `table` for `lane_mask`.
@@ -505,13 +433,16 @@ impl PhyOps for QmpUfs {
             bulk_disable(&mut self.vregs.lock());
             return Err(error);
         }
-        self.setbits(self.pcs(self.cfg.regs.pcs_power_down_control), SW_PWRDN)
+        self.regs
+            .setbits(self.pcs(self.cfg.regs.pcs_power_down_control), SW_PWRDN)
     }
 
     /// `qmp_ufs_power_off`: power down (the bit is active low), then the
     /// clocks and supplies.
     fn power_off(&self) -> Result {
-        let result = self.clrbits(self.pcs(self.cfg.regs.pcs_power_down_control), SW_PWRDN);
+        let result = self
+            .regs
+            .clrbits(self.pcs(self.cfg.regs.pcs_power_down_control), SW_PWRDN);
         clk::bulk_disable_unprepare(&self.clks);
         bulk_disable(&mut self.vregs.lock());
         result
@@ -541,9 +472,11 @@ impl PhyOps for QmpUfs {
         drop(reset);
         // Pull PHY out of reset state.
         if !self.cfg.no_pcs_sw_reset {
-            self.clrbits(self.pcs(self.cfg.regs.sw_reset), SW_RESET)?;
+            self.regs
+                .clrbits(self.pcs(self.cfg.regs.sw_reset), SW_RESET)?;
         }
-        self.setbits(self.pcs(self.cfg.regs.start_ctrl), SERDES_START)?;
+        self.regs
+            .setbits(self.pcs(self.cfg.regs.start_ctrl), SERDES_START)?;
         let status = self.pcs(self.cfg.regs.pcs_ready_status);
         read_poll_timeout(
             || self.regs.readl(status),
@@ -558,20 +491,6 @@ impl PhyOps for QmpUfs {
 
 /// The registers the driver uses, all inside the PHY's 4 KiB.
 const SIZE: usize = 0x1000;
-
-struct MmioRegs(Arc<DevresIoMem<SIZE>>);
-
-impl Regs for MmioRegs {
-    fn readl(&self, offset: usize) -> Result<u32> {
-        let io = self.0.try_access().ok_or(ENODEV)?;
-        (&*io).try_read32(offset)
-    }
-
-    fn writel(&self, value: u32, offset: usize) -> Result {
-        let io = self.0.try_access().ok_or(ENODEV)?;
-        (&*io).try_write32(value, offset)
-    }
-}
 
 pub struct QmpUfsDriver;
 
@@ -621,14 +540,7 @@ impl platform::Driver for QmpUfsDriver {
             .iomap_sized::<SIZE>()?
             .into_devres()?;
         let name = String::from(dev.name().to_str().map_err(|_| EINVAL)?);
-        let qmp = QmpUfs::new(
-            name,
-            cfg,
-            Arc::new(MmioRegs(Arc::new(io))),
-            node.clone(),
-            clks,
-            vregs,
-        );
+        let qmp = QmpUfs::new(name, cfg, Arc::new(MmioRegs(io)), node.clone(), clks, vregs);
         phy::add_provider(&node, Phy::new(Arc::new(qmp)));
         Ok(QmpUfsData { node })
     }

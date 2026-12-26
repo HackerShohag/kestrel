@@ -10,7 +10,10 @@
 
 extern crate alloc;
 
+mod common;
 pub mod phy_qcom_qmp_ufs;
+pub mod phy_qcom_qusb2;
 
 /// The modules of this crate, for the kernel to start.
-pub static MODULES: &[&kernel::ThisModule] = &[&phy_qcom_qmp_ufs::THIS_MODULE];
+pub static MODULES: &[&kernel::ThisModule] =
+    &[&phy_qcom_qmp_ufs::THIS_MODULE, &phy_qcom_qusb2::THIS_MODULE];

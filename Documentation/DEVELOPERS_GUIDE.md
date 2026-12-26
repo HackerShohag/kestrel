@@ -244,7 +244,7 @@ drivers/
   pinctrl/qcom/         kestrel-qcom-pinctrl: Qualcomm pin controllers (the SDM845 TLMM, the PMIC GPIOs)
   regulator/            kestrel-regulator: regulator drivers (fixed, Qualcomm RPMh)
   nvmem/                kestrel-nvmem: small non-volatile memories (Qualcomm QFPROM fuses, read only)
-  phy/qualcomm/         kestrel-qcom-phy: Qualcomm PHYs (the SDM845's QMP UFS PHY)
+  phy/qualcomm/         kestrel-qcom-phy: Qualcomm PHYs (the SDM845's QMP UFS PHY and QUSB2 USB PHY)
   ufs/                  kestrel-ufs: UFS host controllers (the core, PCI glue for QEMU, platform glue, Qualcomm's)
   thermal/qcom/         kestrel-qcom-thermal: Qualcomm temperature sensors (TSENS v2)
   cpufreq/              kestrel-cpufreq: CPU frequency drivers (Qualcomm CPUFreq HW; Linux's Rust cpufreq-dt as a test)
@@ -559,7 +559,7 @@ UFS storage, translated from Linux 7.3.5 onto `kestrel-rfl` in part:
 - `ufshcd_pci` is the PCI glue, for QEMU's UFS (`1b36:0013`, the one writable host). Its interrupt pin is not routed on x86 (no ACPI `_PRT`), so there the host is polled (`HostConfig::polled`).
 - `ufshcd_pltfrm` is the platform glue: registers, the `vdd-hba`, `vcc`, `vccq` and `vccq2` supplies at their `-max-microamp` loads, every clock the node names, the interrupt. It gets everything before it powers anything, so a probe that is deferred changes nothing. The clocks run at the rates the boot loader left.
 - `ufs_qcom` is Qualcomm's controller (Linux's `drivers/ufs/host/ufs-qcom.c`, version 3 controllers only, the SDM845's): the PHY's reset, a bit in the host's own registers, offered as a reset controller; the PHY's power-up sequence before the controller is enabled; the UniPro core clock's cycles before link startup; the device reset GPIO. Its hosts are read-only.
-- `kestrel-qcom-phy` has `phy_qcom_qmp_ufs`, the QMP UFS PHY (`drivers/phy/qualcomm/phy-qcom-qmp-ufs.c`) with the SDM845's tables: supplies, clocks, the reset the host offers, then the SerDes, lane and PCS tables and a wait for the PCS to be ready, through `kernel::phy`.
+- `kestrel-qcom-phy` has `phy_qcom_qmp_ufs`, the QMP UFS PHY (`drivers/phy/qualcomm/phy-qcom-qmp-ufs.c`) with the SDM845's tables: supplies, clocks, the reset the host offers, then the SerDes, lane and PCS tables and a wait for the PCS to be ready, through `kernel::phy`. `phy_qcom_qusb2` is the high-speed USB PHY (`phy-qcom-qusb2.c`): the SDM845's table with the overrides the board's device tree gives, the calibration fuse, and the PLL's lock. What both share (register access, supplies, clocks) is in `common`.
 
 `init/src/drivers.rs` starts both after the other drivers, then offers the PCI functions to `kernel::pci`'s drivers (`pci::BUS.populate()`), which is when QEMU's controller binds.
 

@@ -36,6 +36,10 @@ pub enum PhyMode {
     UfsHsA,
     /// UFS high speed, rate series B.
     UfsHsB,
+    /// USB, as the host.
+    UsbHost,
+    /// USB, as a device.
+    UsbDevice,
 }
 
 /// What a PHY does, Linux's `struct phy_ops`. Every operation is

@@ -110,6 +110,10 @@ D: drivers/phy/qualcomm/src/phy_qcom_qmp_ufs.rs is translated in part from
 D: drivers/phy/qualcomm/phy-qcom-qmp-ufs.c (written by Vivek Gautam),
 D: phy-qcom-qmp-common.h and the QMP v3 register headers.
 D: Copyright (c) 2017, The Linux Foundation.
+D: drivers/phy/qualcomm/src/phy_qcom_qusb2.rs is translated in part from
+D: drivers/phy/qualcomm/phy-qcom-qusb2.c (written by Vivek Gautam) and
+D: include/dt-bindings/phy/phy-qcom-qusb2.h.
+D: Copyright (c) 2017, 2019, The Linux Foundation.
 D: drivers/i2c/src/i2c_qcom_geni.rs is translated from drivers/i2c/busses/i2c-qcom-geni.c.
 D: Copyright (c) 2017-2018, The Linux Foundation.
 D: drivers/tty/serial/src/qcom_geni_serial.rs is translated from

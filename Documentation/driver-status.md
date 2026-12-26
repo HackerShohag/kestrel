@@ -80,6 +80,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 | Framebuffer console | Own (`drivers/fbcon`), on the boot loader's framebuffer | Screen | P.6 | done |
 | Simple framebuffer | `drivers/video/fbdev/simplefb.c` (in part: the clocks, supplies and power domains it holds) | Keeps the boot loader's display powered once unused regulators are turned off | 5.11 | done, works on the phone (holds the panel's three supplies, which Kestrel's own device tree file names on the framebuffer) |
 | Console log across a restart (ramoops) | `fs/pstore/ram.c`, `ram_core.c`, `lib/reed_solomon` | What the console showed before a crash | 5.17 | done, in host tests. On the phone the log does not survive: the firmware's restart cuts the power to memory. Console zone only |
+| USB high-speed PHY | `drivers/phy/qualcomm/phy-qcom-qusb2.c` | The USB controller | 5.17 | done, in host tests (SDM845 table). Left out: runtime suspend with wake-up interrupts |
 | USB serial console | Own, in the core (`kernel/core/src/usbcon.rs`), debugging only | Console over USB until the USB stack exists | port | done (to be removed) |
 | Watchdog pet | Own (`init/src/board.rs`) | Keeps the boot loader's watchdog quiet | port | done |
 
