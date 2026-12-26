@@ -35,17 +35,23 @@
 //! up to its weight of frames and says how many it took; fewer than the
 //! weight means it is done (`napi_complete_done`) and has turned the
 //! interrupts on again.
+//!
+//! For a driver in a domain, the stack and the tasks are outside, and each
+//! call of the driver's operations goes into the domain
+//! ([`crate::isolation`]).
 
 pub mod phy;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use kestrel_core::exchange::Loaned;
 use rust_alloc::boxed::Box as HeapBox;
 use rust_alloc::string::String;
 use rust_alloc::sync::{Arc, Weak};
 use rust_alloc::vec::Vec;
 
-use crate::error::{EADDRNOTAVAIL, EBUSY, EEXIST, EOPNOTSUPP, Error, Result};
+use crate::error::{EADDRNOTAVAIL, EBUSY, EEXIST, ENODEV, EOPNOTSUPP, Error, Result};
+use crate::isolation::{Life, Owned, Visit, lend, outside};
 use crate::sync::SpinLock;
 
 pub use kestrel_net::RxMode;
@@ -114,26 +120,127 @@ fn errno(error: Error) -> kestrel_vfs::Errno {
     kestrel_vfs::Errno(u16::try_from(-error.to_errno()).unwrap_or(5))
 }
 
-/// What a device's link and the stack share.
-struct State {
-    carrier: AtomicBool,
-    stopped: AtomicBool,
+/// The driver of an [`Adapter`], as the stack calls it: into the driver's
+/// domain, if it is in one.
+trait Driver: Send + Sync {
+    fn start_xmit(&self, frame: Vec<u8>);
+    fn set_rx_mode(&self, mode: &RxMode);
+    /// `ENODEV` when the driver is gone.
+    fn set_mac_address(&self, addr: [u8; ETH_ALEN]) -> Result;
 }
 
-/// The [`kestrel_net::Link`] a registered device is to the stack.
-struct Adapter<T: NetDeviceOps> {
-    ops: Arc<T>,
-    mac: SpinLock<[u8; ETH_ALEN]>,
-    mtu: usize,
-    state: Arc<State>,
-}
+struct Ops<T: NetDeviceOps>(Visit<Arc<T>>);
 
-impl<T: NetDeviceOps> kestrel_net::Link for Adapter<T> {
-    fn transmit(&self, frame: Vec<u8>) {
-        if self.state.stopped.load(Ordering::Acquire) {
+impl<T: NetDeviceOps> Driver for Ops<T> {
+    fn start_xmit(&self, frame: Vec<u8>) {
+        if self.0.life().is_none() {
+            self.0.visit(move |ops| ops.start_xmit(&frame));
             return;
         }
-        let _ = self.ops.start_xmit(&frame);
+        // The frame stays the kernel's: the driver looks at it, and it is
+        // not lost with the driver.
+        let Ok(frame) = lend(frame) else {
+            return;
+        };
+        let view = frame.view();
+        self.0
+            .visit(move |ops| view.try_with(|frame| ops.start_xmit(frame)));
+    }
+
+    fn set_rx_mode(&self, mode: &RxMode) {
+        let Ok(mode) = lend(mode.clone()) else {
+            return;
+        };
+        let view = mode.view();
+        self.0
+            .visit(move |ops| view.try_with(|mode| ops.set_rx_mode(mode)));
+    }
+
+    fn set_mac_address(&self, addr: [u8; ETH_ALEN]) -> Result {
+        self.0
+            .visit(move |ops| ops.set_mac_address(&addr))
+            .unwrap_or(Err(ENODEV))
+    }
+}
+
+/// The [`kestrel_net::Link`] a registered device is to the stack. For a
+/// driver in a domain it outlives the driver: while that is down nothing is
+/// sent, and the next life of the driver finds it here, with the address
+/// and the receive mode the stack gave the device.
+struct Adapter {
+    /// `None` while the driver is down.
+    driver: SpinLock<Option<Arc<dyn Driver>>>,
+    live_addr_change: bool,
+    mac: SpinLock<[u8; ETH_ALEN]>,
+    /// The address the driver came with.
+    own_mac: SpinLock<[u8; ETH_ALEN]>,
+    rx_mode: SpinLock<Option<RxMode>>,
+    mtu: usize,
+    carrier: AtomicBool,
+    stopped: AtomicBool,
+    /// Set for a driver that is back: it gets the address and the mode when
+    /// its link comes up, as it can take commands then.
+    restore: AtomicBool,
+}
+
+impl Adapter {
+    fn driver(&self) -> Option<Arc<dyn Driver>> {
+        self.driver.lock().clone()
+    }
+
+    /// The driver is gone, for now or for good.
+    fn down(&self) {
+        let driver = self.driver.lock().take();
+        drop(driver);
+        self.carrier.store(false, Ordering::Release);
+    }
+
+    /// The driver is back.
+    fn up(&self, driver: Arc<dyn Driver>, mac: [u8; ETH_ALEN]) {
+        *self.own_mac.lock() = mac;
+        self.carrier.store(false, Ordering::Release);
+        self.stopped.store(false, Ordering::Release);
+        self.restore.store(true, Ordering::Release);
+        *self.driver.lock() = Some(driver);
+    }
+
+    fn carrier_on(self: &Arc<Self>) {
+        self.carrier.store(true, Ordering::Release);
+        if self.restore.swap(false, Ordering::AcqRel) {
+            let adapter = self.clone();
+            // Not from here: the driver is in the middle of something.
+            let _ = crate::workqueue::system().try_spawn(crate::alloc::flags::GFP_KERNEL, {
+                move || adapter.give_back()
+            });
+        }
+    }
+
+    /// Tell a driver that is back what the last one knew.
+    fn give_back(&self) {
+        let Some(driver) = self.driver() else {
+            return;
+        };
+        let mac = *self.mac.lock();
+        if mac != *self.own_mac.lock()
+            && let Err(error) = driver.set_mac_address(mac)
+        {
+            crate::pr_warn!("net: the address was not restored: {:?}\n", error);
+        }
+        let mode = self.rx_mode.lock().clone();
+        if let Some(mode) = mode {
+            driver.set_rx_mode(&mode);
+        }
+    }
+}
+
+impl kestrel_net::Link for Adapter {
+    fn transmit(&self, frame: Vec<u8>) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(driver) = self.driver() {
+            driver.start_xmit(frame);
+        }
     }
 
     fn mac(&self) -> [u8; ETH_ALEN] {
@@ -145,89 +252,133 @@ impl<T: NetDeviceOps> kestrel_net::Link for Adapter<T> {
     }
 
     fn carrier(&self) -> bool {
-        self.state.carrier.load(Ordering::Acquire)
+        self.carrier.load(Ordering::Acquire) && self.driver.lock().is_some()
     }
 
     fn set_rx_mode(&self, mode: &RxMode) {
-        self.ops.set_rx_mode(mode);
+        *self.rx_mode.lock() = Some(mode.clone());
+        if let Some(driver) = self.driver() {
+            driver.set_rx_mode(mode);
+        }
     }
 
     fn set_mac(&self, mac: [u8; ETH_ALEN], up: bool) -> kestrel_vfs::Result<()> {
         // eth_prepare_mac_addr_change.
-        if !T::LIVE_ADDR_CHANGE && up {
+        if !self.live_addr_change && up {
             return Err(errno(EBUSY));
         }
         if !is_valid_ether_addr(&mac) {
             return Err(errno(EADDRNOTAVAIL));
         }
-        self.ops.set_mac_address(&mac).map_err(errno)?;
+        let driver = self.driver().ok_or(errno(ENODEV))?;
+        driver.set_mac_address(mac).map_err(errno)?;
         *self.mac.lock() = mac;
         Ok(())
     }
 }
 
+/// A device's interface, listed until its driver unregisters it.
+struct Listed {
+    /// Whose it is: a driver's domain ([`Life::home`]), whose next life
+    /// may take it over.
+    home: Option<u64>,
+    template: &'static str,
+    adapter: Arc<Adapter>,
+    registration: Arc<kestrel_net::device::Registration>,
+}
+
+static LISTED: SpinLock<Vec<Listed>> = SpinLock::__new(Vec::new());
+
+/// Take the interfaces `which` picks away from the stack.
+fn unlist(which: impl Fn(&Listed) -> bool) {
+    let gone: Vec<Listed> = {
+        let mut listed = LISTED.lock();
+        let (gone, kept) = core::mem::take(&mut *listed)
+            .into_iter()
+            .partition(|entry| which(entry));
+        *listed = kept;
+        gone
+    };
+    // Outside the lock: the stack lets go of routes and connections.
+    for entry in &gone {
+        entry.adapter.down();
+    }
+    drop(gone);
+}
+
+/// The kernel's side of a [`NetDevice`].
 struct Inner {
-    name: String,
-    state: Arc<State>,
+    adapter: Arc<Adapter>,
     receiver: kestrel_net::device::Receiver,
-    registration: SpinLock<Option<kestrel_net::device::Registration>>,
 }
 
 /// A registered network device (what a driver's `struct net_device *`
 /// is): cheap to clone, and harmless once the device is gone.
 #[derive(Clone)]
 pub struct NetDevice {
-    inner: Arc<Inner>,
+    name: Arc<str>,
+    inner: Arc<Owned<Inner>>,
 }
 
 impl NetDevice {
     /// Its name (`eth0`).
     pub fn name(&self) -> &str {
-        &self.inner.name
+        &self.name
     }
 
     /// A frame arrived (`netif_receive_skb`). Call it from a task (NAPI's)
     /// with none of the driver's transmit locks held: the stack may answer
     /// through `start_xmit` before this returns.
     pub fn receive(&self, frame: &[u8]) {
-        self.inner.receiver.receive(frame);
+        self.inner.with(|inner| inner.receiver.receive(frame));
     }
 
     /// The link is up (`netif_carrier_on`).
     pub fn carrier_on(&self) {
-        self.inner.state.carrier.store(true, Ordering::Release);
+        self.inner.with(|inner| inner.adapter.carrier_on());
     }
 
     /// The link is down (`netif_carrier_off`): nothing is sent.
     pub fn carrier_off(&self) {
-        self.inner.state.carrier.store(false, Ordering::Release);
+        self.set(|adapter| &adapter.carrier, false);
     }
 
     /// Whether the link is up (`netif_carrier_ok`).
     pub fn carrier_ok(&self) -> bool {
-        self.inner.state.carrier.load(Ordering::Acquire)
+        self.get(|adapter| &adapter.carrier)
     }
 
     /// The transmit queue is full (`netif_stop_queue`): frames are
     /// dropped until [`NetDevice::wake_queue`].
     pub fn stop_queue(&self) {
-        self.inner.state.stopped.store(true, Ordering::Release);
+        self.set(|adapter| &adapter.stopped, true);
     }
 
     /// There is room again (`netif_wake_queue`).
     pub fn wake_queue(&self) {
-        self.inner.state.stopped.store(false, Ordering::Release);
+        self.set(|adapter| &adapter.stopped, false);
     }
 
     /// Whether the queue is stopped (`netif_queue_stopped`).
     pub fn queue_stopped(&self) -> bool {
-        self.inner.state.stopped.load(Ordering::Acquire)
+        self.get(|adapter| &adapter.stopped)
     }
 
     /// The device moved (to another host, after a migration): the stack
     /// tells the neighbours where it is (`netdev_notify_peers`).
     pub fn notify_peers(&self) {
-        self.inner.receiver.notify_peers();
+        self.inner.with(|inner| inner.receiver.notify_peers());
+    }
+
+    fn set(&self, which: impl FnOnce(&Adapter) -> &AtomicBool, value: bool) {
+        self.inner
+            .with(|inner| which(&inner.adapter).store(value, Ordering::Release));
+    }
+
+    fn get(&self, which: impl FnOnce(&Adapter) -> &AtomicBool) -> bool {
+        self.inner
+            .with(|inner| which(&inner.adapter).load(Ordering::Acquire))
+            .unwrap_or(false)
     }
 }
 
@@ -235,6 +386,8 @@ impl NetDevice {
 /// (`unregister_netdev`).
 pub struct Registration {
     device: NetDevice,
+    /// Lends the operations to the kernel; dropped with this.
+    _ops: HeapBox<dyn Send + Sync>,
 }
 
 impl Registration {
@@ -246,8 +399,9 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let registration = self.device.inner.registration.lock().take();
-        drop(registration);
+        self.device.inner.with(|inner| {
+            unlist(|entry| Arc::ptr_eq(&entry.adapter, &inner.adapter));
+        });
     }
 }
 
@@ -255,49 +409,121 @@ impl Drop for Registration {
 /// `mtu`, named after `template` (`eth%d`). Its carrier starts off, as
 /// Linux's does until the driver says otherwise.
 ///
-/// `ops` must not hold the [`Registration`]: the stack holds `ops`.
+/// `ops` must not hold the [`Registration`], which holds `ops`.
+///
+/// A driver that is back after a fault gets the interface it had.
 pub fn register_netdev<T: NetDeviceOps>(
-    template: &str,
+    template: &'static str,
     mac: [u8; ETH_ALEN],
     mtu: usize,
     ops: Arc<T>,
 ) -> Result<Registration> {
-    let state = Arc::new(State {
-        carrier: AtomicBool::new(false),
-        stopped: AtomicBool::new(false),
-    });
-    let link = Arc::new(Adapter {
-        ops,
-        mac: SpinLock::__new(mac),
-        mtu,
-        state: state.clone(),
-    });
-    let registration = kestrel_net::device::register(template, link).ok_or(EEXIST)?;
-    let name = String::from(registration.name());
+    let life = Life::current();
+    let lent = lend(ops)?;
+    let ops = Visit::to(&lent);
+    let (name, inner) = outside(|| {
+        let driver: Arc<dyn Driver> = Arc::new(Ops(ops));
+        let home = life.as_ref().map(Life::home);
+        let (adapter, registration) =
+            match home.and_then(|home| take_over(home, template, mtu, &driver, mac)) {
+                Some(found) => found,
+                None => list(home, template, T::LIVE_ADDR_CHANGE, mtu, driver, mac)?,
+            };
+        if let Some(life) = &life {
+            let adapter = adapter.clone();
+            life.on_over(move || adapter.down());
+        }
+        let name = String::from(registration.name());
+        let receiver = registration.receiver();
+        Ok::<_, Error>((name, Inner { adapter, receiver }))
+    })?;
     Ok(Registration {
         device: NetDevice {
-            inner: Arc::new(Inner {
-                name,
-                state,
-                receiver: registration.receiver(),
-                registration: SpinLock::__new(Some(registration)),
-            }),
+            name: Arc::from(name.as_str()),
+            inner: Arc::new(Owned::new(inner)?),
         },
+        _ops: HeapBox::new(lent),
     })
+}
+
+type Interface = (Arc<Adapter>, Arc<kestrel_net::device::Registration>);
+
+/// Give the interface that an earlier life of the driver in `home` had to
+/// `driver`, if there is one without a driver.
+fn take_over(
+    home: u64,
+    template: &str,
+    mtu: usize,
+    driver: &Arc<dyn Driver>,
+    mac: [u8; ETH_ALEN],
+) -> Option<Interface> {
+    let found = LISTED
+        .lock()
+        .iter()
+        .find(|entry| {
+            entry.home == Some(home)
+                && entry.template == template
+                && entry.adapter.mtu == mtu
+                && entry.adapter.driver.lock().is_none()
+        })
+        .map(|entry| (entry.adapter.clone(), entry.registration.clone()))?;
+    found.0.up(driver.clone(), mac);
+    Some(found)
+}
+
+/// Make a new interface.
+fn list(
+    home: Option<u64>,
+    template: &'static str,
+    live_addr_change: bool,
+    mtu: usize,
+    driver: Arc<dyn Driver>,
+    mac: [u8; ETH_ALEN],
+) -> Result<Interface> {
+    let adapter = Arc::new(Adapter {
+        driver: SpinLock::__new(Some(driver)),
+        live_addr_change,
+        mac: SpinLock::__new(mac),
+        own_mac: SpinLock::__new(mac),
+        rx_mode: SpinLock::__new(None),
+        mtu,
+        carrier: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+        restore: AtomicBool::new(false),
+    });
+    let registration =
+        Arc::new(kestrel_net::device::register(template, adapter.clone()).ok_or(EEXIST)?);
+    LISTED.lock().push(Listed {
+        home,
+        template,
+        adapter: adapter.clone(),
+        registration: registration.clone(),
+    });
+    Ok((adapter, registration))
 }
 
 /// The poll function of a [`Napi`]: takes up to `budget` frames and
 /// returns how many it took.
 pub type Poll = HeapBox<dyn Fn(usize) -> usize + Send + Sync>;
 
-/// Wake-ups of a [`Napi`]'s task, shared with it.
+/// Wake-ups of a [`Napi`]'s task, which is the kernel's as they are.
 struct Wake {
     scheduled: AtomicBool,
+    /// The context is gone, or its driver: the task is to end.
+    ended: AtomicBool,
     /// Set while the host's stand-in runs the poll function.
     #[cfg(not(target_os = "none"))]
     running: AtomicBool,
     #[cfg(target_os = "none")]
     queue: crate::sync::WaitQueue,
+}
+
+impl Wake {
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        #[cfg(target_os = "none")]
+        self.queue.wake_all();
+    }
 }
 
 struct NapiInner {
@@ -308,10 +534,10 @@ struct NapiInner {
 /// A NAPI context (Linux's `struct napi_struct`): see the module's
 /// documentation. Dropping it ends its task (`netif_napi_del`).
 pub struct Napi {
-    /// Its task polls through a weak reference, so that dropping the
-    /// context ends the task.
     inner: Arc<NapiInner>,
-    wake: Arc<Wake>,
+    /// What the task polls through, so that dropping the context ends it.
+    _lent: Loaned<Arc<NapiInner>>,
+    wake: Arc<Owned<Arc<Wake>>>,
 }
 
 impl Napi {
@@ -322,22 +548,35 @@ impl Napi {
             weight: weight.max(1),
             poll,
         });
-        let wake = Arc::new(Wake {
-            scheduled: AtomicBool::new(false),
-            #[cfg(not(target_os = "none"))]
-            running: AtomicBool::new(false),
-            #[cfg(target_os = "none")]
-            queue: crate::sync::WaitQueue::new(),
+        let lent = lend(inner.clone())?;
+        let wake = outside(|| {
+            Arc::new(Wake {
+                scheduled: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
+                #[cfg(not(target_os = "none"))]
+                running: AtomicBool::new(false),
+                #[cfg(target_os = "none")]
+                queue: crate::sync::WaitQueue::new(),
+            })
         });
+        let owned = Owned::new(outside(|| wake.clone()))?;
         #[cfg(target_os = "none")]
         {
-            let weak = Arc::downgrade(&inner);
-            let shared = wake.clone();
-            kestrel_sched::spawn(name, move || run(&weak, &shared)).ok_or(crate::error::ENOMEM)?;
+            let context = Visit::to(&lent);
+            if let Some(life) = context.life() {
+                let wake = wake.clone();
+                life.on_over(move || wake.end());
+            }
+            outside(move || kestrel_sched::spawn(name, move || run(&context, &wake)))
+                .ok_or(crate::error::ENOMEM)?;
         }
         #[cfg(not(target_os = "none"))]
         let _ = name;
-        Ok(Napi { inner, wake })
+        Ok(Napi {
+            inner,
+            _lent: lent,
+            wake: Arc::new(owned),
+        })
     }
 
     /// Have the poll function run (`napi_schedule`). Callable from an
@@ -360,7 +599,7 @@ impl Napi {
 #[derive(Clone)]
 pub struct NapiScheduler {
     inner: Weak<NapiInner>,
-    wake: Weak<Wake>,
+    wake: Weak<Owned<Arc<Wake>>>,
 }
 
 impl NapiScheduler {
@@ -372,48 +611,52 @@ impl NapiScheduler {
     }
 }
 
-fn schedule(inner: &NapiInner, wake: &Wake) {
-    wake.scheduled.store(true, Ordering::Release);
+fn schedule(inner: &NapiInner, wake: &Owned<Arc<Wake>>) {
     #[cfg(target_os = "none")]
     {
         let _ = inner;
-        wake.queue.wake_all();
+        wake.with(|wake| {
+            wake.scheduled.store(true, Ordering::Release);
+            wake.queue.wake_all();
+        });
     }
     // On the host there are no tasks: poll here, unless this is the poll
     // function itself rescheduling.
     #[cfg(not(target_os = "none"))]
-    if !wake.running.swap(true, Ordering::AcqRel) {
-        while wake.scheduled.swap(false, Ordering::AcqRel) {
-            while (inner.poll)(inner.weight) >= inner.weight {}
+    wake.with(|wake| {
+        wake.scheduled.store(true, Ordering::Release);
+        if !wake.running.swap(true, Ordering::AcqRel) {
+            while wake.scheduled.swap(false, Ordering::AcqRel) {
+                while (inner.poll)(inner.weight) >= inner.weight {}
+            }
+            wake.running.store(false, Ordering::Release);
         }
-        wake.running.store(false, Ordering::Release);
-    }
+    });
 }
 
 impl Drop for Napi {
     fn drop(&mut self) {
-        // The task holds the context weakly: once it is gone, the task
-        // ends at its next wake-up.
-        #[cfg(target_os = "none")]
-        self.wake.queue.wake_all();
+        self.wake.with(|wake| wake.end());
     }
 }
 
-/// The task of a NAPI context: poll while there is work, then wait.
+/// The task of a NAPI context: poll while there is work, then wait. Each
+/// poll is a call into the driver's domain.
 #[cfg(target_os = "none")]
-fn run(inner: &Weak<NapiInner>, wake: &Wake) {
+fn run(context: &Visit<Arc<NapiInner>>, wake: &Wake) {
+    let ended = || wake.ended.load(Ordering::Acquire);
     loop {
-        wake.queue.wait_until(|| {
-            (wake.scheduled.load(Ordering::Acquire) || inner.strong_count() == 0).then_some(())
-        });
+        wake.queue
+            .wait_until(|| (wake.scheduled.load(Ordering::Acquire) || ended()).then_some(()));
         wake.scheduled.store(false, Ordering::Release);
-        let Some(napi) = inner.upgrade() else {
-            return;
-        };
-        while (napi.poll)(napi.weight) >= napi.weight {
-            if inner.strong_count() == 1 {
-                // Only this task holds it: the driver is going.
+        loop {
+            if ended() {
                 return;
+            }
+            match context.visit(|napi| (napi.poll)(napi.weight) >= napi.weight) {
+                Some(true) => {}
+                Some(false) => break,
+                None => return,
             }
         }
     }
