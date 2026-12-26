@@ -126,6 +126,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - A complete sweep (`selftest.sweep=all`): 2090 faults on x86 and 1828 on AArch64, every one recovered, with no request lost and no life's record left behind.
 - `cargo xtask difftrace` still finds no difference to Linux on x86 with KVM, with split and with packed rings, and on AArch64.
 - The domains cost nothing that can be measured: `cargo xtask bench --arch x86 --kvm --release`, now with `--cmdline driver_domains=on` or `off` for Kestrel, three runs of each in turn, the best in MB/s with domains, without, and of Linux in the same session: disk reads of 1 MiB 1053, 1078 and 1255, of 4 KiB 50, 49 and 26; disk writes of 1 MiB 336, 325 and 337, of 4 KiB 43, 36 and 24; TCP receive 236, 237 and 214, send 96, 96 and 38. The host was slower than for 5.15's numbers, and single runs varied by up to a third, those of 1 MiB disk transfers by more.
+- Phone run (on slot a): self-test passes, 164 checks, and the phone returns to its boot loader. The run before it failed "tier 2: a hang is stopped": the time the kernel took to print a program's log line on the phone's USB console counted against the program's deadline, and the supervisor, which now watches programs while they restart too, stopped it for that. The kernel's time no longer counts.
 
 #### 2026-12-25: milestone 5.15, the virtio drivers traced against Linux's, and benchmarks
 
