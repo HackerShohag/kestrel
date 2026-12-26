@@ -199,6 +199,81 @@ fn consumers_find_clocks_and_rates_follow_parents() {
     assert!(!crystal.is_enabled() && !crystal.is_prepared());
 }
 
+#[test]
+fn assigned_rates_are_set() {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.begin("assigned-xo");
+    tree.strings("compatible", &["fixed-clock"]);
+    tree.cells("clock-frequency", &[38_400_000]);
+    tree.cells("#clock-cells", &[0]);
+    tree.cells("phandle", &[1]);
+    tree.end();
+    tree.begin("assigned-controller");
+    tree.cells("#clock-cells", &[1]);
+    tree.cells("phandle", &[2]);
+    // Its own clocks come later.
+    tree.cells("assigned-clocks", &[2, 0]);
+    tree.cells("assigned-clock-rates", &[1000]);
+    tree.end();
+    let consumers: [(&str, &[u32], &[u32]); 5] = [
+        ("rates", &[2, 0, 1, 2, 1], &[9_600_000, 0, 4_800_000]),
+        ("impossible", &[2, 0, 2, 1], &[7_000_000, 2_400_000]),
+        ("too-many", &[2, 0], &[3_840_000, 5]),
+        ("not-there", &[2, 7], &[9_600_000]),
+        ("nothing", &[2, 0], &[]),
+    ];
+    for (name, clocks, rates) in consumers {
+        tree.begin(name);
+        tree.cells("assigned-clocks", clocks);
+        if !rates.is_empty() {
+            tree.cells("assigned-clock-rates", rates);
+        }
+        tree.end();
+    }
+    tree.end();
+    let root = FwNode::root(tree.finish()).unwrap();
+    let node = |name: &str| {
+        let name = std::ffi::CString::new(name).unwrap();
+        root.get_child_by_name(&name).unwrap()
+    };
+    let controller = node("assigned-controller");
+    assert_eq!(super::set_defaults(&node("rates")), Err(EPROBE_DEFER));
+    assert_eq!(super::set_defaults(&controller), Ok(()));
+
+    fixed::register_all(&root);
+    let clocks = [0, 1].map(|index| {
+        let init = ClkInitData {
+            name: CString::try_from_str(&format!("assigned_{index}")).unwrap(),
+            parents: vec![ParentData::fw_name("", "assigned-xo")],
+            flags: 0,
+        };
+        let rcg = Rcg {
+            parent: AtomicU8::new(0),
+            divider: AtomicU32::new(1),
+            enabled: AtomicU32::new(0),
+        };
+        Some(provider::register(None, init, Arc::new(rcg)).unwrap())
+    });
+    let provider = provider::OneCell(clocks.to_vec());
+    provider::add_hw_provider(&controller, Arc::new(provider));
+    let rates = || clocks.each_ref().map(|hw| hw.as_ref().unwrap().get_rate());
+    for (name, result, after) in [
+        ("nothing", Ok(()), [38_400_000, 38_400_000]),
+        ("rates", Ok(()), [9_600_000, 4_800_000]),
+        // The clock keeps its rate, the next one gets its own.
+        ("impossible", Ok(()), [9_600_000, 2_400_000]),
+        ("too-many", Ok(()), [3_840_000, 2_400_000]),
+    ] {
+        assert_eq!(super::set_defaults(&node(name)), result, "{name}");
+        assert_eq!(rates(), after, "{name}");
+    }
+    assert!(super::set_defaults(&node("not-there")).is_err());
+    assert_eq!(rates(), [3_840_000, 2_400_000]);
+    // Nobody holds the clocks afterwards.
+    assert!(clocks.iter().flatten().all(|hw| hw.users() == 0));
+}
+
 /// A clock whose only parent choice for some rates is the second.
 struct Picky(AtomicU8, AtomicU32);
 

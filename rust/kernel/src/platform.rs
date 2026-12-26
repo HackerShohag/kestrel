@@ -365,9 +365,10 @@ impl<T: Driver + 'static> AnyDriver<Platform> for Adapter<T> {
         Binding::start(move |unbound, outcome| async move {
             base.dev.bind(name);
             let pdev: Device<Core<'static>> = PlatformFamily::make(base.clone());
-            // Its pins first, as Linux's driver core does, then its power
-            // domain, as Linux's bus does: both for as long as the driver
-            // is bound; a missing provider defers the probe.
+            // Its pins first, as Linux's driver core does, then the rates
+            // of its clocks and its power domain, as Linux's bus does:
+            // pins and domain for as long as the driver is bound. A missing
+            // provider defers the probe.
             let pins = match crate::pinctrl::bind_pins(pdev.as_ref()) {
                 Ok(pins) => pins,
                 Err(error) => {
@@ -376,7 +377,12 @@ impl<T: Driver + 'static> AnyDriver<Platform> for Adapter<T> {
                     return;
                 }
             };
-            let power_domain = match crate::pm_domain::attach(pdev.as_ref()) {
+            let clocks = match pdev.as_ref().fwnode() {
+                Some(node) => crate::clk::set_defaults(node),
+                None => Ok(()),
+            };
+            let attached = clocks.and_then(|()| crate::pm_domain::attach(pdev.as_ref()));
+            let power_domain = match attached {
                 Ok(power_domain) => power_domain,
                 Err(error) => {
                     report::<()>(&outcome, Err(error));

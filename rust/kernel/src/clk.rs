@@ -31,7 +31,7 @@ use rust_alloc::sync::Arc;
 use rust_alloc::vec::Vec;
 
 use crate::device::Device;
-use crate::device::property::{FwNode, NArgs};
+use crate::device::property::{FwNode, FwNodeReferenceArgs, NArgs};
 use crate::error::{EINVAL, ENOENT, EPROBE_DEFER, Result};
 use crate::str::CStr;
 
@@ -834,10 +834,60 @@ pub fn bulk_get_all(dev: &Device) -> Result<Vec<Clk>> {
 /// Entry `index` of `node`'s `clocks` (Linux's `of_clk_get`): `ENOENT`
 /// past the last, `EPROBE_DEFER` while its provider has not come.
 pub fn of_get(node: &FwNode, index: u32) -> Result<Clk> {
-    let reference =
-        node.property_get_reference_args(c"clocks", NArgs::Prop(c"#clock-cells"), index)?;
+    of_get_from_provider(&clock_reference(node, c"clocks", index)?)
+}
+
+fn clock_reference(node: &FwNode, list: &CStr, index: u32) -> Result<FwNodeReferenceArgs> {
+    node.property_get_reference_args(list, NArgs::Prop(c"#clock-cells"), index)
+}
+
+/// The clock a reference names (Linux's `of_clk_get_from_provider`).
+fn of_get_from_provider(reference: &FwNodeReferenceArgs) -> Result<Clk> {
     let provider = provider_of(reference.fwnode().path()).ok_or(EPROBE_DEFER)?;
     Ok(Clk::from_core(provider.get(reference.as_slice())?.0))
+}
+
+/// Give the clocks in `node`'s `assigned-clocks` the rates in its
+/// `assigned-clock-rates`, where they are not 0 (Linux's
+/// `of_clk_set_defaults`; its `assigned-clock-parents` are not handled).
+/// The bus does this before a device's driver is probed. A rate a clock
+/// cannot have is reported and otherwise ignored; an error means that a
+/// clock is not there (yet).
+///
+/// Clocks the node itself provides are left alone: they come with the
+/// driver that is about to be probed.
+pub(crate) fn set_defaults(node: &FwNode) -> Result {
+    let rates = c"assigned-clock-rates";
+    if !node.property_present(rates) {
+        return Ok(());
+    }
+    let count = node.property_count_elem::<u32>(rates)?;
+    let rates = node
+        .property_read_array_vec::<u32>(rates, count)?
+        .optional()
+        .ok_or(EINVAL)?;
+    for (index, &rate) in rates.iter().enumerate() {
+        if rate == 0 {
+            continue;
+        }
+        let reference = match clock_reference(node, c"assigned-clocks", index as u32) {
+            Ok(reference) => reference,
+            Err(error) if error == ENOENT => continue,
+            Err(error) => return Err(error),
+        };
+        if reference.fwnode().path() == node.path() {
+            return Ok(());
+        }
+        let clk = of_get_from_provider(&reference)?;
+        if let Err(error) = clk.set_rate(Hertz(rate.into())) {
+            crate::pr_err!(
+                "clk: couldn't set {} clk rate to {rate} ({error:?}), current rate: {}\n",
+                clk.name(),
+                clk.rate().0
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Prepare and enable each clock, in order; on a failure, undo the
