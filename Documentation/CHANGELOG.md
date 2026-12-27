@@ -114,6 +114,8 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - A kernel list may grow past 8 MiB, the largest piece of memory there is, or be allocated while memory is in small pieces. Before, that stopped the kernel, twice on the phone. Such a block is now put together from separate pages, 2 MiB ones where there are some, and mapped at addresses of its own, as Linux's `kvmalloc` does. A driver's domain keeps its own heap.
 - A program that waits in `poll`, `select`, `epoll_wait` or a blocking call is woken only when one of its own files changes. Before, each network packet and each typed byte woke every program that waited for a socket or a terminal. An epoll instance that is itself polled is still woken by every change.
 - The network's timer task no longer runs for every packet. It wakes when something is due, or when something is to happen earlier than it knew.
+- Fixed: a driver that was stopped while it looked at a value on the exchange heap could end the kernel, or leave the value in use for ever. The record of what it was looking at was put on the task's list before it was complete, and the recovery gate followed what happened to be on the stack. The exchange heap has had this since 2026-11-16; the disk driver's fault test hit it in a release build. Taking and giving back a pin is now one step, and a self-test stops 400 calls while they look at values.
+- Enabling interrupts is now a barrier for the compiler, as in Linux. Before, it was allowed to move a write out of a section with interrupts masked.
 
 #### 2026-12-27: milestone 5.18, a network over the USB cable
 
