@@ -151,7 +151,7 @@ interface usb0
 option subnet 255.255.255.0
 ```
 
-The function is CDC NCM, which Linux (`cdc_ncm`), Windows 11 and macOS have drivers for. At high speed TCP moves 26 to 30 MB/s in both directions, and a ping takes 1.7 ms.
+The function is CDC NCM, which Linux (`cdc_ncm`), Windows 11 and macOS have drivers for. At high speed TCP moves 27 to 40 MB/s to the computer and 16 to 35 MB/s to the phone, in most boots, and a ping takes about 2 ms.
 
 User space can make the device instead, with the usual configfs scripts. The device that is there from boot holds the controller, so turn it off in the configuration (`CONFIG_USB_CDC_COMPOSITE` and `CONFIG_USB_G_SERIAL` both off; `CONFIG_USB_CONFIGFS` is on), and mount nothing: configfs is already at `/sys/kernel/config`.
 
