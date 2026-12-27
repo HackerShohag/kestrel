@@ -252,21 +252,44 @@ fn retire(state: &mut SlotState) -> usize {
 /// form a chain through its stack, so that a recovery gate can release
 /// those of the frames it abandons.
 pub(crate) struct PinFrame {
-    header: NonNull<Header>,
+    header: Cell<Option<NonNull<Header>>>,
     previous: Cell<*const PinFrame>,
 }
 
-/// Release one pin. If the value's owner is gone and this was the last
-/// pin, the value goes too.
-fn unpin(header: NonNull<Header>) {
+impl PinFrame {
+    /// The place for a pin, on the stack of whoever takes it.
+    fn new() -> PinFrame {
+        PinFrame {
+            header: Cell::new(None),
+            previous: Cell::new(ptr::null()),
+        }
+    }
+}
+
+/// What a value leaves behind that goes with its last pin: its class, and
+/// how to drop it.
+///
+/// # Safety
+/// The function is for the slot it came from, once, before the slot is
+/// used again: see [`destroy_value`].
+type Freed = (usize, Option<unsafe fn(NonNull<Header>)>);
+
+/// Give back one pin. If the value's owner is gone and this was the last
+/// one, the value goes too, by [`finish`].
+fn unpin(header: NonNull<Header>) -> Option<Freed> {
     // SAFETY: a pinned slot is a live header.
-    let freed = locked(unsafe { header.as_ref() }, |state| {
+    locked(unsafe { header.as_ref() }, |state| {
         state.pins -= 1;
         (state.pins == 0 && state.orphaned).then(|| {
             let destroy = state.destroy;
             (retire(state), destroy)
         })
-    });
+    })
+}
+
+/// Drop the value of a slot whose last pin is gone, with interrupts as they
+/// were for whoever looked at it.
+fn finish(header: NonNull<Header>, freed: Option<Freed>) {
     if let Some((class, destroy)) = freed {
         if let Some(destroy) = destroy {
             // SAFETY: the slot holds a value its owner has given up and
@@ -290,8 +313,9 @@ pub(crate) unsafe fn release_abandoned(top: *const PinFrame, kept: *const PinFra
     let mut frame = top;
     while !frame.is_null() && frame != kept {
         // SAFETY: the caller vouches for the chain.
-        let (header, previous) = unsafe { ((*frame).header, (*frame).previous.get()) };
-        unpin(header);
+        let (header, previous) = unsafe { ((*frame).header.get(), (*frame).previous.get()) };
+        let header = header.expect("a pin on the chain is complete");
+        finish(header, unpin(header));
         frame = previous;
     }
 }
@@ -413,16 +437,11 @@ impl<T: Send + 'static> RRef<T> {
         unsafe { slot.as_ptr().cast::<u8>().add(HEADER_SIZE).cast() }
     }
 
-    /// Pin the value if the handle is still good.
-    fn pin(&self) -> Option<Pinned> {
-        pin(self.slot, self.generation)
-    }
-
     /// Look at the value. `None` if the handle is stale: the value's owner
     /// was destroyed while the handle was not adopted by anybody else.
     pub fn try_with<R>(&self, action: impl FnOnce(&T) -> R) -> Option<R> {
-        let pinned = self.pin()?;
-        let _linked = Linked::new(&pinned.frame);
+        let frame = PinFrame::new();
+        let _pinned = Pinned::new(&frame, self.slot, self.generation)?;
         // SAFETY: the slot holds a `T` (generation checked) and is pinned,
         // so it is not freed while the closure runs. Others may be
         // reading through the same shared handle; nobody is writing,
@@ -432,8 +451,8 @@ impl<T: Send + 'static> RRef<T> {
 
     /// Change the value. `None` if the handle is stale.
     pub fn try_with_mut<R>(&mut self, action: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let pinned = self.pin()?;
-        let _linked = Linked::new(&pinned.frame);
+        let frame = PinFrame::new();
+        let _pinned = Pinned::new(&frame, self.slot, self.generation)?;
         // SAFETY: as in `try_with`; the handle is borrowed exclusively, so
         // this is the only access to the value.
         Some(action(unsafe { &mut *Self::value_of(self.slot) }))
@@ -453,7 +472,7 @@ impl<T: Send + 'static> RRef<T> {
 
     /// Whether the value still exists.
     pub fn is_live(&self) -> bool {
-        // SAFETY: as in `pin`.
+        // SAFETY: as in `Pinned::new`.
         locked(unsafe { self.slot.as_ref() }, |state| {
             state.allocated && state.generation == self.generation
         })
@@ -468,7 +487,7 @@ impl<T: Send + 'static> RRef<T> {
     /// whole tree.
     pub fn adopt(&mut self) -> bool {
         let owner = domain_heap::current_owner();
-        // SAFETY: as in `pin`.
+        // SAFETY: as in `Pinned::new`.
         locked(unsafe { self.slot.as_ref() }, |state| {
             let good = state.allocated && state.generation == self.generation;
             if good {
@@ -482,7 +501,7 @@ impl<T: Send + 'static> RRef<T> {
     /// Free the slot if the handle is good and hand out the value it
     /// held.
     fn take(&mut self) -> Option<T> {
-        // SAFETY: as in `pin`.
+        // SAFETY: as in `Pinned::new`.
         let class = locked(unsafe { self.slot.as_ref() }, |state| {
             if !state.allocated || state.generation != self.generation {
                 return None;
@@ -517,20 +536,6 @@ impl<T: Send + 'static> Drop for RRef<T> {
         // The value's own destructor runs outside every lock.
         drop(self.take());
     }
-}
-
-/// Pin the value of `slot` if it is still that of `generation`.
-fn pin(slot: NonNull<Header>, generation: u64) -> Option<Pinned> {
-    // SAFETY: a handle's slot is a live header, even if the value it
-    // referred to is gone.
-    let good = locked(unsafe { slot.as_ref() }, |state| {
-        let good = state.allocated && state.generation == generation && !state.orphaned;
-        if good {
-            state.pins += 1;
-        }
-        good
-    });
-    good.then(|| Pinned::new(slot))
 }
 
 /// A value on the exchange heap that others may look at while its owner
@@ -650,8 +655,8 @@ impl<T: Send + Sync + 'static> Drop for Loaned<T> {
 impl<T: Send + Sync + 'static> View<T> {
     /// Look at the value. `None` if its owner does not keep it any more.
     pub fn try_with<R>(&self, action: impl FnOnce(&T) -> R) -> Option<R> {
-        let pinned = pin(self.slot, self.generation)?;
-        let _linked = Linked::new(&pinned.frame);
+        let frame = PinFrame::new();
+        let _pinned = Pinned::new(&frame, self.slot, self.generation)?;
         // SAFETY: the slot holds a `T` (generation checked) and is pinned,
         // so it is not dropped while the closure runs. Nobody writes to a
         // loaned value: there is no way to get a `&mut` to it.
@@ -673,47 +678,52 @@ impl<T: Send + Sync + 'static> View<T> {
     }
 }
 
-/// A pin, released when it goes out of scope.
-struct Pinned {
-    frame: PinFrame,
+/// A pin on the calling task's chain, for as long as it lives.
+///
+/// The task may be stopped wherever interrupts are enabled, and what its
+/// gate finds on the chain then is all it knows. So that a value is pinned
+/// if and only if the pin is on the chain, each end is one step with
+/// interrupts masked.
+struct Pinned<'a> {
+    frame: &'a PinFrame,
+    header: NonNull<Header>,
 }
 
-impl Pinned {
-    fn new(header: NonNull<Header>) -> Pinned {
-        Pinned {
-            frame: PinFrame {
-                header,
-                previous: Cell::new(ptr::null()),
-            },
+impl<'a> Pinned<'a> {
+    /// Pin the value in `slot` if it is still that of `generation`.
+    fn new(frame: &'a PinFrame, slot: NonNull<Header>, generation: u64) -> Option<Pinned<'a>> {
+        let _irq = IrqGuard::new();
+        // SAFETY: a handle's slot is a live header, even if the value it
+        // referred to is gone.
+        let good = locked(unsafe { slot.as_ref() }, |state| {
+            let good = state.allocated && state.generation == generation && !state.orphaned;
+            if good {
+                state.pins += 1;
+            }
+            good
+        });
+        if !good {
+            return None;
         }
+        // Complete before it is on the chain.
+        frame.header.set(Some(slot));
+        frame.previous.set(task::current_pins());
+        task::set_pins(frame);
+        Some(Pinned {
+            frame,
+            header: slot,
+        })
     }
 }
 
-impl Drop for Pinned {
+impl Drop for Pinned<'_> {
     fn drop(&mut self) {
-        unpin(self.frame.header);
-    }
-}
-
-/// Keeps a pin's frame on the calling task's chain for as long as it
-/// lives, so that a recovery gate finds the pin if the frames above it
-/// are abandoned. Declared after the pin it links, so that it is dropped
-/// first.
-struct Linked {
-    previous: *const PinFrame,
-}
-
-impl Linked {
-    fn new(frame: &PinFrame) -> Linked {
-        let previous = task::swap_pins(ptr::from_ref(frame));
-        frame.previous.set(previous);
-        Linked { previous }
-    }
-}
-
-impl Drop for Linked {
-    fn drop(&mut self) {
-        task::swap_pins(self.previous);
+        let freed = {
+            let _irq = IrqGuard::new();
+            task::set_pins(self.frame.previous.get());
+            unpin(self.header)
+        };
+        finish(self.header, freed);
     }
 }
 

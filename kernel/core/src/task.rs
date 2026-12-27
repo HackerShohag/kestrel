@@ -789,20 +789,34 @@ pub(crate) fn leave_gate(state: GateState, faulted: bool) -> (*const PinFrame, *
     arch::set_key_rights(state.keys);
     #[cfg(debug_assertions)]
     task.lock_stack.truncate(state.locks);
-    let abandoned = task.pins.swap(state.pins, Ordering::Relaxed);
+    let abandoned = task.pins.swap(state.pins, Ordering::AcqRel);
     (abandoned, state.pins)
 }
 
-/// Make `frame` the calling task's innermost pin and return the one it
-/// was. Before tasking starts there is no chain and nothing to abandon.
-pub(crate) fn swap_pins(frame: *const PinFrame) -> *const PinFrame {
+/// The calling task's innermost pin, or null.
+pub(crate) fn current_pins() -> *const PinFrame {
     let irq = IrqGuard::new();
     let current = cpu::local(&irq).current.get();
     if current.is_null() {
         return core::ptr::null();
     }
     // SAFETY: the slot holds a strong reference to the running task.
-    unsafe { (*current).pins.swap(frame.cast_mut(), Ordering::Relaxed) }
+    unsafe { (*current).pins.load(Ordering::Relaxed) }
+}
+
+/// Make `frame`, which is complete, the calling task's innermost pin.
+/// Before tasking starts there is no chain and nothing to abandon.
+///
+/// The compiler moves nothing across this: what is in the frame is written
+/// before the frame can be found, and its memory is not used for anything
+/// else before it cannot.
+pub(crate) fn set_pins(frame: *const PinFrame) {
+    let irq = IrqGuard::new();
+    let current = cpu::local(&irq).current.get();
+    if !current.is_null() {
+        // SAFETY: the slot holds a strong reference to the running task.
+        unsafe { (*current).pins.swap(frame.cast_mut(), Ordering::AcqRel) };
+    }
 }
 
 /// The innermost recovery gate of the calling task, or null.
