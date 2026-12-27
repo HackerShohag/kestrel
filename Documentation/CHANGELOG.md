@@ -109,6 +109,12 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-27: large kernel blocks, and waits that only their own files wake
+
+- A kernel list may grow past 8 MiB, the largest piece of memory there is, or be allocated while memory is in small pieces. Before, that stopped the kernel, twice on the phone. Such a block is now put together from separate pages, 2 MiB ones where there are some, and mapped at addresses of its own, as Linux's `kvmalloc` does. A driver's domain keeps its own heap.
+- A program that waits in `poll`, `select`, `epoll_wait` or a blocking call is woken only when one of its own files changes. Before, each network packet and each typed byte woke every program that waited for a socket or a terminal. An epoll instance that is itself polled is still woken by every change.
+- The network's timer task no longer runs for every packet. It wakes when something is due, or when something is to happen earlier than it knew.
+
 #### 2026-12-27: milestone 5.18, a network over the USB cable
 
 - The OnePlus 6 and the computer it is plugged into reach each other by IP. The phone is a network interface and a serial port in one USB device (`CONFIG_USB_CDC_COMPOSITE`, now the board's default, `1d6b:0104`), translated from Linux 7.3.5: the interface `usb0` (`u_ether.c`), CDC NCM (`f_ncm.c`) and `g_cdc` (`cdc2.c`, with NCM in place of ECM). `CONFIG_USB_G_SERIAL` is still there for a serial port alone.
