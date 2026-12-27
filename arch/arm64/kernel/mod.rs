@@ -62,16 +62,19 @@ pub(crate) fn irq_disable_save() -> bool {
     // cannot violate memory safety.
     unsafe {
         asm!("mrs {flags}, daif", "msr daifset, #2", flags = out(reg) flags,
-             options(nomem, nostack, preserves_flags));
+             options(nostack, preserves_flags));
     }
     flags & DAIF_IRQ == 0
 }
 
 /// Enable interrupts on this CPU.
+///
+/// To the compiler this and [`irq_disable_save`] may use any memory (no
+/// `nomem`): what is done with interrupts masked must not be moved out from
+/// between them, where an interrupt would see half of it.
 pub(crate) fn irq_enable() {
-    // SAFETY: the caller is at a point where being interrupted is fine;
-    // enabling interrupts touches no memory.
-    unsafe { asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags)) }
+    // SAFETY: the caller is at a point where being interrupted is fine.
+    unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) }
 }
 
 /// Whether interrupts are enabled on this CPU.
@@ -87,14 +90,9 @@ pub(crate) fn irq_enabled() -> bool {
 /// for a pending interrupt even while interrupts are masked, and the
 /// interrupt is taken when they are unmasked right after.
 pub(crate) fn irq_enable_and_wait() {
-    // SAFETY: waiting and unmasking touch no memory.
-    unsafe {
-        asm!(
-            "wfi",
-            "msr daifclr, #2",
-            options(nomem, nostack, preserves_flags)
-        )
-    }
+    // SAFETY: waiting and unmasking change nothing; as in `irq_enable`, no
+    // `nomem`.
+    unsafe { asm!("wfi", "msr daifclr, #2", options(nostack, preserves_flags)) }
 }
 
 /// An empty top-level table for the user half, loaded while no user

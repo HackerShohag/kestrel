@@ -70,10 +70,13 @@ pub(crate) fn irq_disable_save() -> bool {
 }
 
 /// Enable interrupts on this CPU.
+///
+/// To the compiler this may use any memory (no `nomem`): what was written
+/// with interrupts masked must be there when the next one comes, and not be
+/// moved past this.
 pub(crate) fn irq_enable() {
-    // SAFETY: the caller is at a point where being interrupted is fine;
-    // enabling interrupts touches no memory.
-    unsafe { asm!("sti", options(nomem, nostack)) }
+    // SAFETY: the caller is at a point where being interrupted is fine.
+    unsafe { asm!("sti", options(nostack)) }
 }
 
 /// Whether interrupts are enabled on this CPU.
@@ -89,8 +92,9 @@ pub(crate) fn irq_enabled() -> bool {
 /// just before cannot be slept through.
 pub(crate) fn irq_enable_and_wait() {
     // SAFETY: `sti` takes effect after the following instruction, so the
-    // CPU enters `hlt` with the wake-up already armed. No memory is touched.
-    unsafe { asm!("sti", "hlt", options(nomem, nostack)) }
+    // CPU enters `hlt` with the wake-up already armed. As in `irq_enable`,
+    // no `nomem`.
+    unsafe { asm!("sti", "hlt", options(nostack)) }
 }
 
 /// Make the tables rooted at physical address `root` the kernel's.
