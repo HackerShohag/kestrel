@@ -5,7 +5,8 @@
 //! The kernel heap behind `alloc`.
 //!
 //! Requests up to 2 KiB are served from slabs (see [`super::slab`]), larger
-//! ones straight from the frame pool. In front of the slabs every CPU has a
+//! ones straight from the frame pool, or, if it has no block that large, as
+//! single pages mapped side by side (see [`super::large`]). In front of the slabs every CPU has a
 //! small cache of free objects per size class. Allocating and freeing
 //! normally touch only that cache, with interrupts masked and no lock, so
 //! CPUs do not contend. A cache that runs empty or full exchanges a batch
@@ -21,7 +22,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::slab::{CLASSES, Depot, class_for, object_size};
-use super::{PAGE_SIZE, domain_heap, frame, phys_to_virt, virt_to_phys};
+use super::{PAGE_SIZE, domain_heap, frame, large, phys_to_virt, virt_to_phys};
 use crate::cpu::{self, CpuLocal};
 use crate::sync::{IrqGuard, Once, SpinLock};
 
@@ -78,6 +79,8 @@ pub struct HeapStats {
     /// Frames the heap holds as slabs, whether their objects are in use,
     /// cached by a CPU, or free.
     pub slab_frames: usize,
+    /// Frames in blocks that are mapped page by page.
+    pub mapped_frames: usize,
 }
 
 static SLAB_FRAMES: AtomicUsize = AtomicUsize::new(0);
@@ -86,6 +89,7 @@ static SLAB_FRAMES: AtomicUsize = AtomicUsize::new(0);
 pub fn heap_stats() -> HeapStats {
     HeapStats {
         slab_frames: SLAB_FRAMES.load(Ordering::Relaxed),
+        mapped_frames: large::pages(),
     }
 }
 
@@ -194,7 +198,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         let Some(class) = class_for(layout) else {
             return match frame::alloc(frame_order(layout)) {
                 Some(paddr) => phys_to_virt(paddr) as *mut u8,
-                None => ptr::null_mut(),
+                None => large::alloc(layout),
             };
         };
         let irq = IrqGuard::new();
@@ -243,6 +247,12 @@ unsafe impl GlobalAlloc for KernelHeap {
             return;
         }
         let Some(class) = class_for(layout) else {
+            if large::contains(pointer) {
+                // SAFETY: the caller guarantees the block came from `alloc`
+                // with this layout; its address says from `large`.
+                unsafe { large::free(pointer, layout) };
+                return;
+            }
             // SAFETY: the caller guarantees the block came from `alloc`
             // with this layout, hence from the frame pool with this order,
             // and is no longer used.

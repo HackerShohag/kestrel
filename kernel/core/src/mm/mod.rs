@@ -10,6 +10,8 @@ pub mod iova;
 pub mod page_table;
 mod pages;
 mod slab;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod slots;
 
 #[cfg(target_os = "none")]
 pub(crate) mod domain_heap;
@@ -19,6 +21,8 @@ pub mod frame;
 pub(crate) mod heap;
 #[cfg(target_os = "none")]
 pub mod kspace;
+#[cfg(target_os = "none")]
+mod large;
 #[cfg_attr(not(target_os = "none"), path = "pinned_host.rs")]
 pub mod pinned;
 #[cfg(target_os = "none")]

@@ -75,6 +75,11 @@ pub(crate) const DOMAIN_AREA_BASE: usize = 0xFFFF_D000_0000_0000;
 const DOMAIN_AREA_SLOTS: usize = 8;
 pub(crate) const DOMAIN_AREA_END: usize = DOMAIN_AREA_BASE + DOMAIN_AREA_SLOTS * (1 << 39);
 
+/// The area for heap blocks that are mapped page by page (see `large`).
+pub(crate) const LARGE_AREA_BASE: usize = 0xFFFF_E000_0000_0000;
+const LARGE_AREA_SLOTS: usize = 6;
+pub(crate) const LARGE_AREA_END: usize = LARGE_AREA_BASE + LARGE_AREA_SLOTS * (1 << 39);
+
 /// Next unused address in the virtual area. Addresses are never reused.
 static VIRT_NEXT: AtomicUsize = AtomicUsize::new(VIRT_AREA_BASE);
 /// Physical address of the kernel's top-level table.
@@ -168,7 +173,8 @@ pub(crate) fn init(info: &BootInfo) {
     );
 
     let slots = (0..DOMAIN_AREA_SLOTS).map(|slot| DOMAIN_AREA_BASE + slot * (1 << 39));
-    for vaddr in core::iter::once(VIRT_AREA_BASE).chain(slots) {
+    let large = (0..LARGE_AREA_SLOTS).map(|slot| LARGE_AREA_BASE + slot * (1 << 39));
+    for vaddr in core::iter::once(VIRT_AREA_BASE).chain(slots).chain(large) {
         mapper
             .ensure_top_level(vaddr)
             .expect("no memory for the kernel virtual area");
@@ -338,6 +344,29 @@ pub(crate) fn map_keyed_page(vaddr: usize, paddr: usize, key: u8) -> bool {
         arch::publish_tables();
     }
     mapped
+}
+
+/// Map the page of `size` at `paddr` at `vaddr` as ordinary kernel data.
+/// Returns `false` if there is no memory for page tables or something is
+/// mapped there. Call [`publish`] before the address is used.
+pub(crate) fn map_heap_page(vaddr: usize, paddr: usize, size: PageSize) -> bool {
+    let flags = PteFlags::WRITABLE | PteFlags::GLOBAL | PteFlags::NO_EXECUTE;
+    KERNEL
+        .lock()
+        .as_mut()
+        .is_some_and(|mapper| mapper.map(vaddr, paddr, size, flags).is_ok())
+}
+
+/// Have the page-table walkers see the mappings made so far.
+pub(crate) fn publish() {
+    arch::publish_tables();
+}
+
+/// Remove the mapping of `size` at `vaddr`, if there is one of that size,
+/// and return the memory it pointed to. As for [`unmap_page`], CPUs may
+/// still have it cached.
+pub(crate) fn unmap_heap_page(vaddr: usize, size: PageSize) -> Option<usize> {
+    KERNEL.lock().as_mut()?.unmap(vaddr, size).ok()
 }
 
 /// Remove the 4 KiB mapping at `vaddr` and return the frame it pointed

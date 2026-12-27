@@ -58,6 +58,8 @@ pub struct MemoryReport {
     pub free_frames: usize,
     /// Frames the heap holds as slabs.
     pub heap_frames: usize,
+    /// Frames in heap blocks that had to be put together from pages.
+    pub mapped_frames: usize,
 }
 
 impl MemoryReport {
@@ -76,5 +78,6 @@ pub fn report() -> MemoryReport {
         total_frames: frames.total,
         free_frames: frames.free,
         heap_frames: mm::heap_stats().slab_frames,
+        mapped_frames: mm::heap_stats().mapped_frames,
     }
 }
