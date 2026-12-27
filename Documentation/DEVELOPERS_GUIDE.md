@@ -353,6 +353,7 @@ A freestanding UEFI application. It is not part of the kernel and may use `unsaf
 | `mm::frame` | The global frame pool built from the boot memory map, with a per-CPU cache of single frames |
 | `mm::slab` | Slab bookkeeping: size classes, per-slab bitmaps, depots (host-testable) |
 | `mm::kspace` | The kernel address space, the kernel virtual area, guarded kernel stacks |
+| `mm::large`, `mm::slots` | Heap blocks larger than the frame pool's pieces, mapped page by page; the bookkeeping of their addresses (host tests) |
 | `mm::vm` | User address spaces (`VmSpace`), user frames (`UFrame`), TLB shootdown; `VmSpace::protect` (change permissions in place, telling whether a frame is held elsewhere: copy-on-write) and `compare_exchange_u32` on a word of user memory (futex words) |
 | `mm::pinned` | `PinnedPages`: user frames held for a device's DMA (Linux's `pin_user_pages`). See "Direct I/O" under "PCI and DMA" |
 | `mm::shared` | Copies in and out of memory that devices or programs use at the same time. An aligned number of 2, 4 or 8 bytes moves with one access (Linux's `READ_ONCE` and `WRITE_ONCE`), so a device never sees half a ring index |
@@ -918,6 +919,7 @@ From there the flow is the one above, with the device tree in place of ACPI (it 
 | `0xFFFF_8000_0000_0000` + physical address | Direct map of physical memory |
 | `0xFFFF_C000_0000_0000` to `0xFFFF_C07F_FFFF_FFFF` | Kernel virtual area: stacks (each with a guard page below) and device memory |
 | `0xFFFF_D000_0000_0000` to `0xFFFF_D3FF_FFFF_FFFF` | Domain heaps. An address here is handed out once and never again |
+| `0xFFFF_E000_0000_0000` to `0xFFFF_E2FF_FFFF_FFFF` | Heap blocks mapped page by page (`mm::large`) |
 | `0xFFFF_FFFF_8010_0000` onwards | Kernel image: text (R-X), rodata (R--), data and bss (RW-) |
 
 On AArch64 the kernel image starts at `0xFFFF_FFFF_8008_0000`, and the two halves of the address space have separate tables (`TTBR0_EL1` for user space, `TTBR1_EL1` for the kernel), so a user address space carries no kernel entries. The direct map there covers RAM only: device registers lie between the RAM ranges and are reached through mappings in the kernel virtual area. Reserved memory is not mapped either, which is why a driver can claim a framebuffer in reserved memory as a device.
@@ -939,9 +941,11 @@ Interrupt vectors on x86-64:
 
 On AArch64 interrupts are identified by their number in the GIC: 0, 1 and 2 are the software interrupts for reschedule, TLB flush and halt; 27 is the virtual timer; 32 and up are device lines (`IrqLine::spi(n)` is number `32 + n`).
 
-The frame pool is a buddy allocator (orders 0 to 10, 4 KiB to 4 MiB). Its metadata array is carved out of the first usable region that fits it. Single frames go through a per-CPU cache in front of the pool.
+The frame pool is a buddy allocator (orders 0 to 11, 4 KiB to 8 MiB). Its metadata array is carved out of the first usable region that fits it. Single frames go through a per-CPU cache in front of the pool.
 
 The heap serves requests up to 2 KiB from slabs: a slab is one frame cut into equal objects of one of eight size classes, with a header that records which objects are handed out. Each class has a depot (all its slabs, behind a spin lock), and each CPU has a small cache of free objects per class in its per-CPU area. The usual allocation or free touches only that cache, with interrupts masked and without a lock. Larger requests take whole frames from the pool.
+
+Where the pool has no piece large enough (more than 8 MiB, or less when memory is in small pieces), the heap maps single pages and 2 MiB pages side by side at an address of their own, as Linux's `kvmalloc` does (`mm::large`). So a `Vec` can grow as long as there is memory. Such a block may be allocated and freed with a spin lock held. Its frames go back at once, and its address is used again only after every CPU has flushed its translations, which is done by the next caller who may wait. The block is not contiguous in physical memory, which matters to nobody: devices get their memory from `dma`.
 
 ## 8. Rules
 

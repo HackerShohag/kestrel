@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kestrel_core::cpu;
+use kestrel_core::sync::SpinLock;
 use kestrel_sync::channel;
 
 /// Sizes that hit every size class and the whole-frame path.
@@ -152,5 +153,199 @@ pub fn frames_are_recycled() -> Result<(), String> {
         "{} frames leaked",
         before as isize - after as isize
     );
+    Ok(())
+}
+
+const MIB: usize = 1 << 20;
+
+/// `len` bytes in one block, all `seed` but for a number in every page.
+fn stamped(len: usize, seed: u8) -> Option<Vec<u8>> {
+    let mut block = Vec::new();
+    block.try_reserve_exact(len).ok()?;
+    block.resize(len, seed);
+    for (number, page) in block.chunks_mut(4096).enumerate() {
+        page[..4].copy_from_slice(&(number as u32).to_le_bytes());
+    }
+    Some(block)
+}
+
+fn still_stamped(block: &[u8], seed: u8) -> bool {
+    block.chunks(4096).enumerate().all(|(number, page)| {
+        page[..4] == (number as u32).to_le_bytes() && page[4..].iter().all(|byte| *byte == seed)
+    })
+}
+
+pub fn blocks_larger_than_any_piece() -> Result<(), String> {
+    let before = kestrel_mem::report();
+    // Not a whole number of large pages, and not of pages.
+    let len = 40 * MIB + 5 * 4096 + 7;
+    let block = stamped(len, 0x5a).ok_or("no block of 40 MiB")?;
+    let held = kestrel_mem::report().mapped_frames - before.mapped_frames;
+    check!(held >= len.div_ceil(4096), "{held} frames in the block");
+    check!(
+        still_stamped(&block, 0x5a),
+        "the block holds something else"
+    );
+    drop(block);
+
+    // As a queue grows that nobody reads from, and stopped the kernel.
+    let mut queue = Vec::new();
+    for number in 0..(24 * MIB / 8) as u64 {
+        queue.push(number);
+    }
+    check!(
+        queue.iter().copied().eq(0..queue.len() as u64),
+        "numbers were lost as the queue grew"
+    );
+    drop(queue);
+    // What cannot be is refused.
+    check!(stamped(1 << 45, 0).is_none(), "a block of 32 TiB");
+
+    // On all CPUs at once, each checking that its blocks are its own.
+    let bad = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for index in 0..cpu::online_count().min(4) {
+        let bad = bad.clone();
+        let task = kestrel_sched::spawn_on(index, "large blocks", move || {
+            for round in 0..6 {
+                let seed = (index * 16 + round) as u8;
+                let (one, two) = (stamped(9 * MIB, seed), stamped(17 * MIB, !seed));
+                let good = |block: &Option<Vec<u8>>, seed| {
+                    block
+                        .as_ref()
+                        .is_some_and(|block| still_stamped(block, seed))
+                };
+                if !good(&one, seed) || !good(&two, !seed) {
+                    bad.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .ok_or("out of memory")?;
+        tasks.push(task);
+    }
+    for task in &tasks {
+        task.join();
+    }
+    let bad = bad.load(Ordering::Relaxed);
+    check!(bad == 0, "{bad} rounds without their blocks");
+
+    let after = kestrel_mem::report();
+    check!(
+        after.mapped_frames == before.mapped_frames,
+        "{} frames left in blocks",
+        after.mapped_frames
+    );
+    let lost = before
+        .uncommitted_frames()
+        .saturating_sub(after.uncommitted_frames());
+    // Page tables stay for the next block.
+    check!(lost < 512, "{lost} frames are gone");
+    Ok(())
+}
+
+pub fn large_blocks_with_a_lock_held() -> Result<(), String> {
+    // More often than there are addresses for blocks of this size, so that
+    // they have to come back.
+    // Several live at a time: with a translation left from before, what is
+    // written to one block would land in another.
+    const LEN: usize = 9 * MIB / 4;
+    const STEP: usize = MIB / 4;
+    let places = SpinLock::new([const { Vec::<u32>::new() }; 5]);
+    let good = |block: &[u32], round: u32| block.iter().step_by(STEP).all(|word| *word == round);
+    for round in 0..1500u32 {
+        let mut block = Vec::new();
+        if block.try_reserve_exact(LEN).is_err() {
+            return Err(alloc::format!("no block in round {round}"));
+        }
+        // Only the first pages of the block are ever written.
+        block.resize(STEP * (round as usize % 3) + 1, 0);
+        block
+            .iter_mut()
+            .step_by(STEP)
+            .for_each(|word| *word = round);
+        let mut places = places.lock();
+        let index = round as usize % places.len();
+        let old = round.wrapping_sub(places.len() as u32);
+        check!(
+            good(&places[index], old),
+            "the block of round {old} changed"
+        );
+        // The old block is freed in here, where no CPU can be waited for.
+        places[index] = block;
+    }
+    Ok(())
+}
+
+pub fn an_address_used_again() -> Result<(), String> {
+    const LEN: usize = 9 * MIB;
+    let block = |seed: u8| {
+        let mut block = Vec::new();
+        block.try_reserve_exact(LEN).ok()?;
+        block.resize(LEN, seed);
+        Some(block)
+    };
+    // The next block gets the frames of the first, at another address...
+    let first = block(1).ok_or("no block")?;
+    let address = first.as_ptr();
+    drop(first);
+    let second = block(2).ok_or("no second block")?;
+    check!(
+        second.as_ptr() != address,
+        "an address was used again at once"
+    );
+    // ... and a later one the address, with other frames. This CPU still
+    // remembers the first ones there, unless it was told to forget.
+    for _ in 0..1000 {
+        let mut again: Vec<u8> = Vec::new();
+        again.try_reserve_exact(LEN).map_err(|_| "no block")?;
+        if again.as_ptr() == address {
+            again.resize(LEN, 3);
+            check!(
+                second.iter().all(|byte| *byte == 2),
+                "a write to one block landed in another"
+            );
+            check!(again.iter().all(|byte| *byte == 3), "a write was lost");
+            return Ok(());
+        }
+    }
+    Err("the address of a block did not come back".into())
+}
+
+pub fn blocks_from_memory_in_pieces() -> Result<(), String> {
+    let mapped = || kestrel_mem::report().mapped_frames;
+    let before = mapped();
+    // Take all large pieces there are, without touching them.
+    let mut taken: Vec<Vec<u8>> = Vec::new();
+    let mut whole = |len: usize| {
+        let mut block = Vec::new();
+        let fits = block.try_reserve_exact(len).is_ok();
+        taken.push(block);
+        fits
+    };
+    while mapped() == before && whole(8 * MIB) {}
+    // Then leave memory with holes of a page, if it was not in pieces.
+    let mut pages: Vec<Option<Box<[u8; 4096]>>> = Vec::new();
+    let mut len = 4 * MIB;
+    while mapped() == before && len > 64 << 10 {
+        if !whole(len) {
+            len /= 2;
+        }
+    }
+    if mapped() == before {
+        pages.extend((0..4096).map(|_| Some(Box::new([0; 4096]))));
+        pages.iter_mut().step_by(2).for_each(|page| *page = None);
+        taken.pop();
+    }
+    let block = stamped(MIB + 9, 0xa5);
+    let pieces = mapped() - before;
+    drop((taken, pages));
+    let block = block.ok_or("no block of 1 MiB from free pages")?;
+    check!(pieces > 0, "the block needed no pieces");
+    check!(
+        still_stamped(&block, 0xa5),
+        "the block holds something else"
+    );
+    drop(block);
+    check!(mapped() == before, "{} frames left in blocks", mapped());
     Ok(())
 }

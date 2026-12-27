@@ -101,6 +101,22 @@ const TESTS: &[(&str, Test)] = &[
     ),
     ("frames are recycled", memory::frames_are_recycled),
     (
+        "blocks larger than any piece of memory",
+        memory::blocks_larger_than_any_piece,
+    ),
+    (
+        "large blocks freed with a lock held",
+        memory::large_blocks_with_a_lock_held,
+    ),
+    (
+        "the address of a large block used again",
+        memory::an_address_used_again,
+    ),
+    (
+        "large blocks from memory in pieces",
+        memory::blocks_from_memory_in_pieces,
+    ),
+    (
         "capabilities: rights are enforced",
         caps::rights_are_enforced,
     ),
