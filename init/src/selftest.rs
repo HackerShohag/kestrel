@@ -153,6 +153,10 @@ const TESTS: &[(&str, Test)] = &[
         "recovery: a stop just as a call begins or ends",
         isolation::a_stop_as_a_call_begins_or_ends,
     ),
+    (
+        "recovery: a stop while looking at values",
+        isolation::a_stop_while_looking_at_values,
+    ),
     ("domains contain faults", domains::domains_contain_faults),
     (
         "domains: a life ends with its last call",

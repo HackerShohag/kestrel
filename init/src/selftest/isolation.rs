@@ -317,6 +317,61 @@ pub fn a_stop_as_a_call_begins_or_ends() -> Result<(), String> {
     Ok(())
 }
 
+/// A stop at any moment of looking at values, one inside the other. What
+/// the stopped call was looking at has to be let go: a pin that is lost
+/// keeps its value for ever.
+pub fn a_stop_while_looking_at_values() -> Result<(), String> {
+    let mut stopped_looking = 0;
+    for turn in 0..400u64 {
+        let new = |value: u64| Loaned::try_new(value).map_err(|_| "no memory for a value");
+        let (outer, inner) = (new(1)?, new(2)?);
+        let (first, second) = (outer.view(), inner.view());
+        let token = AbortToken::new();
+        let stopper = token.clone();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let looked = looks.clone();
+        let task = kestrel_sched::spawn("stopper", move || {
+            while looked.load(Ordering::Acquire) == 0 {
+                kestrel_core::task::yield_now();
+            }
+            let start = time::now();
+            while time::now() - start < Duration::from_nanos(turn * 137 % 20_000) {
+                core::hint::spin_loop();
+            }
+            stopper.abort();
+        })
+        .ok_or("out of memory")?;
+        let counter = looks.clone();
+        let outcome: Result<(), _> = catch_abortable(&token, move || {
+            loop {
+                let sum = first.try_with(|one| second.try_with(|two| one + two));
+                assert!(sum == Some(Some(3)), "saw {sum:?}");
+                counter.fetch_add(1, Ordering::Release);
+            }
+        });
+        task.join();
+        let Err(fault) = outcome else {
+            return Err("the call went on".into());
+        };
+        check!(
+            fault.message().contains("stopped from outside"),
+            "turn {}: {}",
+            turn,
+            fault
+        );
+        stopped_looking += usize::from(looks.load(Ordering::Acquire) > 0);
+        let left = (outer.into_inner(), inner.into_inner());
+        check!(
+            left == (Some(1), Some(2)),
+            "turn {}: still in use after the stop: {:?}",
+            turn,
+            left
+        );
+    }
+    check!(stopped_looking > 0, "no call was stopped while looking");
+    Ok(())
+}
+
 /// What the hooks of a life saw, in order.
 type Seen = Arc<SpinLock<Vec<&'static str>>>;
 
