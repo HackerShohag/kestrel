@@ -312,6 +312,11 @@ const TESTS: &[(&str, Test)] = &[
         "linux: exits and faults come back",
         linux::exits_and_faults_come_back,
     ),
+    (
+        "waits: traffic of others wakes nobody",
+        waits::traffic_of_others_wakes_nobody,
+    ),
+    ("waits: no wake-up is lost", waits::no_wake_up_is_lost),
     ("tty: typed lines are read", tty::typed_lines_are_read),
     ("tty: lines can be edited", tty::lines_can_be_edited),
     (
@@ -709,6 +714,7 @@ mod user;
 mod virtio;
 mod virtio_blk;
 mod virtio_net;
+mod waits;
 
 fn boot_info() -> Result<(), String> {
     let info = boot::boot_info();
