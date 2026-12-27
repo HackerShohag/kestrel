@@ -54,10 +54,9 @@ extern crate alloc;
 pub mod watchdog;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cmp::Ordering as CmpOrdering;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 use core::time::Duration;
@@ -243,8 +242,6 @@ struct Sleeper {
     target: Target,
     /// Set when the deadline passed.
     expired: AtomicBool,
-    /// Set by a sleeper that was woken early and no longer cares.
-    cancelled: AtomicBool,
 }
 
 /// What a timer wakes when it expires.
@@ -255,31 +252,31 @@ enum Target {
     Waker(Waker),
 }
 
-struct Timer {
-    deadline: Duration,
-    /// Breaks ties so that equal deadlines fire in insertion order.
-    sequence: u64,
+/// A CPU's timers, the earliest first: by deadline, and by a number that
+/// has equal deadlines fire in insertion order.
+type Timers = BTreeMap<(Duration, u64), Arc<Sleeper>>;
+
+/// A timer that is running. Dropping this stops it: a sleeper that is woken
+/// early must not leave its timer behind until the deadline, because some
+/// wait with a timeout for every packet and are woken early every time.
+struct Armed {
+    /// The CPU whose timer it is.
+    cpu: usize,
+    key: (Duration, u64),
     sleeper: Arc<Sleeper>,
 }
 
-impl PartialEq for Timer {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == CmpOrdering::Equal
-    }
-}
-
-impl Eq for Timer {}
-
-impl PartialOrd for Timer {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Timer {
-    /// Reversed, so that the heap's maximum is the earliest deadline.
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        (other.deadline, other.sequence).cmp(&(self.deadline, self.sequence))
+impl Drop for Armed {
+    fn drop(&mut self) {
+        if self.sleeper.expired.load(Ordering::Acquire) {
+            return;
+        }
+        // Dropped after the lock is released. The hardware timer stays as
+        // it is: at worst it finds nothing to do.
+        let _stopped = {
+            let mut cpu = POLICY.cpus[self.cpu].lock();
+            cpu.timers.remove(&self.key)
+        };
     }
 }
 
@@ -320,7 +317,7 @@ struct PerCpu {
     fair: Vec<FairEntry>,
     idle: VecDeque<Arc<Task>>,
     /// Sleepers this CPU wakes.
-    timers: BinaryHeap<Timer>,
+    timers: Timers,
     running: Option<Running>,
     /// Virtual time of the fair class when it was last computed. A queue
     /// that runs empty keeps its clock, so that tasks arriving later are
@@ -334,7 +331,7 @@ impl PerCpu {
             realtime: BTreeMap::new(),
             fair: Vec::new(),
             idle: VecDeque::new(),
-            timers: BinaryHeap::new(),
+            timers: BTreeMap::new(),
             running: None,
             clock: 0,
         }
@@ -579,7 +576,7 @@ impl PerCpu {
     /// `switching`, a preemption that is already due is assumed to happen
     /// right after this call, so the next one is a slice away.
     fn next_deadline(&self, now: Duration, switching: bool) -> Option<Duration> {
-        let sleeper = self.timers.peek().map(|timer| timer.deadline);
+        let sleeper = self.timers.first_key_value().map(|(key, _)| key.0);
         let preempt = self.preempt_at().map(|at| {
             if at <= now && switching {
                 now + SLICE
@@ -724,25 +721,26 @@ impl Policy {
     }
 
     /// Put a sleeper on the calling CPU's timer queue.
-    fn add_timer(&self, deadline: Duration, target: Target) -> Arc<Sleeper> {
+    fn add_timer(&self, deadline: Duration, target: Target) -> Armed {
         let sleeper = Arc::new(Sleeper {
             target,
             expired: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
         });
+        let key = (deadline, self.next_sequence.fetch_add(1, Ordering::Relaxed));
         // Queueing and arming must happen on one CPU.
         let _irq = IrqGuard::new();
+        let index = cpu::current_id();
         let next = {
-            let mut cpu = self.cpus[cpu::current_id()].lock();
-            cpu.timers.push(Timer {
-                deadline,
-                sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
-                sleeper: sleeper.clone(),
-            });
+            let mut cpu = self.cpus[index].lock();
+            cpu.timers.insert(key, sleeper.clone());
             cpu.next_deadline(time::now(), false)
         };
         time::arm(next);
-        sleeper
+        Armed {
+            cpu: index,
+            key,
+            sleeper,
+        }
     }
 }
 
@@ -866,17 +864,17 @@ impl TimerHandler for Policy {
         let mut due = Vec::new();
         {
             let mut cpu = cpu.lock();
-            while cpu.timers.peek().is_some_and(|timer| timer.deadline <= now) {
-                due.extend(cpu.timers.pop());
+            while let Some(first) = cpu.timers.first_entry()
+                && first.key().0 <= now
+            {
+                due.push(first.remove());
             }
         }
-        for timer in due {
-            timer.sleeper.expired.store(true, Ordering::Release);
-            if !timer.sleeper.cancelled.load(Ordering::Acquire) {
-                match &timer.sleeper.target {
-                    Target::Task(task) => task.unpark(),
-                    Target::Waker(waker) => waker.wake_by_ref(),
-                }
+        for sleeper in due {
+            sleeper.expired.store(true, Ordering::Release);
+            match &sleeper.target {
+                Target::Task(task) => task.unpark(),
+                Target::Waker(waker) => waker.wake_by_ref(),
             }
         }
         // The core asks `tick` right after this and switches if a
@@ -1018,8 +1016,8 @@ pub fn sleep_until(deadline: Duration) {
     if time::now() >= deadline {
         return;
     }
-    let sleeper = POLICY.add_timer(deadline, Target::Task(Task::current()));
-    while !sleeper.expired.load(Ordering::Acquire) {
+    let timer = POLICY.add_timer(deadline, Target::Task(Task::current()));
+    while !timer.sleeper.expired.load(Ordering::Acquire) {
         task::park();
     }
 }
@@ -1035,24 +1033,33 @@ pub fn sleep(duration: Duration) {
 /// Like [`task::park`] this can return `true` without a matching unpark;
 /// callers re-check their condition.
 pub fn park_timeout(timeout: Duration) -> bool {
-    let sleeper = POLICY.add_timer(
+    let timer = POLICY.add_timer(
         time::now().saturating_add(timeout),
         Target::Task(Task::current()),
     );
     task::park();
-    if sleeper.expired.load(Ordering::Acquire) {
-        return false;
-    }
-    // Woken early: the timer must not wake the task again later.
-    sleeper.cancelled.store(true, Ordering::Release);
-    true
+    // Dropping the timer stops it if the task was woken early.
+    !timer.sleeper.expired.load(Ordering::Acquire)
+}
+
+/// A timer that will wake a future's waker. Dropping it stops it.
+pub struct Alarm {
+    _timer: Armed,
 }
 
 /// Wake `waker` at `deadline`, a point in time as [`time::now`] counts it.
 /// This is the timer for futures; the waker is called from interrupt
 /// context and must not block.
-pub fn wake_at(deadline: Duration, waker: Waker) {
-    POLICY.add_timer(deadline, Target::Waker(waker));
+#[must_use = "dropping the alarm stops it"]
+pub fn wake_at(deadline: Duration, waker: Waker) -> Alarm {
+    Alarm {
+        _timer: POLICY.add_timer(deadline, Target::Waker(waker)),
+    }
+}
+
+/// How many timers are running, over all CPUs.
+pub fn timers() -> usize {
+    POLICY.cpus.iter().map(|cpu| cpu.lock().timers.len()).sum()
 }
 
 /// Control rounds a group must be short of CPUs before it gets another.

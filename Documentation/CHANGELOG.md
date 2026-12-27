@@ -116,6 +116,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - Packet sockets (`AF_PACKET`), `SO_BINDTODEVICE`, `SO_BROADCAST` and UDP ports shared between sockets: BusyBox's `udhcpc`, `udhcpd`, `arping` and `ping -I` run. `ip=dhcp` on the command line gets the address from a DHCP server at boot.
 - A driver of a network interface hears when it goes up and down (`open` and `stop`).
 - Fixed: a peer could end the kernel. TCP kept what a program had not read yet in one buffer, and with 6 MiB of it the buffer's next doubling needed a larger block than the page allocator has. TCP's queues are now made of 64 KiB pieces. An upload to the phone found it, and a self-test now leaves 10 MiB waiting.
+- Fixed, found by more uploads: a sleeper that was woken early left its timer behind until the deadline. The network's timer task is woken early for every packet, so timers piled up, about 90 bytes for each packet, until the heap that held them needed 16 MiB in one piece and the kernel stopped, on the phone after 8 or 9 uploads of 128 MiB. A sleeper that is woken early, and a future that is dropped, now take their timer with them, and a CPU's timers are in a tree that needs no large block.
 
 #### 2026-12-27: milestone 5.17, the phone's USB port in safe drivers
 

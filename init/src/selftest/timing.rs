@@ -115,6 +115,32 @@ pub fn park_with_timeout() -> Result<(), String> {
     Ok(())
 }
 
+pub fn early_wakes_leave_no_timers() -> Result<(), String> {
+    // Other tasks have timers too, some more or fewer after a while.
+    const ROUNDS: usize = 2000;
+    const OTHERS: usize = 200;
+    let far = Duration::from_secs(3600);
+    let before = kestrel_sched::timers();
+    for _ in 0..ROUNDS {
+        Task::current().unpark();
+        kestrel_sched::park_timeout(far);
+    }
+    let left = kestrel_sched::timers().saturating_sub(before);
+    check!(left < OTHERS, "{left} timers left by tasks woken early");
+
+    // A sleep that something else is chosen over.
+    for _ in 0..ROUNDS {
+        let mut sleep = core::pin::pin!(kestrel_async::sleep(far));
+        kestrel_async::block_on(core::future::poll_fn(|context| {
+            let pending = sleep.as_mut().poll(context).is_pending();
+            core::task::Poll::Ready(pending)
+        }));
+    }
+    let left = kestrel_sched::timers().saturating_sub(before);
+    check!(left < OTHERS, "{left} timers left by futures dropped early");
+    Ok(())
+}
+
 pub fn idle_cpus_take_no_timer_interrupts() -> Result<(), String> {
     // Let every CPU settle into its idle task, then sleep. With a periodic
     // tick this would be 75 interrupts per CPU; tickless, it is the one

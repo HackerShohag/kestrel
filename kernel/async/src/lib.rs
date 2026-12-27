@@ -346,16 +346,15 @@ pub async fn yield_now() {
 
 /// Complete at `deadline`, a point in time as [`time::now`] counts it.
 pub async fn sleep_until(deadline: Duration) {
-    let mut armed = false;
+    let mut alarm = None;
     core::future::poll_fn(|context| {
         if time::now() >= deadline {
             return Poll::Ready(());
         }
         // One timer per sleep. A wake-up from elsewhere just polls again
         // and finds the deadline not reached.
-        if !armed {
-            armed = true;
-            kestrel_sched::wake_at(deadline, context.waker().clone());
+        if alarm.is_none() {
+            alarm = Some(kestrel_sched::wake_at(deadline, context.waker().clone()));
         }
         Poll::Pending
     })

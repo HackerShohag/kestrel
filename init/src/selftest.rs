@@ -44,6 +44,10 @@ const TESTS: &[(&str, Test)] = &[
     ("many sleepers on every CPU", timing::many_sleepers),
     ("park with a timeout", timing::park_with_timeout),
     (
+        "early wakes leave no timers",
+        timing::early_wakes_leave_no_timers,
+    ),
+    (
         "idle CPUs take no timer interrupts",
         timing::idle_cpus_take_no_timer_interrupts,
     ),
