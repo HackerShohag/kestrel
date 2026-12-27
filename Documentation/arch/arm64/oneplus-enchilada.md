@@ -114,7 +114,7 @@ The phone has a debug UART (GENI, `uart9` in the device tree). Its driver (miles
 
 ## Console over USB serial
 
-`CONFIG_USB_G_SERIAL` (on in this board's defconfig) makes the phone a USB serial device, as Linux's `g_serial` does (CDC-ACM, `0525:a4a7`): `/dev/ttyGS0` on the phone is `/dev/ttyACM0` on the computer it is plugged into (`ttyACM1` if another program still holds `ttyACM0`). With `console=ttyGS0` on the command line the kernel console is on that port:
+`CONFIG_USB_CDC_COMPOSITE` (on in this board's defconfig) makes the phone a USB serial device and a network interface ("Network over USB" below), as Linux's `g_cdc` does (`1d6b:0104`); `CONFIG_USB_G_SERIAL` leaves the network out (`0525:a4a7`). `/dev/ttyGS0` on the phone is `/dev/ttyACM0` on the computer it is plugged into (`ttyACM1` if another program still holds `ttyACM0`). With `console=ttyGS0` on the command line the kernel console is on that port:
 
 ```
 cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300,bootloader console=ttyGS0"
@@ -133,6 +133,37 @@ Three things to know when it stays silent:
 - When a program on the computer opens the port, Linux echoes what arrives until the program turns that off, so a few words of the log can come back as if typed. A shell answers them with "not found".
 
 It is made of safe drivers, translated from Linux: the QUSB2 PHY with its calibration fuse (`qfprom`), Qualcomm's glue and the DWC3 controller (version 3.00a) at high speed, and the serial gadget. The boot loader leaves the controller configured for device mode but stopped, and the PHY powered down; the drivers reset both and take nothing over. The controller's DMA goes through the SMMU (stream `0x740`), into its driver's buffers and nothing else. On one phone, 20 MiB written to `/dev/ttyGS0` arrive at 24.8 MB/s.
+
+## Network over USB
+
+With `CONFIG_USB_CDC_COMPOSITE` the phone has an interface `usb0`, and the computer gets one too (Linux names it after its address, `enx` and twelve digits). Give the phone an address on the command line:
+
+```
+cargo xtask bootimg --defconfig oneplus-enchilada --cmdline "reboot=300,bootloader console=ttyGS0 rdinit=/bin/sh ip=172.16.42.1:::255.255.255.0::usb0"
+```
+
+The computer needs an address of the same network, set by hand (`ip addr add 172.16.42.2/24 dev enx…` as root) or from a DHCP server on the phone. BusyBox's `udhcpd` works; let it name no router and no name server (`option router` and `option dns`), or the computer sends its internet traffic to the phone. For example, in `/etc/udhcpd.conf`:
+
+```
+start 172.16.42.2
+end 172.16.42.2
+interface usb0
+option subnet 255.255.255.0
+```
+
+The function is CDC NCM, which Linux (`cdc_ncm`), Windows 11 and macOS have drivers for. At high speed TCP moves 26 to 30 MB/s in both directions, and a ping takes 1.7 ms.
+
+User space can make the device instead, with the usual configfs scripts. The device that is there from boot holds the controller, so turn it off in the configuration (`CONFIG_USB_CDC_COMPOSITE` and `CONFIG_USB_G_SERIAL` both off; `CONFIG_USB_CONFIGFS` is on), and mount nothing: configfs is already at `/sys/kernel/config`.
+
+```
+cd /sys/kernel/config/usb_gadget; mkdir g1; cd g1
+echo 0x1d6b > idVendor; echo 0x0104 > idProduct
+mkdir strings/0x409; echo Kestrel > strings/0x409/manufacturer
+mkdir functions/ncm.usb0 functions/acm.gs0 configs/c.1
+ln -s functions/ncm.usb0 functions/acm.gs0 configs/c.1
+ls /sys/class/udc > UDC
+ifconfig usb0 172.16.42.1 netmask 255.255.255.0
+```
 
 ## Where the numbers come from
 

@@ -109,6 +109,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-27: milestone 5.18, a network over the USB cable
+
+- The OnePlus 6 and the computer it is plugged into reach each other by IP. The phone is a network interface and a serial port in one USB device (`CONFIG_USB_CDC_COMPOSITE`, now the board's default, `1d6b:0104`), translated from Linux 7.3.5: the interface `usb0` (`u_ether.c`), CDC NCM (`f_ncm.c`) and `g_cdc` (`cdc2.c`, with NCM in place of ECM). `CONFIG_USB_G_SERIAL` is still there for a serial port alone.
+- Gadgets can be made through configfs with the scripts that Linux uses (`CONFIG_USB_CONFIGFS`), from `ncm` and `acm` functions, and `/sys/class/udc` lists the controllers. configfs got links and default groups for it.
+- Packet sockets (`AF_PACKET`), `SO_BINDTODEVICE`, `SO_BROADCAST` and UDP ports shared between sockets: BusyBox's `udhcpc`, `udhcpd`, `arping` and `ping -I` run. `ip=dhcp` on the command line gets the address from a DHCP server at boot.
+- A driver of a network interface hears when it goes up and down (`open` and `stop`).
+- Fixed: a peer could end the kernel. TCP kept what a program had not read yet in one buffer, and with 6 MiB of it the buffer's next doubling needed a larger block than the page allocator has. TCP's queues are now made of 64 KiB pieces. An upload to the phone found it, and a self-test now leaves 10 MiB waiting.
+
 #### 2026-12-27: milestone 5.17, the phone's USB port in safe drivers
 
 - The OnePlus 6 is a USB serial device through drivers translated from Linux 7.3.5: the QUSB2 PHY with its calibration fuse (`qfprom`, on a small nvmem framework), the DWC3 controller with Qualcomm's glue, the gadget core, composite devices, the CDC-ACM function and `g_serial` (`CONFIG_USB_G_SERIAL`). The controller's DMA goes through the SMMU, to its driver's buffers and nothing else.

@@ -43,7 +43,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | virtio | `kernel::virtio` (Kestrel's, shaped like Linux's C virtio API: the bus, drivers, feature negotiation, configuration reads) and `kernel::virtio::ring` (the split ring, translated from `virtio_ring.c`) | 5.12, 5.15 | done, drives QEMU's virtio-rng in the self-test. Only virtio 1.0 devices behind the IOMMU. Split and packed rings, indirect descriptors, one queue reset alone, shutdown before the machine goes down (5.15) |
 | Block (multi-queue) API of `kestrel-rfl` | For `rnull` and later NVMe: `kernel::block::mq` (Linux's Rust API on `kestrel-blk`), with `kernel::configfs` and `module!` for `rnull` | 5.13 | done: virtio-blk and Linux's `rnull` run on it |
 | Network PHY API | For Linux's Rust PHY drivers: `kernel::net::phy` on a translation of phylib's generic code, Kestrel's MDIO bus side | 5.14 | done, in host tests and the self-test (no machine of ours has an MDIO bus). Left out: EEE, BASE-T1, master/slave, cable tests, paged access, PHY interrupts, SFP |
-| USB gadget | `kernel::usb::gadget` (Kestrel's, shaped like Linux's C gadget API: controllers, endpoints, owned requests, gadget drivers) and `kestrel-usb-gadget` (composite devices, CDC-ACM, `g_serial`, translated from `drivers/usb/gadget`) | 5.17 | done, works on the phone. Left out: streams, isochronous endpoints, scatter lists, SuperSpeed, OTG, OS descriptors, configfs and sysfs files, the other functions |
+| USB gadget | `kernel::usb::gadget` (Kestrel's, shaped like Linux's C gadget API: controllers, endpoints, owned requests, gadget drivers) and `kestrel-usb-gadget` (composite devices, CDC-ACM, CDC-NCM with its network interface, `g_serial`, `g_cdc`, gadgets through configfs, translated from `drivers/usb/gadget`) | 5.17, 5.18 | done, works on the phone. Left out: streams, isochronous endpoints, scatter lists, SuperSpeed, OTG, OS descriptors, WebUSB, the other functions |
 | USB host stack, Type-C | Devices plugged into the phone, and its port's role | after 5.17 | later |
 | DRM/KMS | Display, and the GPU drivers (Nova, Tyr) | after 5.16 | later |
 
@@ -90,7 +90,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 
 | Driver | Linux source | Tier | State |
 | --- | --- | --- | --- |
-| DWC3 host mode, QMP USB PHY (SuperSpeed), more USB gadget functions (ECM) | `drivers/usb/dwc3/`, `drivers/phy/qualcomm/`, `drivers/usb/gadget/function/` | usable device | later |
+| DWC3 host mode, QMP USB PHY (SuperSpeed), more USB gadget functions (mass storage, HID) | `drivers/usb/dwc3/`, `drivers/phy/qualcomm/`, `drivers/usb/gadget/function/` | usable device | later |
 | USB Type-C role switching | `drivers/usb/typec/` | usable device | later |
 | Touch screen (Synaptics RMI4) | `drivers/input/rmi4/` | usable device | later |
 | Battery and charger (PMI8998) | `drivers/power/supply/qcom_*` | usable device | later |

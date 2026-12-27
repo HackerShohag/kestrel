@@ -330,7 +330,8 @@ D: drivers/nvmem/qfprom.c (Copyright (C) 2015 Srinivas Kandagatla).
 N: Felipe Balbi and David Brownell
 E: balbi@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget
-D: rust/kernel/src/usb/gadget.rs is translated in part from Linux 7.3.5's
+D: rust/kernel/src/usb/gadget.rs and gadget/class.rs are translated in
+D: part from Linux 7.3.5's
 D: drivers/usb/gadget/udc/core.c (Copyright (C) 2010 Texas Instruments) and
 D: epautoconf.c (Copyright (C) 2004 David Brownell), and
 D: drivers/usb/gadget/src/composite.rs from drivers/usb/gadget/composite.c
@@ -350,6 +351,26 @@ W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/driver
 D: drivers/usb/dwc3/src/dwc3_qcom.rs is translated in part from Linux
 D: 7.3.5's drivers/usb/dwc3/dwc3-qcom-legacy.c, Copyright (c) 2018, The
 D: Linux Foundation.
+
+N: David Brownell, Robert Schwebel, Benedikt Spranger, Nokia (Yauheni Kaliuta) and the other authors of Linux's Ethernet-over-USB gadgets
+E: yauheni.kaliuta@nokia.com
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget/function/f_ncm.c
+D: drivers/usb/gadget/src/u_ether.rs, f_ncm.rs and cdc2.rs are
+D: translated in part from Linux 7.3.5's
+D: drivers/usb/gadget/function/u_ether.c, function/f_ncm.c and
+D: legacy/cdc2.c. Copyright (C) 2003-2005, 2008 David Brownell;
+D: Copyright (C) 2003-2004 Robert Schwebel, Benedikt Spranger; Copyright
+D: (C) 2008, 2010 Nokia Corporation.
+
+N: Andrzej Pietrasiewicz and Sebastian Andrzej Siewior
+E: andrzejtp2010@gmail.com
+E: bigeasy@linutronix.de
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/gadget/configfs.c
+D: drivers/usb/gadget/src/configfs.rs is translated in part from Linux
+D: 7.3.5's drivers/usb/gadget/configfs.c, function/u_ether_configfs.h
+D: and the configfs parts of function/f_acm.c and function/f_ncm.c.
+D: Copyright (C) 2012 Samsung Electronics Co., Ltd.; Copyright (C) 2012
+D: Sebastian Andrzej Siewior.
 
 N: Al Borchers, David Brownell, Nokia, Samsung (Michal Nazarewicz) and the other authors of Linux's USB gadget serial driver
 E: alborchers@steinerpoint.com
