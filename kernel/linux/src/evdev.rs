@@ -104,6 +104,7 @@ struct Queue {
 pub struct EvdevFile {
     /// Which client it is, for the grab.
     id: u64,
+    key: usize,
     device: Arc<InputDevice>,
     queue: SpinLock<Queue>,
 }
@@ -247,9 +248,8 @@ impl input::Handler for Evdev {
             for value in frame {
                 queue.pass(*value, time);
             }
-        }
-        if !clients.is_empty() {
-            crate::poll::notify();
+            drop(queue);
+            crate::poll::notify_on(client.key);
         }
     }
 }
@@ -259,6 +259,7 @@ pub fn open(number: u32) -> Result<Arc<dyn File>> {
     let device = PRESENT.lock().get(&number).cloned().ok_or(Errno::ENODEV)?;
     let client = Arc::new(EvdevFile {
         id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
+        key: crate::poll::new_key(),
         device,
         queue: SpinLock::new(Queue {
             events: VecDeque::new(),
@@ -501,6 +502,10 @@ impl EvdevFile {
 }
 
 impl File for EvdevFile {
+    fn wait_key(&self) -> usize {
+        self.key
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         loop {
             match self.take(buffer) {
@@ -510,7 +515,7 @@ impl File for EvdevFile {
             if crate::family::interrupted() {
                 return Err(Errno::EINTR);
             }
-            crate::poll::wait_for_change(None, || {
+            crate::poll::wait_on(&[self.key], None, || {
                 self.readable() || !self.exists() || crate::family::interrupted()
             });
         }

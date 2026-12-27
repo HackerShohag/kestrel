@@ -68,13 +68,6 @@ struct Queued {
     rights: VecDeque<(u64, Rights)>,
 }
 
-/// A new wait key for a connection or a listener. Small numbers, so that
-/// they never equal the addresses other files use as theirs.
-fn new_key() -> usize {
-    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Bytes one way.
 struct Channel {
     data: SpinLock<Queued>,
@@ -237,7 +230,7 @@ impl Stream {
         (first, first_is): (Vec<u8>, Ucred),
         (second, second_is): (Vec<u8>, Ucred),
     ) -> (Stream, Stream) {
-        let key = new_key();
+        let key = poll::new_key();
         let (a_to_b, b_to_a) = (Channel::new(packets, key), Channel::new(packets, key));
         (
             Stream {
@@ -324,6 +317,9 @@ pub type Lookup<'a> = (&'a Vfs, &'a Credentials, &'a Arc<Location>);
 type Letter = (Vec<u8>, Name, Option<Rights>);
 
 struct Mailbox {
+    /// Its wait key: letters that come are announced under it, and what
+    /// changes for the senders (room, the end) to everybody.
+    key: usize,
     queue: SpinLock<VecDeque<Letter>>,
     /// `SHUT_RD`: reads find the end once the queue is empty.
     read_shut: AtomicBool,
@@ -334,6 +330,7 @@ struct Mailbox {
 impl Mailbox {
     fn new() -> Arc<Mailbox> {
         Arc::new(Mailbox {
+            key: poll::new_key(),
             queue: SpinLock::new(VecDeque::new()),
             read_shut: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -357,7 +354,7 @@ impl Mailbox {
         }
         queue.push_back((data.to_vec(), sender.clone(), rights.take()));
         drop(queue);
-        poll::notify();
+        poll::notify_on(self.key);
         Ok(data.len())
     }
 
@@ -482,6 +479,7 @@ impl Datagram {
             }
         };
         wait(
+            mailbox.key,
             !nonblocking,
             || mailbox.has_room() || mailbox.gone.load(Ordering::Acquire),
             || mailbox.put(data, &sender, &mut rights),
@@ -493,6 +491,7 @@ impl Datagram {
     fn recv(&self, buffer: &mut [u8], nonblocking: bool) -> Result<Received> {
         let mailbox = &self.mailbox;
         wait(
+            mailbox.key,
             !nonblocking,
             || mailbox.readable(),
             || {
@@ -560,7 +559,12 @@ impl Drop for Datagram {
 /// A socket's address: a path, or `\0` and an abstract name.
 pub type Name = Vec<u8>;
 
-fn wait<T>(block: bool, ready: impl Fn() -> bool, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+fn wait<T>(
+    key: usize,
+    block: bool,
+    ready: impl Fn() -> bool,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
     loop {
         match op() {
             Err(Errno::EAGAIN) if block => {}
@@ -569,7 +573,7 @@ fn wait<T>(block: bool, ready: impl Fn() -> bool, mut op: impl FnMut() -> Result
         if family::interrupted() {
             return Err(Errno::EINTR);
         }
-        poll::wait_for_change(None, || ready() || family::interrupted());
+        poll::wait_on(&[key], None, || ready() || family::interrupted());
     }
 }
 
@@ -727,7 +731,7 @@ impl UnixSocket {
             _ => return Err(Errno::EINVAL),
         };
         let listener = Arc::new(Listener {
-            key: new_key(),
+            key: poll::new_key(),
             backlog: backlog.clamp(1, 4096),
             packets: self.packets,
             queue: SpinLock::new(VecDeque::new()),
@@ -760,6 +764,7 @@ impl UnixSocket {
         }
         let listener = self.listener()?;
         let stream = wait(
+            listener.key,
             !nonblocking,
             || !listener.queue.lock().is_empty(),
             || listener.queue.lock().pop_front().ok_or(Errno::EAGAIN),
@@ -941,6 +946,7 @@ impl UnixSocket {
         let mut sent = 0;
         loop {
             let step = wait(
+                self.wait_key(),
                 !nonblocking,
                 || {
                     self.with_stream(|stream| Ok(stream.outbound.fits(data.len() - sent)))
@@ -976,6 +982,7 @@ impl UnixSocket {
             return datagram.recv(buffer, nonblocking);
         }
         wait(
+            self.wait_key(),
             !nonblocking,
             || {
                 self.with_stream(|stream| Ok(stream.inbound.readable()))
@@ -1010,8 +1017,8 @@ impl Drop for UnixSocket {
 
 impl File for UnixSocket {
     fn wait_key(&self) -> usize {
-        if self.datagram.is_some() {
-            return 0;
+        if let Some(datagram) = &self.datagram {
+            return datagram.mailbox.key;
         }
         match &*self.state.lock() {
             State::Connected(stream) => stream.inbound.key,

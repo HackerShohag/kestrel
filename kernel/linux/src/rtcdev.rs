@@ -44,13 +44,17 @@ pub fn init() {
 
 /// An open `/dev/rtcN`.
 pub struct RtcFile {
+    key: usize,
     clock: Arc<RtcDevice>,
 }
 
 /// Open `/dev/rtc<minor>`.
 pub fn open(minor: u32) -> Result<alloc::sync::Arc<dyn File>> {
     let clock = kernel::rtc::get(minor as usize).ok_or(Errno::ENXIO)?;
-    Ok(alloc::sync::Arc::new(RtcFile { clock }))
+    Ok(alloc::sync::Arc::new(RtcFile {
+        key: crate::poll::new_key(),
+        clock,
+    }))
 }
 
 /// Linux's error number for a driver's error.
@@ -195,6 +199,10 @@ impl RtcFile {
 }
 
 impl File for RtcFile {
+    fn wait_key(&self) -> usize {
+        self.key
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         loop {
             match self.take(buffer) {
@@ -204,7 +212,7 @@ impl File for RtcFile {
             if crate::family::interrupted() {
                 return Err(Errno::EINTR);
             }
-            crate::poll::wait_for_change(None, || {
+            crate::poll::wait_on(&[self.key], None, || {
                 self.clock.has_events() || crate::family::interrupted()
             });
         }

@@ -309,7 +309,8 @@ impl Kq {
             })
             .collect();
         let timeout = next.map(|deadline| deadline.saturating_sub(now));
-        poll::wait_for_change(timeout, || {
+        let keys: Vec<usize> = watched.iter().map(|(file, _)| file.wait_key()).collect();
+        poll::wait_on(&keys, timeout, || {
             family::interrupted()
                 || watched.iter().any(|(file, reading)| {
                     let ready = file.readiness();

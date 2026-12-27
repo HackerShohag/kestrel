@@ -100,10 +100,11 @@ pub trait File: Send + Sync {
         }
     }
 
-    /// What the file announces its readiness changes under
-    /// ([`crate::poll::notify_on`]), so that a wait on it is woken by its
-    /// changes only; 0, the default, for a file that announces with
-    /// [`crate::poll::notify`].
+    /// The number under which the file announces changes of its readiness
+    /// ([`crate::poll::notify_on`]), so that a wait on it is woken by those
+    /// only, and by the plain [`crate::poll::notify`]. Every file that can
+    /// make a program wait should have one; 0, the default, has the waiter
+    /// look again at every change of any file.
     fn wait_key(&self) -> usize {
         0
     }
@@ -507,6 +508,10 @@ impl File for Console {
 
     fn terminal(&self) -> Option<&'static crate::console::Terminal> {
         Some(crate::console::console())
+    }
+
+    fn wait_key(&self) -> usize {
+        crate::console::console().key()
     }
 
     fn readiness(&self) -> Readiness {

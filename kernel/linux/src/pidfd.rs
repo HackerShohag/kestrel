@@ -21,6 +21,11 @@ pub struct PidFd {
 }
 
 impl File for PidFd {
+    /// Where the process is. Its end is announced to everybody.
+    fn wait_key(&self) -> usize {
+        Arc::as_ptr(&self.process) as usize
+    }
+
     fn readiness(&self) -> Readiness {
         Readiness {
             readable: self.process.is_zombie(),

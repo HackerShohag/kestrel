@@ -39,8 +39,10 @@ fn anonymous(file: *const u8) -> Metadata {
     }
 }
 
-/// Wait, while `try_once` says `EAGAIN`, for a change (or `deadline`).
+/// Wait, while `try_once` says `EAGAIN`, for a change of the file with wait
+/// key `key` (or `deadline`).
 fn wait_for<T>(
+    key: usize,
     deadline: impl Fn() -> Option<Duration>,
     ready: impl Fn() -> bool,
     mut try_once: impl FnMut() -> Result<T>,
@@ -54,13 +56,14 @@ fn wait_for<T>(
             return Err(Errno::EINTR);
         }
         let timeout = deadline().map(|deadline| deadline.saturating_sub(time::now()));
-        poll::wait_for_change(timeout, || ready() || family::interrupted());
+        poll::wait_on(&[key], timeout, || ready() || family::interrupted());
     }
 }
 
 /// `eventfd`: a 64-bit counter. Reading takes it (or, as a semaphore, one
 /// of it); writing adds.
 pub struct EventFd {
+    key: usize,
     counter: SpinLock<u64>,
     semaphore: bool,
 }
@@ -70,6 +73,7 @@ const COUNTER_MAX: u64 = u64::MAX - 1;
 impl EventFd {
     pub fn new(initial: u64, semaphore: bool) -> EventFd {
         EventFd {
+            key: poll::new_key(),
             counter: SpinLock::new(initial),
             semaphore,
         }
@@ -87,7 +91,7 @@ impl EventFd {
         *counter -= value;
         drop(counter);
         buffer[..8].copy_from_slice(&value.to_le_bytes());
-        poll::notify();
+        poll::notify_on(self.key);
         Ok(8)
     }
 
@@ -99,7 +103,7 @@ impl EventFd {
             *counter += 1;
         }
         drop(counter);
-        poll::notify();
+        poll::notify_on(self.key);
     }
 
     fn add(&self, data: &[u8]) -> Result<usize> {
@@ -118,7 +122,7 @@ impl EventFd {
         }
         *counter += value;
         drop(counter);
-        poll::notify();
+        poll::notify_on(self.key);
         Ok(8)
     }
 }
@@ -129,7 +133,12 @@ impl File for EventFd {
     }
 
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        wait_for(|| None, || *self.counter.lock() > 0, || self.take(buffer))
+        wait_for(
+            self.key,
+            || None,
+            || *self.counter.lock() > 0,
+            || self.take(buffer),
+        )
     }
 
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
@@ -138,6 +147,7 @@ impl File for EventFd {
 
     fn write(&self, data: &[u8]) -> Result<usize> {
         wait_for(
+            self.key,
             || None,
             || *self.counter.lock() < COUNTER_MAX,
             || self.add(data),
@@ -146,6 +156,10 @@ impl File for EventFd {
 
     fn try_write(&self, data: &[u8]) -> Result<usize> {
         self.add(data)
+    }
+
+    fn wait_key(&self) -> usize {
+        self.key
     }
 
     fn readiness(&self) -> Readiness {
@@ -170,6 +184,7 @@ impl File for EventFd {
 /// thread's and its process's), as `signalfd_siginfo` records. As on
 /// Linux, it is the reader's signals, whoever made the file.
 pub struct SignalFd {
+    key: usize,
     mask: SpinLock<u64>,
 }
 
@@ -179,6 +194,7 @@ const SIGNALFD_INFO: usize = 128;
 impl SignalFd {
     pub fn new(mask: u64) -> SignalFd {
         SignalFd {
+            key: poll::new_key(),
             mask: SpinLock::new(mask & !signal::UNBLOCKABLE),
         }
     }
@@ -235,11 +251,15 @@ impl SignalFd {
 
 impl File for SignalFd {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
-        wait_for(|| None, || self.ready(), || self.take(buffer))
+        wait_for(self.key, || None, || self.ready(), || self.take(buffer))
     }
 
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.take(buffer)
+    }
+
+    fn wait_key(&self) -> usize {
+        self.key
     }
 
     fn readiness(&self) -> Readiness {
@@ -298,6 +318,7 @@ impl Timer {
 /// `timerfd`: reading returns how often the timer expired since the last
 /// read, waiting for the first.
 pub struct TimerFd {
+    key: usize,
     timer: SpinLock<Timer>,
     /// Absolute settings are points in the timer's clock's time; the
     /// kernel keeps them on its monotonic clock, `shift` nanoseconds
@@ -308,6 +329,7 @@ pub struct TimerFd {
 impl TimerFd {
     pub fn new(shift: i64) -> TimerFd {
         TimerFd {
+            key: poll::new_key(),
             timer: SpinLock::new(Timer::default()),
             shift,
         }
@@ -334,7 +356,7 @@ impl TimerFd {
             interval,
             expired: 0,
         };
-        poll::notify();
+        poll::notify_on(self.key);
         old
     }
 
@@ -369,6 +391,7 @@ impl TimerFd {
 impl File for TimerFd {
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         wait_for(
+            self.key,
             || self.deadline(),
             || self.readiness().readable,
             || self.take(buffer),
@@ -377,6 +400,10 @@ impl File for TimerFd {
 
     fn try_read(&self, buffer: &mut [u8]) -> Result<usize> {
         self.take(buffer)
+    }
+
+    fn wait_key(&self) -> usize {
+        self.key
     }
 
     fn readiness(&self) -> Readiness {

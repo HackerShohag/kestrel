@@ -371,6 +371,11 @@ impl MessageQueue {
 }
 
 impl File for MessageQueue {
+    /// Where the queue is. Its changes are announced to everybody.
+    fn wait_key(&self) -> usize {
+        Arc::as_ptr(&self.queue) as usize
+    }
+
     /// Linux's line about the queue: bytes in it and who is told.
     fn read(&self, buffer: &mut [u8]) -> Result<usize> {
         let bytes: usize = self

@@ -221,7 +221,7 @@ impl Pipe {
     }
 
     /// The wait key of both ends: where the pipe is.
-    fn key(&self) -> usize {
+    pub fn key(&self) -> usize {
         self as *const Pipe as usize
     }
 

@@ -9,16 +9,17 @@
 //! [`notify_on`] when its readiness changes; a poll re-checks its files
 //! then.
 //!
-//! A file with a wait key ([`File::wait_key`]: pipes, Unix connections)
-//! announces its changes under that key, and a wait on files that all
-//! have keys is woken only by changes under them. Waits on anything else
-//! (a file without a key, a condition that is not about files) are woken
-//! by every change, keyed or not, so a file without a key or a caller of
-//! plain [`notify`] is never missed by anyone.
+//! A file that can make a program wait has a key ([`File::wait_key`]), and
+//! a wait on such files is woken only by changes announced under their
+//! keys, and by plain [`notify`]. So a file that changes for every packet
+//! or byte announces under its key, and one that changes rarely may leave
+//! it at `notify`. Waits on anything else (an epoll instance in a poll, a
+//! condition that is not about files) are woken by every change.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use kestrel_core::sync::SpinLock;
@@ -29,6 +30,14 @@ use kestrel_vfs::{Errno, Result};
 
 use crate::family;
 use crate::file::{File, FileTable};
+
+/// A new wait key. Odd: sockets have even ones (`kestrel_net`). A pipe's is
+/// its address, which one of these could equal after a very long time; then
+/// somebody is woken for nothing, which is all that can happen.
+pub fn new_key() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(2, Ordering::Relaxed)
+}
 
 /// Waits that see every change.
 static CHANGED: WaitQueue = WaitQueue::new();

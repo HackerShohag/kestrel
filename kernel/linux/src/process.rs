@@ -2350,7 +2350,7 @@ impl Process {
                         {
                             let socket = socket.socket();
                             if socket.shutdown(true).is_ok() {
-                                poll::wait_for_change(Some(time), || {
+                                poll::wait_on(&[socket.key()], Some(time), || {
                                     !socket.closing() || family::interrupted()
                                 });
                             }
@@ -6598,7 +6598,7 @@ impl Process {
             if nonblocking {
                 return Err(Errno::EAGAIN);
             }
-            poll::wait_for_change(None, || {
+            poll::wait_on(&[source.key()], None, || {
                 !source.is_empty() || source.ended() || family::interrupted()
             });
             if source.is_empty() {
@@ -6650,7 +6650,9 @@ impl Process {
                 // Waiting only while the pipe is full, as Linux does: what
                 // fits goes, and the caller comes back for the rest.
                 if !nonblocking && done == 0 && pipe.room() == 0 {
-                    poll::wait_for_change(None, || pipe.room() > 0 || family::interrupted());
+                    poll::wait_on(&[pipe.key()], None, || {
+                        pipe.room() > 0 || family::interrupted()
+                    });
                 }
                 if pipe.room() == 0 && done > 0 {
                     break;

@@ -212,7 +212,8 @@ pub fn open(minor: u32) -> Result<Arc<dyn File>> {
     }))
     .map_err(|error| Errno((-error.to_errno()) as u16))?;
     // Room to write wakes pollers too, not only blocked writers.
-    port.set_room_notify(Some(Arc::new(crate::poll::notify)));
+    let key = terminal.key();
+    port.set_room_notify(Some(Arc::new(move || crate::poll::notify_on(key))));
     Ok(Arc::new(SerialFile { tty, port }))
 }
 
@@ -319,6 +320,10 @@ impl File for SerialFile {
 
     fn serial(&self) -> Option<&SerialFile> {
         Some(self)
+    }
+
+    fn wait_key(&self) -> usize {
+        self.tty.terminal.key()
     }
 
     fn readiness(&self) -> Readiness {

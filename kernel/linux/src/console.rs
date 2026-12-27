@@ -30,6 +30,8 @@ pub trait TerminalDevice: Send + Sync {
 
 /// A terminal: its line discipline and the readers waiting for input.
 pub struct Terminal {
+    /// The wait key of the files that are this terminal.
+    key: usize,
     discipline: SpinLock<LineDiscipline>,
     readable: WaitQueue,
     /// The foreground process group: where typed signals go. 0 is none.
@@ -46,6 +48,7 @@ static CONSOLE: Once<Terminal> = Once::new();
 /// The console's terminal.
 pub fn console() -> &'static Terminal {
     CONSOLE.call_once(|| Terminal {
+        key: crate::poll::new_key(),
         discipline: SpinLock::new(LineDiscipline::default()),
         readable: WaitQueue::new(),
         foreground: AtomicU32::new(0),
@@ -81,6 +84,7 @@ impl Terminal {
         discipline.set(termios);
         Terminal {
             discipline: SpinLock::new(discipline),
+            key: crate::poll::new_key(),
             readable: WaitQueue::new(),
             foreground: AtomicU32::new(0),
             session: AtomicU32::new(0),
@@ -108,7 +112,7 @@ impl Terminal {
             }
         }
         self.readable.wake_all();
-        crate::poll::notify();
+        crate::poll::notify_on(self.key);
         if let Some(group) = self.foreground() {
             for signal in signals {
                 family::signal_group(group, signal);
@@ -136,6 +140,11 @@ impl Terminal {
     pub fn read_timeout(&self, buffer: &mut [u8], timeout: Duration) -> Option<usize> {
         self.readable
             .wait_until_timeout(timeout, || self.discipline.lock().read(buffer))
+    }
+
+    /// The wait key of the files that are this terminal.
+    pub fn key(&self) -> usize {
+        self.key
     }
 
     /// The foreground process group, if one was set.
@@ -198,6 +207,6 @@ impl Terminal {
             device.set_termios(&termios);
         }
         self.readable.wake_all();
-        crate::poll::notify();
+        crate::poll::notify_on(self.key);
     }
 }

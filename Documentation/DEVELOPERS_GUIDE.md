@@ -767,7 +767,7 @@ Runs unmodified static Linux programs, in safe Rust. A `Process` is one thread; 
 | `family` | The process table: `Shared` (what other processes see of one: parent, children, group, session, pending and blocked signals), `wait`, `kill`, `signal_group` |
 | `signal` | Signal numbers, default actions, `struct sigaction` (host tests) |
 | `pipe` | Pipes: a 64 KiB buffer between a reading and a writing end |
-| `poll` | `poll`, `ppoll` and the waits of `select` and `epoll`. Files report their `readiness` and announce changes with `poll::notify`, or `poll::notify_on` under their `File::wait_key` (pipes, Unix connections), which wakes only the waits on them |
+| `poll` | `poll`, `ppoll` and the waits of `select` and `epoll`. Files report their `readiness` and announce changes with `poll::notify`, or `poll::notify_on` under their `File::wait_key`, which wakes only the waits on them (and those on something without a key, such as an epoll instance). A new kind of file that can make a program wait needs a key: without one, whoever polls it is woken by every packet and every typed byte |
 | `kq` | The format of `kq` queues: header, submissions, completions, operations (host tests) |
 | `ring` | `kq` queues: `kq_setup`, `kq_enter`, operations kept while their file would make them wait |
 | `futex` | `futex`: waiters keyed by their process's memory and the word's address, or by the frame for a shared mapping |
