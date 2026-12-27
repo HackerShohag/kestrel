@@ -228,7 +228,7 @@ pub(super) fn home() -> Arc<Stack> {
     HOME.get_or_init(|| {
         let hooks = Hooks {
             now,
-            changed: nothing,
+            changed: |_| {},
             timer_armed: nothing,
         };
         let stack = Stack::new(1, hooks);

@@ -254,7 +254,7 @@ mod tests {
             1,
             Hooks {
                 now,
-                changed: nothing,
+                changed: |_| {},
                 timer_armed: nothing,
             },
         );
@@ -414,7 +414,7 @@ mod tests {
                     1,
                     Hooks {
                         now: || Duration::ZERO,
-                        changed: || {},
+                        changed: |_| {},
                         timer_armed: || {}
                     }
                 ),

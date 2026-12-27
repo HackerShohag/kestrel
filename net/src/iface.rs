@@ -524,7 +524,14 @@ impl Interface {
 
     /// Frames for `packet` to `next_hop`, or nothing while its address is
     /// asked for (then the packet waits, and the request is among them).
-    fn resolve(&self, next_hop: [u8; 4], packet: Vec<u8>, now: Duration) -> Vec<Vec<u8>> {
+    /// `due` is when to ask again, if this was the first time.
+    fn resolve(
+        &self,
+        next_hop: [u8; 4],
+        packet: Vec<u8>,
+        now: Duration,
+        due: &mut Option<Duration>,
+    ) -> Vec<Vec<u8>> {
         if self.is_broadcast(next_hop) {
             return alloc::vec![self.frame(BROADCAST, &packet)];
         }
@@ -550,6 +557,7 @@ impl Interface {
                     },
                 );
                 drop(neighbours);
+                *due = Some(now + ARP_INTERVAL);
                 self.arp(ARP_REQUEST, [0; 6], next_hop)
                     .into_iter()
                     .collect()
@@ -758,7 +766,7 @@ impl Stack {
         if removed {
             self.routes.lock().retain(|route| route.interface != index);
             self.taps.went_down(index, true);
-            (self.hooks.changed)();
+            self.tell(0);
         }
     }
 
@@ -850,7 +858,7 @@ impl Stack {
             });
         }
         drop(routes);
-        (self.hooks.changed)();
+        self.tell(0);
     }
 
     /// Add `route`. Its gateway must be on a subnet of its interface.
@@ -1081,9 +1089,11 @@ impl Stack {
                     ..
                 }) => {
                     let mut frames = Vec::new();
+                    let mut due = None;
                     for piece in fragment(packet, interface.mtu()) {
-                        frames.extend(interface.resolve(next_hop, piece, now));
+                        frames.extend(interface.resolve(next_hop, piece, now, &mut due));
                     }
+                    self.arm(due);
                     out.push((interface, frames));
                 }
                 None => {}
@@ -1129,7 +1139,6 @@ impl Stack {
                 interface.stats.rx_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        (self.hooks.changed)();
     }
 
     /// Run the neighbour tables' timers; returns when to run them next.

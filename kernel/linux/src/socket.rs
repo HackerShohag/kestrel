@@ -6,8 +6,8 @@
 //! stack leaves to its caller.
 //!
 //! The stack's operations never wait. Here a blocking call tries, and
-//! while the answer is `EAGAIN` waits for the stack to report a change
-//! (through `poll::notify`) or for a signal. A non-blocking descriptor or
+//! while the answer is `EAGAIN` waits for the stack to report a change of
+//! this socket (`poll::notify_on` its key) or for a signal. A non-blocking descriptor or
 //! `MSG_DONTWAIT` tries once. TCP's timers run on a kernel task that
 //! sleeps until the earliest deadline, and not at all while there is none.
 
@@ -41,8 +41,8 @@ fn now() -> Duration {
     time::now()
 }
 
-fn changed() {
-    poll::notify();
+fn changed(key: usize) {
+    poll::notify_on(key);
 }
 
 fn timer_armed() {
@@ -67,7 +67,10 @@ fn make_stack() -> Arc<Stack> {
             let Some(stack) = timers.upgrade() else {
                 return;
             };
-            let next = stack.run_timers();
+            let next = match stack.timers_due() {
+                Some(due) if due > time::now() => Some(due),
+                _ => stack.run_timers(),
+            };
             drop(stack);
             let armed = || (ARMS.load(Ordering::Acquire) != seen).then_some(());
             // Without a deadline, now and then to see whether the stack
@@ -104,8 +107,13 @@ pub fn new_stack() -> Arc<Stack> {
 }
 
 /// Try `op`; while it would wait and `block` says to, wait until `ready`
-/// (or a signal) and try again.
-fn wait<T>(block: bool, ready: impl Fn() -> bool, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+/// (or a signal) and try again. `key` is the socket's.
+fn wait<T>(
+    key: usize,
+    block: bool,
+    ready: impl Fn() -> bool,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
     loop {
         match op() {
             Err(Errno::EAGAIN) if block => {}
@@ -114,7 +122,7 @@ fn wait<T>(block: bool, ready: impl Fn() -> bool, mut op: impl FnMut() -> Result
         if family::interrupted() {
             return Err(Errno::EINTR);
         }
-        poll::wait_for_change(None, || ready() || family::interrupted());
+        poll::wait_on(&[key], None, || ready() || family::interrupted());
     }
 }
 
@@ -149,13 +157,19 @@ impl SocketFile {
     }
 
     pub fn accept(&self, nonblocking: bool) -> Result<(SocketFile, Endpoint)> {
-        wait(!nonblocking, || self.readable(), || self.socket.accept())
-            .map(|(socket, peer)| (SocketFile { socket }, peer))
+        wait(
+            self.socket.key(),
+            !nonblocking,
+            || self.readable(),
+            || self.socket.accept(),
+        )
+        .map(|(socket, peer)| (SocketFile { socket }, peer))
     }
 
     pub fn connect(&self, peer: Endpoint, nonblocking: bool) -> Result<()> {
         match self.socket.connect(peer) {
             Err(Errno::EINPROGRESS) if !nonblocking => wait(
+                self.socket.key(),
                 true,
                 || self.socket.connect_status().is_some(),
                 || self.socket.connect_status().unwrap_or(Err(Errno::EAGAIN)),
@@ -178,6 +192,7 @@ impl SocketFile {
         let mut sent = 0;
         let result = loop {
             let step = wait(
+                self.socket.key(),
                 !nonblocking,
                 || self.writable(),
                 || self.socket.send_to(&data[sent..], peer, more),
@@ -216,6 +231,7 @@ impl SocketFile {
     ) -> Result<(usize, Option<Endpoint>)> {
         let datagram = !self.socket.kind().is_stream();
         wait(
+            self.socket.key(),
             !nonblocking,
             || self.readable(),
             || {
@@ -246,6 +262,10 @@ impl File for SocketFile {
 
     fn try_write(&self, data: &[u8]) -> Result<usize> {
         self.send(data, None, false, true, false)
+    }
+
+    fn wait_key(&self) -> usize {
+        self.socket.key()
     }
 
     fn readiness(&self) -> Readiness {
@@ -337,6 +357,7 @@ impl PacketFile {
 
     pub fn recv(&self, buffer: &mut [u8], nonblocking: bool, peek: bool) -> Result<Received> {
         wait(
+            self.socket.key(),
             !nonblocking,
             || self.socket.readiness().readable,
             || self.socket.recv(buffer, peek),
@@ -380,6 +401,10 @@ impl File for PacketFile {
 
     fn try_write(&self, data: &[u8]) -> Result<usize> {
         self.send(data, None)
+    }
+
+    fn wait_key(&self) -> usize {
+        self.socket.key()
     }
 
     fn readiness(&self) -> Readiness {

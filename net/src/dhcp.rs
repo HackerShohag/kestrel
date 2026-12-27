@@ -306,7 +306,7 @@ mod tests {
             1,
             Hooks {
                 now: || Duration::ZERO,
-                changed: || {},
+                changed: |_| {},
                 timer_armed: || {},
             },
         );

@@ -42,6 +42,7 @@ const RAW_QUEUE: usize = 256;
 /// A raw socket's place in the stack.
 pub(crate) struct Raw {
     pub(crate) id: u32,
+    pub(crate) key: usize,
     pub(crate) family: Family,
     pub(crate) protocol: u8,
     /// The address it is bound to (only packets for it come, unless it is
@@ -149,6 +150,7 @@ impl Stack {
         };
         let raw = Arc::new(Raw {
             id,
+            key: crate::new_key(),
             family,
             protocol,
             filter: SpinLock::new((any, None)),
@@ -180,6 +182,8 @@ impl Stack {
             if queue.len() < RAW_QUEUE {
                 queue.push_back((ip.source, data));
             }
+            drop(queue);
+            self.tell(raw.key);
         }
     }
 
@@ -222,6 +226,7 @@ impl Stack {
             };
             for socket in takers(&self.ping, ident, &from, &ip.destination, device, false) {
                 socket.deliver(from, message.clone());
+                self.tell(socket.key);
             }
         }
         Vec::new()

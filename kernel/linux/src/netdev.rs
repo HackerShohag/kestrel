@@ -647,7 +647,7 @@ mod tests {
             1,
             kestrel_net::Hooks {
                 now,
-                changed: nothing,
+                changed: |_| {},
                 timer_armed: nothing,
             },
         );

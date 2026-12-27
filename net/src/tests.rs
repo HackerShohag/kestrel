@@ -5,10 +5,14 @@
 //! Host tests of the stack over loopback, on a clock the test moves.
 
 use super::*;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 std::thread_local! {
     static CLOCK: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    /// The keys announced since the test last looked.
+    static TOLD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// How often the timers were asked to run earlier, likewise.
+    static ARMED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn now() -> Duration {
@@ -20,15 +24,22 @@ fn advance(by: Duration) {
 }
 
 fn stack() -> Arc<Stack> {
-    fn nothing() {}
     Stack::new(
         4,
         Hooks {
             now,
-            changed: nothing,
-            timer_armed: nothing,
+            changed: |key| TOLD.with(|told| told.borrow_mut().push(key)),
+            timer_armed: || ARMED.with(|armed| armed.set(armed.get() + 1)),
         },
     )
+}
+
+fn told() -> Vec<usize> {
+    TOLD.with(RefCell::take)
+}
+
+fn armed() -> usize {
+    ARMED.with(Cell::take)
 }
 
 fn at(port: u16) -> Endpoint {
@@ -809,4 +820,153 @@ fn udp_sockets_share_a_port_when_no_packet_is_for_both() {
     bind(other, Family::V4, false, true).unwrap();
     drop((one, two, six));
     bind(ANY, Family::V6, false, false).unwrap();
+}
+
+#[test]
+fn a_change_is_announced_to_those_it_concerns() {
+    let stack = stack();
+    let server = listening(&stack, 9000, 8);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    let (a, b) = (
+        Socket::new(stack.clone(), Family::V4, Kind::Datagram),
+        Socket::new(stack.clone(), Family::V4, Kind::Datagram),
+    );
+    a.bind(at(9001)).unwrap();
+    b.bind(at(9002)).unwrap();
+    told();
+    client.connect(at(9000)).unwrap();
+    let keys = told();
+    assert!(keys.contains(&server.key()) && keys.contains(&client.key()));
+    let (accepted, _) = server.accept().unwrap();
+    told();
+
+    client.send(b"hello").unwrap();
+    let keys = told();
+    assert!(keys.contains(&accepted.key()));
+    let concerned = [client.key(), accepted.key()];
+    assert!(keys.iter().all(|key| concerned.contains(key)), "{keys:?}");
+
+    a.send_to(b"hello", Some(at(9002)), false).unwrap();
+    assert_eq!(told(), [b.key()]);
+
+    // The other end closes.
+    drop(accepted);
+    assert!(told().contains(&client.key()));
+    assert!(client.readiness().readable);
+}
+
+/// Sockets doing one thing after another, in no particular order. Whatever
+/// becomes ready has to be announced under its socket's key, or whoever
+/// waits for it waits for ever; and whatever is due before the timers run
+/// next has to be said.
+#[test]
+fn nothing_becomes_ready_or_due_unannounced() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for _ in 0..20 {
+        let stack = stack();
+        let server = listening(&stack, 9100, 4);
+        let mut sockets = alloc::vec![server];
+        for index in 0..2 {
+            let socket = Socket::new(stack.clone(), Family::V4, Kind::Datagram);
+            socket.bind(at(9200 + index)).unwrap();
+            sockets.push(socket);
+        }
+        stack.run_timers();
+        let data = alloc::vec![7u8; 40_000];
+        let mut buffer = alloc::vec![0u8; 50_000];
+        for _ in 0..500 {
+            let ready = |socket: &Socket| {
+                let ready = socket.readiness();
+                [ready.readable, ready.writable, ready.hangup]
+            };
+            let before: Vec<_> = sockets.iter().map(|s| (s.key(), ready(s))).collect();
+            told();
+            armed();
+            let ran = stack.timers_due();
+            let mut timers = false;
+            let which = random(sockets.len());
+            let len = 1 + random(data.len());
+            match random(8) {
+                0 if sockets.len() < 12 => {
+                    let socket = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+                    let _ = socket.connect(at(9100));
+                    sockets.push(socket);
+                }
+                1 => {
+                    if let Ok((socket, _)) = sockets[0].accept() {
+                        sockets.push(socket);
+                    }
+                }
+                2 if which > 2 => drop(sockets.swap_remove(which)),
+                3 if which > 2 => drop(sockets[which].shutdown(true)),
+                4 => {
+                    let _ = sockets[1].send_to(&data[..len.min(9000)], Some(at(9201)), false);
+                }
+                5 => {
+                    let _ = sockets[which].recv(&mut buffer[..len], false);
+                }
+                6 => {
+                    advance(Duration::from_millis(random(300) as u64));
+                    stack.run_timers();
+                    timers = true;
+                }
+                _ if which > 2 => drop(sockets[which].send(&data[..len])),
+                _ => {}
+            }
+            let keys = told();
+            for socket in &sockets {
+                let Some((key, before)) = before.iter().find(|(key, _)| *key == socket.key())
+                else {
+                    continue;
+                };
+                let rose = ready(socket)
+                    .iter()
+                    .zip(before)
+                    .any(|(now, before)| *now && !before);
+                assert!(!rose || keys.contains(key), "{key}: {keys:?}");
+            }
+            let due = stack
+                .shards
+                .iter()
+                .flat_map(|shard| shard.lock().values().cloned().collect::<Vec<_>>())
+                .filter_map(|connection| connection.tcb.lock().deadline())
+                .min();
+            let runs = stack.timers_due();
+            if let Some(due) = due {
+                assert!(runs.is_some_and(|runs| runs <= due), "{due:?}, {runs:?}");
+            }
+            if runs.unwrap_or(Duration::MAX) < ran.unwrap_or(Duration::MAX) && !timers {
+                assert!(armed() > 0, "due at {due:?}, nobody was told");
+            }
+        }
+    }
+}
+
+#[test]
+fn packets_do_not_wake_the_timers() {
+    let stack = stack();
+    let server = listening(&stack, 9300, 1);
+    let client = Socket::new(stack.clone(), Family::V4, Kind::Stream);
+    client.connect(at(9300)).unwrap();
+    let (accepted, _) = server.accept().unwrap();
+    stack.run_timers();
+    armed();
+    let (mut wakes, mut runs) = (0, 0);
+    for _ in 0..1000 {
+        client.send(&[1; 1000]).unwrap();
+        read_all(&accepted, 1000);
+        advance(Duration::from_micros(10));
+        wakes += armed();
+        if stack.timers_due().is_some_and(|due| due <= now()) {
+            stack.run_timers();
+            runs += 1;
+        }
+    }
+    assert!(wakes + runs < 20, "{wakes} wakes, {runs} runs in 10 ms");
 }

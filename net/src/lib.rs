@@ -180,11 +180,20 @@ impl Accepts {
 pub struct Hooks {
     /// The time, for timers.
     pub now: fn() -> Duration,
-    /// Some socket's readiness may have changed: waiters look again.
-    pub changed: fn(),
-    /// A timer may have been armed: whoever runs
-    /// [`Stack::run_timers`] looks again.
+    /// The readiness of the socket with this key ([`Socket::key`],
+    /// [`packet::PacketSocket::key`]) may have changed, or, with key 0, of
+    /// any: waiters look again.
+    pub changed: fn(usize),
+    /// [`Stack::timers_due`] is earlier now: whoever runs the timers then
+    /// looks at it again.
     pub timer_armed: fn(),
+}
+
+/// A key for a socket, by which those who wait for it hear of its changes.
+/// Even, and never 0.
+fn new_key() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(2);
+    NEXT.fetch_add(2, Ordering::Relaxed)
 }
 
 /// Local address and port, remote address and port.
@@ -210,6 +219,9 @@ type TakenOver = (Arc<Connection>, u32);
 
 struct Connection {
     quad: Quad,
+    /// Its socket's: that of the one that connected, or, for one that is
+    /// accepted, of the socket `accept` makes for it.
+    key: usize,
     tcb: SpinLock<Tcb>,
     /// The listener whose accept queue it joins once established.
     listener: SpinLock<Option<Weak<Listener>>>,
@@ -242,6 +254,7 @@ fn conflicts(reuse: bool, other: &Claim) -> bool {
 
 struct Listener {
     port: u16,
+    key: usize,
     claim: u64,
     reuse: bool,
     /// The options its connections start with.
@@ -259,6 +272,7 @@ struct Listener {
 
 struct Udp {
     local: Endpoint,
+    key: usize,
     accepts: Accepts,
     /// Datagrams, and what they take of the buffer.
     queue: SpinLock<(Datagrams, usize)>,
@@ -335,6 +349,11 @@ pub struct Stack {
     next_raw: AtomicU32,
     /// Packet sockets.
     taps: Arc<packet::Taps>,
+    /// When [`Stack::run_timers`] is to run next, in nanoseconds;
+    /// `u64::MAX` if nothing is due. What asked for it may be over by then
+    /// (most of what TCP sends is acknowledged in time): it stays, so that
+    /// a stream of packets does not move it for each one.
+    timers_due: AtomicU64,
     /// Whether loopback is up: a stack made for a new network namespace
     /// starts with it down, as on Linux, and reaches nothing then.
     up: AtomicBool,
@@ -373,6 +392,7 @@ impl Stack {
             routes: SpinLock::new(Vec::new()),
             tcp_ports: SpinLock::new(BTreeMap::new()),
             next_claim: AtomicU64::new(1),
+            timers_due: AtomicU64::new(u64::MAX),
             reassembly: SpinLock::new(reassembly::Reassembly::new()),
             next_port: AtomicU32::new(u32::from(*EPHEMERAL.start())),
             port_range: AtomicU32::new(
@@ -566,8 +586,31 @@ impl Stack {
         }
     }
 
-    /// The packets for what `connection` sends.
+    /// Something of the socket with this key changed.
+    fn tell(&self, key: usize) {
+        (self.hooks.changed)(key);
+    }
+
+    /// Something is to happen at `due`: see that the timers run then.
+    fn arm(&self, due: Option<Duration>) {
+        let due = due.map_or(u64::MAX, |due| due.as_nanos() as u64);
+        if due < self.timers_due.fetch_min(due, Ordering::SeqCst) {
+            (self.hooks.timer_armed)();
+        }
+    }
+
+    /// When to call [`Stack::run_timers`] next, if anything is due.
+    pub fn timers_due(&self) -> Option<Duration> {
+        let due = self.timers_due.load(Ordering::SeqCst);
+        (due != u64::MAX).then(|| Duration::from_nanos(due))
+    }
+
+    /// The packets for what `connection` sends. Every operation on a
+    /// connection ends here, whether it sends or not: it may have started
+    /// a timer.
     fn encode_for(&self, connection: &Connection, segments: Vec<Segment>) -> Vec<Out> {
+        let due = connection.tcb.lock().deadline();
+        self.arm(due);
         let device = connection.device.load(Ordering::Relaxed);
         self.encode_tcp(&connection.quad, device, segments)
     }
@@ -608,15 +651,12 @@ impl Stack {
             let replies = self.receive(&packet, from);
             queue.extend(self.output(replies));
         }
-        (self.hooks.changed)();
-        (self.hooks.timer_armed)();
     }
 
     /// A packet arrived over loopback, from a packet socket.
     pub(crate) fn receive_loopback(&self, packet: &[u8]) {
         let replies = self.receive(packet, iface::LOOPBACK_INDEX);
         self.transmit(replies);
-        (self.hooks.changed)();
     }
 
     /// A packet for this host arrived by the interface `from`: what it
@@ -719,6 +759,7 @@ impl Stack {
             if finished {
                 self.forget(&connection);
             }
+            self.tell(connection.key);
             return self.encode_for(&connection, out);
         }
         let opening = segment.has(wire::SYN) && !segment.has(wire::ACK);
@@ -749,8 +790,10 @@ impl Stack {
             );
             tcb.set_time_wait(time_wait(ip.source));
             let claim = self.share_tcp_port(listener.port, listener.reuse);
+            let due = tcb.deadline();
             let connection = Arc::new(Connection {
                 quad,
+                key: new_key(),
                 tcb: SpinLock::new(tcb),
                 listener: SpinLock::new(Some(Arc::downgrade(&listener))),
                 claim,
@@ -758,6 +801,7 @@ impl Stack {
             });
             listener.embryonic.fetch_add(1, Ordering::Relaxed);
             self.shard(&quad).lock().insert(quad, connection);
+            self.arm(due);
             return self.encode_tcp(&quad, device, alloc::vec![syn_ack]);
         }
         let reply = (
@@ -777,6 +821,7 @@ impl Stack {
         if let Some(listener) = listener.upgrade() {
             listener.embryonic.fetch_sub(1, Ordering::Relaxed);
             listener.queue.lock().push_back(connection.clone());
+            self.tell(listener.key);
         }
     }
 
@@ -815,6 +860,7 @@ impl Stack {
         let port = datagram.destination_port;
         for socket in takers(&self.udp, port, &from, &ip.destination, device, all) {
             socket.deliver(from, datagram.payload.clone());
+            self.tell(socket.key);
         }
     }
 
@@ -823,17 +869,26 @@ impl Stack {
         let now = self.now();
         let mut next: Option<Duration> = None;
         let mut packets = Vec::new();
+        // What is started from here on may be missed below, and sets this
+        // again.
+        self.timers_due.store(u64::MAX, Ordering::SeqCst);
         for shard in &self.shards {
             let connections: Vec<Arc<Connection>> = shard.lock().values().cloned().collect();
             for connection in connections {
-                let (out, finished, deadline) = {
+                let (out, changed, finished, deadline) = {
                     let mut tcb = connection.tcb.lock();
+                    let before = (tcb.state, tcb.error);
                     let out = tcb.timer(now);
-                    (out, tcb.finished(), tcb.deadline())
+                    let changed = (tcb.state, tcb.error) != before;
+                    (out, changed, tcb.finished(), tcb.deadline())
                 };
-                packets.extend(self.encode_for(&connection, out));
+                let device = connection.device.load(Ordering::Relaxed);
+                packets.extend(self.encode_tcp(&connection.quad, device, out));
                 if finished {
                     self.forget(&connection);
+                }
+                if changed || finished {
+                    self.tell(connection.key);
                 }
                 if let Some(deadline) = deadline {
                     next = Some(next.map_or(deadline, |next| next.min(deadline)));
@@ -846,7 +901,9 @@ impl Stack {
         for due in [self.run_arp_timers(), reassembly].into_iter().flatten() {
             next = Some(next.map_or(due, |next| next.min(due)));
         }
-        next
+        let due = next.map_or(u64::MAX, |next| next.as_nanos() as u64);
+        self.timers_due.fetch_min(due, Ordering::SeqCst);
+        self.timers_due()
     }
 }
 
@@ -922,6 +979,8 @@ pub struct Readiness {
 /// A socket.
 pub struct Socket {
     stack: Arc<Stack>,
+    /// What its changes are announced under, whatever becomes of it.
+    key: usize,
     kind: Kind,
     /// `AF_INET6`, until `IPV6_ADDRFORM` makes it `AF_INET`.
     v6: AtomicBool,
@@ -951,6 +1010,10 @@ impl Socket {
             Kind::Raw(protocol) => SocketState::Raw(stack.new_raw(family, protocol)),
             _ => SocketState::Fresh { bound: None },
         };
+        let key = match &state {
+            SocketState::Raw(raw) => raw.key,
+            _ => new_key(),
+        };
         let options = if kind == Kind::Stream {
             tcp::Options::default()
         } else {
@@ -962,6 +1025,7 @@ impl Socket {
         };
         Socket {
             stack,
+            key,
             kind,
             v6: AtomicBool::new(family == Family::V6),
             v6_only: AtomicBool::new(false),
@@ -977,6 +1041,11 @@ impl Socket {
 
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// What its changes are announced under ([`Hooks::changed`]).
+    pub fn key(&self) -> usize {
+        self.key
     }
 
     pub fn family(&self) -> Family {
@@ -1109,6 +1178,7 @@ impl Socket {
     fn accepted(stack: Arc<Stack>, connection: Arc<Connection>, listener: &Listener) -> Socket {
         Socket {
             stack,
+            key: connection.key,
             kind: Kind::Stream,
             v6: AtomicBool::new(listener.family == Family::V6),
             v6_only: AtomicBool::new(false),
@@ -1184,6 +1254,7 @@ impl Socket {
         };
         let socket = Arc::new(Udp {
             local: Endpoint { port, ..endpoint },
+            key: self.key,
             accepts,
             queue: SpinLock::new((VecDeque::new(), 0)),
             rcv_buf: AtomicUsize::new(self.options.lock().rcv_buf),
@@ -1268,6 +1339,7 @@ impl Socket {
         *self.claim.lock() = None;
         let listener = Arc::new(Listener {
             port,
+            key: self.key,
             claim,
             reuse,
             options: SpinLock::new(*self.options.lock()),
@@ -1393,8 +1465,10 @@ impl Socket {
         let mss = self.stack.mss_for(peer.address, device);
         let (mut tcb, syn) = Tcb::connect(local_port, peer.port, iss, mss, &options, now);
         tcb.set_time_wait(time_wait(peer.address));
+        let due = tcb.deadline();
         let connection = Arc::new(Connection {
             quad,
+            key: self.key,
             tcb: SpinLock::new(tcb),
             listener: SpinLock::new(None),
             claim,
@@ -1416,6 +1490,8 @@ impl Socket {
         *self.claim.lock() = None;
         *state = SocketState::Connected(connection);
         drop(state);
+        self.stack.arm(due);
+        self.stack.tell(self.key);
         self.stack
             .transmit(self.stack.encode_tcp(&quad, device, alloc::vec![syn]));
         // On loopback the handshake is over by now.
@@ -1709,6 +1785,7 @@ impl Socket {
             let now = self.stack.now();
             let out = connection.tcb.lock().shutdown(now);
             self.stack.transmit(self.stack.encode_for(&connection, out));
+            self.stack.tell(self.key);
         }
         Ok(())
     }
@@ -1755,6 +1832,7 @@ impl Socket {
             SocketState::Listening(listener) => self.stop_listening(&listener),
             _ => {}
         }
+        self.stack.tell(self.key);
         Ok(())
     }
 

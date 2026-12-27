@@ -55,7 +55,7 @@ fn stack() -> Arc<Stack> {
         1,
         Hooks {
             now,
-            changed: nothing,
+            changed: |_| {},
             timer_armed: nothing,
         },
     )

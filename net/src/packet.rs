@@ -129,6 +129,7 @@ struct Queue {
 /// A packet socket's place in the stack.
 pub(crate) struct Tap {
     style: Style,
+    key: usize,
     binding: SpinLock<Binding>,
     queue: SpinLock<Queue>,
     /// `SO_RCVBUF`.
@@ -206,11 +207,11 @@ pub(crate) struct Taps {
     list: SpinLock<Vec<Arc<Tap>>>,
     /// How many there are, to pass by without the lock.
     count: AtomicUsize,
-    changed: fn(),
+    changed: fn(usize),
 }
 
 impl Taps {
-    pub(crate) fn new(changed: fn()) -> Taps {
+    pub(crate) fn new(changed: fn(usize)) -> Taps {
         Taps {
             list: SpinLock::new(Vec::new()),
             count: AtomicUsize::new(0),
@@ -240,9 +241,7 @@ impl Taps {
             .collect();
         for tap in &takers {
             tap.deliver(seen);
-        }
-        if !takers.is_empty() {
-            (self.changed)();
+            (self.changed)(tap.key);
         }
     }
 
@@ -314,7 +313,7 @@ impl Taps {
                 }
             }
         }
-        (self.changed)();
+        (self.changed)(0);
     }
 }
 
@@ -360,6 +359,7 @@ impl PacketSocket {
     pub fn new(stack: Arc<Stack>, style: Style, protocol: u16) -> PacketSocket {
         let tap = Arc::new(Tap {
             style,
+            key: crate::new_key(),
             binding: SpinLock::new(Binding {
                 protocol,
                 interface: 0,
@@ -382,6 +382,11 @@ impl PacketSocket {
 
     pub fn style(&self) -> Style {
         self.tap.style
+    }
+
+    /// What its changes are announced under ([`crate::Hooks::changed`]).
+    pub fn key(&self) -> usize {
+        self.tap.key
     }
 
     fn device(&self, index: u32) -> Option<Device> {
@@ -423,7 +428,7 @@ impl PacketSocket {
         if protocol != 0 && !up {
             binding.error = Some(Errno::ENETDOWN);
             drop(binding);
-            (self.stack.hooks.changed)();
+            self.stack.tell(self.tap.key);
         }
         Ok(())
     }
