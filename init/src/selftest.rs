@@ -321,6 +321,10 @@ const TESTS: &[(&str, Test)] = &[
         waits::traffic_of_others_wakes_nobody,
     ),
     ("waits: no wake-up is lost", waits::no_wake_up_is_lost),
+    (
+        "linux: a brief writer to a FIFO is noticed",
+        waits::a_brief_writer_is_noticed,
+    ),
     ("tty: typed lines are read", tty::typed_lines_are_read),
     ("tty: lines can be edited", tty::lines_can_be_edited),
     (

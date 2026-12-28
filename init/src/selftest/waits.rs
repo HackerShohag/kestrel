@@ -10,12 +10,14 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use kestrel_core::time;
+use kestrel_core::{task, time};
 use kestrel_linux::events::EventFd;
 use kestrel_linux::file::File;
+use kestrel_linux::pipe::open_fifo;
 use kestrel_linux::poll;
 use kestrel_linux::socket::{self, SocketFile};
 use kestrel_net::{Endpoint, Family, Kind, LOOPBACK};
+use kestrel_vfs::{FileType, ramfs};
 
 /// How long a wait that should end soon goes on.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -170,4 +172,80 @@ pub fn no_wake_up_is_lost() -> Result<(), String> {
             read(&*b)
         },
     )
+}
+
+/// A reader waiting for a FIFO's other end goes on when a writer came, also
+/// one that has written and closed before the reader could look.
+pub fn a_brief_writer_is_noticed() -> Result<(), String> {
+    const ROUNDS: usize = 20_000;
+    let fifo = ramfs::new()
+        .create("fifo", FileType::Fifo, 0o600, (0, 0))
+        .map_err(text)?;
+    // How many rounds the reader and the writer have done.
+    let rounds = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (node, done, end) = (fifo.clone(), rounds.clone(), stop.clone());
+    let reader = kestrel_sched::spawn("fifo reader", move || {
+        while done[0].load(Ordering::Acquire) < ROUNDS && !end.load(Ordering::Acquire) {
+            let mut byte = [0u8; 1];
+            let read =
+                open_fifo(node.clone(), true, false, false).and_then(|file| file.read(&mut byte));
+            if read != Ok(1) {
+                break;
+            }
+            done[0].fetch_add(1, Ordering::AcqRel);
+            while done[1].load(Ordering::Acquire) < done[0].load(Ordering::Acquire) {
+                task::yield_now();
+            }
+        }
+    });
+    let (node, done, end) = (fifo.clone(), rounds.clone(), stop.clone());
+    let writer = kestrel_sched::spawn("fifo writer", move || {
+        while done[1].load(Ordering::Acquire) < ROUNDS && !end.load(Ordering::Acquire) {
+            // Not waiting, it gets in as soon as the reader counts.
+            let Ok(file) = open_fifo(node.clone(), false, true, true) else {
+                task::yield_now();
+                continue;
+            };
+            let _ = file.try_write(b"x");
+            drop(file);
+            done[1].fetch_add(1, Ordering::AcqRel);
+            while done[0].load(Ordering::Acquire) < done[1].load(Ordering::Acquire)
+                && !end.load(Ordering::Acquire)
+            {
+                task::yield_now();
+            }
+        }
+    });
+    let (Some(reader), Some(writer)) = (reader, writer) else {
+        return Err("out of memory".into());
+    };
+
+    let mut last = (0, time::now());
+    let stuck = loop {
+        let now = rounds[0].load(Ordering::Acquire);
+        if now == ROUNDS {
+            break false;
+        }
+        if now != last.0 {
+            last = (now, time::now());
+        } else if time::now() - last.1 > LIMIT {
+            break true;
+        }
+        kestrel_sched::sleep(Duration::from_millis(1));
+    };
+    stop.store(true, Ordering::Release);
+    if stuck {
+        // Both ends at once let the reader go.
+        drop(open_fifo(fifo, true, true, false));
+    }
+    reader.join();
+    writer.join();
+    check!(
+        !stuck,
+        "the reader waits for a writer that has been there, round {}",
+        last.0
+    );
+    Ok(())
 }

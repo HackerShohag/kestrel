@@ -112,41 +112,53 @@ pub fn open_fifo(
         }
     };
     if read && write {
-        pipe.readers.fetch_add(1, Ordering::AcqRel);
-        pipe.writers.fetch_add(1, Ordering::AcqRel);
-        pipe.reader_opens.fetch_add(1, Ordering::AcqRel);
-        pipe.writer_opens.fetch_add(1, Ordering::AcqRel);
+        {
+            let _one = pipe.data.lock();
+            pipe.readers.fetch_add(1, Ordering::AcqRel);
+            pipe.writers.fetch_add(1, Ordering::AcqRel);
+            pipe.reader_opens.fetch_add(1, Ordering::AcqRel);
+            pipe.writer_opens.fetch_add(1, Ordering::AcqRel);
+        }
         pipe.notify();
         return Ok(Arc::new(BothEnds(ReadEnd(pipe.clone()), WriteEnd(pipe))));
     }
     if write && nonblocking && pipe.readers.load(Ordering::Acquire) == 0 {
         return Err(Errno::ENXIO);
     }
-    // The end exists from here on, so that dropping it undoes the count.
-    let (end, others, other_opens): (Arc<dyn File>, &AtomicUsize, &AtomicU64) = if read {
-        pipe.readers.fetch_add(1, Ordering::AcqRel);
-        pipe.reader_opens.fetch_add(1, Ordering::AcqRel);
-        (
-            Arc::new(ReadEnd(pipe.clone())),
-            &pipe.writers,
-            &pipe.writer_opens,
-        )
+    let (others, other_opens) = if read {
+        (&pipe.writers, &pipe.writer_opens)
     } else {
-        pipe.writers.fetch_add(1, Ordering::AcqRel);
-        pipe.writer_opens.fetch_add(1, Ordering::AcqRel);
+        (&pipe.readers, &pipe.reader_opens)
+    };
+    // In one step, as Linux does under the pipe's lock: once this end
+    // counts, the other may open, do its work and be gone before the wait
+    // below begins, and must still be noticed.
+    let (there, seen) = {
+        let _one = pipe.data.lock();
+        if read {
+            pipe.readers.fetch_add(1, Ordering::AcqRel);
+            pipe.reader_opens.fetch_add(1, Ordering::AcqRel);
+        } else {
+            pipe.writers.fetch_add(1, Ordering::AcqRel);
+            pipe.writer_opens.fetch_add(1, Ordering::AcqRel);
+        }
         (
-            Arc::new(WriteEnd(pipe.clone())),
-            &pipe.readers,
-            &pipe.reader_opens,
+            others.load(Ordering::Acquire) > 0,
+            other_opens.load(Ordering::Acquire),
         )
     };
+    // The end exists from here on, so that dropping it undoes the count.
+    let end: Arc<dyn File> = if read {
+        Arc::new(ReadEnd(pipe.clone()))
+    } else {
+        Arc::new(WriteEnd(pipe.clone()))
+    };
     pipe.notify();
-    if nonblocking {
+    if nonblocking || there {
         return Ok(end);
     }
-    let seen = other_opens.load(Ordering::Acquire);
     pipe.changed.wait_until(|| {
-        if others.load(Ordering::Acquire) > 0 || other_opens.load(Ordering::Acquire) != seen {
+        if other_opens.load(Ordering::Acquire) != seen {
             Some(Ok(()))
         } else if family::interrupted() {
             Some(Err(Errno::EINTR))
