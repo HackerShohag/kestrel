@@ -312,7 +312,8 @@ const SWEEP: [Injected; 8] = [
 
 /// Have the driver in `domain` fail at one point after the other of what it
 /// does during `exercise`, which must work each time. `faults` of them,
-/// evenly spread, or all with `selftest.sweep=all`.
+/// evenly spread, or as many as `selftest.sweep=N` says, or all with
+/// `selftest.sweep=all`.
 #[cfg(feature = "fault-injection")]
 fn sweep(
     domain: &Arc<Domain>,
@@ -330,10 +331,12 @@ fn sweep(
     domains::settle();
     let points = inject::seen();
     check!(points > 0, "{}: the driver passed no point", what);
-    let step = match crate::option("selftest.sweep=") {
-        Some("all") => 1,
-        _ => points.div_ceil(faults).max(1),
+    let faults = match crate::option("selftest.sweep=") {
+        Some("all") => points,
+        Some(number) => number.parse().unwrap_or(faults),
+        None => faults,
     };
+    let step = points.div_ceil(faults.max(1)).max(1);
     let usage = || (Life::records(), kestrel_core::mm::frame::stats().free);
     let (records, frames) = usage();
     let start = kestrel_core::time::now();
@@ -481,5 +484,81 @@ fn makes_mistakes((device, name): PciDisk) -> Result<(), String> {
         return Ok(());
     }
     kestrel_core::kprintln!("        (no disk driver in a domain; not exercised)");
+    Ok(())
+}
+
+/// The controller of the USB devices QEMU has.
+const XHCI: u16 = 0x000d;
+
+/// The driver of the USB controller goes, and with it every device; both come
+/// back, and the stick works. What was being done with it may fail, but
+/// nothing is wrong that was read.
+fn use_stick(round: u32) -> Result<(), String> {
+    let mut last = String::new();
+    // With a fault in the middle, the first try fails.
+    for _ in 0..3 {
+        let name = super::usb_host::stick()?.ok_or("no controller")?;
+        let Some(entry) = kestrel_blk::genhd::find(&name) else {
+            continue;
+        };
+        match use_disk(&Disk::new(entry.device), round, 4) {
+            Ok(()) => return super::usb_host::keyboard().map(|_| ()),
+            Err(why) => last = why,
+        }
+        domains::settle();
+    }
+    Err(last)
+}
+
+/// The stick's devices are looked at without a delay, until this is dropped.
+struct AtOnce;
+
+impl AtOnce {
+    fn new() -> AtOnce {
+        kestrel_usb_storage::set_delay_use(0);
+        AtOnce
+    }
+}
+
+impl Drop for AtOnce {
+    fn drop(&mut self) {
+        kestrel_usb_storage::set_delay_use(1000);
+    }
+}
+
+/// The USB controller's driver fails in every way there is, and its devices
+/// come back.
+pub fn a_usb_driver_that_fails_brings_its_devices_back() -> Result<(), String> {
+    let Some(domain) = domain_of(XHCI) else {
+        kestrel_core::kprintln!("        (no USB driver in a domain; not exercised)");
+        return Ok(());
+    };
+    let _usual = UsualPolicy::replaced_by(TEST_POLICY);
+    let _at_once = AtOnce::new();
+    let stale = Stale::new();
+    use_stick(0)?;
+    for (round, kind) in (1..).zip(Injected::ALL) {
+        fail(&domain, kind, &stale)?;
+        use_stick(round).map_err(|why| alloc::format!("after {kind:?}: {why}"))?;
+    }
+    Ok(())
+}
+
+/// The same at any point of its probe, of setting up its devices, and of a few
+/// requests.
+pub fn a_usb_driver_may_fail_at_any_point() -> Result<(), String> {
+    #[cfg(feature = "fault-injection")]
+    if let Some(domain) = domain_of(XHCI) {
+        let _usual = UsualPolicy::replaced_by(TEST_POLICY);
+        let _at_once = AtOnce::new();
+        // Few: each has every device come back, which takes two seconds.
+        // `selftest.sweep=N` tries more.
+        sweep(&domain, "probe", 3, &|round| {
+            start_again(&domain)?;
+            use_stick(round)
+        })?;
+        return sweep(&domain, "requests", 3, &use_stick);
+    }
+    kestrel_core::kprintln!("        (no USB driver in a domain; not exercised)");
     Ok(())
 }

@@ -194,7 +194,7 @@ fn run_init(path: &'static str, root: Option<&'static str>) -> ExitCode {
     // stand-in queue makes it move the running task around.
     kestrel_linux::console::start_input();
     let vfs = rootfs::root();
-    let root = match root.map(|device| rootfs::mount_root(device, flag("ro"))) {
+    let root = match root.map(|device| rootfs::mount_root(device, flag("ro"), flag("rootwait"))) {
         None => None,
         Some(Ok(root)) => Some(root),
         Some(Err(why)) => {

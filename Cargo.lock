@@ -184,8 +184,11 @@ dependencies = [
  "kestrel-sync",
  "kestrel-ufs",
  "kestrel-usb-gadget",
+ "kestrel-usb-storage",
+ "kestrel-usbhid",
  "kestrel-vfs",
  "kestrel-virtio",
+ "kestrel-xhci",
 ]
 
 [[package]]

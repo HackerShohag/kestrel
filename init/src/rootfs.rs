@@ -77,14 +77,22 @@ pub fn root_disk(value: &str) -> Option<&str> {
 /// and move `/dev`, `/proc`, `/sys` and `/data` there, as Linux's
 /// `prepare_namespace` does; returns `/root`, the directory to start
 /// init in as its root. The disk holds Kestrel's log-structured file
-/// system; `ro` on the command line mounts it read-only. Needs the
-/// drivers started.
+/// system; `ro` on the command line mounts it read-only. With `wait`
+/// (`rootwait`) the disk may take its time to appear, as a USB stick does.
+/// Needs the drivers started.
 pub fn mount_root(
     device: &str,
     read_only: bool,
+    wait: bool,
 ) -> Result<Arc<kestrel_vfs::Location>, alloc::string::String> {
     use alloc::format;
     let name = device.strip_prefix("/dev/").unwrap_or(device);
+    if wait && kestrel_blk::genhd::find(name).is_none() {
+        info!("Waiting for root device /dev/{name}...");
+        while kestrel_blk::genhd::find(name).is_none() {
+            kestrel_sched::sleep(core::time::Duration::from_millis(5));
+        }
+    }
     let entry = kestrel_blk::genhd::find(name).ok_or_else(|| format!("no disk {name}"))?;
     let disk = Arc::new(Disk::new(entry.device));
     let fs = Lfs::mount(disk, ROOT_CACHE, cpu::present_count())

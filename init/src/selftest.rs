@@ -562,6 +562,18 @@ const TESTS: &[(&str, Test)] = &[
         "nvme: BusyBox runs from an NVMe disk",
         virtio_blk::busybox_runs_from_an_nvme_disk,
     ),
+    (
+        "usb: a key on a USB keyboard reaches /dev/input/eventN",
+        usb_host::a_key_reaches_evdev,
+    ),
+    (
+        "usb: BusyBox runs from a USB stick",
+        virtio_blk::busybox_runs_from_a_usb_stick,
+    ),
+    (
+        "usb: a device is plugged in and pulled out",
+        usb_host::a_mouse_comes_and_goes,
+    ),
     ("pci: functions share an interrupt pin", pci::intx_is_shared),
     (
         "blk: disks discard and zero ranges for programs",
@@ -630,6 +642,14 @@ const TESTS: &[(&str, Test)] = &[
     (
         "driver domains: a network driver may fail at any point",
         driver_domains::a_network_driver_may_fail_at_any_point,
+    ),
+    (
+        "driver domains: a USB driver that fails brings its devices back",
+        driver_domains::a_usb_driver_that_fails_brings_its_devices_back,
+    ),
+    (
+        "driver domains: a USB driver may fail at any point",
+        driver_domains::a_usb_driver_may_fail_at_any_point,
     ),
     (
         "driver domains: mistakes that only the device sees",
@@ -774,6 +794,7 @@ mod timing;
 mod tty;
 mod ufs;
 mod usb;
+mod usb_host;
 mod user;
 mod virtio;
 mod virtio_blk;

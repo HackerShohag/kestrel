@@ -96,6 +96,13 @@ pub fn start() {
     kernel::module::init(kestrel_block_drivers::MODULES);
     kernel::module::init(kestrel_nvme::MODULES);
     kernel::module::init(kestrel_net_drivers::MODULES);
+    // USB as a host: what drives the devices, then the controllers.
+    kernel::module::init(kestrel_usbhid::MODULES);
+    kernel::module::init(kestrel_usb_storage::MODULES);
+    if let Some(delay) = crate::option("usb-storage.delay_use=").and_then(delay_use) {
+        kestrel_usb_storage::set_delay_use(delay);
+    }
+    kernel::module::init(kestrel_xhci::MODULES);
     if crate::option("driver_domains=") == Some("off") {
         kernel::isolation::domains::set_enabled(false);
     }
@@ -136,6 +143,15 @@ pub fn start() {
         crate::rootfs::add_device_node(&name, (kestrel_linux::rtcdev::MAJOR, index as u32));
     }
     late_cleanup();
+}
+
+/// The milliseconds in a value of Linux's `usb-storage.delay_use`, which is in
+/// seconds unless it says `ms`.
+fn delay_use(value: &str) -> Option<u32> {
+    match value.strip_suffix("ms") {
+        Some(millis) => millis.parse().ok(),
+        None => value.parse::<u32>().ok()?.checked_mul(1000),
+    }
 }
 
 /// `driver_faults=N`: every driver in a domain fails at about every Nth

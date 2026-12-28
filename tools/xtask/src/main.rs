@@ -123,8 +123,9 @@ impl Arch {
 }
 
 const PASS_MARKER: &str = "KESTREL-SELFTEST: PASS";
-/// Seconds a test boot may take, unless `--timeout` says otherwise.
-const TEST_TIMEOUT: u32 = 120;
+/// Seconds a test boot may take, unless `--timeout` says otherwise. The whole
+/// self-test takes about 140 with both architectures' side by side.
+const TEST_TIMEOUT: u32 = 240;
 /// First line the loader prints.
 const LOADER_MARKER: &str = "kestrel-boot: started";
 /// How long the firmware gets to start the loader. OVMF under KVM
@@ -755,6 +756,17 @@ const VIRTIO_BLK: &str = "virtio-blk-pci,drive=vd0,disable-legacy=on,iommu_platf
 /// the IOMMU as every PCI device that is not virtio.
 const NVME: &str = "nvme,drive=nvme0,serial=kestrel";
 
+/// The USB devices both QEMU machines get: a controller, a keyboard behind a
+/// hub, a mouse, and a stick on the drive `usb0`. Port 4 is for what the
+/// self-test plugs in.
+const USB: &[&str] = &[
+    "qemu-xhci,id=usb",
+    "usb-hub,bus=usb.0,port=1",
+    "usb-kbd,bus=usb.0,port=1.1",
+    "usb-mouse,bus=usb.0,port=2",
+    "usb-storage,bus=usb.0,port=3,drive=usb0,serial=kestrel",
+];
+
 /// The network card both QEMU machines get, on QEMU's user network
 /// (`net0`, a NAT in which the host is 10.0.2.2): modern only and behind
 /// the IOMMU, without the firmware's boot ROM (UEFI would otherwise load
@@ -866,7 +878,19 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
             "-drive",
             &format!("if=none,id=nvme0,format=raw,file={}", nvme.display()),
         ])
-        .args(["-device", NVME])
+        .args(["-device", NVME]);
+    // And a USB stick.
+    let stick = workspace_root().join(format!("target/usb-{}.img", options.arch.dir()));
+    let busybox = busybox::built(&workspace_root(), options.arch)?;
+    disk::write(&stick, busybox.as_ref())?;
+    command.args([
+        "-drive",
+        &format!("if=none,id=usb0,format=raw,file={}", stick.display()),
+    ]);
+    for device in USB {
+        command.args(["-device", device]);
+    }
+    command
         .args(["-netdev", "user,id=net0"])
         .args(["-device", &virtio(options, VIRTIO_NET)]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
@@ -954,18 +978,27 @@ const TYPED: &[&[u8]] = &[
 ];
 /// The line that asks for one, up to its number.
 const TYPE_MARKER: &str = "KESTREL-TYPE ";
+/// What the self-test asks QEMU's monitor for, by number: a line
+/// `KESTREL-MONITOR N` is answered with the command of this number.
+const MONITOR: &[&str] = &[
+    "sendkey shift-k",
+    "device_add usb-mouse,id=plugged,bus=usb.0,port=4",
+    "device_del plugged",
+];
+/// The line that asks for one, up to its number.
+const MONITOR_MARKER: &str = "KESTREL-MONITOR ";
 /// The line that asks for the machine's power button to be pressed:
 /// answered with `system_powerdown` on QEMU's monitor.
 const POWERDOWN_MARKER: &str = "KESTREL-POWERDOWN\n";
 
-/// Which of [`TYPED`] the `console` asks for, in this order. A line that
-/// is not complete yet does not count.
-fn asked_to_type(console: &str) -> Vec<usize> {
+/// The numbers below `count` that the `console` asks for with `marker`, in
+/// this order. A line that is not complete yet does not count.
+fn asked_for(console: &str, marker: &str, count: usize) -> Vec<usize> {
     console
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
-        .filter_map(|line| line.trim_end().split_once(TYPE_MARKER)?.1.parse().ok())
-        .filter(|&line| line < TYPED.len())
+        .filter_map(|line| line.trim_end().split_once(marker)?.1.parse().ok())
+        .filter(|&number| number < count)
         .collect()
 }
 
@@ -985,6 +1018,7 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
     let mut keyboard = child.stdin.take().expect("stdin is piped");
     let mut typed = 0;
     let mut pressed = 0;
+    let mut told = 0;
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -1013,7 +1047,7 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         }
         let console = text(&output);
         loader_seen = loader_seen || console.contains(options.arch.started_marker());
-        let asked = asked_to_type(&console);
+        let asked = asked_for(&console, TYPE_MARKER, TYPED.len());
         while let Some(&line) = asked.get(typed) {
             let _ = keyboard.write_all(TYPED[line]);
             let _ = keyboard.flush();
@@ -1021,9 +1055,16 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
         }
         if console.replace('\r', "").matches(POWERDOWN_MARKER).count() > pressed {
             pressed += 1;
-            if let Err(error) = press_power_button(&monitor) {
+            if let Err(error) = tell_monitor(&monitor, "system_powerdown") {
                 println!("\nxtask: cannot press the power button: {error}");
             }
+        }
+        let asked = asked_for(&console, MONITOR_MARKER, MONITOR.len());
+        while let Some(&number) = asked.get(told) {
+            if let Err(error) = tell_monitor(&monitor, MONITOR[number]) {
+                println!("\nxtask: cannot `{}`: {error}", MONITOR[number]);
+            }
+            told += 1;
         }
         if !loader_seen && started.elapsed() > FIRMWARE_TIMEOUT {
             break Err(Boot::FirmwareStalled);
@@ -1045,15 +1086,16 @@ fn boot_once(options: &Options, image: &Path) -> Result<Boot> {
     })
 }
 
-/// Press the machine's power button through QEMU's monitor at `socket`.
-fn press_power_button(socket: &Path) -> std::io::Result<()> {
+/// Give QEMU's monitor at `socket` a command.
+fn tell_monitor(socket: &Path, command: &str) -> std::io::Result<()> {
     let mut monitor = std::os::unix::net::UnixStream::connect(socket)?;
-    monitor.write_all(b"system_powerdown\n")?;
-    // Wait for the monitor to take the command: it answers with a prompt.
+    monitor.write_all(format!("{command}\n").as_bytes())?;
+    // Wait for the monitor to take the command: it greets with a prompt, and
+    // answers with another.
     monitor.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut answer = Vec::new();
     let mut buffer = [0u8; 256];
-    while !String::from_utf8_lossy(&answer).contains("system_powerdown") {
+    while String::from_utf8_lossy(&answer).matches("(qemu) ").count() < 2 {
         let read = monitor.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -1098,21 +1140,23 @@ fn test(mut options: Options) -> Result<()> {
         );
         return Ok(());
     }
-    // The same from the NVMe disk. Then once more with drivers that keep
+    // The same from the NVMe disk and the USB stick. Then once more with drivers that keep
     // failing: the script must not notice.
     let mut boots = vec![
         ("vda", String::new(), ROOT_MARKER),
         ("nvme0n1", String::new(), ROOT_MARKER),
+        // The stick, after the UFS disk; it takes its time to appear.
+        ("sdb", " rootwait".into(), ROOT_MARKER),
     ];
     if options.features.contains(&"fault-injection") {
         let faults = format!(" driver_faults={FAULT_PERIOD}");
         boots.push(("vda", faults, RESTART_MARKER));
     }
     let mut booted = Ok(());
-    for (disk, faults, marker) in boots {
+    for (disk, more, marker) in boots {
         options.cmdline = Some(
             format!(
-                "{cmdline} {DHCP_CONFIG} root=/dev/{disk} init={}{faults}",
+                "{cmdline} {DHCP_CONFIG} root=/dev/{disk} init={}{more}",
                 disk::ROOT_TEST
             )
             .trim()
@@ -1125,7 +1169,7 @@ fn test(mut options: Options) -> Result<()> {
     options.cmdline = Some(format!("{cmdline} typist {IP_CONFIG}").trim().to_string());
     build(&options)?;
     booted?;
-    println!("xtask: BusyBox booted from the virtio disk and the NVMe disk");
+    println!("xtask: BusyBox booted from the virtio disk, the NVMe disk and the USB stick");
     Ok(())
 }
 

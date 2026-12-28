@@ -49,17 +49,25 @@ const EXPECTED: &str =
 
 /// BusyBox runs from a virtio disk.
 pub fn busybox_runs_from_a_virtio_disk() -> Result<(), String> {
-    busybox_runs_from("vda", &VDA_MOUNTED)
+    busybox_runs_from("vda", Some(&VDA_MOUNTED))
 }
 
 /// BusyBox runs from an NVMe disk.
 pub fn busybox_runs_from_an_nvme_disk() -> Result<(), String> {
-    busybox_runs_from("nvme0n1", &NVME_MOUNTED)
+    busybox_runs_from("nvme0n1", Some(&NVME_MOUNTED))
+}
+
+/// BusyBox runs from a USB stick.
+pub fn busybox_runs_from_a_usb_stick() -> Result<(), String> {
+    match super::usb_host::stick()? {
+        Some(name) => busybox_runs_from(&name, None),
+        None => Ok(()),
+    }
 }
 
 /// BusyBox runs from the disk `name`, whose file system is kept in
-/// `mounted`.
-fn busybox_runs_from(name: &str, mounted: &Once<Lfs>) -> Result<(), String> {
+/// `mounted`; without that it is unmounted afterwards.
+fn busybox_runs_from(name: &str, mounted: Option<&Once<Lfs>>) -> Result<(), String> {
     let Some(entry) = kestrel_blk::genhd::find(name) else {
         kestrel_core::kprintln!("        (no {name} on this machine; not exercised)");
         return Ok(());
@@ -86,7 +94,13 @@ fn busybox_runs_from(name: &str, mounted: &Once<Lfs>) -> Result<(), String> {
     vfs.mount(&top, &point, fs.root())
         .map_err(|error| fail(&point, error))?;
     let stats = fs.stats();
-    mounted.call_once(|| fs);
+    let fs = match mounted {
+        Some(mounted) => {
+            mounted.call_once(|| fs);
+            None
+        }
+        None => Some(fs),
+    };
     let script = SCRIPT.replace('@', name);
     let arguments: [&[u8]; 3] = [b"sh", b"-c", script.as_bytes()];
     let (exit, text) = busybox::shell(&arguments, Arc::new(MemoryDevice::null()))?;
@@ -100,6 +114,15 @@ fn busybox_runs_from(name: &str, mounted: &Once<Lfs>) -> Result<(), String> {
         "        ({name}: {} segments, BusyBox ran from it)",
         stats.segments
     );
+    if let Some(fs) = fs {
+        fs.sync().map_err(|error| fail("syncing it", error))?;
+        let how = kestrel_vfs::vfs::Unmount {
+            detach: true,
+            ..Default::default()
+        };
+        vfs.unmount_with(&kestrel_vfs::permission::ROOT, &top, &point, how)
+            .map_err(|error| fail("unmounting it", error))?;
+    }
     Ok(())
 }
 
