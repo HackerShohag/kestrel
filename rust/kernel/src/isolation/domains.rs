@@ -317,7 +317,10 @@ pub fn settle() -> bool {
     while domains.iter().any(down) {
         kestrel_sched::sleep(Duration::from_millis(1));
     }
-    domains.iter().all(|own| own.is_alive())
+    // Not whether all are alive: one may have failed again since.
+    !domains
+        .iter()
+        .any(|own| own.given_up.load(Ordering::SeqCst))
 }
 
 /// Treat all drivers by `policy` from now on, [`POLICY`] unless a test
