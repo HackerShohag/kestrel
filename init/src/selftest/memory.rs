@@ -314,32 +314,48 @@ pub fn an_address_used_again() -> Result<(), String> {
 pub fn blocks_from_memory_in_pieces() -> Result<(), String> {
     let mapped = || kestrel_mem::report().mapped_frames;
     let before = mapped();
-    // Take all large pieces there are, without touching them.
-    let mut taken: Vec<Vec<u8>> = Vec::new();
-    let mut whole = |len: usize| {
-        let mut block = Vec::new();
-        let fits = block.try_reserve_exact(len).is_ok();
-        taken.push(block);
-        fits
+    let take = |len: usize| {
+        let mut block = Vec::<u8>::new();
+        block.try_reserve_exact(len).ok().map(|()| block)
     };
-    while mapped() == before && whole(8 * MIB) {}
-    // Then leave memory with holes of a page, if it was not in pieces.
-    let mut pages: Vec<Option<Box<[u8; 4096]>>> = Vec::new();
-    let mut len = 4 * MIB;
-    while mapped() == before && len > 64 << 10 {
-        if !whole(len) {
-            len /= 2;
+    // The rest of the kernel goes on meanwhile, on a phone with drivers that
+    // are just starting. So before the large pieces are taken, lay aside
+    // plenty of small ones: every second MiB of some memory, whose other
+    // half keeps them apart. A mapped block leaves a sixty-fourth of memory
+    // alone, so there has to be more than that.
+    let aside = kestrel_mem::report().total_frames * 4096 / 64 + 24 * MIB;
+    let mut apart: Vec<_> = (0..aside.div_ceil(MIB) * 2)
+        .map_while(|_| take(MIB))
+        .collect();
+    check!(
+        apart.len() * MIB >= aside * 2,
+        "too little memory to begin with"
+    );
+    // Then all pieces that a block of more than 1 MiB would fit in, without
+    // touching them.
+    let mut taken = Vec::new();
+    for len in [8 * MIB, 4 * MIB, 2 * MIB] {
+        loop {
+            let pieces = mapped();
+            let Some(block) = take(len) else {
+                break;
+            };
+            if mapped() > pieces {
+                break;
+            }
+            taken.push(block);
         }
     }
-    if mapped() == before {
-        pages.extend((0..4096).map(|_| Some(Box::new([0; 4096]))));
-        pages.iter_mut().step_by(2).for_each(|page| *page = None);
-        taken.pop();
-    }
+    // Give back those whose other half is in use here, for else the two would
+    // make a larger piece.
+    let number = |block: &Vec<u8>| block.as_ptr() as usize / MIB;
+    let mut odd: Vec<usize> = apart.iter().map(number).filter(|n| n % 2 == 1).collect();
+    odd.sort_unstable();
+    apart.retain(|block| odd.binary_search(&(number(block) + 1)).is_err());
     let block = stamped(MIB + 9, 0xa5);
     let pieces = mapped() - before;
-    drop((taken, pages));
-    let block = block.ok_or("no block of 1 MiB from free pages")?;
+    drop((taken, apart));
+    let block = block.ok_or("no block of 1 MiB from smaller ones")?;
     check!(pieces > 0, "the block needed no pieces");
     check!(
         still_stamped(&block, 0xa5),
