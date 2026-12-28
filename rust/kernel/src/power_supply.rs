@@ -15,8 +15,8 @@
 //! with Linux's words. Reading a property the driver cannot give now
 //! fails with the driver's error.
 //!
-//! Differences from Linux: no property can be written, since no driver
-//! here changes how a battery is charged. Nothing is sent when a supply
+//! Differences from Linux: no property can be written, so programs cannot
+//! change how a battery is charged. Nothing is sent when a supply
 //! changes (Kestrel has no uevents yet), so a program has to look.
 
 use rust_alloc::format;
@@ -307,6 +307,15 @@ pub fn names() -> Vec<String> {
         .iter()
         .map(|supply| supply.name.clone())
         .collect()
+}
+
+/// The name of the machine's battery, if a driver has registered it.
+pub fn battery() -> Option<String> {
+    SUPPLIES
+        .lock()
+        .iter()
+        .find(|supply| supply.ops.supply_type() == Type::Battery)
+        .map(|supply| supply.name.clone())
 }
 
 /// What `property` of the supply `name` reads now

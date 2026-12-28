@@ -5,10 +5,10 @@
 //! Battery and charger drivers, translated from Linux 7.3.5's
 //! `drivers/power/supply` onto `kestrel-rfl`, one module per Linux file.
 //!
-//! They only read. A fuel gauge keeps its battery's data in registers a
-//! wrong write spoils, and a wrong charging limit can damage the battery,
-//! so each driver reaches its chip through a type that has no way to
-//! write.
+//! A fuel gauge keeps its battery's data in registers a wrong write
+//! spoils, and a wrong charging limit can damage the battery. So each
+//! driver reaches its chip through a type that cannot write (the gauge),
+//! or only the few registers and values that are meant (the charger).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]

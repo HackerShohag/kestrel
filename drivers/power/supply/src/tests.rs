@@ -2,8 +2,9 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! Host tests of the fuel gauge and charger drivers, on simulated chips
-//! that count what is written to them, which has to stay nothing.
+//! Host tests of the fuel gauge and charger drivers, on simulated chips.
+//! They record what is written: nothing to the gauge, and to the charger
+//! only what charging needs.
 
 use std::boxed::Box;
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ use std::sync::Mutex;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use kernel::device::Core;
 use kernel::i2c::{
@@ -20,9 +22,12 @@ use kernel::i2c::{
 use kernel::of;
 use kernel::platform::{self, Adapter, Bus};
 use kernel::prelude::*;
+use kernel::reboot::{SYS_RESTART, call_reboot_notifiers};
 use kernel::spmi::{self, ControllerOps};
 use kernel::sysfs;
 use kernel::testing::FdtBuilder;
+use kernel::time::{Delta, delay};
+use kernel::workqueue::run_due_work;
 
 /// Held by each test: the buses and the supplies are global.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -82,11 +87,20 @@ impl Algorithm for GaugeBus {
     }
 }
 
+/// The charger's registers that are written.
+const CURRENT: u16 = 0x61;
+const PET: u16 = 0x643;
+const WD_CFG: u16 = 0x651;
+const WD_TIMES: u16 = 0x653;
+
 /// PMICs whose registers are memory.
 #[derive(Default)]
 struct Pmic {
     registers: Mutex<BTreeMap<(u8, u16), u8>>,
-    writes: Mutex<usize>,
+    /// What was written, by the register's offset in the charger.
+    writes: Mutex<Vec<(u16, u8)>>,
+    /// A register that does not take what is written.
+    stuck: Mutex<Option<u16>>,
 }
 
 impl Pmic {
@@ -107,8 +121,17 @@ impl ControllerOps for Pmic {
         Ok(())
     }
 
-    fn write_cmd(&self, _opcode: u8, _sid: u8, _addr: u16, _buf: &[u8]) -> Result {
-        *self.writes.lock().unwrap() += 1;
+    fn write_cmd(&self, _opcode: u8, sid: u8, addr: u16, buf: &[u8]) -> Result {
+        assert_eq!((sid, buf.len()), (2, 1));
+        let register = addr - 0x1000;
+        assert!(
+            [CURRENT, PET, WD_CFG, WD_TIMES].contains(&register),
+            "register {register:#x} is not to be written"
+        );
+        self.writes.lock().unwrap().push((register, buf[0]));
+        if register != PET && *self.stuck.lock().unwrap() != Some(register) {
+            self.set(register, buf[0]);
+        }
         Ok(())
     }
 }
@@ -171,6 +194,16 @@ fn new_bus() -> &'static Bus {
 
 /// A machine with `chip` on its bus, and the gauge's driver.
 fn with_gauge(chip: GaugeChip) -> (&'static Bus, Arc<GaugeBus>) {
+    machine(chip, None, 1_800_000)
+}
+
+/// The same, with the charger too if there is a `pmic`, and a battery that
+/// takes `current_max` µA.
+fn machine(
+    chip: GaugeChip,
+    pmic: Option<Arc<Pmic>>,
+    current_max: u32,
+) -> (&'static Bus, Arc<GaugeBus>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::bq27xxx_battery::THIS_MODULE.init());
     let gauge = Arc::new(GaugeBus(Mutex::new(chip)));
@@ -182,6 +215,8 @@ fn with_gauge(chip: GaugeChip) -> (&'static Bus, Arc<GaugeBus>) {
     tree.strings("compatible", &["simple-battery"]);
     tree.cells("charge-full-design-microamp-hours", &[3_300_000]);
     tree.cells("voltage-min-design-microvolt", &[3_400_000]);
+    tree.cells("voltage-max-design-microvolt", &[4_400_000]);
+    tree.cells("constant-charge-current-max-microamp", &[current_max]);
     tree.cells("phandle", &[1]);
     tree.end();
     tree.begin("i2c@a88000");
@@ -195,11 +230,44 @@ fn with_gauge(chip: GaugeChip) -> (&'static Bus, Arc<GaugeBus>) {
     tree.cells("monitored-battery", &[1]);
     tree.end();
     tree.end();
+    let has_charger = pmic.is_some();
+    if has_charger {
+        *PMIC.lock().unwrap() = pmic;
+        charger_node(&mut tree, true);
+    }
     tree.end();
     let platform = new_bus();
     platform.register(&I2C_CONTROLLER);
+    platform.register(&SPMI_CONTROLLER);
     platform.populate(tree.finish());
+    if has_charger {
+        kestrel_mfd::qcom_spmi_pmic::THIS_MODULE.init();
+        crate::qcom_smbx::THIS_MODULE.init_on(platform);
+    }
     (platform, gauge)
+}
+
+/// The PMIC with the charger, whose battery is known if `battery`.
+fn charger_node(tree: &mut FdtBuilder, battery: bool) {
+    tree.begin("spmi@c440000");
+    tree.strings("compatible", &["test,charger-spmi"]);
+    tree.cells("reg", &[0xc440000, 0x1100]);
+    tree.cells("#address-cells", &[2]);
+    tree.cells("#size-cells", &[0]);
+    tree.begin("pmic@2");
+    tree.strings("compatible", &["qcom,pmi8998", "qcom,spmi-pmic"]);
+    tree.cells("reg", &[2, 0]);
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[0]);
+    tree.begin("charger@1000");
+    tree.strings("compatible", &["qcom,pmi8998-charger"]);
+    tree.cells("reg", &[0x1000]);
+    if battery {
+        tree.cells("monitored-battery", &[1]);
+    }
+    tree.end();
+    tree.end();
+    tree.end();
 }
 
 fn battery(name: &str) -> Result<String> {
@@ -304,26 +372,12 @@ fn a_gauge_that_does_not_answer_is_not_present() {
 }
 
 #[test]
-fn the_charger_is_watched_and_never_written() {
+fn the_charger_is_watched() {
     let _serial = serial();
     let pmic = Arc::new(Pmic::default());
     *PMIC.lock().unwrap() = Some(pmic.clone());
     let mut tree = begin();
-    tree.begin("spmi@c440000");
-    tree.strings("compatible", &["test,charger-spmi"]);
-    tree.cells("#address-cells", &[2]);
-    tree.cells("#size-cells", &[0]);
-    tree.begin("pmic@2");
-    tree.strings("compatible", &["qcom,pmi8998", "qcom,spmi-pmic"]);
-    tree.cells("reg", &[2, 0]);
-    tree.cells("#address-cells", &[1]);
-    tree.cells("#size-cells", &[0]);
-    tree.begin("charger@1000");
-    tree.strings("compatible", &["qcom,pmi8998-charger"]);
-    tree.cells("reg", &[0x1000]);
-    tree.end();
-    tree.end();
-    tree.end();
+    charger_node(&mut tree, false);
     tree.end();
     let bus = new_bus();
     bus.register(&SPMI_CONTROLLER);
@@ -364,6 +418,10 @@ fn the_charger_is_watched_and_never_written() {
         assert_eq!(charger("usb_type"), kind);
     }
 
+    // It says that it charges with a current of nothing too.
+    pmic.set(0x06, 3);
+    assert_eq!(charger("status"), "Not charging\n");
+    pmic.set(CURRENT, 20);
     for (state, status) in [
         (0, "Charging\n"),
         (4, "Charging\n"),
@@ -390,9 +448,212 @@ fn the_charger_is_watched_and_never_written() {
     // Overvoltage stops the charging whatever the state.
     assert_eq!(charger("status"), "Not charging\n");
 
-    assert_eq!(
-        *pmic.writes.lock().unwrap(),
-        0,
-        "the charger was written to"
-    );
+    // The device tree names no battery, so nothing charges it, and the
+    // current set above goes.
+    pass(30);
+    assert_eq!(pmic.take_writes(), [(CURRENT, 0)]);
+    assert!(bus.unbind(c"c440000.spmi"));
+}
+
+/// Let `seconds` pass, with what is due in them.
+fn pass(seconds: i64) {
+    for _ in 0..seconds {
+        delay::fsleep(Delta::from_secs(1));
+        run_due_work();
+    }
+}
+
+impl Pmic {
+    fn get(&self, register: u16) -> u8 {
+        *self
+            .registers
+            .lock()
+            .unwrap()
+            .get(&(2, 0x1000 + register))
+            .unwrap_or(&0)
+    }
+
+    fn take_writes(&self) -> Vec<(u16, u8)> {
+        core::mem::take(&mut *self.writes.lock().unwrap())
+    }
+
+    /// The phone's charger as its boot loader leaves it, on a cable.
+    fn as_booted() -> Arc<Pmic> {
+        let pmic = Pmic::default();
+        for (register, value) in [
+            (0x06, 0x43),
+            (0x60, 10),
+            (0x70, 0x73),
+            (0x370, 20),
+            (0x60b, 0x95),
+            (WD_TIMES, 0x7f),
+            (WD_CFG, 0x20),
+        ] {
+            pmic.set(register, value);
+        }
+        Arc::new(pmic)
+    }
+}
+
+const START: [(u16, u8); 4] = [(WD_TIMES, 0xf3), (PET, 1), (WD_CFG, 0x21), (CURRENT, 20)];
+const STOP: [(u16, u8); 3] = [(CURRENT, 0), (WD_CFG, 0x20), (WD_TIMES, 0x7f)];
+
+fn unplug(platform: &'static Bus) {
+    assert!(platform.unbind(c"c440000.spmi"));
+    assert!(platform.unbind(c"a88000.i2c"));
+}
+
+#[test]
+fn the_battery_is_charged_with_the_watchdog_on() {
+    let _serial = serial();
+    let pmic = Pmic::as_booted();
+    let (platform, gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+    assert_eq!(charger("status"), "Not charging\n");
+    pass(4);
+    assert_eq!(pmic.take_writes(), []);
+    // The watchdog first, then the current; then a pet for each look.
+    pass(1);
+    assert_eq!(pmic.take_writes(), START);
+    assert_eq!(charger("status"), "Charging\n");
+    pass(15);
+    assert_eq!(pmic.take_writes(), [(PET, 1); 3]);
+
+    // Going down, all is as the boot loader left it, and stays so.
+    call_reboot_notifiers(SYS_RESTART, None);
+    assert_eq!(pmic.take_writes(), STOP);
+    pass(20);
+    assert_eq!(pmic.take_writes(), []);
+    assert_eq!(gauge.0.lock().unwrap().writes, 0);
+    unplug(platform);
+    assert_eq!(pmic.take_writes(), []);
+
+    // So it is when the driver goes.
+    let pmic = Pmic::as_booted();
+    let (platform, _gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+    pass(5);
+    assert_eq!(pmic.take_writes(), START);
+    unplug(platform);
+    assert_eq!(pmic.take_writes(), STOP);
+    pass(20);
+    assert_eq!(pmic.take_writes(), []);
+}
+
+#[test]
+fn charging_stops_when_anything_is_wrong() {
+    let _serial = serial();
+    let pmic = Pmic::as_booted();
+    let (platform, gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+    let set = |register, value| {
+        gauge.0.lock().unwrap().registers.insert(register, value);
+    };
+    let kelvin = |tenths: u16| tenths + 2731;
+    pass(5);
+    assert_eq!(pmic.take_writes(), START);
+
+    // The temperature, and how far it has to come back.
+    for (edge, out, back) in [(100, 99, [119, 120]), (450, 451, [431, 430])] {
+        set(0x02, kelvin(edge));
+        pass(5);
+        assert_eq!(pmic.take_writes(), [(PET, 1)]);
+        set(0x02, kelvin(out));
+        pass(5);
+        assert_eq!(pmic.take_writes(), STOP);
+        for (temperature, writes) in back.into_iter().zip([&[][..], &START[..]]) {
+            set(0x02, kelvin(temperature));
+            pass(5);
+            assert_eq!(pmic.take_writes(), writes, "at {temperature}");
+        }
+    }
+    set(0x02, kelvin(245));
+
+    for millivolts in [2999, 4401] {
+        set(0x04, millivolts);
+        pass(5);
+        assert_eq!(pmic.take_writes(), STOP, "at {millivolts} mV");
+        set(0x04, 3850);
+        pass(5);
+        assert_eq!(pmic.take_writes(), START);
+    }
+
+    // The gauge does not answer: found at once, not when its flags are
+    // read again.
+    gauge.0.lock().unwrap().gone = true;
+    pass(5);
+    assert_eq!(pmic.take_writes(), STOP);
+    gauge.0.lock().unwrap().gone = false;
+    pass(10);
+    assert_eq!(pmic.take_writes()[..4], START);
+
+    // The charger complains, is off, or would charge too high.
+    for (register, bad, good) in [
+        (0x07, 1 << 5, 0),
+        (0x07, 1 << 1, 0),
+        (0x06, 7, 3),
+        (0x70, 0x7a, 0x73),
+    ] {
+        pmic.set(register, bad);
+        pass(5);
+        assert_eq!(pmic.take_writes(), STOP, "register {register:#x}");
+        pmic.set(register, good);
+        pass(5);
+        assert_eq!(pmic.take_writes(), START);
+    }
+    unplug(platform);
+    pmic.take_writes();
+}
+
+#[test]
+fn a_battery_that_takes_less_is_not_charged() {
+    let _serial = serial();
+    for (current_max, charged) in [(499_999, false), (500_000, true)] {
+        let pmic = Pmic::as_booted();
+        let (platform, _gauge) = machine(discharging(), Some(pmic.clone()), current_max);
+        pass(5);
+        assert_eq!(!pmic.take_writes().is_empty(), charged);
+        unplug(platform);
+    }
+}
+
+#[test]
+fn no_current_without_a_watchdog_and_none_left_behind() {
+    let _serial = serial();
+    // The watchdog cannot be set up: no current is ever allowed.
+    for stuck in [WD_TIMES, WD_CFG] {
+        let pmic = Pmic::as_booted();
+        *pmic.stuck.lock().unwrap() = Some(stuck);
+        let (platform, _gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+        pass(20);
+        assert!(
+            pmic.take_writes()
+                .iter()
+                .all(|(register, _)| *register != CURRENT)
+        );
+        assert_eq!((pmic.get(WD_TIMES), pmic.get(WD_CFG)), (0x7f, 0x20));
+        unplug(platform);
+    }
+
+    // Nor one from the boot loader, for a battery that is too hot.
+    let pmic = Pmic::as_booted();
+    pmic.set(CURRENT, 4);
+    let (platform, gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+    gauge.0.lock().unwrap().registers.insert(0x02, 500 + 2731);
+    pass(10);
+    assert_eq!(pmic.take_writes(), [(CURRENT, 0)]);
+    unplug(platform);
+
+    // The current does not stop: it is tried again, and the watchdog is
+    // left to bite.
+    let pmic = Pmic::as_booted();
+    let (platform, gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+    pass(5);
+    assert_eq!(pmic.take_writes(), START);
+    *pmic.stuck.lock().unwrap() = Some(CURRENT);
+    gauge.0.lock().unwrap().registers.insert(0x02, 2731 + 600);
+    pass(10);
+    assert_eq!(pmic.take_writes(), [(CURRENT, 0); 2]);
+    assert_eq!(pmic.get(WD_CFG), 0x21);
+    *pmic.stuck.lock().unwrap() = None;
+    pass(5);
+    assert_eq!(pmic.take_writes(), STOP);
+    unplug(platform);
 }
