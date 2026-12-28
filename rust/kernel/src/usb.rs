@@ -19,6 +19,8 @@ pub mod ch9;
 pub mod config;
 pub mod device;
 mod driver;
+#[cfg(not(target_os = "none"))]
+pub mod fake;
 pub mod gadget;
 pub mod hcd;
 pub mod hub;
