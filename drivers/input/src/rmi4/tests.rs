@@ -73,6 +73,9 @@ struct Replacement {
     known: BTreeMap<u16, Vec<u8>>,
     /// The packet of the last interrupt.
     packet: Vec<u8>,
+    /// Packets that each take the place of the one before while that is
+    /// being read, last one first: the read goes on with the new one.
+    next: Vec<Vec<u8>>,
     /// Reads of addresses it does not know.
     strays: Vec<u16>,
 }
@@ -95,12 +98,18 @@ impl Replacement {
                 .map(|(address, bytes)| (address, bytes.to_vec()))
                 .collect(),
             packet: alloc::vec![0x81, 0xbd, 0x09, 0x10, 0x29, 0x01, 0x01, 0x26, 0x26, 0x80],
+            next: Vec::new(),
             strays: Vec::new(),
         }
     }
 
     fn read(&mut self, address: u16, out: &mut [u8]) {
-        if address == 0x06 {
+        if address == 0x0b
+            && let Some(packet) = self.next.pop()
+        {
+            self.packet = packet;
+            self.stream = self.packet.clone();
+        } else if address == 0x06 {
             self.stream = self.packet.clone();
         } else if let Some(bytes) = self.known.get(&address) {
             self.stream = bytes.clone();
@@ -827,6 +836,24 @@ fn a_replacement_chip_is_read_as_the_phones_driver_reads_it() {
     // More fingers than there can be, or another source: nothing.
     touch(1 << 10, &[first; 11]);
     assert!(RECORDER.0.lock().is_empty());
+    // New packets come while one is being read, as on a busy phone: the
+    // last one counts. A chip that never lets one be read is given up.
+    let late = |packets: usize| {
+        let mut chip = machine.chip();
+        let replacement = chip.replacement.as_mut().unwrap();
+        replacement.touch(1, &[first]);
+        replacement.next = alloc::vec![replacement.packet.clone(); packets];
+        replacement.touch(0, &[]);
+        drop(chip);
+        assert!(irq::fake::raise(IRQ));
+        machine.chip().replacement.as_mut().unwrap().next.clear();
+    };
+    late(3);
+    assert!(RECORDER.0.lock().is_empty());
+    late(2);
+    assert!(frame().contains(&(EV_KEY, BTN_TOUCH, 1)));
+    touch(0, &[]);
+    frame();
     let source = |status: u8, irqs: u8| {
         let mut chip = machine.chip();
         let replacement = chip.replacement.as_mut().unwrap();

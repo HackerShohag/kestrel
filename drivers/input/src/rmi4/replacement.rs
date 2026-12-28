@@ -51,6 +51,9 @@ const PRODUCT_ID_LENGTH: usize = 8;
 /// F12's data register 15, after data register 1, in an S3706B.
 const OBJECT_ATTENTION: u16 = 3;
 const FINGERS: usize = 10;
+/// How often to begin with a packet. It has to be read before the next one
+/// comes, 16 ms later, which takes its place.
+const READS: usize = 3;
 
 const CTRL0_CONFIGURED: u8 = 1 << 7;
 const IRQ_ENABLE_ALL: u8 = 0x7f;
@@ -146,8 +149,19 @@ impl Replacement {
         }
     }
 
+    /// Read the packet of an interrupt, and report its fingers.
     fn read_packet(&self) -> Result {
         let _one = self.reading.lock();
+        for _ in 0..READS {
+            if self.try_packet()? {
+                return Ok(());
+            }
+        }
+        Err(EIO)
+    }
+
+    /// False if a new packet took the place of the one being read.
+    fn try_packet(&self) -> Result<bool> {
         let registers = &self.registers;
         let mut status = [0; 2];
         self.transport.read_block(registers.f01_data, &mut status)?;
@@ -155,10 +169,10 @@ impl Replacement {
         // It has started again, or, before the first touch, has no packet:
         // then these are other bytes.
         if status & STATUS_UNCONFIGURED != 0 {
-            return self.configure();
+            return self.configure().map(|()| true);
         }
         if irqs & IRQ_TOUCH == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let mut there = [0; 2];
         self.transport
@@ -166,7 +180,8 @@ impl Replacement {
         let there = u16::from_le_bytes(there);
         let count = (u16::BITS - there.leading_zeros()) as usize;
         if count > FINGERS {
-            return Err(EIO);
+            // The start of the next packet: its interrupt status.
+            return Ok(false);
         }
         let mut packet = [0; FINGERS * DATA1_BYTES_PER_OBJ];
         if count != 0 {
@@ -184,7 +199,7 @@ impl Replacement {
         }
         self.input.mt_sync_frame();
         self.input.sync();
-        Ok(())
+        Ok(true)
     }
 }
 
