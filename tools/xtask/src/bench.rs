@@ -11,7 +11,9 @@
 //! tests use direct I/O on the virtio disk and the NVMe disk, so that they time the block
 //! layer and the driver rather than a cache; the network tests move data
 //! over TCP to and from the host's server ([`crate::http`]). The best run
-//! of each test counts. `--cmdline` adds words to Kestrel's command line.
+//! of each test counts. `KESTREL_BENCH_ONLY=TEXT` runs only the tests with
+//! TEXT in their name, `KESTREL_BENCH_ROUNDS=N` each of them N times.
+//! `--cmdline` adds words to Kestrel's command line.
 //! The report goes to `target/bench/ARCH/report.txt`.
 
 use std::fmt::Write as _;
@@ -72,9 +74,9 @@ const TESTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The workload: every test [`ROUNDS`] times, each run after a line that
-/// names it, and the machine switched off.
-fn script() -> String {
+/// The workload: every test with `only` in its name `rounds` times, each run
+/// after a line that names it, and the machine switched off.
+fn script(only: &str, rounds: usize) -> String {
     let mut script = String::from(
         "#!/bin/sh
 mount -t proc proc /proc
@@ -83,8 +85,11 @@ mount -t devtmpfs dev /dev 2>/dev/null
 echo BENCH-START
 ",
     );
-    for round in 0..ROUNDS {
-        for (index, (_, command)) in TESTS.iter().enumerate() {
+    for round in 0..rounds {
+        for (index, (name, command)) in TESTS.iter().enumerate() {
+            if !name.contains(only) {
+                continue;
+            }
             let command = command.replace("PORT", &PORT.to_string());
             let _ = writeln!(script, "echo BENCH-TEST {index} {round}");
             let _ = writeln!(script, "{command}");
@@ -174,7 +179,17 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let dir = root.join("target/bench").join(arch.dir());
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let initrd = dir.join("initramfs.cpio");
-    initramfs(root, arch, &initrd, &script())?;
+    let only = std::env::var("KESTREL_BENCH_ONLY").unwrap_or_default();
+    let rounds = match std::env::var("KESTREL_BENCH_ROUNDS") {
+        Ok(rounds) => rounds
+            .parse()
+            .map_err(|_| format!("KESTREL_BENCH_ROUNDS: not a number: {rounds}"))?,
+        Err(_) => ROUNDS,
+    };
+    if !TESTS.iter().any(|(name, _)| name.contains(&only)) {
+        return Err(format!("no benchmark has \"{only}\" in its name"));
+    }
+    initramfs(root, arch, &initrd, &script(&only, rounds))?;
     crate::http::serve_on(PORT)
         .map_err(|e| format!("the HTTP server cannot have port {PORT}: {e}"))?;
     let limit = Duration::from_secs(if options.kvm { 600 } else { 3600 });
@@ -272,9 +287,16 @@ BENCH-TEST 2 0
 
     #[test]
     fn the_script_runs_every_test_every_round() {
-        let script = script();
+        let script = script("", ROUNDS);
         assert_eq!(script.matches("BENCH-TEST ").count(), TESTS.len() * ROUNDS);
         assert!(!script.contains("PORT"));
         assert!(script.ends_with("poweroff -f\n"));
+    }
+
+    #[test]
+    fn the_script_runs_the_tests_asked_for() {
+        let script = script("NVMe read", 5);
+        assert_eq!(script.matches("BENCH-TEST ").count(), 2 * 5);
+        assert!(!script.contains("/dev/vda"));
     }
 }
