@@ -574,6 +574,29 @@ pub fn a_task_stopped_in_its_sleep_is_gone() -> Result<(), String> {
     Ok(())
 }
 
+/// Whoever still refers to a task that has finished, like a waker in the
+/// heap of a domain that is gone, must not keep its stack.
+pub fn finished_tasks_keep_no_stack() -> Result<(), String> {
+    const TASKS: usize = 64;
+    let frames = || kestrel_core::mm::frame::stats().free;
+    let mut finished = Vec::new();
+    let before = frames();
+    for _ in 0..TASKS {
+        let task = kestrel_sched::spawn("short", || ()).ok_or("out of memory")?;
+        task.join();
+        finished.push(task);
+    }
+    let gone = before.saturating_sub(frames());
+    // A stack is 16 frames; what is left of a task is far less than one.
+    check!(
+        gone < TASKS * 8,
+        "{} finished tasks keep {} frames",
+        TASKS,
+        gone
+    );
+    Ok(())
+}
+
 pub fn a_call_too_late_is_refused() -> Result<(), String> {
     // Calls that come in at the very moment another one faults have not
     // begun: they are turned away, and are no faults of the domain's.

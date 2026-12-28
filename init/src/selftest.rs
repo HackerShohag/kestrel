@@ -366,6 +366,10 @@ const TESTS: &[(&str, Test)] = &[
         "domains: a task stopped in its sleep is gone",
         domains::a_task_stopped_in_its_sleep_is_gone,
     ),
+    (
+        "domains: finished tasks keep no stack",
+        domains::finished_tasks_keep_no_stack,
+    ),
     ("thousands of futures on all CPUs", futures::many_futures),
     (
         "futures run ahead of busy tasks",

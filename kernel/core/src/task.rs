@@ -59,8 +59,10 @@ pub struct Task {
     /// Stack pointer of the suspended task. Written by the CPU that switches
     /// the task out and read by the CPU that switches it in.
     saved_sp: UnsafeCell<usize>,
-    /// Keeps the stack alive for as long as the task exists.
-    _stack: KStack,
+    /// The stack, until the task has finished and the CPU has left it.
+    /// References to a finished task can last for ever, like a waker in
+    /// the heap of a domain that is gone; they keep no stack.
+    stack: SpinLock<Option<KStack>>,
     state: AtomicU8,
     /// Wake-up token: set by `unpark`, consumed by `park`.
     notified: AtomicBool,
@@ -273,7 +275,7 @@ impl Task {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name: String::from(name),
             saved_sp: UnsafeCell::new(saved_sp),
-            _stack: stack,
+            stack: SpinLock::new(Some(stack)),
             state: AtomicU8::new(state),
             notified: AtomicBool::new(false),
             entry: SpinLock::new(entry),
@@ -568,6 +570,11 @@ fn finish_switch(irq: &IrqGuard) {
             }
         }
         After::Exit => {
+            // This CPU runs on another stack by now, and the task never
+            // runs again. Before anybody hears that it has finished, so
+            // that who waited for it finds the memory free.
+            let stack = previous.stack.lock().take();
+            drop(stack);
             let joiners = {
                 let mut joiners = previous.joiners.lock();
                 previous.state.store(EXITED, Ordering::Release);
@@ -1011,7 +1018,12 @@ fn idle_loop() -> ! {
 /// top of its stack, on which that CPU is to start.
 pub(crate) fn prepare_idle(cpu: &CpuLocal) -> Option<usize> {
     let idle = Task::create("idle", Box::new(()), None, true, RUNNING)?;
-    let top = idle._stack.top();
+    let top = idle
+        .stack
+        .lock()
+        .as_ref()
+        .map(KStack::top)
+        .expect("an idle task has its stack");
     cpu.idle_shared.call_once(|| idle.clone());
     cpu.idle.set(Arc::into_raw(idle));
     Some(top)
