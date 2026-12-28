@@ -217,7 +217,12 @@ impl Hcd {
     }
 
     /// Ask the driver; `ENODEV` if there is none any more.
-    pub fn ask<R>(&self, question: impl FnOnce(&dyn HostOps) -> R + Send + 'static) -> Result<R> {
+    ///
+    /// An answer is `Copy`: memory the driver allocates goes with it.
+    pub fn ask<R: Copy + 'static>(
+        &self,
+        question: impl FnOnce(&dyn HostOps) -> R + Send + 'static,
+    ) -> Result<R> {
         if self.is_gone() {
             return Err(ENODEV);
         }

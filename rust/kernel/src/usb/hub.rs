@@ -508,9 +508,11 @@ impl Controller {
             return;
         };
         let kinds = hcd.ask(|ops| {
-            (1..=ops.ports())
-                .map(|port| ops.is_super_speed(port))
-                .collect::<Vec<_>>()
+            let mut kinds = [None; u8::MAX as usize];
+            for (port, kind) in (1..=ops.ports()).zip(&mut kinds) {
+                *kind = ops.is_super_speed(port);
+            }
+            kinds
         });
         let Ok(kinds) = kinds else {
             return;

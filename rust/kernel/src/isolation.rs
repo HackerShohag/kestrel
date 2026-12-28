@@ -200,8 +200,12 @@ impl<T: Send + Sync + 'static> Visit<T> {
     }
 
     /// Run `action` on the value, inside the domain it was lent from.
-    /// `None` if it is gone, or if the driver failed meanwhile.
-    pub fn visit<R>(&self, action: impl FnOnce(&T) -> R + Send + 'static) -> Option<R> {
+    /// `None` if it is gone, or if the driver failed meanwhile. What it gives
+    /// is `Copy`: memory it allocates is the domain's, and goes with it.
+    pub fn visit<R: Copy + 'static>(
+        &self,
+        action: impl FnOnce(&T) -> R + Send + 'static,
+    ) -> Option<R> {
         match &self.life {
             None => self.view.try_with(action),
             Some(life) => {
