@@ -120,7 +120,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - What is written to `/dev/null` and `/dev/zero` is no longer copied into the kernel first, as on Linux. That was part of what the benchmark measured: `dd` writes there what it has read.
 - The IOMMU's tables are updated for a whole transfer at once, not entry by entry: 3 µs instead of 120 for each MiB. All drivers that move data in place gain from it.
 - `cargo xtask bench` can run some of its tests, as often as asked (`KESTREL_BENCH_ONLY`, `KESTREL_BENCH_ROUNDS`).
-- QEMU: `make test` passes on both architectures. Not run on the phone yet.
+- Phone (on slot a): the self-test passes, 199 checks. QEMU: `make test` passes on both architectures.
 
 #### 2026-12-28: milestone 5.21, NVMe disks
 
