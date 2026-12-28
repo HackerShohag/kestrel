@@ -311,6 +311,12 @@ D: drivers/usb/host/src (but for its tests) is translated in part from Linux
 D: 7.3.5's drivers/usb/host/xhci-ring.c and xhci.h (GPL-2.0-only; Copyright
 D: (C) 2008 Intel Corp.).
 
+N: Vojtech Pavlik and the other authors of Linux's USB boot protocol drivers
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/hid/usbhid
+D: drivers/hid/usbhid/src/usbkbd.rs and usbmouse.rs are translated from
+D: Linux 7.3.5's drivers/hid/usbhid/usbkbd.c and usbmouse.c
+D: (GPL-2.0-or-later). Copyright (c) 1999-2001 Vojtech Pavlik.
+
 N: Greg Kroah-Hartman, Alan Stern and the other authors of Linux's USB core
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/core
 D: rust/kernel/src/usb/config.rs is translated in part from Linux 7.3.5's

@@ -64,6 +64,8 @@ pub const SYN_DROPPED: u16 = 3;
 pub const KEY_VOLUMEDOWN: u16 = 114;
 pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_POWER: u16 = 116;
+/// The first button of a mouse: right, middle, side and extra follow.
+pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_TOOL_PEN: u16 = 0x140;
 pub const BTN_TOOL_FINGER: u16 = 0x145;
 pub const BTN_TOOL_QUINTTAP: u16 = 0x148;
@@ -100,6 +102,9 @@ pub const SW_LID: u16 = 0x00;
 pub const SW_MAX: u16 = 0x10;
 pub const SW_CNT: usize = SW_MAX as usize + 1;
 
+pub const REL_X: u16 = 0x00;
+pub const REL_Y: u16 = 0x01;
+pub const REL_WHEEL: u16 = 0x08;
 pub const REL_MAX: u16 = 0x0f;
 pub const REL_CNT: usize = REL_MAX as usize + 1;
 pub const MSC_MAX: u16 = 0x07;
@@ -116,6 +121,7 @@ pub const INPUT_PROP_SEMI_MT: u16 = 0x03;
 pub const INPUT_PROP_CNT: usize = 0x20;
 
 /// Bus types for [`InputId`].
+pub const BUS_USB: u16 = 0x03;
 pub const BUS_HOST: u16 = 0x19;
 pub const BUS_RMI: u16 = 0x1d;
 

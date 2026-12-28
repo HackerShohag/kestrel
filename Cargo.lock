@@ -437,6 +437,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-usbhid"
+version = "0.1.0"
+dependencies = [
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-usr-linux-test"
 version = "0.1.0"
 
