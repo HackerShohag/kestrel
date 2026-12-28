@@ -94,6 +94,7 @@ pub fn start() {
     // Virtio devices on PCI (QEMU's), whose drivers are on the virtio bus.
     kernel::module::init(kestrel_virtio::MODULES);
     kernel::module::init(kestrel_block_drivers::MODULES);
+    kernel::module::init(kestrel_nvme::MODULES);
     kernel::module::init(kestrel_net_drivers::MODULES);
     if crate::option("driver_domains=") == Some("off") {
         kernel::isolation::domains::set_enabled(false);

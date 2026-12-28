@@ -18,6 +18,7 @@ members = [
     "drivers/usb/gadget",
     "drivers/input",
     "drivers/mfd",
+    "drivers/nvme/host",
     "drivers/nvmem",
     "drivers/phy/qualcomm",
     "drivers/pinctrl/qcom",
@@ -102,6 +103,7 @@ kestrel-mfd = { path = "drivers/mfd" }
 kestrel-power-reset = { path = "drivers/power/reset" }
 kestrel-input = { path = "drivers/input" }
 kestrel-block-drivers = { path = "drivers/block" }
+kestrel-nvme = { path = "drivers/nvme/host" }
 kestrel-net-drivers = { path = "drivers/net" }
 kestrel-virtio = { path = "drivers/virtio" }
 kestrel-gpio = { path = "drivers/gpio" }

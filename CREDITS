@@ -305,6 +305,12 @@ D: drivers/block/src/virtio_blk.rs is translated in part (read, write and
 D: flush on multiple queues) from Linux 7.3.5's drivers/block/virtio_blk.c,
 D: which Rusty Russell wrote at IBM in 2007.
 
+N: Matthew Wilcox, Keith Busch, Christoph Hellwig, Intel and the other authors of Linux's NVMe driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/nvme/host
+D: drivers/nvme/host/src (but for its tests) is translated in part from Linux
+D: 7.3.5's drivers/nvme/host/pci.c and core.c and include/linux/nvme.h
+D: (GPL-2.0-only; Copyright (c) 2011-2014, Intel Corporation).
+
 N: Rusty Russell, IBM and the other authors of Linux's virtio network driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/net/virtio_net.c
 D: drivers/net/src/virtio_net.rs is translated in part (one queue pair,
