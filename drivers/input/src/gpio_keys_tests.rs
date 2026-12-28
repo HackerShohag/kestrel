@@ -240,6 +240,7 @@ fn gpio_keys_report_lines_and_interrupts() {
     let keys = device.capabilities(EV_KEY).unwrap();
     assert!(keys.test(KEY_VOLUMEDOWN) && keys.test(KEY_VOLUMEUP) && keys.test(KEY_POWER));
     assert!(!keys.test(1), "a disabled button is no button");
+    assert_eq!(device.autorepeat(), Some((250, 33)));
     // The state at probe: volume down is down.
     assert_eq!(frames(), [key(KEY_VOLUMEDOWN, 1)]);
 

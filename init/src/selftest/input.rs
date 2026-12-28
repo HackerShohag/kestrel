@@ -366,3 +366,66 @@ pub fn power_button_reaches_evdev() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// A held key repeats, in a program's queue, until it goes up; `EVIOCSREP`
+/// says how fast.
+pub fn held_keys_repeat() -> Result<(), String> {
+    let mut dev = InputDev::new();
+    dev.set_name(c"kestrel-selftest-repeat")
+        .map_err(|error| format!("{error:?}"))?;
+    dev.set_capability(EV_KEY, KEY_POWER);
+    dev.enable_autorepeat();
+    let registration = dev.register().map_err(|error| format!("{error:?}"))?;
+    let device = registration.device();
+    let opened = evdev::open(device.index()).map_err(|error| format!("open: {error:?}"))?;
+    let file = opened.evdev().ok_or("not an input device")?;
+    let get = || {
+        file.ioctl(evdev::EVIOCGREP, &[], 0)
+            .map(|(bytes, _)| bytes)
+            .map_err(|error| format!("EVIOCGREP: {error:?}"))
+    };
+    let times = |delay: u32, period: u32| [delay.to_le_bytes(), period.to_le_bytes()].concat();
+    check!(get()? == times(250, 33), "EVIOCGREP {:?}", get()?);
+    file.ioctl(evdev::EVIOCSREP, &times(20, 10), 0)
+        .map_err(|error| format!("EVIOCSREP: {error:?}"))?;
+    check!(get()? == times(20, 10), "EVIOCSREP set {:?}", get()?);
+
+    device.report_key(KEY_POWER, 1);
+    device.sync();
+    // A busy machine makes fewer than there is time for.
+    let mut repeats = 0;
+    let mut frames = Vec::new();
+    for _ in 0..30 {
+        kestrel_sched::sleep(core::time::Duration::from_millis(100));
+        frames.extend(
+            read_all(&*opened)
+                .map(|bytes| events(&bytes))
+                .unwrap_or_default(),
+        );
+        repeats = frames
+            .iter()
+            .filter(|event| **event == (EV_KEY, KEY_POWER, 2))
+            .count();
+        if repeats >= 3 {
+            break;
+        }
+    }
+    check!(repeats >= 3, "{repeats} repeats in 3 s: {frames:?}");
+    device.report_key(KEY_POWER, 0);
+    device.sync();
+    frames.extend(
+        read_all(&*opened)
+            .map(|bytes| events(&bytes))
+            .unwrap_or_default(),
+    );
+    check!(
+        frames.ends_with(&[(EV_KEY, KEY_POWER, 0), SYN]),
+        "the key's release is not last: {frames:?}"
+    );
+    kestrel_sched::sleep(core::time::Duration::from_millis(100));
+    check!(
+        read_all(&*opened) == Err(Errno::EAGAIN),
+        "it repeats after its release"
+    );
+    Ok(())
+}

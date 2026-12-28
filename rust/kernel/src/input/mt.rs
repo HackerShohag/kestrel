@@ -244,6 +244,7 @@ impl InputDevice {
     /// `__input_mt_drop_unused`: lift the fingers this frame said nothing
     /// about.
     fn mt_drop_unused(&self) {
+        let _order = self.in_order();
         let mut frames = Vec::new();
         {
             let mut state = self.state.lock();

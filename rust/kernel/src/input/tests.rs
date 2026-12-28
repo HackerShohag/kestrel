@@ -362,3 +362,98 @@ fn a_touch_pad_counts_fingers_and_drops_the_forgotten() {
         lift(device, 0);
     }
 }
+
+#[test]
+fn a_held_key_repeats_until_a_key_goes_up() {
+    record();
+    let mut dev = InputDev::new();
+    dev.set_name(c"repeating").unwrap();
+    dev.set_capability(EV_KEY, KEY_POWER);
+    dev.set_capability(EV_KEY, KEY_VOLUMEUP);
+    dev.enable_autorepeat();
+    let registration = dev.register().unwrap();
+    let device = registration.device().clone();
+    let index = device.index();
+    let frames = || frames_of(index);
+    // Other tests move the clock: times count from when a key is due.
+    let ms = Duration::from_millis;
+    let due = || device.repeat_key(Duration::ZERO);
+    let repeated = |code| vec![value(EV_KEY, code, 2), value(EV_SYN, SYN_REPORT, 1)];
+
+    // The delay, then a period between repeats.
+    let before = crate::time::now();
+    device.report_key(KEY_POWER, 1);
+    device.sync();
+    assert_eq!(frames(), [vec![value(EV_KEY, KEY_POWER, 1), SYN]]);
+    let first = due().unwrap();
+    assert!(first >= before + ms(250));
+    assert_eq!(device.repeat_key(first - ms(1)), Some(first));
+    assert_eq!(frames(), [] as [Vec<InputValue>; 0]);
+    assert_eq!(device.repeat_key(first), Some(first + ms(33)));
+    assert_eq!(device.repeat_key(first + ms(10)), Some(first + ms(33)));
+    assert_eq!(device.repeat_key(first + ms(40)), Some(first + ms(73)));
+    assert_eq!(frames(), [repeated(KEY_POWER), repeated(KEY_POWER)]);
+
+    // The last key down is the one that repeats; any key up ends it.
+    device.report_key(KEY_VOLUMEUP, 1);
+    device.sync();
+    frames();
+    assert!(device.repeat_key(due().unwrap()).is_some());
+    assert_eq!(frames(), [repeated(KEY_VOLUMEUP)]);
+    device.report_key(KEY_POWER, 0);
+    device.sync();
+    frames();
+    assert_eq!(due(), None);
+    assert_eq!(frames(), [] as [Vec<InputValue>; 0]);
+    device.report_key(KEY_VOLUMEUP, 0);
+    device.sync();
+    frames();
+
+    // Other times, told to whoever reads; none for a period of 0, and a
+    // negative one changes nothing.
+    device.set_autorepeat(100, -5).unwrap();
+    assert_eq!(device.autorepeat(), Some((100, 33)));
+    device.set_autorepeat(100, 0).unwrap();
+    device.sync();
+    assert_eq!(
+        frames(),
+        [vec![
+            value(EV_REP, REP_DELAY, 100),
+            value(EV_REP, REP_PERIOD, 0),
+            SYN
+        ]]
+    );
+    device.report_key(KEY_POWER, 1);
+    device.sync();
+    assert_eq!(due(), None);
+
+    // A period of 0 while a key repeats: it is sent once more.
+    device.set_autorepeat(100, 10).unwrap();
+    device.report_key(KEY_VOLUMEUP, 1);
+    device.sync();
+    device.set_autorepeat(100, 0).unwrap();
+    device.sync();
+    frames();
+    assert_eq!(device.repeat_key(due().unwrap()), None);
+    assert_eq!(frames(), [repeated(KEY_VOLUMEUP)]);
+    device.report_key(KEY_VOLUMEUP, 0);
+    device.sync();
+
+    // A device that is gone repeats nothing, and one that never did
+    // neither.
+    device.set_autorepeat(100, 10).unwrap();
+    device.report_key(KEY_VOLUMEUP, 1);
+    device.sync();
+    assert!(due().is_some());
+    drop(registration);
+    frames();
+    assert_eq!(due(), None);
+    assert_eq!(frames(), [] as [Vec<InputValue>; 0]);
+    let registration = touch_screen(c"no repeat", mt::Flags::DIRECT);
+    let device = registration.device();
+    assert_eq!(device.autorepeat(), None);
+    assert_eq!(device.set_autorepeat(1, 1), Err(EINVAL));
+    device.report_key(BTN_TOUCH, 1);
+    device.sync();
+    assert_eq!(device.repeat_key(Duration::ZERO), None);
+}

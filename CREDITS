@@ -157,6 +157,12 @@ D: drivers/input/src/pm8941_pwrkey.rs is translated from Linux 7.3.5's
 D: drivers/input/misc/pm8941-pwrkey.c. Copyright (c) 2010-2011, 2020-2021, The
 D: Linux Foundation; Copyright (c) 2014, Sony Mobile Communications Inc.
 
+N: Vojtech Pavlik and the other authors of Linux's input core
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/input.c
+D: rust/kernel/src/input/repeat.rs is translated from the autorepeat part of
+D: Linux 7.3.5's drivers/input/input.c. Copyright (c) 1999-2002 Vojtech
+D: Pavlik.
+
 N: Henrik Rydberg and the other authors of Linux's input multitouch library
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/input-mt.c
 D: rust/kernel/src/input/mt.rs is translated from Linux 7.3.5's

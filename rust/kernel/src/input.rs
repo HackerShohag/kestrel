@@ -16,8 +16,9 @@
 //!
 //! Absolute axes have their parameters and values (`struct
 //! input_absinfo`) and are filtered as Linux filters them (`fuzz`). A touch
-//! screen reports each finger in a slot of its own ([`mt`]). Autorepeat and
-//! force feedback are not supported.
+//! screen reports each finger in a slot of its own ([`mt`]). Held
+//! keys repeat if the device says so ([`InputDev::enable_autorepeat`]).
+//! Force feedback is not supported.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
@@ -30,6 +31,7 @@ use crate::str::{CStr, CStrExt, CString};
 use crate::sync::SpinLock;
 
 pub mod mt;
+mod repeat;
 
 /// Event types (`include/uapi/linux/input-event-codes.h`).
 pub const EV_SYN: u16 = 0x00;
@@ -41,6 +43,11 @@ pub const EV_SW: u16 = 0x05;
 pub const EV_LED: u16 = 0x11;
 pub const EV_SND: u16 = 0x12;
 pub const EV_REP: u16 = 0x14;
+
+/// The time a key is held before it repeats, a code of [`EV_REP`].
+pub const REP_DELAY: u16 = 0x00;
+/// The time between repeats.
+pub const REP_PERIOD: u16 = 0x01;
 pub const EV_FF: u16 = 0x15;
 pub const EV_PWR: u16 = 0x16;
 pub const EV_MAX: u16 = 0x1f;
@@ -269,6 +276,8 @@ pub struct InputDev {
     propbit: Bitmap,
     /// The slots, if it reports fingers in slots.
     mt: Option<mt::Slots>,
+    /// How held keys repeat, with `EV_REP`.
+    repeat: repeat::Repeat,
 }
 
 impl Default for InputDev {
@@ -298,6 +307,7 @@ impl InputDev {
             swbit: Bitmap::new(SW_CNT),
             propbit: Bitmap::new(INPUT_PROP_CNT),
             mt: None,
+            repeat: repeat::Repeat::default(),
         }
     }
 
@@ -436,12 +446,17 @@ impl InputDev {
                 sw: Bitmap::new(SW_CNT),
                 abs: self.absinfo.clone(),
                 mt: self.mt.take(),
+                repeat: self.repeat,
                 vals: Vec::new(),
                 registered: true,
             }),
             events_per_packet,
+            order: SpinLock::__new(()),
             dev: self,
         });
+        if device.dev.evbit.test(EV_REP) {
+            repeat::start();
+        }
         DEVICES.lock().push(device.clone());
         for handler in handlers() {
             handler.connect(&device);
@@ -459,6 +474,7 @@ struct State {
     /// The axes, with their values, if it has any.
     abs: Option<Vec<AbsInfo>>,
     mt: Option<mt::Slots>,
+    repeat: repeat::Repeat,
     /// The events of the frame being made.
     vals: Vec<InputValue>,
     registered: bool,
@@ -514,6 +530,9 @@ pub struct InputDevice {
     dev: InputDev,
     events_per_packet: usize,
     state: SpinLock<State>,
+    /// Held from taking an event to handing it on, if others than the
+    /// driver report too: readers see events in the order they were taken.
+    order: SpinLock<()>,
 }
 
 impl InputDevice {
@@ -610,10 +629,17 @@ impl InputDevice {
     /// Report an event, `input_event`. Events of types or codes it did
     /// not declare are ignored, as is what changes nothing.
     pub fn event(&self, r#type: u16, code: u16, value: i32) {
+        let _order = self.in_order();
         let frame = self.handle(&mut self.state.lock(), r#type, code, value);
         if let Some(frame) = frame {
             self.pass(&frame);
         }
+    }
+
+    /// Hold the order of events, for a device whose held keys the core
+    /// repeats; the driver is the only one to report otherwise.
+    fn in_order(&self) -> Option<impl Drop + '_> {
+        self.dev.evbit.test(EV_REP).then(|| self.order.lock())
     }
 
     /// `input_handle_event`: take the event into the state and the frame.
@@ -668,6 +694,13 @@ impl InputDevice {
                 }
                 (true, false)
             }
+            EV_REP => match state.repeat.rep.get_mut(usize::from(code)) {
+                Some(time) if value >= 0 && *time != value => {
+                    *time = value;
+                    (true, false)
+                }
+                _ => (false, false),
+            },
             EV_PWR => (true, false),
             _ => (false, false),
         };
@@ -708,6 +741,7 @@ impl InputDevice {
         for handler in handlers() {
             handler.events(self, frame, time);
         }
+        self.follow_keys(frame, time);
     }
 
     /// Report key `code` down (`value` not 0) or up, `input_report_key`.

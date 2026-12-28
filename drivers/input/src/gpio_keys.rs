@@ -21,8 +21,7 @@
 //! during it press the button again afterwards, where Linux would extend
 //! the press). The input core has no `open` callback, so the buttons'
 //! state is reported once at probe, as Linux reports it when the device
-//! is first opened. Autorepeat (`autorepeat`) is not supported by the
-//! input core and is ignored. There is no sysfs (`disabled_keys`) and no suspend
+//! is first opened. There is no sysfs (`disabled_keys`) and no suspend
 //! (`wakeup-source`, wake-up interrupts).
 
 use alloc::sync::Arc;
@@ -326,6 +325,10 @@ fn gpio_keys_probe<'bound>(pdev: &'bound platform::Device<Core<'_>>) -> Result<G
         product: 0x0001,
         version: 0x0100,
     });
+
+    if node.property_read_bool(c"autorepeat") {
+        input.enable_autorepeat();
+    }
 
     let mut setups = Vec::new();
     for (idx, button) in buttons.iter().enumerate() {

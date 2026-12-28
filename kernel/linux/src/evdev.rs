@@ -360,9 +360,23 @@ impl EvdevFile {
                     .collect();
                 return Ok((bytes, 0));
             }
-            // No autorepeat, keymap or force feedback.
-            EVIOCGREP | EVIOCSREP | EVIOCGKEYCODE | EVIOCGKEYCODE_V2 | EVIOCSKEYCODE
-            | EVIOCSKEYCODE_V2 | EVIOCRMFF => return Err(Errno::EINVAL),
+            EVIOCGREP => {
+                let (delay, period) = device.autorepeat().ok_or(Errno::ENOSYS)?;
+                let times = [delay.to_le_bytes(), period.to_le_bytes()];
+                return Ok((times.concat(), 0));
+            }
+            EVIOCSREP => {
+                device.autorepeat().ok_or(Errno::ENOSYS)?;
+                let period = int(input.get(4..).ok_or(Errno::EFAULT)?)?;
+                device
+                    .set_autorepeat(int(input)?, period)
+                    .map_err(|_| Errno::ENOSYS)?;
+                return Ok((Vec::new(), 0));
+            }
+            // No keymap or force feedback.
+            EVIOCGKEYCODE | EVIOCGKEYCODE_V2 | EVIOCSKEYCODE | EVIOCSKEYCODE_V2 | EVIOCRMFF => {
+                return Err(Errno::EINVAL);
+            }
             EVIOCGEFFECTS => return Ok((0i32.to_le_bytes().to_vec(), 0)),
             EVIOCGRAB => {
                 if argument == 0 {
