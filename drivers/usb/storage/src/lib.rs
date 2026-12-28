@@ -68,7 +68,7 @@ const TRIES: u32 = 3;
 /// Linux's `max_sectors` for most devices, and what a SuperSpeed one gets
 /// here: half of what it does in Linux, as the memory has to be in one piece.
 const SECTORS: u32 = 240;
-const SUPER_SECTORS: u32 = 1024;
+const SUPER_SECTORS: u32 = 2048;
 
 /// Linux's `delay_use`, in milliseconds: how long a device has before it is
 /// looked at.
@@ -468,6 +468,12 @@ impl usb::Driver for UsbStorage {
                 can_queue: 1,
                 max_lun: u64::from(max_lun) + 1,
                 max_sectors: sectors,
+                // What `sdev_configure` asks for every disk.
+                try_rc_10_first: true,
+                use_192_bytes_for_3f: true,
+                read_before_ms: true,
+                last_sector_bug: true,
+                retry_hwerror: true,
                 ..HostConfig::default()
             };
             let host = Arc::new(Host::new(Arc::new(Template(storage.clone())), config)?);

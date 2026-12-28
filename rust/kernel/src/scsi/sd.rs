@@ -160,6 +160,10 @@ fn size_string(bytes: u128, binary: bool) -> String {
     }
 }
 
+/// `SD_LAST_BUGGY_SECTORS`: how many sectors at the end `last_sector_bug` is
+/// about.
+const LAST_BUGGY_SECTORS: u64 = 8;
+
 /// The block device `sd` makes of a unit.
 struct Disk {
     device: Arc<ScsiDevice>,
@@ -200,6 +204,9 @@ impl ScsiDisk {
             return Err(ENOMEDIUM);
         }
         print_capacity(&prefix, capacity, sector_size);
+        if device.host_config().read_before_ms {
+            read_block_zero(&device, sector_size);
+        }
         let write_protect = read_write_protect_flag(&device, &prefix);
         let config = device.host_config();
         let use_16_for_rw = capacity > 0xffff_ffff;
@@ -384,12 +391,21 @@ fn spinup_disk(device: &ScsiDevice, prefix: &str) {
     }
 }
 
+/// Linux's `sd_read_block_zero`, whose only purpose is that the unit was read.
+fn read_block_zero(device: &ScsiDevice, sector_size: usize) {
+    let mut buffer = rust_alloc::vec![0; sector_size];
+    let data = Data::FromDevice(&mut buffer);
+    let _ = device.execute_cmd(&rw10(false, 0, 1), data, SD_TIMEOUT, SD_MAX_RETRIES);
+}
+
 /// Linux's `sd_read_capacity`: READ CAPACITY(16) first if the host takes
 /// 16-byte commands and the unit claims SPC-3 or later, else (10), and
 /// (16) after it if (10) says the disk is larger than 2^32 sectors.
 /// Returns the number of sectors and their size.
 fn read_capacity(device: &ScsiDevice, prefix: &str) -> Result<(u64, usize)> {
-    let try_16 = device.host_config().max_cmd_len >= 16 && device.inquiry().version > 4;
+    let config = device.host_config();
+    let try_16 =
+        config.max_cmd_len >= 16 && !config.try_rc_10_first && device.inquiry().version > 4;
     let (capacity, sector_size) = if try_16 {
         match read_capacity_16(device) {
             Ok(found) => found,
@@ -531,12 +547,16 @@ fn print_capacity(prefix: &str, capacity: u64, sector_size: usize) {
 }
 
 /// Linux's `sd_read_write_protect_flag`: MODE SENSE for all pages with
-/// four bytes, then page 0, then all pages with 255 bytes; the WP bit of
-/// the device-specific parameter. A unit that answers none of them is
+/// four bytes, then page 0, then all pages with 255 bytes (or only once, with
+/// 192, if the host wants it so); the WP bit of the device-specific parameter. A unit that answers none of them is
 /// taken to be writable (the host may still be read-only).
 fn read_write_protect_flag(device: &ScsiDevice, prefix: &str) -> bool {
-    let attempts: [(u8, usize); 3] = [(0x3f, 4), (0, 4), (0x3f, 255)];
-    for (page, len) in attempts {
+    let attempts: &[(u8, usize)] = if device.host_config().use_192_bytes_for_3f {
+        &[(0x3f, 192)]
+    } else {
+        &[(0x3f, 4), (0, 4), (0x3f, 255)]
+    };
+    for &(page, len) in attempts {
         if let Some(device_specific) = mode_sense_device_specific(device, page, len) {
             let protected = device_specific & 0x80 != 0;
             log(
@@ -639,13 +659,31 @@ impl Disk {
         }
     }
 
+    /// How many of `sectors` from `lba` on one command may transfer.
+    fn at_once(&self, lba: u64, sectors: usize) -> usize {
+        let sectors = sectors.min(self.max_sectors);
+        let buggy = self.capacity.saturating_sub(LAST_BUGGY_SECTORS);
+        if !self.device.host_config().last_sector_bug || lba + sectors as u64 <= buggy {
+            sectors
+        } else if lba < buggy {
+            (buggy - lba) as usize
+        } else {
+            1
+        }
+    }
+
     /// Transfer `data` from sector `lba` on, in commands of at most
     /// `max_sectors`.
     fn transfer(&self, write: bool, lba: u64, data: &mut [u8]) -> Result {
-        let chunk = self.max_sectors * self.sector_size;
-        for (index, piece) in data.chunks_mut(chunk).enumerate() {
-            let lba = lba + (index * self.max_sectors) as u64;
-            let sectors = piece.len() / self.sector_size;
+        let mut rest = data;
+        let mut next = lba;
+        while !rest.is_empty() {
+            let lba = next;
+            let sectors = self.at_once(lba, rest.len() / self.sector_size);
+            let (piece, after) =
+                core::mem::take(&mut rest).split_at_mut(sectors * self.sector_size);
+            rest = after;
+            next += sectors as u64;
             let cdb16;
             let cdb10;
             let cdb: &[u8] = if self.use_16_for_rw {

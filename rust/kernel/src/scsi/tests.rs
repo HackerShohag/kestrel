@@ -34,6 +34,11 @@ struct FakeHost {
     units: Vec<Unit>,
     /// Opcodes seen, in order.
     seen: SpinLock<Vec<u8>>,
+    /// Sectors of each READ(10), and the lengths of MODE SENSE(6).
+    reads: SpinLock<Vec<(u32, u16)>>,
+    senses: SpinLock<Vec<u8>>,
+    /// READs that fail with a hardware error first.
+    stumbles: AtomicU32,
     /// Commands with this opcode are taken and never completed.
     hang_on: SpinLock<Option<u8>>,
     /// Hung commands, as the hardware would hold them.
@@ -59,6 +64,9 @@ impl FakeHost {
         FakeHost {
             units,
             seen: SpinLock::new(Vec::new()),
+            reads: SpinLock::new(Vec::new()),
+            senses: SpinLock::new(Vec::new()),
+            stumbles: AtomicU32::new(0),
             hang_on: SpinLock::new(None),
             held: SpinLock::new(Vec::new()),
             abort_works: true,
@@ -125,6 +133,7 @@ impl FakeHost {
                 data[8..12].copy_from_slice(&(unit.sector as u32).to_be_bytes());
             }
             opcode::MODE_SENSE => {
+                self.senses.lock().push(cdb[4]);
                 let mut data = cmd.data();
                 data.fill(0);
                 data[2] = if unit.write_protect { 0x80 } else { 0 };
@@ -142,6 +151,14 @@ impl FakeHost {
                         usize::from(u16::from_be_bytes(cdb[7..9].try_into().unwrap())),
                     )
                 };
+                if cdb[0] == opcode::READ_10 {
+                    self.reads.lock().push((lba as u32, count as u16));
+                    let left = self.stumbles.load(Ordering::Relaxed);
+                    if left > 0 {
+                        self.stumbles.store(left - 1, Ordering::Relaxed);
+                        return check(cmd, sense_key::HARDWARE_ERROR, 0x44, 0);
+                    }
+                }
                 let start = lba as usize * unit.sector;
                 let len = count * unit.sector;
                 let mut image = unit.image.lock();
@@ -664,4 +681,44 @@ fn a_polled_host_finishes_commands_through_mq_poll() {
     let disk = Disk::new(genhd::find(&host.disk_names()[0]).unwrap().device);
     assert_eq!(disk.read(2, 1).unwrap(), vec![3; BLOCK_SIZE]);
     assert!(polled.polls.load(Ordering::Relaxed) >= 3);
+}
+
+#[test]
+fn usb_disks_are_treated_with_care() {
+    let image: Vec<u8> = (0..64 * 512).map(|at| (at / 512) as u8).collect();
+    let fake = Arc::new(FakeHost::new(vec![unit(0, 512, image.clone())]));
+    let careful = HostConfig {
+        try_rc_10_first: true,
+        use_192_bytes_for_3f: true,
+        read_before_ms: true,
+        last_sector_bug: true,
+        retry_hwerror: true,
+        ..config(false)
+    };
+    let host = Host::new(fake.clone(), careful).unwrap();
+    host.scan().unwrap();
+    let seen = fake.seen.lock().clone();
+    let at = |op: u8| seen.iter().position(|seen| *seen == op);
+    // It claims SPC-4, but READ CAPACITY(16) is not tried.
+    assert_eq!(at(opcode::SERVICE_ACTION_IN_16), None);
+    assert!(at(opcode::READ_CAPACITY) < at(opcode::READ_10));
+    assert!(at(opcode::READ_10) < at(opcode::MODE_SENSE), "{seen:x?}");
+    assert_eq!(*fake.senses.lock(), [192]);
+    assert_eq!(fake.reads.lock()[0], (0, 1));
+
+    let name = host.devices.lock()[0]
+        .disk
+        .as_ref()
+        .unwrap()
+        .name()
+        .to_string();
+    let entry = genhd::find(&name).unwrap();
+    let disk = Disk::new(entry.device);
+    fake.reads.lock().clear();
+    // Four blocks of eight sectors to the end, with a disk that fails once.
+    fake.stumbles.store(1, Ordering::Relaxed);
+    assert_eq!(disk.read(4, 4).unwrap(), image[32 * 512..]);
+    let mut expected = vec![(32, 16), (32, 16), (48, 8)];
+    expected.extend((56..64).map(|sector| (sector, 1)));
+    assert_eq!(*fake.reads.lock(), expected);
 }

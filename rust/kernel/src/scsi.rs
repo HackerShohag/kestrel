@@ -378,6 +378,21 @@ pub struct HostConfig {
     pub max_cmd_len: usize,
     /// Use MODE SENSE(10), never MODE SENSE(6) (`use_10_for_ms`).
     pub use_10_for_ms: bool,
+    /// Ask for the capacity with READ CAPACITY(10) first, whatever version the
+    /// unit claims: many a USB stick stumbles over (16) (`try_rc_10_first`).
+    pub try_rc_10_first: bool,
+    /// Ask for all mode pages with 192 bytes, as Windows does
+    /// (`use_192_bytes_for_3f`).
+    pub use_192_bytes_for_3f: bool,
+    /// Read a block before asking for mode pages: some say what they are only
+    /// after the medium was used (`read_before_ms`).
+    pub read_before_ms: bool,
+    /// Access the last sectors one at a time: some card readers cannot read
+    /// them otherwise (`last_sector_bug`).
+    pub last_sector_bug: bool,
+    /// Try again after a hardware error: bridges from USB to a disk report
+    /// any trouble as one (`retry_hwerror`).
+    pub retry_hwerror: bool,
     /// Refuse every command that changes what the units store.
     pub read_only: bool,
     /// The host has no interrupt: commands are waited for by calling
@@ -394,6 +409,11 @@ impl Default for HostConfig {
             max_sectors: 1024,
             max_cmd_len: 16,
             use_10_for_ms: false,
+            try_rc_10_first: false,
+            use_192_bytes_for_3f: false,
+            read_before_ms: false,
+            last_sector_bug: false,
+            retry_hwerror: false,
             read_only: false,
             polled: false,
         }
@@ -785,6 +805,8 @@ impl ScsiDevice {
                         && !outcome.sense_is(sense_key::UNIT_ATTENTION, Some(0x3a), None))
                         || outcome.sense_is(sense_key::NOT_READY, Some(0x04), Some(0x01))
                         || outcome.sense_is(sense_key::ABORTED_COMMAND, None, None)
+                        || (self.host_config().retry_hwerror
+                            && outcome.sense_is(sense_key::HARDWARE_ERROR, None, None))
                 }
                 _ => false,
             };

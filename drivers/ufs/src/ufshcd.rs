@@ -1374,6 +1374,7 @@ impl Hba {
             use_10_for_ms: true,
             read_only: !self.variant.writable(),
             polled: self.polled.load(core::sync::atomic::Ordering::Relaxed),
+            ..HostConfig::default()
         };
         let host = scsi::Host::new(self.clone(), config)?;
         host.scan()?;
