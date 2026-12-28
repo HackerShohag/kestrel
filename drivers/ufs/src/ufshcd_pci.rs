@@ -127,7 +127,9 @@ impl pci::Driver for UfshcdPci {
         _dev: &'bound pci::Device<Core<'_>>,
         this: core::pin::Pin<&UfshcdPciData<'bound>>,
     ) {
-        drop(this.host.lock().take());
+        // Not under the lock: its disks write their caches back.
+        let host = this.host.lock().take();
+        drop(host);
         let _ = this.hba.stop();
     }
 }

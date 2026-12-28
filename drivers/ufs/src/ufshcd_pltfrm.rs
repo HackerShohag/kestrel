@@ -188,7 +188,9 @@ impl UfshcdPltfrm<'_> {
     /// controller stops and the variant lets go of its resources, while
     /// the registers are still mapped.
     pub fn remove(&self) {
-        drop(self.host.lock().take());
+        // Not under the lock: its disks write their caches back.
+        let host = self.host.lock().take();
+        drop(host);
         self.hba.exit();
     }
 }

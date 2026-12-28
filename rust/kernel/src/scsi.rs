@@ -967,9 +967,12 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        // The disks first, while the driver can still finish commands.
-        drop(core::mem::take(&mut *self.devices.lock()));
-        drop(self.shared.template.lock().take());
+        // The disks first, while the driver can still finish commands. Not
+        // under the locks: a disk writes its cache back, which waits.
+        let devices = core::mem::take(&mut *self.devices.lock());
+        drop(devices);
+        let template = self.shared.template.lock().take();
+        drop(template);
         self.shared.waiters.wake_all();
     }
 }

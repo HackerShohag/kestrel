@@ -271,6 +271,11 @@ impl ScsiDisk {
 
 impl Drop for ScsiDisk {
     fn drop(&mut self) {
+        // `sd_shutdown`: what the unit has cached is kept, if it is still
+        // there.
+        if !self.disk.read_only() {
+            let _ = self.disk.synchronize_cache();
+        }
         put_index(self.index);
     }
 }
