@@ -79,6 +79,9 @@ struct DriverDomain {
     base: PciBase,
     /// Its driver did not come back at the last attempt.
     missing: AtomicBool,
+    /// Its driver was unbound, and the domain is being cleaned: over for a
+    /// moment, but not because it failed.
+    leaving: AtomicBool,
     /// Nobody tries any more.
     given_up: AtomicBool,
 }
@@ -119,6 +122,7 @@ pub(crate) fn life_for(base: &PciBase) -> Option<Life> {
         domain: Domain::linked(&name, MEMORY_LIMIT),
         base: base.clone(),
         missing: AtomicBool::new(false),
+        leaving: AtomicBool::new(false),
         given_up: AtomicBool::new(false),
     });
     let mut supervisor = SUPERVISOR.lock();
@@ -146,7 +150,9 @@ pub(crate) fn vacated(base: &PciBase) {
     }
     // Nobody is to come back for it.
     own.missing.store(false, Ordering::SeqCst);
+    own.leaving.store(true, Ordering::SeqCst);
     let _ = own.renew(&life);
+    own.leaving.store(false, Ordering::SeqCst);
 }
 
 impl DriverDomain {
@@ -208,7 +214,8 @@ impl Supervised for DriverDomain {
     }
 
     fn is_alive(&self) -> bool {
-        self.domain.is_alive() && !self.missing.load(Ordering::SeqCst)
+        self.leaving.load(Ordering::SeqCst)
+            || self.domain.is_alive() && !self.missing.load(Ordering::SeqCst)
     }
 
     fn stop_overdue(&self, deadline: Duration) -> usize {
