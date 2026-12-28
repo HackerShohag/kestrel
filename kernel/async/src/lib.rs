@@ -40,6 +40,7 @@ use core::time::Duration;
 
 use kestrel_core::cpu::{self, MAX_CPUS};
 use kestrel_core::irq::IrqLine;
+use kestrel_core::mm::in_kernel_heap;
 use kestrel_core::sync::{Mutex, Once, SpinLock};
 use kestrel_core::task::{self, Task};
 use kestrel_core::time;
@@ -277,10 +278,14 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let outcome = Arc::new(Outcome {
-        value: SpinLock::new(None),
-        waiter: SpinLock::new(None),
-        finished: AtomicBool::new(false),
+    // The executor's, not the caller's: the heap of a domain may go before
+    // the job does.
+    let outcome = in_kernel_heap(|| {
+        Arc::new(Outcome {
+            value: SpinLock::new(None),
+            waiter: SpinLock::new(None),
+            finished: AtomicBool::new(false),
+        })
     });
     let shared = outcome.clone();
     let wrapped = async move {
@@ -292,10 +297,12 @@ where
             waiter.wake();
         }
     };
-    let job = Arc::new(Job {
-        future: Mutex::new(Some(Box::pin(wrapped))),
-        state: AtomicU8::new(QUEUED),
-        home: AtomicUsize::new(cpu::current_id() % cpu::online_count().max(1)),
+    let job = in_kernel_heap(|| {
+        Arc::new(Job {
+            future: Mutex::new(Some(Box::pin(wrapped))),
+            state: AtomicU8::new(QUEUED),
+            home: AtomicUsize::new(cpu::current_id() % cpu::online_count().max(1)),
+        })
     });
     job.enqueue();
     JoinHandle { outcome }
@@ -323,9 +330,13 @@ impl Wake for TaskWaker {
 /// futures; do not call it from inside a future.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
-    let state = Arc::new(TaskWaker {
-        task: Task::current(),
-        woken: AtomicBool::new(false),
+    // Whoever is to wake the task may do so after the domain it is in was
+    // stopped, and its heap with it.
+    let state = in_kernel_heap(|| {
+        Arc::new(TaskWaker {
+            task: Task::current(),
+            woken: AtomicBool::new(false),
+        })
     });
     let waker = Waker::from(state.clone());
     let mut context = Context::from_waker(&waker);

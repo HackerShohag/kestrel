@@ -354,6 +354,10 @@ const TESTS: &[(&str, Test)] = &[
         busybox::the_shell_reads_the_terminal,
     ),
     ("executors start", futures::executors_start),
+    (
+        "domains: a timer outlives its domain",
+        domains::a_timer_outlives_its_domain,
+    ),
     ("thousands of futures on all CPUs", futures::many_futures),
     (
         "futures run ahead of busy tasks",

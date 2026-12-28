@@ -62,6 +62,7 @@ use core::task::Waker;
 use core::time::Duration;
 
 use kestrel_core::cpu::{self, MAX_CPUS};
+use kestrel_core::mm::in_kernel_heap;
 use kestrel_core::sync::{IrqGuard, SpinLock};
 use kestrel_core::task::{self, Runnable, Scheduler, Task};
 use kestrel_core::time::{self, TimerHandler};
@@ -237,11 +238,13 @@ fn virtual_slice(weight: i64) -> i64 {
     to_virtual(SLICE.as_nanos() as i64, weight)
 }
 
-/// A sleeping task and what became of its sleep.
+/// A timer in a CPU's queue.
 struct Sleeper {
     target: Target,
-    /// Set when the deadline passed.
-    expired: AtomicBool,
+    /// Set when the deadline passed. Shared with the sleeper's [`Armed`],
+    /// and all that is: one in a domain that is stopped is never dropped,
+    /// and would keep whatever it refers to for good.
+    expired: Arc<AtomicBool>,
 }
 
 /// What a timer wakes when it expires.
@@ -254,7 +257,7 @@ enum Target {
 
 /// A CPU's timers, the earliest first: by deadline, and by a number that
 /// has equal deadlines fire in insertion order.
-type Timers = BTreeMap<(Duration, u64), Arc<Sleeper>>;
+type Timers = BTreeMap<(Duration, u64), Sleeper>;
 
 /// A timer that is running. Dropping this stops it: a sleeper that is woken
 /// early must not leave its timer behind until the deadline, because some
@@ -263,12 +266,12 @@ struct Armed {
     /// The CPU whose timer it is.
     cpu: usize,
     key: (Duration, u64),
-    sleeper: Arc<Sleeper>,
+    expired: Arc<AtomicBool>,
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        if self.sleeper.expired.load(Ordering::Acquire) {
+        if self.expired.load(Ordering::Acquire) {
             return;
         }
         // Dropped after the lock is released. The hardware timer stays as
@@ -722,24 +725,28 @@ impl Policy {
 
     /// Put a sleeper on the calling CPU's timer queue.
     fn add_timer(&self, deadline: Duration, target: Target) -> Armed {
-        let sleeper = Arc::new(Sleeper {
+        // From the kernel's heap, whoever sleeps: a domain that is stopped
+        // in its sleep takes its heap with it but leaves the timer, which
+        // the interrupt still marks as expired.
+        let expired = in_kernel_heap(|| Arc::new(AtomicBool::new(false)));
+        let sleeper = Sleeper {
             target,
-            expired: AtomicBool::new(false),
-        });
+            expired: expired.clone(),
+        };
         let key = (deadline, self.next_sequence.fetch_add(1, Ordering::Relaxed));
         // Queueing and arming must happen on one CPU.
         let _irq = IrqGuard::new();
         let index = cpu::current_id();
         let next = {
             let mut cpu = self.cpus[index].lock();
-            cpu.timers.insert(key, sleeper.clone());
+            cpu.timers.insert(key, sleeper);
             cpu.next_deadline(time::now(), false)
         };
         time::arm(next);
         Armed {
             cpu: index,
             key,
-            sleeper,
+            expired,
         }
     }
 }
@@ -1017,7 +1024,7 @@ pub fn sleep_until(deadline: Duration) {
         return;
     }
     let timer = POLICY.add_timer(deadline, Target::Task(Task::current()));
-    while !timer.sleeper.expired.load(Ordering::Acquire) {
+    while !timer.expired.load(Ordering::Acquire) {
         task::park();
     }
 }
@@ -1039,7 +1046,7 @@ pub fn park_timeout(timeout: Duration) -> bool {
     );
     task::park();
     // Dropping the timer stops it if the task was woken early.
-    !timer.sleeper.expired.load(Ordering::Acquire)
+    !timer.expired.load(Ordering::Acquire)
 }
 
 /// A timer that will wake a future's waker. Dropping it stops it.

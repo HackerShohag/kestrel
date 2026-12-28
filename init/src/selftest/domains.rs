@@ -9,12 +9,15 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::task::{Poll, Waker};
+use core::time::Duration;
 
 use kestrel_core::cpu;
 use kestrel_core::recover::catch;
 use kestrel_core::sync::SpinLock;
 use kestrel_core::task::{self, PreemptGuard};
+use kestrel_core::time;
 use kestrel_domain::{Domain, DomainError, Life};
 use kestrel_sync::Mutex;
 
@@ -504,6 +507,44 @@ pub fn what_the_kernel_owns_survives_a_domain() -> Result<(), String> {
     check!(
         object.is_some_and(|object| object.iter().all(|&byte| byte == 9)),
         "an object from the kernel heap did not survive"
+    );
+    Ok(())
+}
+
+/// A domain dies while it has timers running: one of a sleep, one that is
+/// to wake a future, and one of a future that runs on without it. They go
+/// off when its heap is gone.
+pub fn a_timer_outlives_its_domain() -> Result<(), String> {
+    const LATER: Duration = Duration::from_millis(50);
+    let finished = Arc::new(AtomicBool::new(false));
+    let domain = Domain::new("asleep");
+    let inside = finished.clone();
+    let crash = domain.call(move || {
+        drop(kestrel_async::spawn(async move {
+            kestrel_async::sleep(LATER).await;
+            inside.store(true, Ordering::SeqCst);
+        }));
+        let _alarm = kestrel_sched::wake_at(time::now() + LATER, Waker::noop().clone());
+        let mut alarm = None;
+        kestrel_async::block_on(core::future::poll_fn(|context| -> Poll<()> {
+            alarm = Some(kestrel_sched::wake_at(
+                time::now() + LATER,
+                context.waker().clone(),
+            ));
+            panic!("while two timers are running")
+        }));
+    });
+    check!(
+        matches!(&crash, Err(DomainError::Fault(fault)) if fault.message().contains("two timers")),
+        "the call ended as {:?}",
+        crash
+    );
+    drop(domain);
+    super::wait_until(Duration::from_secs(2), || finished.load(Ordering::SeqCst));
+    kestrel_sched::sleep(LATER);
+    check!(
+        finished.load(Ordering::SeqCst),
+        "a future did not outlive the domain that spawned it"
     );
     Ok(())
 }
