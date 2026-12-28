@@ -10128,8 +10128,14 @@ impl Process {
         use crate::evdev::{EVIOCGRAB, EVIOCREVOKE};
         let size = (request >> 16 & 0x3fff) as usize;
         let writes_in = request >> 30 == 1 && request != EVIOCGRAB && request != EVIOCREVOKE;
-        let mut input = alloc::vec![0u8; if writes_in { size } else { 0 }];
-        if writes_in {
+        // `EVIOCGMTSLOTS` has the axis it asks for in the reply's first word.
+        let given = match crate::evdev::is_mt_request(request) {
+            true => size.min(4),
+            false if writes_in => size,
+            false => 0,
+        };
+        let mut input = alloc::vec![0u8; given];
+        if given > 0 {
             self.memory().read(argument, &mut input)?;
         }
         let (output, result) = evdev.ioctl(request, &input, argument)?;

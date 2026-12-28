@@ -44,9 +44,11 @@ pub const EVDEV_MINORS: u32 = 32;
 pub const EVENT_SIZE: usize = 24;
 /// What `EVIOCGVERSION` reports.
 const EV_VERSION: i32 = 0x010001;
-/// How many events a client's queue holds, Linux's
+/// How many events a client's queue holds at least, Linux's
 /// `EVDEV_MIN_BUFFER_SIZE`; one slot stays free, as in Linux's ring.
-const BUFFER_SIZE: usize = 64;
+const MIN_BUFFER_SIZE: usize = 64;
+/// And how many of the device's frames, `EVDEV_BUF_PACKETS`.
+const BUFFER_PACKETS: usize = 8;
 
 /// The ioctl requests with a fixed size.
 pub const EVIOCGVERSION: u32 = 0x8004_4501;
@@ -82,6 +84,11 @@ const ABS_MAX: usize = 0x3f;
 const FF_MAX: usize = 0x7f;
 const INPUT_PROP_MAX: usize = 0x1f;
 
+/// Whether `request` is `EVIOCGMTSLOTS`, of any size.
+pub fn is_mt_request(request: u32) -> bool {
+    request & 0xc000_ffff == 0x8000_0000 | u32::from(b'E') << 8 | NR_GMTSLOTS
+}
+
 /// The clocks a client's event times can be on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Clock {
@@ -96,6 +103,8 @@ struct Queue {
     events: VecDeque<[u8; EVENT_SIZE]>,
     /// How many of them form whole frames, which a read may return.
     packet: usize,
+    /// How many there can be.
+    size: usize,
     clock: Clock,
     revoked: bool,
 }
@@ -165,7 +174,7 @@ impl Queue {
     fn pass(&mut self, value: InputValue, monotonic: Duration) {
         let time = on_clock(self.clock, monotonic);
         self.events.push_back(encode(value, time));
-        if self.events.len() >= BUFFER_SIZE {
+        if self.events.len() >= self.size {
             let newest = self.events.pop_back();
             self.events.clear();
             let dropped = InputValue {
@@ -257,6 +266,10 @@ impl input::Handler for Evdev {
 /// Open `/dev/input/event<number>`.
 pub fn open(number: u32) -> Result<Arc<dyn File>> {
     let device = PRESENT.lock().get(&number).cloned().ok_or(Errno::ENODEV)?;
+    // evdev_compute_buffer_size.
+    let size = (device.events_per_packet() * BUFFER_PACKETS)
+        .max(MIN_BUFFER_SIZE)
+        .next_power_of_two();
     let client = Arc::new(EvdevFile {
         id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
         key: crate::poll::new_key(),
@@ -264,6 +277,7 @@ pub fn open(number: u32) -> Result<Arc<dyn File>> {
         queue: SpinLock::new(Queue {
             events: VecDeque::new(),
             packet: 0,
+            size,
             clock: Clock::Realtime,
             revoked: false,
         }),
@@ -442,8 +456,23 @@ impl EvdevFile {
             NR_GNAME => reply(string(Some(device.name()), size)?),
             NR_GPHYS => reply(string(device.phys(), size)?),
             NR_GUNIQ => reply(string(None, size)?),
-            NR_GPROP => reply(bits(Vec::new(), INPUT_PROP_MAX, size)),
-            NR_GMTSLOTS => Err(Errno::EINVAL),
+            NR_GPROP => reply(bits(device.properties().to_bytes(), INPUT_PROP_MAX, size)),
+            // evdev_handle_mt_request: `code`, then a value for each slot.
+            NR_GMTSLOTS => {
+                let code = input.get(..4).ok_or(Errno::EINVAL)?;
+                let values = u16::try_from(int(code)?)
+                    .ok()
+                    .and_then(|code| device.mt_values(code))
+                    .ok_or(Errno::EINVAL)?;
+                let mut bytes = code.to_vec();
+                bytes.extend(
+                    values
+                        .iter()
+                        .take((size - 4) / 4)
+                        .flat_map(|value| value.to_le_bytes()),
+                );
+                Ok((bytes, 0))
+            }
             NR_GKEY => state(EV_KEY),
             NR_GLED => state(EV_LED),
             NR_GSND => state(EV_SND),

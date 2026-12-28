@@ -12,8 +12,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use kernel::input::{
-    ABS_X, AbsInfo, BUS_HOST, EV_ABS, EV_KEY, EV_SW, EV_SYN, InputDev, InputId, KEY_POWER, SW_LID,
-    SYN_DROPPED, SYN_REPORT,
+    ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID, ABS_X, ABS_Y, AbsInfo,
+    BTN_TOUCH, BUS_HOST, EV_ABS, EV_KEY, EV_SW, EV_SYN, InputDev, InputId, KEY_POWER, SW_LID,
+    SYN_DROPPED, SYN_REPORT, mt,
 };
 use kestrel_linux::evdev::{self, EVENT_SIZE, EVIOCGRAB, EVIOCGVERSION};
 use kestrel_linux::file::File;
@@ -201,7 +202,7 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
     check!(ioctl(ea, EVIOCGRAB, 0).is_ok(), "ungrab");
 
     // An overflow drops what was not read and says so.
-    for value in 0..64 {
+    for value in 0..128 {
         device.report_key(KEY_POWER, value % 2);
         device.sync();
     }
@@ -222,6 +223,92 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
     check!(
         ioctl(ea, EVIOCGVERSION, 0) == Err(Errno::ENODEV),
         "ioctl after the device went"
+    );
+    Ok(())
+}
+
+/// Two fingers on a touch screen of its own: each in its slot, as a program
+/// that reads events and one that asks for the state see them.
+pub fn fingers_reach_evdev() -> Result<(), String> {
+    let mut dev = InputDev::new();
+    let failed = |error| format!("{error:?}");
+    dev.set_name(c"kestrel-touch").map_err(failed)?;
+    dev.set_abs_params(ABS_MT_POSITION_X, 0, 1079, 0, 0);
+    dev.set_abs_params(ABS_MT_POSITION_Y, 0, 2279, 0, 0);
+    dev.mt_init_slots(10, mt::Flags::DIRECT).map_err(failed)?;
+    let registration = dev.register().map_err(failed)?;
+    let device = registration.device();
+    let file = evdev::open(device.index()).map_err(|error| format!("open: {error:?}"))?;
+    let evdev = file.evdev().ok_or("not an input device")?;
+    let failed = |error: Errno| format!("{error:?}");
+
+    let (properties, _) = evdev.ioctl(ior(0x09, 4), &[], 0).map_err(failed)?;
+    check!(properties == [1 << 1, 0, 0, 0], "EVIOCGPROP {properties:?}");
+    let frame = |fingers: &[(usize, i32, i32)]| {
+        for slot in 0..10 {
+            let finger = fingers.iter().find(|(at, ..)| *at == slot);
+            device.mt_slot(slot);
+            device.mt_report_slot_state(mt::MT_TOOL_FINGER, finger.is_some());
+            if let Some((_, x, y)) = finger {
+                device.report_abs(ABS_MT_POSITION_X, *x);
+                device.report_abs(ABS_MT_POSITION_Y, *y);
+            }
+        }
+        device.mt_sync_frame();
+        device.sync();
+    };
+    let read = || read_all(&*file).map(|bytes| events(&bytes));
+    let abs = |code, value| (EV_ABS, code, value);
+    frame(&[(0, 10, 20), (4, 30, 40)]);
+    let seen = read().map_err(failed)?;
+    check!(
+        seen == [
+            abs(ABS_MT_TRACKING_ID, 0),
+            abs(ABS_MT_POSITION_X, 10),
+            abs(ABS_MT_POSITION_Y, 20),
+            abs(ABS_MT_SLOT, 4),
+            abs(ABS_MT_TRACKING_ID, 1),
+            abs(ABS_MT_POSITION_X, 30),
+            abs(ABS_MT_POSITION_Y, 40),
+            (EV_KEY, BTN_TOUCH, 1),
+            abs(ABS_X, 10),
+            abs(ABS_Y, 20),
+            SYN,
+        ],
+        "two fingers: {seen:?}"
+    );
+    // EVIOCGMTSLOTS, with room for five slots of the ten.
+    let slots = |code: u16| {
+        evdev
+            .ioctl(ior(0x0a, 24), &u32::from(code).to_le_bytes(), 0)
+            .map(|(bytes, _)| {
+                let words = bytes.as_chunks::<4>().0.iter();
+                words
+                    .map(|word| i32::from_le_bytes(*word))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let ids = slots(ABS_MT_TRACKING_ID).map_err(failed)?;
+    check!(
+        ids == [0x39, 0, -1, -1, -1, 1],
+        "the slots' fingers: {ids:?}"
+    );
+    check!(slots(ABS_X) == Err(Errno::EINVAL), "ABS_X has no slots");
+    // A frame that changes nothing is none.
+    frame(&[(0, 10, 20), (4, 30, 40)]);
+    check!(read() == Err(Errno::EAGAIN), "a frame without a change");
+    frame(&[]);
+    let seen = read().map_err(failed)?;
+    check!(
+        seen == [
+            abs(ABS_MT_SLOT, 0),
+            abs(ABS_MT_TRACKING_ID, -1),
+            abs(ABS_MT_SLOT, 4),
+            abs(ABS_MT_TRACKING_ID, -1),
+            (EV_KEY, BTN_TOUCH, 0),
+            SYN,
+        ],
+        "both lifted: {seen:?}"
     );
     Ok(())
 }

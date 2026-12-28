@@ -454,6 +454,10 @@ const TESTS: &[(&str, Test)] = &[
         input::evdev_delivers_frames,
     ),
     (
+        "input: fingers in slots reach /dev/input/eventN",
+        input::fingers_reach_evdev,
+    ),
+    (
         "tty: a serial port's terminal reads what it sends",
         tty::serial_port_terminal,
     ),

@@ -157,6 +157,12 @@ D: drivers/input/src/pm8941_pwrkey.rs is translated from Linux 7.3.5's
 D: drivers/input/misc/pm8941-pwrkey.c. Copyright (c) 2010-2011, 2020-2021, The
 D: Linux Foundation; Copyright (c) 2014, Sony Mobile Communications Inc.
 
+N: Henrik Rydberg and the other authors of Linux's input multitouch library
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/input-mt.c
+D: rust/kernel/src/input/mt.rs is translated from Linux 7.3.5's
+D: drivers/input/input-mt.c and include/linux/input/mt.h. Copyright (c)
+D: 2008-2010 Henrik Rydberg.
+
 N: Phil Blundell, David Jander and the other authors of Linux's gpio-keys driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/keyboard/gpio_keys.c
 D: drivers/input/src/gpio_keys.rs is translated from Linux 7.3.5's

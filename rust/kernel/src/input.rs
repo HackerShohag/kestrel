@@ -15,8 +15,9 @@
 //! (`kestrel_linux::evdev`), with the time it was made.
 //!
 //! Absolute axes have their parameters and values (`struct
-//! input_absinfo`) and are filtered as Linux filters them (`fuzz`);
-//! multi-touch slots, autorepeat and force feedback are not supported.
+//! input_absinfo`) and are filtered as Linux filters them (`fuzz`). A touch
+//! screen reports each finger in a slot of its own ([`mt`]). Autorepeat and
+//! force feedback are not supported.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
@@ -27,6 +28,8 @@ use rust_alloc::vec::Vec;
 use crate::error::{EINVAL, Result};
 use crate::str::{CStr, CStrExt, CString};
 use crate::sync::SpinLock;
+
+pub mod mt;
 
 /// Event types (`include/uapi/linux/input-event-codes.h`).
 pub const EV_SYN: u16 = 0x00;
@@ -54,15 +57,33 @@ pub const SYN_DROPPED: u16 = 3;
 pub const KEY_VOLUMEDOWN: u16 = 114;
 pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_POWER: u16 = 116;
+pub const BTN_TOOL_PEN: u16 = 0x140;
+pub const BTN_TOOL_FINGER: u16 = 0x145;
+pub const BTN_TOOL_QUINTTAP: u16 = 0x148;
+pub const BTN_TOUCH: u16 = 0x14a;
+pub const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
+pub const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
+pub const BTN_TOOL_QUADTAP: u16 = 0x14f;
 pub const KEY_MAX: u16 = 0x2ff;
 pub const KEY_CNT: usize = KEY_MAX as usize + 1;
 
 /// Absolute axes.
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const ABS_PRESSURE: u16 = 0x18;
+pub const ABS_DISTANCE: u16 = 0x19;
 pub const ABS_SND_PROFILE: u16 = 0x22;
 pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const ABS_MT_FIRST: u16 = 0x30;
+pub const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
+pub const ABS_MT_TOUCH_MINOR: u16 = 0x31;
+pub const ABS_MT_ORIENTATION: u16 = 0x34;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TOOL_TYPE: u16 = 0x37;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+pub const ABS_MT_PRESSURE: u16 = 0x3a;
+pub const ABS_MT_DISTANCE: u16 = 0x3b;
 pub const ABS_MT_LAST: u16 = 0x3d;
 pub const ABS_MAX: u16 = 0x3f;
 pub const ABS_CNT: usize = ABS_MAX as usize + 1;
@@ -80,10 +101,16 @@ pub const LED_MAX: u16 = 0x0f;
 pub const LED_CNT: usize = LED_MAX as usize + 1;
 pub const SND_MAX: u16 = 0x07;
 pub const SND_CNT: usize = SND_MAX as usize + 1;
+
+/// What kind of device it is (`EVIOCGPROP`).
+pub const INPUT_PROP_POINTER: u16 = 0x00;
+pub const INPUT_PROP_DIRECT: u16 = 0x01;
+pub const INPUT_PROP_SEMI_MT: u16 = 0x03;
 pub const INPUT_PROP_CNT: usize = 0x20;
 
 /// Bus types for [`InputId`].
 pub const BUS_HOST: u16 = 0x19;
+pub const BUS_RMI: u16 = 0x1d;
 
 /// A device's identity, Linux's `struct input_id`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,6 +266,9 @@ pub struct InputDev {
     ledbit: Bitmap,
     sndbit: Bitmap,
     swbit: Bitmap,
+    propbit: Bitmap,
+    /// The slots, if it reports fingers in slots.
+    mt: Option<mt::Slots>,
 }
 
 impl Default for InputDev {
@@ -266,6 +296,8 @@ impl InputDev {
             ledbit: Bitmap::new(LED_CNT),
             sndbit: Bitmap::new(SND_CNT),
             swbit: Bitmap::new(SW_CNT),
+            propbit: Bitmap::new(INPUT_PROP_CNT),
+            mt: None,
         }
     }
 
@@ -345,12 +377,56 @@ impl InputDev {
         }
     }
 
+    /// How many units of `axis` are a millimetre, `input_abs_set_res`.
+    /// Nothing happens if no axis was declared.
+    pub fn set_abs_res(&mut self, axis: u16, resolution: i32) {
+        if let Some(info) = self
+            .absinfo
+            .as_mut()
+            .and_then(|infos| infos.get_mut(usize::from(axis)))
+        {
+            info.resolution = resolution;
+        }
+    }
+
+    /// Say what kind of device it is, one of `INPUT_PROP_*`.
+    pub fn set_property(&mut self, property: u16) {
+        self.propbit.assign(property, true);
+    }
+
+    /// How many events a frame has at most, as far as one can say
+    /// (`input_estimate_events_per_packet`).
+    fn estimate_events_per_packet(&self) -> usize {
+        let slots = match &self.mt {
+            Some(mt) => mt.len(),
+            None if self.absbit.test(ABS_MT_TRACKING_ID) => {
+                let info = self
+                    .absinfo
+                    .as_ref()
+                    .map(|infos| infos[usize::from(ABS_MT_TRACKING_ID)]);
+                info.map_or(2, |info| {
+                    let ids = i64::from(info.maximum) - i64::from(info.minimum) + 1;
+                    ids.clamp(2, 32) as usize
+                })
+            }
+            None if self.absbit.test(ABS_MT_POSITION_X) => 2,
+            None => 0,
+        };
+        // The reports, the axes, then room for keys.
+        let axes = self.absbit.iter().map(|axis| match axis {
+            ABS_MT_SLOT..=ABS_MT_LAST => slots,
+            _ => 1,
+        });
+        slots + 1 + axes.sum::<usize>() + self.relbit.iter().count() + 7
+    }
+
     /// Register it, `input_register_device`; it is unregistered when the
     /// registration is dropped.
-    pub fn register(self) -> Result<Registration> {
+    pub fn register(mut self) -> Result<Registration> {
         if self.name.is_none() {
             return Err(EINVAL);
         }
+        let events_per_packet = self.estimate_events_per_packet();
         let device = Arc::new(InputDevice {
             index: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
             state: SpinLock::__new(State {
@@ -359,9 +435,11 @@ impl InputDev {
                 snd: Bitmap::new(SND_CNT),
                 sw: Bitmap::new(SW_CNT),
                 abs: self.absinfo.clone(),
+                mt: self.mt.take(),
                 vals: Vec::new(),
                 registered: true,
             }),
+            events_per_packet,
             dev: self,
         });
         DEVICES.lock().push(device.clone());
@@ -380,9 +458,53 @@ struct State {
     sw: Bitmap,
     /// The axes, with their values, if it has any.
     abs: Option<Vec<AbsInfo>>,
+    mt: Option<mt::Slots>,
     /// The events of the frame being made.
     vals: Vec<InputValue>,
     registered: bool,
+}
+
+impl State {
+    /// `input_handle_abs_event`: whether the event passes, with its value
+    /// after the filter and the slot to name before it.
+    fn abs_event(&mut self, code: u16, value: &mut i32, new_slot: &mut Option<i32>) -> bool {
+        let Some(infos) = self.abs.as_mut() else {
+            return false;
+        };
+        if code == ABS_MT_SLOT {
+            // Kept until something happens in the slot.
+            if let Some(mt) = self.mt.as_mut() {
+                mt.select(*value);
+            }
+            return false;
+        }
+        let Some(fuzz) = infos.get(usize::from(code)).map(|info| info.fuzz) else {
+            return false;
+        };
+        let named = infos[usize::from(ABS_MT_SLOT)].value;
+        let old = match code {
+            ABS_MT_FIRST..=ABS_MT_LAST => match self.mt.as_mut() {
+                Some(mt) => {
+                    if mt.selected() != named {
+                        *new_slot = Some(mt.selected());
+                    }
+                    mt.value_mut(code)
+                }
+                // Without slots there is nothing to compare with.
+                None => return true,
+            },
+            _ => &mut infos[usize::from(code)].value,
+        };
+        *value = defuzz(*value, *old, fuzz);
+        if *old == *value {
+            return false;
+        }
+        *old = *value;
+        if let Some(slot) = *new_slot {
+            infos[usize::from(ABS_MT_SLOT)].value = slot;
+        }
+        true
+    }
 }
 
 /// A registered input device.
@@ -390,12 +512,9 @@ pub struct InputDevice {
     /// Its number, from 0 in registration order (`inputN`, `eventN`).
     index: u32,
     dev: InputDev,
+    events_per_packet: usize,
     state: SpinLock<State>,
 }
-
-/// How far a frame grows before it is passed on without its report, as
-/// Linux's `max_vals` bounds it.
-const MAX_VALS: usize = 64;
 
 impl InputDevice {
     /// Its number.
@@ -416,6 +535,17 @@ impl InputDevice {
     /// Its identity.
     pub fn id(&self) -> InputId {
         self.dev.id
+    }
+
+    /// What kind of device it is (`EVIOCGPROP`).
+    pub fn properties(&self) -> &Bitmap {
+        &self.dev.propbit
+    }
+
+    /// How many events a frame has at most, for whoever queues them
+    /// (`hint_events_per_packet`).
+    pub fn events_per_packet(&self) -> usize {
+        self.events_per_packet
     }
 
     /// The codes of `type` it can send; for `EV_SYN`, the types.
@@ -479,99 +609,96 @@ impl InputDevice {
 
     /// Report an event, `input_event`. Events of types or codes it did
     /// not declare are ignored, as is what changes nothing.
-    pub fn event(&self, r#type: u16, code: u16, mut value: i32) {
-        if !self.dev.evbit.test(r#type) {
-            return;
-        }
-        let frame = {
-            let mut state = self.state.lock();
-            if !state.registered {
-                return;
-            }
-            // input_get_disposition: (pass to handlers, flush).
-            let (pass, flush) = match r#type {
-                EV_SYN => match code {
-                    SYN_REPORT => (true, true),
-                    SYN_CONFIG | SYN_MT_REPORT => (true, false),
-                    _ => (false, false),
-                },
-                EV_KEY if self.supports(EV_KEY, code) => {
-                    // Autorepeat bypasses state updates.
-                    if value == 2 {
-                        (true, false)
-                    } else {
-                        (
-                            state.key.test(code) != (value != 0)
-                                && state.key.assign(code, value != 0),
-                            false,
-                        )
-                    }
-                }
-                EV_SW if self.supports(EV_SW, code) => (
-                    state.sw.test(code) != (value != 0) && state.sw.assign(code, value != 0),
-                    false,
-                ),
-                EV_REL => (self.supports(EV_REL, code) && value != 0, false),
-                // input_handle_abs_event without multi-touch slots: the
-                // slot is staged and dropped, multi-touch values bypass
-                // the filter, the others pass if they change.
-                EV_ABS if self.supports(EV_ABS, code) => match code {
-                    ABS_MT_SLOT => (false, false),
-                    ABS_MT_FIRST..=ABS_MT_LAST => (true, false),
-                    _ => match state
-                        .abs
-                        .as_mut()
-                        .and_then(|infos| infos.get_mut(usize::from(code)))
-                    {
-                        Some(info) => {
-                            value = defuzz(value, info.value, info.fuzz);
-                            let changed = info.value != value;
-                            info.value = value;
-                            (changed, false)
-                        }
-                        None => (false, false),
-                    },
-                },
-                EV_MSC => (self.supports(EV_MSC, code), false),
-                EV_LED if self.supports(EV_LED, code) => (
-                    state.led.test(code) != (value != 0) && state.led.assign(code, value != 0),
-                    false,
-                ),
-                EV_SND if self.supports(EV_SND, code) => {
-                    let on = value != 0;
-                    if state.snd.test(code) != on {
-                        state.snd.assign(code, on);
-                    }
-                    (true, false)
-                }
-                EV_PWR => (true, false),
-                _ => (false, false),
-            };
-            // input_event_dispose.
-            if pass {
-                state.vals.push(InputValue {
-                    r#type,
-                    code,
-                    value,
-                });
-            }
-            if flush {
-                // A report that ends an empty frame is not passed on.
-                let vals = core::mem::take(&mut state.vals);
-                (vals.len() >= 2).then_some(vals)
-            } else if state.vals.len() >= MAX_VALS - 2 {
-                state.vals.push(InputValue {
-                    r#type: EV_SYN,
-                    code: SYN_REPORT,
-                    value: 0,
-                });
-                Some(core::mem::take(&mut state.vals))
-            } else {
-                None
-            }
-        };
+    pub fn event(&self, r#type: u16, code: u16, value: i32) {
+        let frame = self.handle(&mut self.state.lock(), r#type, code, value);
         if let Some(frame) = frame {
             self.pass(&frame);
+        }
+    }
+
+    /// `input_handle_event`: take the event into the state and the frame.
+    /// Gives the frame if it is to be passed on now.
+    fn handle(
+        &self,
+        state: &mut State,
+        r#type: u16,
+        code: u16,
+        mut value: i32,
+    ) -> Option<Vec<InputValue>> {
+        if !self.dev.evbit.test(r#type) || !state.registered {
+            return None;
+        }
+        // The slot the event is for, if whoever reads has not heard yet.
+        let mut new_slot = None;
+        // input_get_disposition: (pass to handlers, flush).
+        let (pass, flush) = match r#type {
+            EV_SYN => match code {
+                SYN_REPORT => (true, true),
+                SYN_CONFIG | SYN_MT_REPORT => (true, false),
+                _ => (false, false),
+            },
+            EV_KEY if self.supports(EV_KEY, code) => {
+                // Autorepeat bypasses state updates.
+                if value == 2 {
+                    (true, false)
+                } else {
+                    (
+                        state.key.test(code) != (value != 0) && state.key.assign(code, value != 0),
+                        false,
+                    )
+                }
+            }
+            EV_SW if self.supports(EV_SW, code) => (
+                state.sw.test(code) != (value != 0) && state.sw.assign(code, value != 0),
+                false,
+            ),
+            EV_REL => (self.supports(EV_REL, code) && value != 0, false),
+            EV_ABS if self.supports(EV_ABS, code) => {
+                (state.abs_event(code, &mut value, &mut new_slot), false)
+            }
+            EV_MSC => (self.supports(EV_MSC, code), false),
+            EV_LED if self.supports(EV_LED, code) => (
+                state.led.test(code) != (value != 0) && state.led.assign(code, value != 0),
+                false,
+            ),
+            EV_SND if self.supports(EV_SND, code) => {
+                let on = value != 0;
+                if state.snd.test(code) != on {
+                    state.snd.assign(code, on);
+                }
+                (true, false)
+            }
+            EV_PWR => (true, false),
+            _ => (false, false),
+        };
+        // input_event_dispose.
+        if pass {
+            if let Some(slot) = new_slot {
+                state.vals.push(InputValue {
+                    r#type: EV_ABS,
+                    code: ABS_MT_SLOT,
+                    value: slot,
+                });
+            }
+            state.vals.push(InputValue {
+                r#type,
+                code,
+                value,
+            });
+        }
+        if flush {
+            // A report that ends an empty frame is not passed on.
+            let vals = core::mem::take(&mut state.vals);
+            (vals.len() >= 2).then_some(vals)
+        } else if state.vals.len() >= self.events_per_packet {
+            state.vals.push(InputValue {
+                r#type: EV_SYN,
+                code: SYN_REPORT,
+                value: 1,
+            });
+            Some(core::mem::take(&mut state.vals))
+        } else {
+            None
         }
     }
 

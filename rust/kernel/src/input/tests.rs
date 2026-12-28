@@ -29,6 +29,23 @@ static RECORDER: Recorder = Recorder {
     connected: SpinLock::__new(Vec::new()),
 };
 
+/// Have the recorder told of every device, once for all tests.
+fn record() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| register_handler(&RECORDER));
+}
+
+/// Take the frames of device `index` out of the log.
+fn frames_of(index: u32) -> Vec<Vec<InputValue>> {
+    let mut log = RECORDER.log.lock();
+    let (mine, others) = core::mem::take(&mut *log)
+        .into_iter()
+        .partition(|(from, _)| *from == index);
+    *log = others;
+    let mine: Vec<_> = mine;
+    mine.into_iter().map(|(_, frame)| frame).collect()
+}
+
 fn value(r#type: u16, code: u16, value: i32) -> InputValue {
     InputValue {
         r#type,
@@ -53,7 +70,7 @@ fn devices_report_frames_of_changes_to_their_handlers() {
     early.set_name(c"early").unwrap();
     let early = early.register().unwrap();
     // A handler registered later is connected to the devices there.
-    register_handler(&RECORDER);
+    record();
     assert!(
         RECORDER
             .connected
@@ -90,13 +107,7 @@ fn devices_report_frames_of_changes_to_their_handlers() {
         KEY_CNT / 8
     );
 
-    let frames = || -> Vec<Vec<InputValue>> {
-        core::mem::take(&mut *RECORDER.log.lock())
-            .into_iter()
-            .filter(|(from, _)| *from == index)
-            .map(|(_, frame)| frame)
-            .collect()
-    };
+    let frames = || frames_of(index);
 
     // A key down twice is one change; an undeclared key is dropped.
     device.report_key(KEY_POWER, 1);
@@ -159,14 +170,18 @@ fn devices_report_frames_of_changes_to_their_handlers() {
     assert_eq!(device.set_abs_info(ABS_CNT as u16, info), Err(EINVAL));
     assert_eq!(early.device().set_abs_info(ABS_X, info), Err(EINVAL));
 
-    // A frame that grows too long is passed on with a report of its own.
-    for i in 0..70 {
-        device.report_key(KEY_POWER, i % 2);
+    // A frame that grows longer than the device's frames get (two axes, a
+    // report and room for keys) is passed on with a report of its own.
+    for i in 0..23 {
+        device.report_key(KEY_POWER, 1 - i % 2);
     }
     let long = frames();
-    assert_eq!(long.len(), 1);
-    assert_eq!(long[0].len(), MAX_VALS - 1);
-    assert_eq!(long[0].last(), Some(&SYN));
+    assert_eq!(device.events_per_packet(), 10);
+    assert_eq!(long.iter().map(Vec::len).collect::<Vec<_>>(), [11, 11]);
+    assert_eq!(long[0].last(), Some(&value(EV_SYN, SYN_REPORT, 1)));
+    device.report_key(KEY_POWER, 0);
+    device.sync();
+    assert_eq!(frames().len(), 1);
 
     // Unregistering releases the key held down, then disconnects.
     device.report_key(KEY_POWER, 1);
@@ -180,4 +195,170 @@ fn devices_report_frames_of_changes_to_their_handlers() {
     device.report_key(KEY_POWER, 1);
     device.sync();
     assert_eq!(frames(), [] as [Vec<InputValue>; 0]);
+}
+
+/// Two slots with positions and pressure, as a small touch screen.
+fn touch_screen(name: &CStr, flags: mt::Flags) -> Registration {
+    let mut dev = InputDev::new();
+    dev.set_name(name).unwrap();
+    dev.set_abs_params(ABS_MT_POSITION_X, 0, 1079, 0, 0);
+    dev.set_abs_params(ABS_MT_POSITION_Y, 0, 2279, 8, 0);
+    dev.set_abs_params(ABS_MT_PRESSURE, 0, 255, 0, 0);
+    dev.set_abs_res(ABS_MT_POSITION_X, 15);
+    dev.mt_init_slots(3, flags).unwrap();
+    dev.mt_init_slots(3, flags).unwrap();
+    assert!(dev.mt_init_slots(2, flags).is_err(), "another number");
+    dev.register().unwrap()
+}
+
+fn touch(device: &InputDevice, slot: usize, x: i32, y: i32) {
+    device.mt_slot(slot);
+    device.mt_report_slot_state(mt::MT_TOOL_FINGER, true);
+    device.report_abs(ABS_MT_POSITION_X, x);
+    device.report_abs(ABS_MT_POSITION_Y, y);
+    device.report_abs(ABS_MT_PRESSURE, 10 + slot as i32);
+}
+
+fn lift(device: &InputDevice, slot: usize) {
+    device.mt_slot(slot);
+    device.mt_report_slot_state(mt::MT_TOOL_FINGER, false);
+}
+
+#[test]
+fn fingers_have_slots_and_the_oldest_is_the_pointer() {
+    record();
+    let registration = touch_screen(c"touch", mt::Flags::DIRECT);
+    let device = registration.device().clone();
+    let index = device.index();
+    let frames = || frames_of(index);
+    let abs = |code, v| value(EV_ABS, code, v);
+    let end = |device: &InputDevice| {
+        device.mt_sync_frame();
+        device.sync();
+    };
+
+    let axes: Vec<u16> = device.capabilities(EV_ABS).unwrap().iter().collect();
+    assert_eq!(
+        axes,
+        [
+            ABS_X,
+            ABS_Y,
+            ABS_PRESSURE,
+            ABS_MT_SLOT,
+            ABS_MT_POSITION_X,
+            ABS_MT_POSITION_Y,
+            ABS_MT_TRACKING_ID,
+            ABS_MT_PRESSURE
+        ]
+    );
+    assert_eq!(device.abs_info(ABS_X).unwrap().resolution, 15);
+    assert_eq!(device.abs_info(ABS_Y).unwrap().fuzz, 0, "filtered once");
+    assert!(device.properties().test(INPUT_PROP_DIRECT));
+    assert!(!device.properties().test(INPUT_PROP_POINTER));
+    assert_eq!(device.mt_values(ABS_MT_TRACKING_ID).unwrap(), [-1; 3]);
+    assert!(device.mt_values(ABS_X).is_none());
+    // 3 slots, a report, 3 plain axes, 5 in slots, and keys.
+    assert_eq!(device.events_per_packet(), 3 + 1 + 3 + 5 * 3 + 7);
+
+    // The first finger, in slot 0: nobody has to be told the slot.
+    touch(&device, 0, 100, 200);
+    lift(&device, 1);
+    end(&device);
+    assert_eq!(
+        frames(),
+        [vec![
+            abs(ABS_MT_TRACKING_ID, 0),
+            abs(ABS_MT_POSITION_X, 100),
+            abs(ABS_MT_POSITION_Y, 200),
+            abs(ABS_MT_PRESSURE, 10),
+            value(EV_KEY, BTN_TOUCH, 1),
+            abs(ABS_X, 100),
+            abs(ABS_Y, 200),
+            abs(ABS_PRESSURE, 10),
+            SYN
+        ]]
+    );
+    // A second finger; the first does not move, so its slot is not named.
+    // Nor does the pointer.
+    touch(&device, 0, 100, 201);
+    touch(&device, 2, 500, 600);
+    end(&device);
+    assert_eq!(
+        frames(),
+        [vec![
+            abs(ABS_MT_SLOT, 2),
+            abs(ABS_MT_TRACKING_ID, 1),
+            abs(ABS_MT_POSITION_X, 500),
+            abs(ABS_MT_POSITION_Y, 600),
+            abs(ABS_MT_PRESSURE, 12),
+            SYN
+        ]]
+    );
+    assert_eq!(device.mt_values(ABS_MT_POSITION_X).unwrap(), [100, 0, 500]);
+    assert_eq!(device.abs_info(ABS_MT_SLOT).unwrap().value, 2);
+    // The first lifts: the pointer is the other one.
+    lift(&device, 0);
+    touch(&device, 2, 500, 600);
+    end(&device);
+    assert_eq!(
+        frames(),
+        [vec![
+            abs(ABS_MT_SLOT, 0),
+            abs(ABS_MT_TRACKING_ID, -1),
+            abs(ABS_X, 500),
+            abs(ABS_Y, 600),
+            abs(ABS_PRESSURE, 12),
+            SYN
+        ]]
+    );
+    // A slot there is not leaves the selected one.
+    device.mt_slot(7);
+    device.report_abs(ABS_MT_POSITION_X, 501);
+    device.sync();
+    assert_eq!(
+        frames(),
+        [vec![abs(ABS_MT_SLOT, 2), abs(ABS_MT_POSITION_X, 501), SYN]]
+    );
+    // The device goes: its keys go up.
+    drop(registration);
+    assert_eq!(frames(), [vec![value(EV_KEY, BTN_TOUCH, 0), SYN]]);
+    assert!(RECORDER.connected.lock().contains(&(index, false)));
+}
+
+#[test]
+fn a_touch_pad_counts_fingers_and_drops_the_forgotten() {
+    record();
+    let flags = mt::Flags::POINTER | mt::Flags::DROP_UNUSED;
+    let registration = touch_screen(c"pad", flags);
+    let device = registration.device();
+    let keys = || device.state(EV_KEY).unwrap().iter().collect::<Vec<u16>>();
+    let keybits: Vec<u16> = device.capabilities(EV_KEY).unwrap().iter().collect();
+    assert_eq!(
+        keybits,
+        [
+            BTN_TOOL_FINGER,
+            BTN_TOUCH,
+            BTN_TOOL_DOUBLETAP,
+            BTN_TOOL_TRIPLETAP
+        ]
+    );
+    touch(device, 0, 1, 1);
+    touch(device, 1, 2, 2);
+    device.mt_sync_frame();
+    assert_eq!(keys(), [BTN_TOUCH, BTN_TOOL_DOUBLETAP]);
+    // The next frame knows only one of them.
+    touch(device, 1, 2, 2);
+    device.mt_sync_frame();
+    assert_eq!(keys(), [BTN_TOOL_FINGER, BTN_TOUCH]);
+    assert_eq!(device.mt_values(ABS_MT_TRACKING_ID).unwrap(), [-1, 1, -1]);
+    device.mt_sync_frame();
+    assert_eq!(keys(), [] as [u16; 0]);
+    device.sync();
+    // Identifiers go on, and come round.
+    for id in 2..=mt::TRKID_MAX + 1 {
+        touch(device, 0, 1, 1);
+        let ids = device.mt_values(ABS_MT_TRACKING_ID).unwrap();
+        assert_eq!(ids[0], id & mt::TRKID_MAX);
+        lift(device, 0);
+    }
 }
