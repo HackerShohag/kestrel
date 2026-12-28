@@ -32,8 +32,8 @@ use kernel::block::SECTOR_SHIFT;
 use kernel::block::mq::gen_disk::{GenDisk, GenDiskBuilder};
 use kernel::block::mq::{Operations, ReqOp, Request, TagSet};
 use kernel::device::Core;
-use kernel::dma::{self, Coherent, Mapped};
-use kernel::error::code::{EBUSY, EINVAL, EIO, ENOMEM, ENOSPC, EOPNOTSUPP};
+use kernel::dma::{self, BufferPool, Coherent, Mapped, PoolBuffer};
+use kernel::error::code::{EBUSY, EINVAL, EIO, ENOSPC, EOPNOTSUPP};
 use kernel::ida::Ida;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -126,105 +126,17 @@ const VQ_NAMES: [&CStr; 16] = [
 /// Disk indices in use (Linux's `vd_index_ida`).
 static VD_INDEX_IDA: Ida = Ida::new();
 
-/// How many bytes of finished requests' buffers a disk keeps for the
-/// next ones.
-const POOL_BYTES: usize = 8 << 20;
-
 /// Data shorter than this is copied even if the device could have it where
 /// it is: having the IOMMU forget a mapping costs more. It is the short end
 /// of a transfer that was split to the queue's limits.
 const MIN_MAPPED: usize = 64 << 10;
-
-/// DMA buffers of finished requests, still mapped for the device, kept
-/// for the next requests of the same size: allocating, zeroing, mapping
-/// and, after the request, unmapping and flushing the IOMMU for each one
-/// costs more than the transfer of a small one. Kestrel's alone: Linux
-/// maps the request's own pages instead, which Kestrel's devices reach
-/// only if they are a program's ([`Request::map_data`]). A buffer the
-/// device has had holds only this disk's data.
-struct BufferPool {
-    free: SpinLock<(Vec<Coherent<[u8]>>, usize)>,
-}
-
-impl BufferPool {
-    /// A buffer of `size` bytes (a whole number of pages): one kept, or a
-    /// new one.
-    fn get(pool: &alloc::sync::Arc<BufferPool>, vdev: &Device, size: usize) -> Result<Buffer> {
-        let kept = {
-            let mut free = pool.free.lock();
-            let (buffers, bytes) = &mut *free;
-            // One that a reader still has a lease of is not free yet.
-            let found = buffers
-                .iter()
-                .position(|buffer| buffer.size() == size && !buffer.is_leased());
-            found.map(|at| {
-                *bytes -= size;
-                buffers.swap_remove(at)
-            })
-        };
-        let buffer = match kept {
-            Some(buffer) => buffer,
-            None => vdev.dma().zeroed_slice::<u8>(size).map_err(|_| ENOMEM)?,
-        };
-        Ok(Buffer {
-            buffer: Some(buffer),
-            pool: alloc::sync::Arc::downgrade(pool),
-        })
-    }
-
-    fn put(&self, buffer: Coherent<[u8]>) {
-        let mut free = self.free.lock();
-        let (buffers, bytes) = &mut *free;
-        if *bytes + buffer.size() <= POOL_BYTES {
-            *bytes += buffer.size();
-            buffers.push(buffer);
-        }
-    }
-}
-
-/// A request's buffer, which goes back to its pool when the last holder
-/// (the driver, or for a read the reader it was lent to) lets go.
-struct Buffer {
-    buffer: Option<Coherent<[u8]>>,
-    pool: alloc::sync::Weak<BufferPool>,
-}
-
-impl core::ops::Deref for Buffer {
-    type Target = Coherent<[u8]>;
-
-    fn deref(&self) -> &Coherent<[u8]> {
-        self.buffer.as_ref().expect("held until dropped")
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        if let (Some(buffer), Some(pool)) = (self.buffer.take(), self.pool.upgrade()) {
-            pool.put(buffer);
-        }
-    }
-}
-
-impl kernel::block::Memory for Buffer {
-    fn len(&self) -> usize {
-        self.size()
-    }
-
-    fn read(&self, offset: usize, bytes: &mut [u8]) {
-        kernel::block::Memory::read(&**self, offset, bytes);
-    }
-
-    fn lease(&self) -> Option<alloc::sync::Arc<dyn kernel::block::Memory>> {
-        kernel::block::Memory::lease(&**self)
-    }
-}
 
 /// A request the device has: its buffer, and the request to end.
 struct VirtblkReq {
     rq: ARef<Request<VirtioBlk>>,
     /// The data (or a discard's range) unless the device has that where
     /// the request keeps it, then header and status.
-    buffer: Buffer,
+    buffer: PoolBuffer,
     /// How long the data part of the buffer is.
     data_len: usize,
 }
@@ -250,7 +162,7 @@ struct VirtioBlkQueues {
     max_segment_size: u32,
     /// Most data segments in a request (`max_segments`).
     max_segments: u32,
-    pool: alloc::sync::Arc<BufferPool>,
+    pool: BufferPool,
 }
 
 /// The driver's data for a device.
@@ -454,7 +366,7 @@ impl Operations for VirtioBlk {
         };
         let data_len = if mapped.is_some() { 0 } else { bytes };
         let size = (OUT_HDR_LEN + data_len + 1).next_multiple_of(4096);
-        let buffer = BufferPool::get(&queues.pool, &queues.vdev, size)?;
+        let buffer = queues.pool.get(queues.vdev.dma(), size)?;
         // A kept buffer has the last request's status: the device writes
         // this one's, and until it does the request has failed.
         buffer.write_bytes(status_at(data_len), &[0xff])?;
@@ -746,9 +658,7 @@ fn virtblk_probe(vdev: &Device<Core<'_>>) -> Result<VirtioBlkData> {
             vqs,
             max_segment_size: lim.max_segment_size,
             max_segments: lim.max_segments,
-            pool: alloc::sync::Arc::new(BufferPool {
-                free: SpinLock::__new((Vec::new(), 0)),
-            }),
+            pool: BufferPool::new(),
         },
         GFP_KERNEL,
     )?;

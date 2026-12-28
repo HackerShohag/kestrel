@@ -34,6 +34,10 @@
 //! CPU when the IOMMU's devices do not snoop the caches, so either side
 //! sees the other's writes in order without cache maintenance.
 
+mod pool;
+
+pub use pool::{BufferPool, PoolBuffer};
+
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
 
@@ -931,9 +935,14 @@ pub mod fake {
 
     pub(super) fn add(bytes: Bytes) -> Arc<Memory> {
         MADE.fetch_add(1, Ordering::Relaxed);
-        let pages = bytes.len().div_ceil(4096) as u64 + 1;
+        // A program's memory keeps its place within a page.
+        let within = match &bytes {
+            Bytes::Own(_) => 0,
+            Bytes::Program(span, _) => span.offset() % 4096,
+        };
+        let pages = (within + bytes.len()).div_ceil(4096) as u64 + 1;
         let memory = Arc::new(Memory {
-            address: NEXT.fetch_add(pages * 4096, Ordering::Relaxed),
+            address: NEXT.fetch_add(pages * 4096, Ordering::Relaxed) + within as u64,
             bytes,
         });
         MEMORY.lock().push(memory.clone());
