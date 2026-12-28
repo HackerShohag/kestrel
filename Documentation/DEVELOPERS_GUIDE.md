@@ -911,7 +911,7 @@ A no_std Rust program that uses Linux system calls only, so it runs on Linux as 
 | `ltp.rs` | Building LTP's system call tests, running them in QEMU with a hang watchdog, the pass rate |
 | `linux.rs` | `linux-source`: downloading and unpacking the Linux release drivers are translated from; building it for `difftrace` and `bench` (tinyconfig and a fragment, optimised for speed, on x86 from an EFI system partition with its command line and initramfs built in) |
 | `difftrace.rs` | `difftrace`: both kernels booted with QEMU's trace events, the transcripts cut into driver sessions, requests and frames, and the comparison (host tests in `difftrace/`) |
-| `bench.rs` | `bench`: the same timed tests on both kernels, and the report |
+| `bench.rs` | `bench`: the same timed tests on both kernels, and the report; `KESTREL_BENCH_ONLY=TEXT` runs only the tests with TEXT in their name, `KESTREL_BENCH_ROUNDS=N` each N times instead of 3 (results vary, so compare medians of many) |
 | `http.rs` | The HTTP server on the host for the self-test, `difftrace` and `bench` (`/stream/N` sends N bytes, `PUT /sink` takes them) |
 | `cpio.rs` | Writing the initramfs (cpio "newc") |
 | `disk.rs` | The QEMU machines' virtio disk (`target/disk-<arch>.img`, 64 MiB, made afresh for each boot): Kestrel's log-structured file system, made with `kestrel-lfs` itself, holding a small root file system with BusyBox, an `inittab`, the marker `/etc/kestrel-disk` and `/etc/kestrel-root-test`, the script `cargo xtask test` runs as init in its second boot (`root=/dev/vda`) |

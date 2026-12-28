@@ -114,6 +114,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - On a wall charger the OnePlus 6 takes up to 1500 mA instead of 500 mA, Linux's limit, while the battery is charged; the battery still gets 500 mA at most. All other USB ports stay at the boot loader's 500 mA, also a computer's charging port and, unlike in Linux, a source that is not known. The limit goes back within 5 s when the cable goes or changes, and at a restart.
 - Tried on the phone with OnePlus's own charger: the limit goes up and comes back. The charger chip settled at 750 mA by itself. The battery was full and took nothing, so how much faster it charges is not measured yet. Without a cable the idle phone draws about 470 mA from the battery, which is why a computer's port leaves so little for it.
 
+#### 2026-12-28: large direct reads as fast as Linux's
+
+- Reading an NVMe disk with `dd` in direct reads of 1 MiB went from a median of 1.5 GB/s to 2.5 GB/s in QEMU; Linux 7.3.5 has medians of 1.6 to 2.4 GB/s there. The virtio disk gained as well, to 2.2 GB/s. Linux is not clearly faster in any of the benchmark's ten tests any more; writes of 1 MiB are level and vary most.
+- What is written to `/dev/null` and `/dev/zero` is no longer copied into the kernel first, as on Linux. That was part of what the benchmark measured: `dd` writes there what it has read.
+- The IOMMU's tables are updated for a whole transfer at once, not entry by entry: 3 µs instead of 120 for each MiB. All drivers that move data in place gain from it.
+- `cargo xtask bench` can run some of its tests, as often as asked (`KESTREL_BENCH_ONLY`, `KESTREL_BENCH_ROUNDS`).
+- QEMU: `make test` passes on both architectures. Not run on the phone yet.
+
 #### 2026-12-28: milestone 5.21, NVMe disks
 
 - NVMe disks on PCI Express work, as `/dev/nvme0n1` and so on: a driver translated in part from Linux 7.3.5's (`drivers/nvme/host`), with one queue per CPU, scatter gather lists and page lists, shadow doorbells and transfers straight into a program's memory. Kestrel boots from such a disk with `root=/dev/nvme0n1`. Tried in QEMU only, not on a real disk yet.
@@ -127,7 +135,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
   - Each driver stopped while it waited for its device cost the kernel a stack of 64 KiB for good. A task's stack is now given back as soon as the task has finished.
   - A driver that was unbound on purpose could count as one that had crashed.
 - Every fault of the full sweeps over the disk, NVMe and network drivers was recovered: 2513 on x86 and 2306 on AArch64.
-- Speed in QEMU against Linux 7.3.5 (x86 with KVM, release build, direct I/O; three benchmark runs, each the best of three; they vary a lot): reads of 4 KiB 1.09 times Linux's speed, writes of 4 KiB 1.12 to 1.14, writes of 1 MiB 0.91 to 1.14, reads of 1 MiB 0.59 to 0.88. Why Linux is ahead in the last is not known; asking for 128 KiB at a time, as it does, makes no difference.
+- Speed in QEMU against Linux 7.3.5 (x86 with KVM, release build, direct I/O; three benchmark runs, each the best of three; they vary a lot): reads of 4 KiB 1.09 times Linux's speed, writes of 4 KiB 1.12 to 1.14, writes of 1 MiB 0.91 to 1.14, reads of 1 MiB 0.59 to 0.88. Why Linux was ahead in the last is in the entry above.
 - LTP on x86-64: 964 passed, 74 failed, 300 not applicable, 92.9 %. Since milestone 5.14 `bind06` and `semctl06` pass, `sendto03` fails instead of being skipped (it needs packet sockets' options), and `fork14` ran into its limit of 30 s; it needs about that long on the older kernels too, and passes most of the time.
 - Phone (on slot a): the self-test passes, 198 checks. QEMU: `make test` passes on both architectures.
 
