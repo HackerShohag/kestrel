@@ -15,7 +15,7 @@ use kernel::{irq, pci};
 
 use super::ring::Reader;
 use crate::ctrl::Ctrl;
-use crate::regs::{command, command_ring, interrupter, ir, op, status};
+use crate::regs::{command, command_ring, interrupter, ir, op, port, status};
 use crate::trb::{Code, TRB_LEN, Trb, flag, kind};
 
 /// The simulated functions are shared: one test at a time.
@@ -36,6 +36,13 @@ const DOORBELLS: usize = 0x2000;
 const LEGACY: usize = 0x20;
 pub const SLOTS: u8 = 8;
 pub const PORTS: u8 = 8;
+/// The ports before this one are those of USB 2, the others SuperSpeed.
+pub const FIRST_SUPER: u8 = 5;
+const PORT_REGISTERS: usize = OPERATIONAL + op::PORTS;
+/// The protocol capabilities, one after the other.
+const PROTOCOLS: usize = 0x200;
+/// The size of a context.
+const CONTEXT: u64 = 32;
 
 /// How a test wants its controller.
 #[derive(Clone, Default)]
@@ -51,6 +58,8 @@ pub struct Quirks {
     pub never_halts: bool,
     /// It has only larger pages.
     pub large_pages: bool,
+    /// Both protocols claim the last port of USB 2.
+    pub overlap: bool,
 }
 
 #[derive(Default)]
@@ -100,6 +109,129 @@ pub struct State {
     endpoints: BTreeMap<(u8, u8), Endpoint>,
     /// Doorbells of slots that were rung.
     pub rung: Vec<(u8, u32)>,
+    /// The port registers, and what is behind each port.
+    pub ports: [u32; PORTS as usize],
+    plugged: [Option<u8>; PORTS as usize],
+    /// A reset of a port takes until [`Fake::finish_reset`].
+    pub slow_reset: bool,
+}
+
+fn words(address: u64, count: usize) -> Vec<u32> {
+    let bytes = device_read(address, count * 4).expect("memory of the driver");
+    let word = |four: &[u8]| u32::from_le_bytes(four.try_into().unwrap());
+    bytes.chunks(4).map(word).collect()
+}
+
+fn set_words(address: u64, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(device_write(address, &bytes));
+}
+
+impl State {
+    /// Where the context of slot `slot`'s device is.
+    pub fn context(&self, slot: u8) -> u64 {
+        let entry = words(self.contexts + u64::from(slot) * 8, 2);
+        u64::from(entry[0]) | u64::from(entry[1]) << 32
+    }
+
+    /// Endpoint `endpoint` is as the input context at `input` has it.
+    fn take_endpoint(&mut self, slot: u8, endpoint: u8, input: u64) {
+        let context = self.context(slot) + u64::from(endpoint) * CONTEXT;
+        let mut wanted = words(input + (u64::from(endpoint) + 1) * CONTEXT, 5);
+        assert_eq!(wanted[0] & 7, 0, "the state is the controller's");
+        wanted[0] |= 1;
+        set_words(context, &wanted);
+        let reader = Reader::new(u64::from(wanted[2]) | u64::from(wanted[3]) << 32);
+        let opened = Endpoint { reader, context };
+        self.endpoints.insert((slot, endpoint), opened);
+    }
+
+    fn drop_endpoints(&mut self, slot: u8, which: u32) {
+        for endpoint in (1..32).filter(|endpoint| which & 1 << endpoint != 0) {
+            if let Some(old) = self.endpoints.remove(&(slot, endpoint)) {
+                old.set_state(0);
+            }
+        }
+    }
+
+    /// The commands about a device as a whole (section 4.6).
+    fn device(&mut self, trb: &Trb) -> Code {
+        const DEFAULT: u32 = 1;
+        const ADDRESSED: u32 = 2;
+        const CONFIGURED: u32 = 3;
+        let slot = trb.slot();
+        if !self.slots.contains(&slot) {
+            return Code::SLOT_NOT_ENABLED;
+        }
+        let context = self.context(slot);
+        if trb.kind() == kind::DISABLE_SLOT {
+            self.drop_endpoints(slot, !0);
+            self.slots.retain(|used| *used != slot);
+            return Code::SUCCESS;
+        }
+        let mut device = words(context, 4);
+        let state = device[3] >> 27;
+        let input = trb.parameter;
+        if trb.kind() == kind::RESET_DEVICE {
+            if state < ADDRESSED {
+                return Code::CONTEXT_STATE_ERROR;
+            }
+            self.drop_endpoints(slot, !0 << 2);
+            device[3] = DEFAULT << 27;
+            set_words(context, &device);
+            return Code::SUCCESS;
+        }
+        let [dropped, added] = words(input, 2)[..] else {
+            unreachable!()
+        };
+        let wanted = words(input + CONTEXT, 4);
+        match trb.kind() {
+            kind::ADDRESS_DEVICE => {
+                assert_eq!((dropped, added), (0, 3));
+                assert_eq!(wanted[0] >> 27, 1, "there is only the control endpoint");
+                let assign = !trb.has(flag::NO_ADDRESS);
+                if state > if assign { DEFAULT } else { 0 } {
+                    return Code::CONTEXT_STATE_ERROR;
+                }
+                device = wanted;
+                device[3] = match assign {
+                    true => ADDRESSED << 27 | (u32::from(slot) + 0x10),
+                    false => DEFAULT << 27,
+                };
+                self.take_endpoint(slot, 1, input);
+            }
+            kind::CONFIGURE_ENDPOINT => {
+                assert_eq!((dropped & 3, added & 3), (0, 1));
+                if state < ADDRESSED {
+                    return Code::CONTEXT_STATE_ERROR;
+                }
+                self.drop_endpoints(slot, dropped);
+                for endpoint in (2..32).filter(|endpoint| added & 1 << endpoint != 0) {
+                    if self.endpoints.contains_key(&(slot, endpoint)) {
+                        return Code::TRB_ERROR;
+                    }
+                    self.take_endpoint(slot, endpoint, input);
+                }
+                let of_slot = self.endpoints.keys().filter(|key| key.0 == slot);
+                let last = of_slot.map(|key| key.1).max().unwrap();
+                assert_eq!(wanted[0] >> 27, last.into(), "the last endpoint in use");
+                let state = if last > 1 { CONFIGURED } else { ADDRESSED };
+                device[..3].copy_from_slice(&wanted[..3]);
+                device[3] = device[3] & 0xff | state << 27;
+            }
+            _ => {
+                assert_eq!((dropped, added), (0, 1 << 1), "of the control endpoint");
+                let now = context + CONTEXT;
+                let mut endpoint = words(now, 5);
+                let wanted = words(input + 2 * CONTEXT, 5);
+                assert_eq!(wanted[0] & 7, 0, "the state is the controller's");
+                endpoint[1] = endpoint[1] & 0xffff | wanted[1] & !0xffff;
+                set_words(now, &endpoint);
+            }
+        }
+        set_words(context, &device);
+        Code::SUCCESS
+    }
 }
 
 /// The controller's side of an endpoint.
@@ -251,10 +383,29 @@ impl Fake {
             0x04 => u32::from(PORTS) << 24 | 16 << 8 | u32::from(SLOTS),
             0x08 => self.quirks.scratchpads << 27,
             0x0c => 0,
-            0x10 => 1 | if firmware { LEGACY as u32 / 4 } else { 0 } << 16,
+            0x10 => 1 | (if firmware { LEGACY } else { PROTOCOLS } as u32 / 4) << 16,
             0x14 => DOORBELLS as u32,
             0x18 => INTERRUPTER as u32 - 0x20,
-            LEGACY => state.legacy[0],
+            LEGACY => state.legacy[0] | ((PROTOCOLS - LEGACY) as u32 / 4) << 8,
+            _ if (PROTOCOLS..PROTOCOLS + 0x20).contains(&offset) => {
+                let (super_speed, first) = match offset < PROTOCOLS + 0x10 {
+                    true => (false, 1),
+                    false => (true, FIRST_SUPER),
+                };
+                let next = if super_speed { 0 } else { 0x10 / 4 };
+                match (offset % 0x10, super_speed) {
+                    (0, false) => 0x0200_0002 | next << 8,
+                    (0, true) => 0x0300_0002 | next << 8,
+                    (8, true) if self.quirks.overlap => (u32::from(first) - 1) | 5 << 8,
+                    (8, _) => u32::from(first) | 4 << 8,
+                    _ => panic!("the driver reads {offset:#x}"),
+                }
+            }
+            _ if (PORT_REGISTERS..PORT_REGISTERS + usize::from(PORTS) * 0x10).contains(&offset)
+                && offset.is_multiple_of(0x10) =>
+            {
+                state.ports[(offset - PORT_REGISTERS) / 0x10]
+            }
             0x24 => state.legacy[1],
             _ if offset == OPERATIONAL + op::COMMAND => state.command,
             _ if offset == OPERATIONAL + op::STATUS => {
@@ -282,7 +433,7 @@ impl Fake {
         let halted = state.command & command::RUN == 0;
         match offset {
             LEGACY => {
-                state.legacy[0] = value;
+                state.legacy[0] = value & !0xff00;
                 if value & 1 << 24 != 0 && !self.quirks.stubborn {
                     state.legacy[0] &= !(1 << 16);
                 }
@@ -296,6 +447,17 @@ impl Fake {
                     state.round = true;
                     state.legacy = old.legacy;
                     state.resets = old.resets + 1;
+                }
+            }
+            _ if (PORT_REGISTERS..PORT_REGISTERS + usize::from(PORTS) * 0x10).contains(&offset)
+                && offset.is_multiple_of(0x10) =>
+            {
+                let port = ((offset - PORT_REGISTERS) / 0x10) as u8 + 1;
+                let slow = state.slow_reset;
+                drop(state);
+                self.write_port(port, value);
+                if value & (port::RESET | port::WARM_RESET) != 0 && !slow {
+                    self.finish_reset(port);
                 }
             }
             _ if offset == OPERATIONAL + op::STATUS => state.status &= !value,
@@ -370,25 +532,97 @@ impl Fake {
             let code = match state.fail.pop() {
                 Some(code) => code,
                 None => {
-                    match trb.kind() {
-                        kind::ENABLE_SLOT => {
-                            slot = (1..=SLOTS)
-                                .find(|slot| !state.slots.contains(slot))
-                                .unwrap();
-                            state.slots.push(slot);
-                        }
-                        kind::DISABLE_SLOT => state.slots.retain(|used| *used != slot),
-                        _ => {}
+                    if trb.kind() == kind::ENABLE_SLOT {
+                        slot = (1..=SLOTS)
+                            .find(|slot| !state.slots.contains(slot))
+                            .unwrap();
+                        state.slots.push(slot);
                     }
                     let key = (trb.slot(), trb.endpoint());
                     match state.endpoints.get_mut(&key) {
                         Some(endpoint) => endpoint.command(&trb),
-                        None => Code::SUCCESS,
+                        None => match trb.kind() {
+                            kind::DISABLE_SLOT
+                            | kind::ADDRESS_DEVICE
+                            | kind::CONFIGURE_ENDPOINT
+                            | kind::EVALUATE_CONTEXT
+                            | kind::RESET_DEVICE => state.device(&trb),
+                            _ => Code::SUCCESS,
+                        },
                     }
                 }
             };
             drop(state);
             self.answer(address, code, slot);
+        }
+    }
+
+    /// The driver writes to a port's register.
+    fn write_port(&self, port: u8, value: u32) {
+        let mut state = self.state.lock();
+        let now = &mut state.ports[usize::from(port) - 1];
+        *now &= !(value & port::CHANGES);
+        if value & port::ENABLED != 0 {
+            assert!(port < FIRST_SUPER, "it would not come back");
+            *now &= !port::ENABLED;
+        }
+        *now = *now & !port::POWER | value & port::POWER;
+        if value & (port::RESET | port::WARM_RESET) != 0 {
+            let link = *now & port::LINK_MASK;
+            let lost = matches!(link, port::LINK_INACTIVE | port::LINK_COMPLIANCE);
+            let warm = value & port::WARM_RESET != 0;
+            assert!(!lost || warm, "this reset does not help the link");
+            *now = *now & !port::ENABLED | port::RESET;
+        }
+    }
+
+    /// Port `port` has been reset.
+    pub fn finish_reset(&self, port: u8) {
+        let speed = self.state.lock().plugged[usize::from(port) - 1];
+        self.set_port(port, |now| {
+            let mut now = now & !(port::RESET | port::LINK_MASK | 0xf << 10);
+            if let Some(speed) = speed {
+                now |= port::ENABLED | u32::from(speed) << 10;
+            }
+            now | port::RESET_CHANGE
+        });
+    }
+
+    /// Plug a device with speed `speed` into port `port`.
+    pub fn plug(&self, port: u8, speed: u8) {
+        self.state.lock().plugged[usize::from(port) - 1] = Some(speed);
+        self.set_port(port, |now| {
+            let now = now | port::POWER | port::CONNECT | port::CONNECT_CHANGE;
+            match speed {
+                // The link comes up by itself.
+                4.. => now | port::ENABLED | u32::from(speed) << 10,
+                // Which of the two faster ones it is, a reset tells.
+                2 => now | port::LINK_POLLING | 2 << 10,
+                _ => now | port::LINK_POLLING | 1 << 10,
+            }
+        });
+    }
+
+    pub fn unplug(&self, port: u8) {
+        self.state.lock().plugged[usize::from(port) - 1] = None;
+        self.set_port(port, |now| {
+            now & !(port::CONNECT | port::ENABLED | 0xf << 10) | port::CONNECT_CHANGE
+        });
+    }
+
+    /// Change a port. There is an event only if nothing was waiting to be
+    /// acknowledged (section 4.19.2).
+    pub fn set_port(&self, port: u8, change: impl FnOnce(u32) -> u32) {
+        let mut state = self.state.lock();
+        let now = &mut state.ports[usize::from(port) - 1];
+        let old = core::mem::replace(now, change(*now));
+        let news = old & port::CHANGES == 0 && *now & port::CHANGES != 0;
+        drop(state);
+        if news {
+            let mut event = Trb::new(kind::PORT_STATUS);
+            event.parameter = u64::from(port) << 24;
+            event.status = 1 << 24;
+            self.event(event);
         }
     }
 

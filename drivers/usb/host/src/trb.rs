@@ -53,6 +53,8 @@ pub mod flag {
     /// Of a reset of an endpoint: the transfer goes on where it was
     /// (`TRB_TSP`).
     pub const KEEP_STATE: u32 = 1 << 9;
+    /// Of an address command: the device gets none (`BSR`).
+    pub const NO_ADDRESS: u32 = 1 << 9;
     /// Data or status stage from the device (`TRB_DIR_IN`).
     pub const DIRECTION_IN: u32 = 1 << 16;
 }
@@ -68,14 +70,19 @@ impl Code {
     pub const TRANSACTION_ERROR: Code = Code(4);
     pub const TRB_ERROR: Code = Code(5);
     pub const STALL: Code = Code(6);
+    pub const RESOURCE_ERROR: Code = Code(7);
+    pub const BANDWIDTH_ERROR: Code = Code(8);
     pub const NO_SLOTS: Code = Code(9);
+    pub const SLOT_NOT_ENABLED: Code = Code(11);
     pub const SHORT_PACKET: Code = Code(13);
     pub const CONTEXT_STATE_ERROR: Code = Code(19);
+    pub const INCOMPATIBLE_DEVICE: Code = Code(22);
     pub const RING_STOPPED: Code = Code(24);
     pub const ABORTED: Code = Code(25);
     pub const STOPPED: Code = Code(26);
     pub const STOPPED_LENGTH_INVALID: Code = Code(27);
     pub const STOPPED_SHORT_PACKET: Code = Code(28);
+    pub const SECONDARY_BANDWIDTH_ERROR: Code = Code(35);
     pub const SPLIT_ERROR: Code = Code(36);
 }
 

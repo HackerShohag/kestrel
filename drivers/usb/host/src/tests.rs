@@ -6,7 +6,9 @@
 
 mod context;
 mod ctrl;
+mod device;
 pub mod fake;
+mod hub;
 mod regs;
 mod ring;
 mod transfer;

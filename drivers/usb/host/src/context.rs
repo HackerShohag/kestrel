@@ -198,6 +198,17 @@ impl Endpoint {
         self.0[1] = self.0[1] & 0xffff | u32::from(bytes) << 16;
     }
 
+    pub fn packet(&self) -> u16 {
+        (self.0[1] >> 16) as u16
+    }
+
+    /// The same without what only the controller sets, to ask for it.
+    pub fn asked(&self) -> Endpoint {
+        let mut endpoint = *self;
+        endpoint.0[0] &= !7;
+        endpoint
+    }
+
     fn set_ring(&mut self, ring: u64) {
         self.0[2] = ring as u32;
         self.0[3] = (ring >> 32) as u32;

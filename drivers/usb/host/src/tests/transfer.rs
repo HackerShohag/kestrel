@@ -135,7 +135,7 @@ impl Setup {
         let context = Arc::new(DeviceContext::new(ctrl.dma(), false).unwrap());
         let address = context.dma_address() + u64::from(endpoint) * 32;
         let pipe = Pipe::new(ctrl.clone(), SLOT, endpoint, context, translated).unwrap();
-        bound.fake.open(SLOT, endpoint, pipe.start(), address);
+        bound.fake.open(SLOT, endpoint, pipe.position(), address);
         ctrl.set_listener(Some(Arc::new(ToPipe(pipe.clone()))));
         Setup {
             bound,

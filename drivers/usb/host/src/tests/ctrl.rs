@@ -125,6 +125,7 @@ fn a_command_may_be_refused() {
     let bound = controller(Quirks::default());
     let ctrl = bound.ctrl();
     ctrl.set_context(3, 0x1000).unwrap();
+    bound.fake.state.lock().slots = vec![3];
     bound.fake.state.lock().fail = vec![Code(11), Code::NO_SLOTS, Code(5)];
     assert_eq!(ctrl.enable_slot().unwrap_err(), EIO);
     assert_eq!(ctrl.enable_slot().unwrap_err(), ENOSPC);

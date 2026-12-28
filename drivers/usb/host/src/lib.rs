@@ -15,6 +15,8 @@
 //!   (the context half of `xhci-mem.c`).
 //! - [`ctrl`]: the controller: starting and stopping it, commands, events
 //!   (`xhci.c`).
+//! - [`device`]: devices, their slots, addresses and endpoints (`xhci.c`).
+//! - [`hub`]: the ports of the controller (`xhci-hub.c`).
 //! - [`transfer`]: transfers on an endpoint's ring, and getting it going
 //!   again after an error (the rest of `xhci-ring.c`).
 //! - [`pci`]: the PCI driver (`xhci-pci.c`, and the hand-over from the
@@ -27,6 +29,8 @@ extern crate alloc;
 
 pub mod context;
 pub mod ctrl;
+pub mod device;
+pub mod hub;
 pub mod pci;
 pub mod regs;
 pub mod ring;

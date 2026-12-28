@@ -95,6 +95,8 @@ pub mod port {
     pub const LINK_RX_DETECT: u32 = 0x5 << 5;
     pub const LINK_INACTIVE: u32 = 0x6 << 5;
     pub const LINK_POLLING: u32 = 0x7 << 5;
+    /// A test mode the link falls into if nobody answers.
+    pub const LINK_COMPLIANCE: u32 = 0xa << 5;
     pub const LINK_RESUME: u32 = 0xf << 5;
     pub const POWER: u32 = 1 << 9;
     pub const LINK_STROBE: u32 = 1 << 16;

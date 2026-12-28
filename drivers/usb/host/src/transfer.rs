@@ -292,9 +292,10 @@ impl Pipe {
         }))
     }
 
-    /// Where its ring starts, for the endpoint's context.
-    pub fn start(&self) -> u64 {
-        self.inner.lock().ring.start()
+    /// Where its next transfer will be, for the endpoint's context while
+    /// there is none.
+    pub fn position(&self) -> u64 {
+        self.inner.lock().ring.resume()
     }
 
     /// Put a transfer on the ring, which [`control`] or [`normal`] made.
