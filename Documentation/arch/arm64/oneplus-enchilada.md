@@ -45,6 +45,12 @@ It is an input device (`Synaptics S3706B`, 1080 x 2280 units, ten fingers) that 
 
 Phones whose screen was replaced often have a touch controller of another maker, which the driver handles in its own way. The boot log says which it is: "found RMI device, manufacturer: Synaptics" for an original one, "a replacement for a Synaptics S3706B" for the other. Only the latter was tried on a phone so far.
 
+## The battery and the charger
+
+`cat /sys/class/power_supply/bq27411-0/uevent` shows the battery, `cat /sys/class/power_supply/pmi8998-charger/uevent` the charger. Both drivers only read.
+
+The phone does not seem to charge while Kestrel runs, even on a cable: the boot loader leaves the charging current at 0 mA, and Kestrel does not change it. The cable can still feed the phone itself. The charger's `status` says "Charging" all the same; the battery's `current_now` shows what really flows. Charge the phone in Android.
+
 ## A shell
 
 With `console=ttyGS0 rdinit=/bin/sh` on the command line the kernel starts BusyBox's shell on the USB console (below) instead of running the self-test:

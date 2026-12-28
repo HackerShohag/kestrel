@@ -109,6 +109,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-28: the phone's battery and charger, read only
+
+- `/sys/class/power_supply` shows the OnePlus 6's battery (`bq27411-0`) and charger (`pmi8998-charger`), with Linux's files, units and words: charge, voltage, current, temperature and health of the battery, and whether USB feeds the phone, through what kind of port and with what limit. The drivers are translated from Linux 7.3.5's `bq27xxx_battery` and `qcom_smbx`.
+- Neither driver writes to its chip, and neither has a way to. Linux's drivers write to both when they start: battery data into the fuel gauge, and charging limits into the charger.
+- Reading an attribute in `/sys` can fail with an error, as in Linux.
+- Known limit: the boot loader leaves the charging current at 0 mA, and the fuel gauge measured no current into the battery. So the phone does not seem to charge while Kestrel runs, although the charger reports "Charging".
+- Phone (on slot a): the self-test passes, 186 checks. The battery's capacity, design capacity and temperature agree with what Android shows.
+
 #### 2026-12-28: milestone 5.19, the phone's touch screen
 
 - The OnePlus 6's touch screen works: programs read fingers from `/dev/input/eventN` as on Linux, each in a slot of its own. The driver is translated from Linux 7.3.5's `rmi4` (Synaptics RMI4 over I2C: the function table, F01 and F12). Unlike Linux's, it notices when a chip has reset itself and configures it again. Firmware updates (F34) and diagnosis (F54) are left out.

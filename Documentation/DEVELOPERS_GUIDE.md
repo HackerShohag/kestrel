@@ -240,6 +240,7 @@ drivers/
   spmi/                 kestrel-spmi: SPMI controllers (the Qualcomm PMIC arbiter)
   mfd/                  kestrel-mfd: multi-function devices (the Qualcomm SPMI PMICs)
   power/reset/          kestrel-power-reset: restart reasons (Qualcomm PON, reboot modes)
+  power/supply/         kestrel-power-supply: batteries and chargers, read only (TI BQ27xxx fuel gauges, Qualcomm SMB2)
   soc/qcom/             kestrel-qcom-soc: Qualcomm SoC services (command DB, RPMh)
   clk/qcom/             kestrel-qcom-clk: Qualcomm clock controllers (RPMh clocks, SDM845 GCC)
   pmdomain/qcom/        kestrel-qcom-pmdomain: Qualcomm power domains (RPMh)
@@ -623,6 +624,15 @@ Network drivers from Linux's `drivers/net`, started by `init/src/drivers.rs` wit
 - `phy::ax88796b_rust` and `phy::qt2025` (Linux's `drivers/net/phy/ax88796b_rust.rs` and `qt2025.rs`, unchanged): Linux's Rust PHY drivers for Asix's AX88772A, AX88772C and AX88796B and for AMCC's QT2025, on `kernel::net::phy`. No machine Kestrel runs on has an MDIO bus yet.
 
 `cargo test -p kestrel-net-drivers` drives virtio-net against `kernel::virtio::fake` through `kestrel-net`'s stack, on split and packed rings (ARP, datagrams both ways, more frames than buffers, frames over several mergeable buffers, a short frame, the link going down and up, a full send queue, control commands, buffers used again, removal), and the PHY drivers on simulated PHYs (`kernel::net::phy::fake`): matching by identifier, Asix's soft reset and its status read when the partner's `LPA` is zero, the reset on a lost link, suspend; QT2025's firmware in its program memory, its 10G status, and the revisions, firmware sizes and dead micro-controllers it refuses. In QEMU, `cargo xtask` gives both machines `virtio-net-pci,disable-legacy=on,iommu_platform=on` on QEMU's user network (the host is 10.0.2.2), and `cargo xtask test` runs an HTTP server on the host (`tools/xtask/src/http.rs`) and boots with `ip=` and `selftest.http=10.0.2.2:PORT`: the self-test's BusyBox checks the interface and the route, fetches a line and 1 MiB, and sends the 1 MiB back for the server to compare (`init/src/selftest/virtio_net.rs`). `init/src/selftest/phy.rs` runs the Asix driver on a simulated PHY in the kernel and reads a firmware file from `/lib/firmware`.
+
+### drivers/power/supply (kestrel-power-supply)
+
+Translated in part from Linux 7.3.5 onto `kestrel-rfl`'s `kernel::power_supply` (Kestrel's own API with the shape of Linux's class: `PowerSupplyOps` says which properties a supply has and what each reads; `Registration` makes `/sys/class/power_supply/NAME`):
+
+- `bq27xxx_battery`: TI's fuel gauges with the BQ27421's registers; the OnePlus 6 has a BQ27411.
+- `qcom_smbx`: the charger in the PMI8998 and PM660. At start it logs the limits the boot loader set.
+
+Both reach their chip through a type that can only read (`Gauge`, `Registers`). Keep it so for the gauge: Linux writes the device tree's battery data into it, which Kestrel must not. Writing to the charger decides how a lithium battery is charged; do not add it without the machine's owner agreeing to the limits. `cargo test -p kestrel-power-supply` runs both on simulated chips and fails if anything is written.
 
 ### drivers/thermal/qcom (kestrel-qcom-thermal) and drivers/cpufreq (kestrel-cpufreq)
 
