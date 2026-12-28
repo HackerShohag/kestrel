@@ -22,6 +22,7 @@ use kernel::block::mq::{Operations, ReqOp, Request};
 use kernel::device;
 use kernel::dma::{BufferPool, DmaDevice, PoolBuffer};
 use kernel::error::code::{EINVAL, EIO};
+use kernel::isolation::{Slip, slip};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{Arc, ArcBorrow, SpinLock};
@@ -35,6 +36,9 @@ const MIN_MAPPED: usize = 64 << 10;
 
 /// How often a command that failed is tried again (`nvme_max_retries`).
 const MAX_RETRIES: u8 = 5;
+
+/// An address the driver has no memory at.
+const WILD: u64 = 0x7000_0000;
 
 /// The low bits of a command's identifier are its tag, the others count the
 /// uses of the tag (`nvme_cid`): so a completion that comes twice, or too
@@ -105,9 +109,22 @@ impl IoQueue {
         if !self.enabled.load(Ordering::SeqCst) {
             return Err(EIO);
         }
+        // Mistakes on purpose.
+        let lost = match slip() {
+            None => false,
+            Some(Slip::Forget) => true,
+            Some(Slip::WildAddress) => {
+                iod.command.0[24..32].copy_from_slice(&WILD.to_le_bytes());
+                false
+            }
+        };
         let command = {
             let mut slots = self.slots.lock();
             let slot = slots.get_mut(tag).ok_or(EINVAL)?;
+            if lost {
+                slot.iod = Some(iod);
+                return Ok(());
+            }
             slot.uses = slot.uses.wrapping_add(1);
             iod.command.set_id(slot.uses << TAG_BITS | tag as u16);
             let command = iod.command;

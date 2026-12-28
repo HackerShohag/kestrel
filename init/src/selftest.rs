@@ -592,8 +592,16 @@ const TESTS: &[(&str, Test)] = &[
         driver_domains::a_disk_driver_that_fails_loses_nothing,
     ),
     (
+        "driver domains: an NVMe driver that fails loses nothing",
+        driver_domains::an_nvme_driver_that_fails_loses_nothing,
+    ),
+    (
         "driver domains: a disk driver may fail at any point",
         driver_domains::a_disk_driver_may_fail_at_any_point,
+    ),
+    (
+        "driver domains: an NVMe driver may fail at any point",
+        driver_domains::an_nvme_driver_may_fail_at_any_point,
     ),
     (
         "driver domains: a network driver may fail at any point",
@@ -602,6 +610,10 @@ const TESTS: &[(&str, Test)] = &[
     (
         "driver domains: mistakes that only the device sees",
         driver_domains::mistakes_that_only_the_device_sees,
+    ),
+    (
+        "driver domains: mistakes that only an NVMe disk sees",
+        driver_domains::mistakes_that_only_an_nvme_disk_sees,
     ),
     (
         "phy: Linux's Asix driver links a PHY up, and firmware loads",

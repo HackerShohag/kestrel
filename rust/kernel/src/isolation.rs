@@ -34,7 +34,10 @@ pub mod domains;
 #[cfg(target_os = "none")]
 pub use kestrel_domain::Life;
 #[cfg(target_os = "none")]
-pub(crate) use kestrel_domain::inject::{Slip, point, slip};
+pub(crate) use kestrel_domain::inject::point;
+/// Mistakes on purpose, for the drivers that talk to a device themselves.
+#[cfg(target_os = "none")]
+pub use kestrel_domain::inject::{Slip, slip};
 
 /// Run `action` as the kernel, on behalf of the driver whose code calls
 /// this ([`kestrel_core::recover::outside`]); from the kernel's own code,
@@ -136,9 +139,9 @@ mod host {
 #[cfg(not(target_os = "none"))]
 use host::Kept;
 #[cfg(not(target_os = "none"))]
-pub use host::{Life, outside};
+pub(crate) use host::point;
 #[cfg(not(target_os = "none"))]
-pub(crate) use host::{Slip, point, slip};
+pub use host::{Life, Slip, outside, slip};
 #[cfg(target_os = "none")]
 use kestrel_domain::Kept;
 

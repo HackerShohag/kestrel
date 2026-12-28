@@ -58,7 +58,12 @@ impl Drop for UsualPolicy {
     }
 }
 
-/// The driver domain of the first virtio device of PCI identifier
+/// A disk whose driver has a domain: its PCI device identifier and name.
+type PciDisk = (u16, &'static str);
+const VIRTIO_DISK: PciDisk = (0x1042, "vda");
+const NVME_DISK: PciDisk = (0x0010, "nvme0n1");
+
+/// The driver domain of the first function of PCI device identifier
 /// `device`.
 fn domain_of(device: u16) -> Option<Arc<Domain>> {
     kernel::pci::BUS.devices().iter().find_map(|(name, _, _)| {
@@ -225,7 +230,16 @@ fn use_disk(disk: &Disk, round: u32, area: u64) -> Result<(), String> {
 /// The disk's driver fails in every way there is while a task writes
 /// and reads the disk. No request fails and no block is wrong.
 pub fn a_disk_driver_that_fails_loses_nothing() -> Result<(), String> {
-    let (Some(domain), Some(entry)) = (domain_of(0x1042), kestrel_blk::genhd::find("vda")) else {
+    failing_loses_nothing(VIRTIO_DISK)
+}
+
+/// The same for the NVMe driver.
+pub fn an_nvme_driver_that_fails_loses_nothing() -> Result<(), String> {
+    failing_loses_nothing(NVME_DISK)
+}
+
+fn failing_loses_nothing((device, name): PciDisk) -> Result<(), String> {
+    let (Some(domain), Some(entry)) = (domain_of(device), kestrel_blk::genhd::find(name)) else {
         kestrel_core::kprintln!("        (no disk driver in a domain; not exercised)");
         return Ok(());
     };
@@ -374,8 +388,18 @@ fn start_again(domain: &Arc<Domain>) -> Result<(), String> {
 /// The disk's driver fails at any point of its probe, and of what it does
 /// for a few requests.
 pub fn a_disk_driver_may_fail_at_any_point() -> Result<(), String> {
+    fails_at_any_point(VIRTIO_DISK)
+}
+
+/// The same for the NVMe driver.
+pub fn an_nvme_driver_may_fail_at_any_point() -> Result<(), String> {
+    fails_at_any_point(NVME_DISK)
+}
+
+#[cfg_attr(not(feature = "fault-injection"), allow(unused_variables))]
+fn fails_at_any_point((device, name): PciDisk) -> Result<(), String> {
     #[cfg(feature = "fault-injection")]
-    if let (Some(domain), Some(entry)) = (domain_of(0x1042), kestrel_blk::genhd::find("vda")) {
+    if let (Some(domain), Some(entry)) = (domain_of(device), kestrel_blk::genhd::find(name)) {
         let _usual = UsualPolicy::replaced_by(TEST_POLICY);
         let disk = Disk::new(entry.device);
         sweep(&domain, "probe", 16, &|round| {
@@ -407,18 +431,40 @@ pub fn a_network_driver_may_fail_at_any_point() -> Result<(), String> {
 /// The disk's driver gives its device addresses that are not its own, which
 /// the IOMMU reports, and forgets requests, which nothing reports.
 pub fn mistakes_that_only_the_device_sees() -> Result<(), String> {
+    makes_mistakes(VIRTIO_DISK)
+}
+
+/// The same for the NVMe driver.
+pub fn mistakes_that_only_an_nvme_disk_sees() -> Result<(), String> {
+    makes_mistakes(NVME_DISK)
+}
+
+#[cfg_attr(not(feature = "fault-injection"), allow(unused_variables))]
+fn makes_mistakes((device, name): PciDisk) -> Result<(), String> {
     #[cfg(feature = "fault-injection")]
-    if let (Some(domain), Some(entry)) = (domain_of(0x1042), kestrel_blk::genhd::find("vda")) {
+    if let (Some(domain), Some(entry)) = (domain_of(device), kestrel_blk::genhd::find(name)) {
         use kestrel_domain::inject::Slip;
         let _usual = UsualPolicy::replaced_by(TEST_POLICY);
         domains::set_stuck(Some(Duration::from_millis(300)));
         let disk = Disk::new(entry.device);
         for (turn, slip) in [Slip::WildAddress, Slip::Forget].into_iter().enumerate() {
-            for at in [0, 3] {
+            // A write of one block and one of several pages. Not the flush
+            // after them, for which an NVMe disk is given no address.
+            for at in [0, 2] {
                 let generation = domain.generation();
                 inject::arm_slip(domain.id(), at, slip);
-                use_disk(&disk, (turn * 4 + at as usize) as u32, 30)
-                    .map_err(|why| alloc::format!("{slip:?} with request {at}: {why}"))?;
+                let round = (turn * 4 + at as usize) as u32;
+                let used = use_disk(&disk, round, 30);
+                // QEMU's NVMe controller calls a transfer done that the IOMMU
+                // blocked, so what the driver had it write is not there. It
+                // is found out and restarted all the same.
+                let unnoticed = slip == Slip::WildAddress && device == NVME_DISK.0;
+                if unnoticed {
+                    let restarted = || domain.generation() > generation;
+                    super::wait_until(Duration::from_secs(5), restarted);
+                } else {
+                    used.map_err(|why| alloc::format!("{slip:?} with request {at}: {why}"))?;
+                }
                 check!(domains::settle(), "{:?}: the driver was given up", slip);
                 check!(
                     inject::fired() == 1 && domain.generation() == generation + 1,
@@ -428,6 +474,8 @@ pub fn mistakes_that_only_the_device_sees() -> Result<(), String> {
                     inject::fired(),
                     domain.generation() - generation
                 );
+                use_disk(&disk, round + 50, 30)
+                    .map_err(|why| alloc::format!("after {slip:?} with request {at}: {why}"))?;
             }
         }
         return Ok(());
