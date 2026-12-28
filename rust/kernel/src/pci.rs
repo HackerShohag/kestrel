@@ -710,6 +710,13 @@ pub trait Driver {
         id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound;
 
+    /// Bring the device into a safe state before the machine restarts or
+    /// goes off (Linux's `pci_driver.shutdown`). It stays bound, and may
+    /// still be unbound afterwards.
+    fn shutdown<'bound>(dev: &'bound Device<Core<'_>>, this: core::pin::Pin<&Self::Data<'bound>>) {
+        let _ = (dev, this);
+    }
+
     /// Called before the driver's data is dropped when the device is
     /// unbound, while the device can still be used.
     fn unbind<'bound>(dev: &'bound Device<Core<'_>>, this: core::pin::Pin<&Self::Data<'bound>>) {
@@ -820,7 +827,9 @@ impl<T: Driver + 'static> AnyDriver<Pci> for Adapter<T> {
                 // The data lives in this block: dropped at its end, after
                 // `unbind`, before the device is marked unbound.
                 let data = pin!(data);
-                unbound.await;
+                while unbound.or_shutdown().await {
+                    T::shutdown(&pdev, data.as_ref());
+                }
                 T::unbind(&pdev, data.as_ref());
             }
             // Drops the DMA context `set_master` kept: the function stops
@@ -829,6 +838,7 @@ impl<T: Driver + 'static> AnyDriver<Pci> for Adapter<T> {
             *base.pci.function.lock() = None;
             function.disable();
         })
+        .map(Binding::shut_down_inside)
     }
 }
 
