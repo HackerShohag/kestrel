@@ -15,6 +15,9 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use kernel::i2c::{I2C_M_RD, I2cAdapter, I2cMsg};
+use kernel::input::{
+    self, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, BUS_RMI, INPUT_PROP_DIRECT,
+};
 use kernel::platform::BUS;
 use kernel::prelude::*;
 use kernel::serial::{self, Ktermios, TIOCM_LOOP};
@@ -119,19 +122,68 @@ pub fn fuel_gauge_answers() -> Result<(), String> {
     Ok(())
 }
 
-/// The touchscreen controller (Synaptics RMI4) lists its functions in
-/// its page description table, from 0xe9 down, six bytes an entry with
-/// the function's number last. Nobody has switched its supplies on yet
-/// (there is no touchscreen driver), so it may not answer. Its 1.8 V
-/// supply, switched by GPIO 88, also feeds the bus's pull-ups: with it
-/// off, the lines stay low, the controller cannot even send the address
-/// and the transfer times out (as in Linux). So a timeout passes only if
-/// the supply is off and a bus line is low; the bus otherwise has to say
-/// that the address is not acknowledged.
-pub fn touchscreen_answers_or_is_off() -> Result<(), String> {
+/// The touchscreen (Synaptics RMI4) runs, or says why not: its driver has
+/// switched its supplies on, read who it is, and made an input device
+/// with a slot for each finger. A phone of another maker's parts may have
+/// none.
+pub fn touchscreen_runs() -> Result<(), String> {
     if !have_qup() {
         return Ok(());
     }
+    let client = kernel::i2c::BUS
+        .devices()
+        .into_iter()
+        .find(|(name, _, _)| name.to_bytes() == b"12-0020");
+    let Some((_, _, driver)) = client else {
+        kestrel_core::kprintln!("        (the device tree has no touchscreen; not exercised)");
+        return Ok(());
+    };
+    if driver != Some("rmi4_i2c") {
+        touchscreen_answers_or_is_off()?;
+        return Err(format!("its driver is not bound ({driver:?})"));
+    }
+    let device = input::devices()
+        .into_iter()
+        .find(|device| device.id().bustype == BUS_RMI)
+        .ok_or("the driver has no input device")?;
+    let axis = |code| {
+        device
+            .abs_info(code)
+            .ok_or_else(|| format!("no axis {code:#x}"))
+    };
+    let (x, y) = (axis(ABS_MT_POSITION_X)?, axis(ABS_MT_POSITION_Y)?);
+    let slots = axis(ABS_MT_SLOT)?.maximum + 1;
+    kestrel_core::kprintln!(
+        "        {:?}: {} x {} units ({} and {} a millimetre), {slots} fingers",
+        device.name(),
+        x.maximum + 1,
+        y.maximum + 1,
+        x.resolution,
+        y.resolution
+    );
+    check!(
+        x.maximum > 0 && y.maximum > 0,
+        "a sensor without a size: {} x {}",
+        x.maximum,
+        y.maximum
+    );
+    check!(slots > 1, "only {slots} finger");
+    check!(
+        device.properties().test(INPUT_PROP_DIRECT),
+        "not a direct device"
+    );
+    Ok(())
+}
+
+/// Ask a touchscreen controller without a driver for its functions, which
+/// it lists in its page description table, from 0xe9 down, six bytes an
+/// entry with the function's number last. If its supplies are off it does
+/// not answer. Its 1.8 V supply, switched by GPIO 88, also feeds the bus's
+/// pull-ups: with it off, the lines stay low, the controller cannot even
+/// send the address and the transfer times out (as in Linux). So a timeout
+/// passes only if the supply is off and a bus line is low; the bus
+/// otherwise has to say that the address is not acknowledged.
+fn touchscreen_answers_or_is_off() -> Result<(), String> {
     let adapter = I2cAdapter::get(TOUCH_BUS).map_err(|error| format!("{error:?}"))?;
     let mut functions = Vec::new();
     let mut address = 0xe9u8;

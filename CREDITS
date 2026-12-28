@@ -175,6 +175,27 @@ D: drivers/input/src/gpio_keys.rs is translated from Linux 7.3.5's
 D: drivers/input/keyboard/gpio_keys.c. Copyright 2005 Phil Blundell; Copyright
 D: 2010, 2011 David Jander.
 
+N: Synaptics Incorporated, Unixphere and the other authors of Linux's RMI4 driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/input/rmi4
+D: drivers/input/src/rmi4.rs and the files in drivers/input/src/rmi4, but for
+D: the tests, are translated from Linux 7.3.5's drivers/input/rmi4 (rmi_bus.c,
+D: rmi_driver.c, rmi_i2c.c, rmi_f01.c, rmi_f12.c, rmi_2d_sensor.c). Copyright
+D: (c) 2011-2016 Synaptics Incorporated; Copyright (c) 2011 Unixphere.
+
+N: Kaustabh Chakraborty, Casey Connolly and David Heidelberg
+E: david@ixit.cz
+W: https://lore.kernel.org/linux-input/
+D: Their patch series "Input: synaptics-rmi4 - add quirks for third party
+D: touchscreen controllers" for Linux shows how the controllers of replacement
+D: screens differ from Synaptics' own, which drivers/input/src/rmi4/replacement.rs
+D: builds on.
+
+N: OnePlus
+W: https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845
+D: The touch screen driver of their kernel (synaptics_driver_s3320.c,
+D: GPL-2.0-only) shows which registers drivers/input/src/rmi4/replacement.rs may
+D: read, and in which order.
+
 N: Anirudh Ghayal, Johan Hovold and the other authors of Linux's PMIC8xxx RTC driver
 E: johan@kernel.org
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/rtc/rtc-pm8xxx.c

@@ -477,10 +477,7 @@ const TESTS: &[(&str, Test)] = &[
     ("qcom: the PMICs' functions bind", rtc::pmic_functions_bind),
     ("qcom: the QUP serial engines bind", qup::engines_bind),
     ("i2c: the fuel gauge answers", qup::fuel_gauge_answers),
-    (
-        "i2c: the touchscreen answers, or is off",
-        qup::touchscreen_answers_or_is_off,
-    ),
+    ("i2c: the touchscreen runs", qup::touchscreen_runs),
     (
         "tty: the debug UART receives what it sends in loopback",
         qup::debug_uart_loops_back,
