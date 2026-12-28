@@ -539,6 +539,10 @@ const TESTS: &[(&str, Test)] = &[
         virtio_blk::busybox_runs_from_a_virtio_disk,
     ),
     (
+        "pci: a function is reset by itself",
+        pci::a_function_is_reset,
+    ),
+    (
         "nvme: BusyBox runs from an NVMe disk",
         virtio_blk::busybox_runs_from_an_nvme_disk,
     ),

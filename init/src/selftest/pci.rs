@@ -486,6 +486,73 @@ pub fn intx_arrives() -> Result<(), String> {
     Ok(())
 }
 
+/// A function-level reset, of the NVMe disk's controller without its driver:
+/// it is away for a moment, comes back with its addresses, and its driver can
+/// have it again. Nobody takes the driver's leave for a failure.
+pub fn a_function_is_reset() -> Result<(), String> {
+    let Some(info) = pci::functions().find(|info| info.class == 0x01_0802) else {
+        kestrel_core::kprintln!("        (no NVMe disk on this machine; not exercised)");
+        return Ok(());
+    };
+    let name = kernel::str::CString::try_from_str(&alloc::format!("{}", info.address))
+        .map_err(|error| alloc::format!("its name: {error:?}"))?;
+    let restarts = || kernel::isolation::domains::stats().restarts;
+    let before = restarts();
+    check!(kernel::pci::BUS.unbind(&name), "{name:?} has no driver");
+    // The supervisor's time to get it wrong.
+    kestrel_sched::sleep(Duration::from_millis(300));
+    let bound = kestrel_blk::genhd::find("nvme0n1").is_some();
+    let result = if bound {
+        Err(String::from("the driver came back uncalled"))
+    } else {
+        reset_unbound(info)
+    };
+    kernel::pci::BUS.reprobe();
+    result?;
+    check!(
+        kestrel_blk::genhd::find("nvme0n1").is_some(),
+        "its disk did not come back"
+    );
+    check!(restarts() == before, "unbinding counted as a failure");
+    Ok(())
+}
+
+fn reset_unbound(info: &'static FunctionInfo) -> Result<(), String> {
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let mut function = PciFunction::claim(info.address).map_err(error("claiming it"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    let header = |function: &PciFunction| [0x04, 0x10, 0x14, 0x3c].map(|at| function.read32(at));
+    let before = header(&function);
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    space.attach(&function).map_err(error("attaching it"))?;
+    check!(
+        function.reset(kestrel_sched::sleep) == Err(IoError::Busy),
+        "reset while it could reach memory"
+    );
+    drop(space);
+    let capabilities = registers.read32(0);
+    check!(
+        capabilities != 0 && capabilities != !0,
+        "its registers do not answer"
+    );
+    // Without its addresses it does not decode them: what is read there then
+    // depends on the machine.
+    let away = core::cell::Cell::new(false);
+    function
+        .reset(|time| {
+            kestrel_sched::sleep(time);
+            away.set(away.get() || registers.read32(0) != capabilities);
+        })
+        .map_err(error("the reset"))?;
+    check!(away.get(), "it was there all the time");
+    check!(
+        registers.read32(0) == capabilities,
+        "its registers did not come back"
+    );
+    check!(header(&function) == before, "it cost its configuration");
+    Ok(())
+}
+
 /// Functions share a legacy pin: here the test device and the NVMe disk,
 /// four slots apart. The disk's interrupts wait while the test device's
 /// holder has not dealt with one, and come once it has, or once it is gone

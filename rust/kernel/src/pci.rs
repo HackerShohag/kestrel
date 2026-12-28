@@ -750,6 +750,10 @@ impl PciBase {
         &self.dev
     }
 
+    pub(crate) fn address(&self) -> kestrel_core::pci::PciAddress {
+        self.pci.info.address
+    }
+
     pub(crate) fn requester(&self) -> u16 {
         self.pci.info.address.requester_id()
     }

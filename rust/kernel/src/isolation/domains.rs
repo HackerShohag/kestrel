@@ -20,6 +20,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
+use kestrel_core::io::IoError;
+use kestrel_core::pci::PciFunction;
 use kestrel_core::sync::SpinLock;
 use kestrel_core::time;
 use kestrel_domain::supervisor::{Supervised, SupervisorStats};
@@ -183,6 +185,21 @@ impl DriverDomain {
         true
     }
 
+    /// Reset the device, if it can be: its next driver finds it as new, and
+    /// not in the middle of what the last one had it do.
+    fn reset_device(&self) {
+        let address = self.base.address();
+        let reset = PciFunction::claim(address)
+            .and_then(|mut function| function.reset(kestrel_sched::sleep));
+        match reset {
+            Ok(()) | Err(IoError::Unsupported) => {}
+            Err(error) => kestrel_core::warn!(
+                "{}: the device was not reset: {error:?}",
+                self.domain.name()
+            ),
+        }
+    }
+
     /// End `life` and begin the next.
     fn renew(&self, life: &Life) -> Result<u64, DomainError> {
         life.stop();
@@ -242,6 +259,7 @@ impl Supervised for DriverDomain {
             // Until its driver is there again.
             self.missing.store(true, Ordering::SeqCst);
             let generation = self.renew(&life)?;
+            self.reset_device();
             let _offering = OFFERING.lock();
             // Whoever saw the driver fail may still be on the way out of
             // its probe.

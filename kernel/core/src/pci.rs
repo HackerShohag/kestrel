@@ -21,6 +21,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::time::Duration;
 
 /// Where a function is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -394,6 +395,79 @@ pub fn find_capability(config: &dyn Config, id: u8) -> Option<u16> {
     None
 }
 
+/// The PCI Express capability, and what a function-level reset needs of it:
+/// the device capabilities say whether there is one, the device control
+/// register starts it, and the status next to it says whether requests are
+/// still under way.
+const CAPABILITY_EXPRESS: u8 = 0x10;
+const EXPRESS_DEVICE_CAPABILITIES: u16 = 0x04;
+const EXPRESS_CAN_RESET: u32 = 1 << 28;
+const EXPRESS_DEVICE_CONTROL: u16 = 0x08;
+const EXPRESS_RESET: u32 = 1 << 15;
+const EXPRESS_PENDING: u32 = 1 << 21;
+
+/// The registers a reset clears and the firmware or the core had set: ROM
+/// and BARs, cache line and latency, the interrupt line's number. The
+/// command register, which has the function decode them, comes last.
+const RESET_CLEARS: [u16; 10] = [
+    0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x30, 0x3C, COMMAND,
+];
+
+/// How long a function may take over a reset, and how long after it the
+/// function must be left alone (PCI Express 6.6.2).
+const RESET_QUIET: Duration = Duration::from_millis(100);
+const RESET_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Why a function was not reset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotReset {
+    /// It has no function-level reset.
+    Unsupported,
+    /// It did not come back.
+    Gone,
+}
+
+/// Reset a function, waiting with `sleep`, and give it back its
+/// configuration, without bus mastering. Its interrupts must be off.
+pub fn reset(config: &dyn Config, sleep: &mut dyn FnMut(Duration)) -> Result<(), NotReset> {
+    const STEP: Duration = Duration::from_millis(10);
+    let at = find_capability(config, CAPABILITY_EXPRESS).ok_or(NotReset::Unsupported)?;
+    if config.read32(at + EXPRESS_DEVICE_CAPABILITIES) & EXPRESS_CAN_RESET == 0 {
+        return Err(NotReset::Unsupported);
+    }
+    let id = config.read32(0);
+    // The upper halves are status, whose bits a one clears.
+    let control = config.read32(at + EXPRESS_DEVICE_CONTROL) & 0xFFFF & !EXPRESS_RESET;
+    let saved = RESET_CLEARS.map(|offset| match offset {
+        COMMAND => config.read32(COMMAND) & 0xFFFF & !u32::from(COMMAND_BUS_MASTER),
+        _ => config.read32(offset),
+    });
+    // No new requests; those under way get their time.
+    config.write32(COMMAND, saved[RESET_CLEARS.len() - 1]);
+    let mut waited = Duration::ZERO;
+    while config.read32(at + EXPRESS_DEVICE_CONTROL) & EXPRESS_PENDING != 0 && waited < RESET_QUIET
+    {
+        sleep(STEP);
+        waited += STEP;
+    }
+    config.write32(at + EXPRESS_DEVICE_CONTROL, control | EXPRESS_RESET);
+    sleep(RESET_QUIET);
+    let mut waited = Duration::ZERO;
+    // Until then it answers with ones, or asks to be asked again.
+    while config.read32(0) != id {
+        if waited >= RESET_PATIENCE {
+            return Err(NotReset::Gone);
+        }
+        sleep(STEP);
+        waited += STEP;
+    }
+    config.write32(at + EXPRESS_DEVICE_CONTROL, control);
+    for (offset, value) in RESET_CLEARS.into_iter().zip(saved) {
+        config.write32(offset, value);
+    }
+    Ok(())
+}
+
 /// The MSI capability's identifier and its message control bits: enable,
 /// and 64-bit addresses.
 pub const CAPABILITY_MSI: u8 = 0x05;
@@ -492,6 +566,7 @@ pub fn write_allowed(offset: u16, width: u16, protected: &[(u16, u16)]) -> bool 
 mod machine {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use core::time::Duration;
 
     use super::{
         Allocator, BarKind, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER,
@@ -1099,6 +1174,41 @@ mod machine {
             Ok(())
         }
 
+        /// Reset the function, so that nothing of what its last driver had
+        /// it do goes on: `sleep` lets time pass, and the reset takes a
+        /// tenth of a second at least. `Busy` while it is in a DMA space or
+        /// has interrupts, or if it does not come back; `Unsupported` if it
+        /// cannot be reset by itself. Only for the kernel: a domain that
+        /// ended halfway would leave the function without its addresses.
+        pub fn reset(&mut self, sleep: impl Fn(Duration)) -> Result<(), IoError> {
+            if self.claim.owner() != 0 {
+                return Err(IoError::Reserved);
+            }
+            let function = self.function();
+            {
+                // Nobody else changes that: it takes this handle.
+                let master = function.master.lock();
+                if master.space.is_some()
+                    || master.msi.is_some()
+                    || master.msix.is_some()
+                    || master.intx.is_some()
+                {
+                    return Err(IoError::Busy);
+                }
+            }
+            super::reset(&function.config, &mut |time| {
+                // Whatever `sleep` does, the function gets its time.
+                let start = crate::time::now();
+                while crate::time::now().saturating_sub(start) < time {
+                    sleep(time);
+                }
+            })
+            .map_err(|why| match why {
+                super::NotReset::Unsupported => IoError::Unsupported,
+                super::NotReset::Gone => IoError::Busy,
+            })
+        }
+
         /// Let the function master the bus, or stop it. It may only while
         /// it is in a DMA space (`DmaSpace::attach`); otherwise this is
         /// `NoIommu`.
@@ -1285,6 +1395,90 @@ mod tests {
             };
             self.set(offset, value);
         }
+    }
+
+    /// A function that takes its time over a reset, which clears it.
+    struct Resets {
+        fake: Fake,
+        id: u32,
+        /// Reads of the identifier that find it not ready yet.
+        away: RefCell<u32>,
+        /// Reads of the status with requests under way.
+        pending: RefCell<u32>,
+    }
+
+    impl Config for Resets {
+        fn read32(&self, offset: u16) -> u32 {
+            let less = |count: &RefCell<u32>| {
+                let left = *count.borrow();
+                *count.borrow_mut() = left.saturating_sub(1);
+                left > 0
+            };
+            match offset {
+                0 if less(&self.away) => !0,
+                0x48 if less(&self.pending) => self.fake.read32(offset) | 1 << 21,
+                _ => self.fake.read32(offset),
+            }
+        }
+
+        fn write32(&self, offset: u16, value: u32) {
+            if offset == 0x48 && value & 1 << 15 != 0 {
+                assert_eq!(*self.pending.borrow(), 0, "requests are under way");
+                for offset in (4..0x40).step_by(4) {
+                    self.fake.set(offset, 0);
+                }
+                self.fake.set(0, self.id);
+                self.fake.set(4, 0x0010_0000);
+                self.fake.set(0x34, 0x40);
+                self.fake.set(0x48, 0);
+                *self.away.borrow_mut() = 3;
+                return;
+            }
+            self.fake.write32(offset, value);
+        }
+    }
+
+    #[test]
+    fn a_reset_keeps_the_configuration() {
+        let function = Resets {
+            fake: Fake::new(),
+            id: 0x0010_1b36,
+            away: RefCell::new(0),
+            pending: RefCell::new(2),
+        };
+        let set = |offset, value| function.fake.set(offset, value);
+        set(0, function.id);
+        set(0x04, 0x0010_0406);
+        set(0x10, 0xfebd_0004);
+        set(0x14, 0x80);
+        set(0x34, 0x40);
+        set(0x3c, 0x010b);
+        set(0x40, 0x0002_0010);
+        set(0x48, 0x0000_2810);
+        let slept = RefCell::new(Duration::ZERO);
+        let mut sleep = |time| *slept.borrow_mut() += time;
+        assert_eq!(reset(&function, &mut sleep), Err(NotReset::Unsupported));
+        set(0x44, 1 << 28);
+        assert_eq!(reset(&function, &mut sleep), Ok(()));
+        assert!(*slept.borrow() >= Duration::from_millis(100));
+        assert_eq!(*function.away.borrow(), 0, "used before it was ready");
+        let is = |offset, value| assert_eq!(function.fake.read32(offset), value, "{offset:#x}");
+        // All but bus mastering.
+        is(0x04, 0x0402);
+        is(0x10, 0xfebd_0004);
+        is(0x14, 0x80);
+        is(0x3c, 0x010b);
+        is(0x48, 0x2810);
+
+        // One that never comes back.
+        set(0x04, 0x0010_0002);
+        let gone = Resets {
+            away: RefCell::new(0),
+            pending: RefCell::new(0),
+            ..function
+        };
+        let mut sleep = |_| *gone.away.borrow_mut() = 9;
+        assert_eq!(reset(&gone, &mut sleep), Err(NotReset::Gone));
     }
 
     #[test]
