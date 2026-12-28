@@ -13,6 +13,10 @@
 //! - [`regs`]: the registers, and where the controller says they are.
 //! - [`context`]: what the controller knows of a device and its endpoints
 //!   (the context half of `xhci-mem.c`).
+//! - [`ctrl`]: the controller: starting and stopping it, commands, events
+//!   (`xhci.c`).
+//! - [`pci`]: the PCI driver (`xhci-pci.c`, and the hand-over from the
+//!   firmware of `pci-quirks.c`).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -20,9 +24,14 @@
 extern crate alloc;
 
 pub mod context;
+pub mod ctrl;
+pub mod pci;
 pub mod regs;
 pub mod ring;
 pub mod trb;
+
+/// The modules of this crate, for the kernel to start.
+pub static MODULES: &[&kernel::ThisModule] = &[&pci::THIS_MODULE];
 
 #[cfg(test)]
 mod tests;

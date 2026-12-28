@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! A controller that is played here, behind a simulated PCI function. It
+//! carries commands out when the doorbell is rung, as the xHCI specification
+//! has it, unless a test wants it to misbehave.
+
+use std::sync::{Arc, Mutex, Once};
+
+use kernel::dma::fake::{device_read, device_write};
+use kernel::sync::SpinLock;
+use kernel::{irq, pci};
+
+use super::ring::Reader;
+use crate::ctrl::Ctrl;
+use crate::regs::{command, command_ring, interrupter, ir, op, status};
+use crate::trb::{Code, TRB_LEN, Trb, flag, kind};
+
+/// The simulated functions are shared: one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The controller the driver started last.
+static STARTED: SpinLock<Option<Arc<Ctrl>>> = SpinLock::__new(None);
+
+/// The driver has started `ctrl`.
+pub fn started(ctrl: &Arc<Ctrl>) {
+    *STARTED.lock() = Some(ctrl.clone());
+}
+
+const LEN: usize = 0x4000;
+const OPERATIONAL: usize = 0x40;
+const INTERRUPTER: usize = 0x1020;
+const DOORBELLS: usize = 0x2000;
+const LEGACY: usize = 0x20;
+pub const SLOTS: u8 = 8;
+pub const PORTS: u8 = 8;
+
+/// How a test wants its controller.
+#[derive(Clone, Default)]
+pub struct Quirks {
+    /// Message signalled interrupts, or the pin if there are none.
+    pub pin: bool,
+    pub scratchpads: u32,
+    /// The firmware has the controller; it gives it up if asked.
+    pub firmware: bool,
+    /// It does not.
+    pub stubborn: bool,
+    /// The controller never says that it halted.
+    pub never_halts: bool,
+    /// It has only larger pages.
+    pub large_pages: bool,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub command: u32,
+    pub status: u32,
+    pub config: u32,
+    pub notifications: u32,
+    pub legacy: [u32; 2],
+    crcr: u64,
+    pub contexts: u64,
+    pub iman: u32,
+    pub imod: u32,
+    erstsz: u32,
+    erstba: u64,
+    pub erdp: u64,
+    ring: Option<Reader>,
+    /// Where the next event goes, and the cycle bit it gets.
+    event: usize,
+    round: bool,
+    /// The commands it was given.
+    pub seen: Vec<Trb>,
+    /// Slots in use.
+    pub slots: Vec<u8>,
+    /// The code for the next commands, instead of success.
+    pub fail: Vec<Code>,
+    /// Commands are not answered.
+    pub mute: bool,
+    /// One such command, which an abort ends.
+    stuck: Option<u64>,
+    /// An abort does not stop the ring.
+    pub unstoppable: bool,
+    /// The ring stops without an event about it.
+    pub silent_stop: bool,
+    /// The event about it comes a moment after the ring has stopped.
+    pub slow_stop: bool,
+    /// It has not come yet.
+    stopping: bool,
+    /// The command ends properly right when it is aborted.
+    pub late: bool,
+    pub resets: u32,
+    pub interrupts: u32,
+    /// The handler has not said that it is done (`EHB`): no more
+    /// interrupts until then.
+    busy: bool,
+    /// Doorbells of slots that were rung.
+    pub rung: Vec<(u8, u32)>,
+}
+
+pub struct Fake {
+    slot: u8,
+    quirks: Quirks,
+    pub state: SpinLock<State>,
+}
+
+/// A controller that is bound to the driver until the test ends.
+pub struct Bound {
+    pub fake: Arc<Fake>,
+    /// `None` if the driver did not take it.
+    pub ctrl: Option<Arc<Ctrl>>,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Bound {
+    pub fn ctrl(&self) -> &Arc<Ctrl> {
+        self.ctrl.as_ref().expect("a controller that started")
+    }
+
+    pub fn unbind(&self) -> bool {
+        pci::BUS.unbind(&self.fake.name())
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        self.unbind();
+        // For good: the function stays on the bus.
+        pci::BUS.set_driver_override(&self.fake.name(), Some("retired"));
+    }
+}
+
+/// A controller, which the driver has probed.
+pub fn controller(quirks: Quirks) -> Bound {
+    static START: Once = Once::new();
+    START.call_once(|| crate::pci::THIS_MODULE.init());
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    static NEXT: SpinLock<u8> = SpinLock::__new(1);
+    let slot = {
+        let mut next = NEXT.lock();
+        *next += 1;
+        *next - 1
+    };
+    let base = 0xc000_0000 + (usize::from(slot) << 16);
+    let mut bars = [None; 6];
+    bars[0] = Some((base as u64, LEN as u64));
+    pci::fake::add(pci::fake::Description {
+        bus: 0,
+        device: slot,
+        function: 0,
+        vendor: 0x1b36,
+        device_id: 0x000d,
+        class: 0x0c_0330,
+        revision: 1,
+        bars,
+        msix: if quirks.pin { 0 } else { 16 },
+        msi: false,
+        intx: true,
+    });
+    let mut state = State {
+        // The firmware left it running.
+        command: command::RUN,
+        round: true,
+        ..State::default()
+    };
+    if quirks.firmware || quirks.stubborn {
+        state.legacy = [1 | 1 << 16, 0xe000_e011];
+    }
+    let fake = Arc::new(Fake {
+        slot,
+        quirks,
+        state: SpinLock::__new(state),
+    });
+    let model = fake.clone();
+    kernel::io::fake::add(base, LEN).set_model(Box::new(move |_, offset, width, write| {
+        assert_eq!(width, 4, "registers are read and written in dwords");
+        let value = match write {
+            Some(value) => {
+                model.write(offset, value as u32);
+                0
+            }
+            None => model.read(offset),
+        };
+        Some(value.into())
+    }));
+    *STARTED.lock() = None;
+    pci::BUS.populate();
+    let ctrl = STARTED.lock().take();
+    Bound {
+        fake,
+        ctrl,
+        _serial: serial,
+    }
+}
+
+fn set_half(value: &mut u64, high: bool, half: u32) {
+    let shift = if high { 32 } else { 0 };
+    *value = *value & !(0xffff_ffff << shift) | u64::from(half) << shift;
+}
+
+impl Fake {
+    fn name(&self) -> kernel::str::CString {
+        let name = format!("0000:00:{:02x}.0", self.slot);
+        kernel::str::CString::try_from_str(&name).unwrap()
+    }
+
+    fn read(&self, offset: usize) -> u32 {
+        let state = self.state.lock();
+        let firmware = self.quirks.firmware || self.quirks.stubborn;
+        match offset {
+            0x00 => 0x0100_0000 | OPERATIONAL as u32,
+            0x04 => u32::from(PORTS) << 24 | 16 << 8 | u32::from(SLOTS),
+            0x08 => self.quirks.scratchpads << 27,
+            0x0c => 0,
+            0x10 => 1 | if firmware { LEGACY as u32 / 4 } else { 0 } << 16,
+            0x14 => DOORBELLS as u32,
+            0x18 => INTERRUPTER as u32 - 0x20,
+            LEGACY => state.legacy[0],
+            0x24 => state.legacy[1],
+            _ if offset == OPERATIONAL + op::COMMAND => state.command,
+            _ if offset == OPERATIONAL + op::STATUS => {
+                let halted = state.command & command::RUN == 0 && !self.quirks.never_halts;
+                state.status | if halted { status::HALTED } else { 0 }
+            }
+            _ if offset == OPERATIONAL + op::PAGE_SIZE => 1 << u32::from(self.quirks.large_pages),
+            _ if offset == OPERATIONAL + op::NOTIFICATIONS => state.notifications,
+            // The address reads as 0.
+            _ if offset == OPERATIONAL + op::COMMAND_RING => {
+                let running = state.ring.is_some() && state.stuck.is_some();
+                if running { command_ring::RUNNING } else { 0 }
+            }
+            _ if offset == OPERATIONAL + op::COMMAND_RING + 4 => 0,
+            _ if offset == OPERATIONAL + op::CONFIG => state.config,
+            _ if offset == INTERRUPTER + ir::MANAGEMENT => state.iman,
+            _ if offset == INTERRUPTER + ir::MODERATION => state.imod,
+            _ if offset == INTERRUPTER + ir::TABLE_SIZE => state.erstsz,
+            _ => panic!("the driver reads {offset:#x}"),
+        }
+    }
+
+    fn write(self: &Arc<Fake>, offset: usize, value: u32) {
+        let mut state = self.state.lock();
+        let halted = state.command & command::RUN == 0;
+        match offset {
+            LEGACY => {
+                state.legacy[0] = value;
+                if value & 1 << 24 != 0 && !self.quirks.stubborn {
+                    state.legacy[0] &= !(1 << 16);
+                }
+            }
+            0x24 => state.legacy[1] = value,
+            _ if offset == OPERATIONAL + op::COMMAND => {
+                state.command = value;
+                if value & command::RESET != 0 {
+                    assert!(halted, "reset while it runs");
+                    let old = core::mem::take(&mut *state);
+                    state.round = true;
+                    state.legacy = old.legacy;
+                    state.resets = old.resets + 1;
+                }
+            }
+            _ if offset == OPERATIONAL + op::STATUS => state.status &= !value,
+            _ if offset == OPERATIONAL + op::NOTIFICATIONS => state.notifications = value,
+            _ if offset == OPERATIONAL + op::COMMAND_RING => {
+                set_half(&mut state.crcr, false, value)
+            }
+            _ if offset == OPERATIONAL + op::COMMAND_RING + 4 => {
+                set_half(&mut state.crcr, true, value);
+                let register = state.crcr;
+                if register & command_ring::ABORT != 0 {
+                    drop(state);
+                    self.abort();
+                } else {
+                    state.ring = Some(Reader::new(register));
+                }
+            }
+            _ if offset == OPERATIONAL + op::CONTEXTS => {
+                set_half(&mut state.contexts, false, value)
+            }
+            _ if offset == OPERATIONAL + op::CONTEXTS + 4 => {
+                set_half(&mut state.contexts, true, value)
+            }
+            _ if offset == OPERATIONAL + op::CONFIG => state.config = value,
+            _ if offset == INTERRUPTER + ir::MANAGEMENT => {
+                // Pending is cleared by writing 1.
+                let pending = state.iman & !value & interrupter::PENDING;
+                state.iman = value & interrupter::ENABLE | pending;
+            }
+            _ if offset == INTERRUPTER + ir::MODERATION => state.imod = value,
+            _ if offset == INTERRUPTER + ir::TABLE_SIZE => state.erstsz = value,
+            _ if offset == INTERRUPTER + ir::TABLE => set_half(&mut state.erstba, false, value),
+            _ if offset == INTERRUPTER + ir::TABLE + 4 => set_half(&mut state.erstba, true, value),
+            _ if offset == INTERRUPTER + ir::DEQUEUE => {
+                set_half(&mut state.erdp, false, value);
+                // Cleared by writing 1.
+                state.busy &= value & 1 << 3 == 0;
+            }
+            _ if offset == INTERRUPTER + ir::DEQUEUE + 4 => set_half(&mut state.erdp, true, value),
+            DOORBELLS => {
+                assert!(!halted && value == 0);
+                drop(state);
+                self.commands();
+            }
+            _ if offset > DOORBELLS && offset <= DOORBELLS + usize::from(SLOTS) * 4 => {
+                let slot = (offset - DOORBELLS) / 4;
+                state.rung.push((slot as u8, value));
+            }
+            _ => panic!("the driver writes {value:#x} to {offset:#x}"),
+        }
+    }
+
+    /// The doorbell of the command ring.
+    fn commands(&self) {
+        loop {
+            let mut state = self.state.lock();
+            assert!(state.stuck.is_none(), "one command at a time");
+            assert!(!state.stopping, "the ring is still being stopped");
+            let Some((address, trb, _)) = state.ring.as_mut().expect("a ring").next() else {
+                return;
+            };
+            state.seen.push(trb);
+            if state.mute {
+                state.stuck = Some(address);
+                return;
+            }
+            let mut slot = trb.slot();
+            let code = match state.fail.pop() {
+                Some(code) => code,
+                None => {
+                    match trb.kind() {
+                        kind::ENABLE_SLOT => {
+                            slot = (1..=SLOTS)
+                                .find(|slot| !state.slots.contains(slot))
+                                .unwrap();
+                            state.slots.push(slot);
+                        }
+                        kind::DISABLE_SLOT => state.slots.retain(|used| *used != slot),
+                        _ => {}
+                    }
+                    Code::SUCCESS
+                }
+            };
+            drop(state);
+            self.answer(address, code, slot);
+        }
+    }
+
+    fn answer(&self, address: u64, code: Code, slot: u8) {
+        let mut event = Trb::command(kind::COMMAND_COMPLETION, slot, 0);
+        event.parameter = address;
+        event.status = u32::from(code.0) << 24;
+        self.event(event);
+    }
+
+    fn abort(self: &Arc<Fake>) {
+        let mut state = self.state.lock();
+        if state.unstoppable {
+            return;
+        }
+        let stuck = state.stuck.take().expect("a command under way");
+        state.mute = false;
+        let (silent, late) = (state.silent_stop, state.late);
+        let slow = state.slow_stop;
+        state.stopping = slow;
+        drop(state);
+        self.answer(stuck, if late { Code::SUCCESS } else { Code::ABORTED }, 0);
+        if slow {
+            let fake = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(core::time::Duration::from_millis(5));
+                fake.state.lock().stopping = false;
+                fake.answer(stuck, Code::RING_STOPPED, 0);
+            });
+        } else if !silent {
+            self.answer(stuck, Code::RING_STOPPED, 0);
+        }
+    }
+
+    /// Give the driver an event and interrupt it.
+    pub fn event(&self, event: Trb) {
+        self.post(event);
+        self.interrupt();
+    }
+
+    /// Give the driver an event.
+    pub fn post(&self, mut event: Trb) {
+        let mut state = self.state.lock();
+        assert_eq!(state.erstsz & 0xffff, 1);
+        let table = device_read(state.erstba, 16).expect("the segment table");
+        let word = |at: usize| u64::from_le_bytes(table[at..at + 8].try_into().unwrap());
+        let (segment, size) = (word(0), word(8) as usize);
+        let free = (state.erdp & !0xf).wrapping_sub(segment) as usize / TRB_LEN;
+        assert!((state.event + 1) % size != free, "the event ring is full");
+        event.control = event.control & !flag::CYCLE | u32::from(state.round);
+        let at = segment + (state.event * TRB_LEN) as u64;
+        assert!(device_write(at, &event.to_bytes()));
+        state.event += 1;
+        if state.event == size {
+            state.event = 0;
+            state.round = !state.round;
+        }
+        state.status |= status::INTERRUPT;
+    }
+
+    pub fn interrupt(&self) {
+        {
+            let mut state = self.state.lock();
+            assert!(state.iman & interrupter::ENABLE != 0);
+            assert!(!state.busy, "the driver has not finished the last one");
+            state.busy = true;
+            state.iman |= interrupter::PENDING;
+            state.interrupts += 1;
+        }
+        // The first vector, or the pin.
+        let irq = 0x1_0000 + (u32::from(self.slot) << 3) * 0x800;
+        assert!(irq::fake::raise(irq), "nobody handles the interrupt");
+    }
+}

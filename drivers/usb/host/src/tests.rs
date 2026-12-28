@@ -5,5 +5,7 @@
 //! Tests of the driver against a controller that is played here.
 
 mod context;
+mod ctrl;
+pub mod fake;
 mod regs;
 mod ring;
