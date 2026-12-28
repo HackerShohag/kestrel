@@ -355,6 +355,10 @@ const TESTS: &[(&str, Test)] = &[
     ),
     ("executors start", futures::executors_start),
     ("thousands of futures on all CPUs", futures::many_futures),
+    (
+        "futures run ahead of busy tasks",
+        futures::futures_run_ahead_of_busy_tasks,
+    ),
     ("async sleep", futures::async_sleep),
     (
         "a future is never polled twice at once",

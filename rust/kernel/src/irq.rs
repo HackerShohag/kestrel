@@ -510,7 +510,12 @@ mod backend {
             };
             if threaded {
                 let name = name.to_str().unwrap_or("irq");
-                kestrel_sched::spawn(name, move || kestrel_async::block_on(task))
+                // Linux's `sched_set_fifo`: half of the highest priority.
+                let class = kestrel_sched::Class::RealTime {
+                    priority: kestrel_sched::MAX_PRIORITY.div_ceil(2),
+                    round_robin: false,
+                };
+                kestrel_sched::spawn_with(name, class, None, move || kestrel_async::block_on(task))
                     .ok_or(crate::error::ENOMEM)?;
             } else {
                 drop(kestrel_async::spawn(task));

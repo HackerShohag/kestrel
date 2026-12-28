@@ -9,6 +9,11 @@
 //! its state is touched by one CPU only. An executor that runs out of work
 //! takes a future from another one; that is the only time futures move.
 //!
+//! The workers are real-time tasks, just below the highest priority: what
+//! runs here answers interrupts (drivers' handlers above all), which Linux
+//! does ahead of every program. A busy program would otherwise hold each
+//! answer up for a time slice. So a future must be brief between two waits.
+//!
 //! Everything here is safe Rust. Wakers are built with `alloc::task::Wake`.
 //! A future is never polled by two workers at once: a small state machine
 //! per future turns a wake-up that arrives during a poll into one more poll
@@ -38,6 +43,7 @@ use kestrel_core::irq::IrqLine;
 use kestrel_core::sync::{Mutex, Once, SpinLock};
 use kestrel_core::task::{self, Task};
 use kestrel_core::time;
+use kestrel_sched::{Class, MAX_PRIORITY};
 
 type BoxedFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -211,7 +217,12 @@ pub fn init() -> bool {
         return false;
     }
     for (index, executor) in EXECUTORS.iter().enumerate().take(cpu::online_count()) {
-        let Some(task) = kestrel_sched::spawn_on(index, "executor", move || worker(index)) else {
+        let class = Class::RealTime {
+            priority: MAX_PRIORITY - 1,
+            round_robin: false,
+        };
+        let task = kestrel_sched::spawn_with("executor", class, Some(index), move || worker(index));
+        let Some(task) = task else {
             return false;
         };
         executor.worker.call_once(|| task);

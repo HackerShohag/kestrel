@@ -27,6 +27,49 @@ pub fn executors_start() -> Result<(), String> {
     Ok(())
 }
 
+/// Drivers' interrupt handlers are futures: a program that is busy on every
+/// CPU must not hold them up for its time slice (3 ms).
+pub fn futures_run_ahead_of_busy_tasks() -> Result<(), String> {
+    const SLEEPS: usize = 60;
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy: Vec<_> = (0..cpu::online_count())
+        .filter_map(|index| {
+            let stop = stop.clone();
+            kestrel_sched::spawn_on(index, "busy", move || {
+                while !stop.load(Ordering::Relaxed) {
+                    core::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    let mut late = block_on(spawn(async {
+        let mut late = Vec::with_capacity(SLEEPS);
+        for _ in 0..SLEEPS {
+            let due = time::now() + Duration::from_micros(700);
+            kestrel_async::sleep_until(due).await;
+            late.push(time::now().saturating_sub(due));
+        }
+        late
+    }));
+    stop.store(true, Ordering::Relaxed);
+    for task in busy {
+        task.join();
+    }
+    late.sort_unstable();
+    // Not the slowest ones: the computer under QEMU may be busy as well.
+    let usual = late[SLEEPS / 2];
+    kestrel_core::kprintln!(
+        "        usually {} us late, at worst {} us",
+        usual.as_micros(),
+        late[SLEEPS - 1].as_micros()
+    );
+    check!(
+        usual < Duration::from_millis(1),
+        "a future ran {usual:?} late on busy CPUs"
+    );
+    Ok(())
+}
+
 pub fn many_futures() -> Result<(), String> {
     // All spawned from one CPU; the other executors have to come and take
     // their share.
