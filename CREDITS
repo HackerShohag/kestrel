@@ -314,7 +314,11 @@ D: (C) 2008 Intel Corp.).
 N: Greg Kroah-Hartman, Alan Stern and the other authors of Linux's USB core
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/core
 D: rust/kernel/src/usb/config.rs is translated in part from Linux 7.3.5's
-D: drivers/usb/core/config.c (GPL-2.0-only).
+D: drivers/usb/core/config.c (GPL-2.0-only), rust/kernel/src/usb/hub.rs
+D: from its hub.c ((C) Copyright 1999 Linus Torvalds, Johannes Erdfelt,
+D: Gregory P. Smith; 2001 Brad Hards) and rust/kernel/src/usb/device.rs
+D: from its generic.c and message.c ((C) Copyright 2005 Greg
+D: Kroah-Hartman and those named in the file).
 
 N: Matthew Wilcox, Keith Busch, Christoph Hellwig, Intel and the other authors of Linux's NVMe driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/nvme/host

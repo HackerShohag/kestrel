@@ -130,7 +130,7 @@ impl Queue {
     }
 
     #[cfg(target_os = "none")]
-    fn push(&'static self, item: Item) -> Result<(), AllocError> {
+    pub(crate) fn push(&'static self, item: Item) -> Result<(), AllocError> {
         use core::sync::atomic::Ordering;
         if !self.started.swap(true, Ordering::AcqRel)
             && kestrel_sched::spawn(self.name, || self.run()).is_none()
@@ -144,7 +144,7 @@ impl Queue {
     }
 
     #[cfg(not(target_os = "none"))]
-    fn push(&'static self, item: Item) -> Result<(), AllocError> {
+    pub(crate) fn push(&'static self, item: Item) -> Result<(), AllocError> {
         match &self.held {
             Some(held) => held.lock().push(item),
             None => item(),

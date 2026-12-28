@@ -10,8 +10,19 @@
 //! device controllers and those of what the device is to its host.
 //!
 //! The other side, devices plugged into this machine, is being added:
-//! [`config`] reads what such a device says about itself.
+//! [`hcd`] is the border to the drivers of host controllers, [`hub`]
+//! notices devices and sets them up, [`device`] is one of them,
+//! [`config`] reads what it says about itself, and [`Driver`] is what drives
+//! a part of it.
 
 pub mod ch9;
 pub mod config;
+pub mod device;
+mod driver;
 pub mod gadget;
+pub mod hcd;
+pub mod hub;
+
+pub use driver::{
+    Adapter, BUS, Bus, Complete, DeviceId, Driver, IdTable, Interface, Urb, Usb, UsbBase, UsbFamily,
+};
