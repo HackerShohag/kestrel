@@ -397,16 +397,21 @@ pub fn find_capability(config: &dyn Config, id: u8) -> Option<u16> {
 /// The MSI capability's identifier and its message control bits: enable,
 /// and 64-bit addresses.
 pub const CAPABILITY_MSI: u8 = 0x05;
+#[cfg(target_os = "none")]
 const MSI_ENABLE: u16 = 1;
+#[cfg(target_os = "none")]
 const MSI_64_BIT: u16 = 1 << 7;
 /// The MSI-X capability's identifier and its message control bits: the
 /// table size (minus one), the function mask and enable.
 pub const CAPABILITY_MSIX: u8 = 0x11;
 const MSIX_TABLE_SIZE: u16 = 0x7FF;
+#[cfg(target_os = "none")]
 const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+#[cfg(target_os = "none")]
 const MSIX_ENABLE: u16 = 1 << 15;
 /// Bytes per MSI-X table entry, and the vector control word's mask bit.
 const MSIX_ENTRY: usize = 16;
+#[cfg(target_os = "none")]
 const MSIX_ENTRY_MASKED: u32 = 1;
 
 /// Where an MSI-X table is and how many entries it has, from the
@@ -976,6 +981,7 @@ mod machine {
 
         /// Let the function drive its legacy pin, on behalf of interrupt
         /// line `line`. `Busy` if another line has it.
+        #[cfg(target_arch = "aarch64")]
         pub(crate) fn enable_intx(&self, line: u64) -> Result<(), IoError> {
             let function = self.function();
             let mut master = function.master.lock();
