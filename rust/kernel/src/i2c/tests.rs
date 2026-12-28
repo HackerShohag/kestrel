@@ -107,6 +107,8 @@ static CONTROLLER: platform::Adapter<Controller> = platform::Adapter::new("test-
 
 /// What the EEPROM driver read at probe, plus one.
 static EEPROM_ID: AtomicU32 = AtomicU32::new(0);
+/// Its interrupt, as the GIC numbers it.
+static EEPROM_IRQ: AtomicU32 = AtomicU32::new(0);
 /// The information the type-matched driver was probed with.
 static TOUCH_INFO: AtomicU32 = AtomicU32::new(0);
 
@@ -127,6 +129,7 @@ impl Driver for Eeprom {
         assert_eq!(info, Some(&1));
         let id = client.smbus_read_byte_data(0x00)?;
         EEPROM_ID.store(u32::from(id) + 1, Ordering::Release);
+        EEPROM_IRQ.store(client.irq()?.irq(), Ordering::Release);
         Ok(())
     }
 }
@@ -149,6 +152,8 @@ impl Driver for Touch {
         info: Option<&'bound u32>,
     ) -> impl PinInit<(), Error> + 'bound {
         assert_eq!(client.kind(), c"chipx");
+        // Its controller has no driver yet: the probe would be deferred.
+        assert_eq!(client.irq().err(), Some(EPROBE_DEFER));
         TOUCH_INFO.store(*info.ok_or(EINVAL)?, Ordering::Release);
         Ok(())
     }
@@ -166,6 +171,18 @@ fn tree() -> kestrel_core::fdt::Fdt<'static> {
     tree.strings("i2c7", &["/i2c@71000"]);
     tree.strings("serial0", &["/i2c@72000"]);
     tree.end();
+    tree.begin("intc@17a00000");
+    tree.strings("compatible", &["arm,gic-v3"]);
+    tree.cells("#interrupt-cells", &[3]);
+    tree.flag("interrupt-controller");
+    tree.cells("phandle", &[1]);
+    tree.end();
+    tree.begin("gpio@3400000");
+    tree.strings("compatible", &["test,no-driver"]);
+    tree.cells("#interrupt-cells", &[2]);
+    tree.flag("interrupt-controller");
+    tree.cells("phandle", &[2]);
+    tree.end();
     tree.begin("i2c@71000");
     tree.strings("compatible", &["test,i2c-ctrl"]);
     tree.cells("reg", &[0x71000, 0x1000]);
@@ -174,10 +191,14 @@ fn tree() -> kestrel_core::fdt::Fdt<'static> {
     tree.begin("eeprom@50");
     tree.strings("compatible", &["test,eeprom"]);
     tree.cells("reg", &[0x50]);
+    // The one called "irq" is the chip's, wherever it stands.
+    tree.cells("interrupts-extended", &[1, 0, 70, 1, 1, 0, 71, 1]);
+    tree.strings("interrupt-names", &["alert", "irq"]);
     tree.end();
     tree.begin("touch@20");
     tree.strings("compatible", &["vendor,chipx", "vendor,chip"]);
     tree.cells("reg", &[0x20]);
+    tree.cells("interrupts-extended", &[2, 125, 2]);
     tree.end();
     // No compatible: Linux's "modalias failure", no client.
     tree.begin("dai@5");
@@ -253,6 +274,7 @@ fn chips_become_clients_and_talk_through_the_adapter() {
         ]
     );
     assert_eq!(EEPROM_ID.load(Ordering::Acquire), 0x5a + 1);
+    assert_eq!(EEPROM_IRQ.load(Ordering::Acquire), 71 + 32);
     assert_eq!(TOUCH_INFO.load(Ordering::Acquire), 42);
     // What /dev/i2c-N leaves alone: chips with a driver bound, not those
     // without one or with none there.

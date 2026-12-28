@@ -34,8 +34,11 @@ use crate::device::property::FwNode;
 use crate::device::{self, Bound, Core, DeviceContext, DeviceInner, Family, Normal};
 use crate::driver::bus::{AnyDriver, BusType};
 use crate::driver::{Binding, report};
-use crate::error::{EBADMSG, EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP, EPROTO, Error, Result};
+use crate::error::{
+    EBADMSG, EBUSY, EINVAL, EIO, ENODEV, ENXIO, EOPNOTSUPP, EPROBE_DEFER, EPROTO, Error, Result,
+};
 use crate::init::PinInit;
+use crate::irq::IrqRequest;
 use crate::print::Level;
 use crate::str::{CStr, CStrExt, CString};
 use crate::sync::SpinLock;
@@ -1083,6 +1086,21 @@ impl<Ctx: DeviceContext> I2cClient<Ctx> {
             I2C_SMBUS_I2C_BLOCK_DATA,
             &mut data,
         )
+    }
+}
+
+impl I2cClient<Bound> {
+    /// The chip's interrupt line, Linux's `client->irq`: the one called
+    /// `irq` in the device tree, or else the first. `ENXIO` if it has none,
+    /// `EPROBE_DEFER` while its controller has no domain (Linux asks before
+    /// it calls the driver's probe, whether the driver uses it or not).
+    pub fn irq(&self) -> Result<IrqRequest<'_>> {
+        let dev: &device::Device<Bound> = self.as_ref();
+        let node = dev.fwnode().ok_or(ENXIO)?;
+        match IrqRequest::of_irq_get_byname(dev, node, c"irq") {
+            Err(error) if error != EPROBE_DEFER => IrqRequest::of_irq_get(dev, node, 0),
+            result => result,
+        }
     }
 }
 
