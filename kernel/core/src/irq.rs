@@ -124,6 +124,29 @@ struct Line {
     revoked: AtomicBool,
     /// What a message-signalled line has to give back.
     msi: Option<Msi>,
+    /// The PCI function whose legacy pin this is, and this line's
+    /// identifier, which the function remembers. Lines of several
+    /// functions share a pin.
+    intx: Option<(usize, u64)>,
+    /// Handed an interrupt of a level-triggered source that it has not
+    /// dealt with yet. The source stays masked while any line that shares
+    /// it is.
+    busy: AtomicBool,
+    /// The next line that shares the source. Kept when this line leaves
+    /// the chain, for an interrupt on its way through it.
+    next: SpinLock<Option<Arc<Line>>>,
+}
+
+/// The lines of a slot, which share one source.
+struct Chain(Option<Arc<Line>>);
+
+impl Iterator for Chain {
+    type Item = Arc<Line>;
+    fn next(&mut self) -> Option<Arc<Line>> {
+        let line = self.0.take()?;
+        self.0 = line.next.lock().clone();
+        Some(line)
+    }
 }
 
 struct Msi {
@@ -137,8 +160,8 @@ struct Msi {
     handle: usize,
 }
 
-/// Identifiers of message-signalled lines.
-static NEXT_MSI: AtomicU64 = AtomicU64::new(1);
+/// Identifiers of the lines PCI functions remember.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Line {
     fn set_masked(&self, masked: bool) {
@@ -147,11 +170,16 @@ impl Line {
         }
     }
 
-    /// Mask the line or give back what its message was made of. Called
-    /// with the line out of the table, or about to be.
-    fn release(&self) {
+    /// Stop the line's interrupts, or give back what its message was made
+    /// of. Called with the line out of the table, which had it in `slot`.
+    fn release(&self, slot: &Option<Arc<Line>>) {
+        if let Some((function, id)) = self.intx {
+            crate::pci::disable_intx(function, id);
+        }
         match &self.msi {
-            None => self.set_masked(true),
+            None if slot.is_none() => self.set_masked(true),
+            // The others wait for this one no longer.
+            None => unmask_unless_busy(slot),
             Some(msi) => {
                 match msi.entry {
                     None => crate::pci::disable_msi(msi.function, msi.id),
@@ -163,6 +191,35 @@ impl Line {
     }
 }
 
+/// Unmask the source of `slot`'s lines once each has dealt with the last
+/// interrupt.
+fn unmask_unless_busy(slot: &Option<Arc<Line>>) {
+    if let Some(first) = slot
+        && first.level_triggered
+        && !Chain(slot.clone()).any(|line| line.busy.load(Ordering::Acquire))
+    {
+        first.set_masked(false);
+    }
+}
+
+/// Take `line` out of `slot`'s chain. False if it is not in it.
+fn unlink(slot: &mut Option<Arc<Line>>, line: &Arc<Line>) -> bool {
+    if slot.as_ref().is_some_and(|first| Arc::ptr_eq(first, line)) {
+        *slot = line.next.lock().clone();
+        return true;
+    }
+    for before in Chain(slot.clone()) {
+        let mut next = before.next.lock();
+        if next.as_ref().is_some_and(|next| Arc::ptr_eq(next, line)) {
+            *next = line.next.lock().clone();
+            return true;
+        }
+    }
+    false
+}
+
+/// Every device line, by slot: the first of those that share the slot's
+/// source.
 static LINES: SpinLock<[Option<Arc<Line>>; intc::DEVICE_LINES]> =
     SpinLock::new([const { None }; intc::DEVICE_LINES]);
 
@@ -177,22 +234,51 @@ pub struct IrqLine {
 }
 
 impl IrqLine {
-    /// Register a line and route it to the boot CPU.
-    fn claim(source: u32, level_triggered: bool, active_low: bool) -> Result<IrqLine, IrqError> {
+    /// Register a line and route it to the boot CPU. With `intx` (see
+    /// [`Line`]) the source may have lines of other functions already.
+    fn claim(
+        source: u32,
+        level_triggered: bool,
+        active_low: bool,
+        intx: Option<(usize, u64)>,
+    ) -> Result<IrqLine, IrqError> {
         let boot_cpu = cpu::get(0).expect("the boot CPU exists");
         let line = {
             let mut lines = LINES.lock();
-            if lines
-                .iter()
-                .flatten()
-                .any(|line| line.source == Some(source))
+            let taken = lines.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|line| line.source == Some(source))
+            });
+            let slot = match taken {
+                Some(slot) => {
+                    let shares = Chain(lines[slot].clone()).all(|line| {
+                        line.level_triggered == level_triggered
+                            && matches!((line.intx, intx), (Some(a), Some(b)) if a.0 != b.0)
+                    });
+                    if !shares {
+                        return Err(IrqError::Busy);
+                    }
+                    slot
+                }
+                None => lines
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(IrqError::NoVector)?,
+            };
+            // The first line routes the source, before the table's lock
+            // goes: whoever shares it finds it routed. An interrupt that
+            // comes at once waits for the lock.
+            if taken.is_none()
+                && !intc::route(
+                    source,
+                    slot,
+                    boot_cpu.hw_id.load(Ordering::Acquire),
+                    level_triggered,
+                    active_low,
+                )
             {
-                return Err(IrqError::Busy);
+                return Err(IrqError::NoController);
             }
-            let slot = lines
-                .iter()
-                .position(Option::is_none)
-                .ok_or(IrqError::NoVector)?;
             // Allocated under the table's lock, hence from the kernel
             // heap: the line outlives whoever claims it from a domain.
             let line = Arc::new(Line {
@@ -204,37 +290,37 @@ impl IrqLine {
                 owner: crate::mm::domain_heap::current_owner(),
                 revoked: AtomicBool::new(false),
                 msi: None,
+                intx,
+                busy: AtomicBool::new(false),
+                next: SpinLock::new(lines[slot].take()),
             });
             lines[slot] = Some(line.clone());
+            if taken.is_none() {
+                line.set_masked(false);
+            }
             line
         };
-        // Registered first, routed second: an interrupt can arrive as soon
-        // as the line is unmasked.
-        let routed = intc::route(
-            source,
-            line.slot,
-            boot_cpu.hw_id.load(Ordering::Acquire),
-            line.level_triggered,
-            active_low,
-        );
-        let handle = IrqLine { line };
-        if !routed {
-            // Dropping the handle unregisters the line again.
-            return Err(IrqError::NoController);
-        }
-        handle.line.set_masked(false);
-        Ok(handle)
+        Ok(IrqLine { line })
     }
 
     /// Take the legacy interrupt pin of PCI function `function`, routed as
-    /// the firmware describes: level-triggered and possibly shared with
-    /// other functions' pins (a second taker gets `Busy` for now).
+    /// the firmware describes: level-triggered and shared with other
+    /// functions' pins. Every line that shares it gets every interrupt,
+    /// so its holder asks its device whether it was the one, and the pin
+    /// stays masked until each has. `Busy` if the function's pin is taken.
     /// `NoController` where the routing is not known: on x86 it is in
     /// ACPI's `_PRT`, which takes an AML interpreter.
     pub fn intx(function: &crate::pci::PciFunction) -> Result<IrqLine, IrqError> {
         let (number, level_triggered) = function.intx().ok_or(IrqError::NoController)?;
         #[cfg(target_arch = "aarch64")]
-        return Self::spi(number, level_triggered);
+        {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let line =
+                Self::shared_peripheral(number, level_triggered, Some((function.index(), id)))?;
+            // From here on dropping the line gives the pin back.
+            function.enable_intx(id).map_err(|_| IrqError::Busy)?;
+            Ok(line)
+        }
         #[cfg(not(target_arch = "aarch64"))]
         {
             let _ = (number, level_triggered);
@@ -264,7 +350,7 @@ impl IrqLine {
     ) -> Result<IrqLine, IrqError> {
         let boot_cpu = cpu::get(0).expect("the boot CPU exists");
         let requester = function.info().address.requester_id();
-        let id = NEXT_MSI.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (line, message) = {
             let mut lines = LINES.lock();
             let slot = lines
@@ -288,6 +374,9 @@ impl IrqLine {
                     id,
                     handle: message.handle,
                 }),
+                intx: None,
+                busy: AtomicBool::new(false),
+                next: SpinLock::new(None),
             });
             lines[slot] = Some(line.clone());
             (line, message)
@@ -312,19 +401,28 @@ impl IrqLine {
     #[cfg(target_arch = "x86_64")]
     pub fn isa(irq: u8) -> Result<IrqLine, IrqError> {
         let route = intc::isa_route(irq);
-        Self::claim(route.source, route.level_triggered, route.active_low)
+        Self::claim(route.source, route.level_triggered, route.active_low, None)
     }
 
     /// Take shared peripheral interrupt `number` of the interrupt
     /// controller, as device trees count them (the first one is 0).
     #[cfg(target_arch = "aarch64")]
     pub fn spi(number: u32, level_triggered: bool) -> Result<IrqLine, IrqError> {
+        Self::shared_peripheral(number, level_triggered, None)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn shared_peripheral(
+        number: u32,
+        level_triggered: bool,
+        intx: Option<(usize, u64)>,
+    ) -> Result<IrqLine, IrqError> {
         /// Identifiers below this belong to the CPUs themselves.
         const SHARED_BASE: u32 = 32;
         let source = number
             .checked_add(SHARED_BASE)
             .ok_or(IrqError::NoController)?;
-        Self::claim(source, level_triggered, false)
+        Self::claim(source, level_triggered, false, intx)
     }
 
     /// Panic if the line was taken away because the domain that claimed
@@ -334,6 +432,22 @@ impl IrqLine {
             !self.line.revoked.load(Ordering::Acquire),
             "this interrupt line was revoked when the domain that claimed it ended"
         );
+    }
+
+    /// A level-triggered source was masked when it fired. The driver has
+    /// dealt with its device by the time it waits again: unmask the source
+    /// if every other line that shares it has, too.
+    fn ready(&self) {
+        if !self.line.busy.load(Ordering::Acquire) {
+            return;
+        }
+        let lines = LINES.lock();
+        self.line.busy.store(false, Ordering::Release);
+        let slot = &lines[self.line.slot];
+        // A revoked line's slot may hold somebody else's line by now.
+        if Chain(slot.clone()).any(|line| Arc::ptr_eq(&line, &self.line)) {
+            unmask_unless_busy(slot);
+        }
     }
 
     /// Collect the interrupts that arrived since the last call, without
@@ -352,11 +466,7 @@ impl IrqLine {
             if count > 0 {
                 return count;
             }
-            // A level-triggered line was masked when it fired; the driver
-            // has dealt with the device by the time it waits again.
-            if self.line.level_triggered {
-                self.line.set_masked(false);
-            }
+            self.ready();
             *self.line.waiter.lock() = Some(Waiter::Task(Task::current()));
             // An interrupt between the check above and the registration
             // found no waiter; look again before sleeping.
@@ -388,9 +498,7 @@ impl IrqLine {
         if count > 0 {
             return Poll::Ready(Some(count));
         }
-        if self.line.level_triggered {
-            self.line.set_masked(false);
-        }
+        self.ready();
         *self.line.waiter.lock() = Some(Waiter::Waker(context.waker().clone()));
         // An interrupt between the check above and the registration found
         // no waiter, and neither did a revocation; look again.
@@ -407,14 +515,10 @@ impl IrqLine {
 impl Drop for IrqLine {
     fn drop(&mut self) {
         let mut lines = LINES.lock();
-        // A revoked line's slot may hold somebody else's line by now.
+        // Not there if it was revoked.
         let slot = &mut lines[self.line.slot];
-        if slot
-            .as_ref()
-            .is_some_and(|line| Arc::ptr_eq(line, &self.line))
-        {
-            self.line.release();
-            *slot = None;
+        if unlink(slot, &self.line) {
+            self.line.release(slot);
         }
     }
 }
@@ -427,10 +531,9 @@ pub(crate) fn revoke(owner: u64) {
     {
         let mut lines = LINES.lock();
         for slot in lines.iter_mut() {
-            if slot.as_ref().is_some_and(|line| line.owner == owner)
-                && let Some(line) = slot.take()
-            {
-                line.release();
+            for line in Chain(slot.clone()).filter(|line| line.owner == owner) {
+                unlink(slot, &line);
+                line.release(slot);
                 line.revoked.store(true, Ordering::Release);
                 revoked.push(line);
             }
@@ -447,24 +550,35 @@ pub(crate) fn revoke(owner: u64) {
 
 /// Top half of a device interrupt.
 fn handle_device(slot: usize) {
-    let line = LINES.lock().get(slot).cloned().flatten();
-    let Some(line) = line else {
+    let first = {
+        let lines = LINES.lock();
+        let first = lines.get(slot).cloned().flatten();
+        // A level-triggered source stays asserted until the driver has
+        // serviced the device; mask it so that it does not fire again
+        // right away.
+        if let Some(first) = first.as_ref().filter(|line| line.level_triggered) {
+            first.set_masked(true);
+            for line in Chain(Some(first.clone())) {
+                line.busy.store(true, Ordering::Release);
+            }
+        }
+        first
+    };
+    if first.is_none() {
         crate::warn!("interrupt on unclaimed device line slot {}", slot);
         return;
-    };
-    // A level-triggered line stays asserted until the driver has serviced
-    // the device; mask it so that it does not fire again right away.
-    if line.level_triggered {
-        line.set_masked(true);
     }
-    line.pending.fetch_add(1, Ordering::AcqRel);
-    let waiter = line.waiter.lock().take();
-    match waiter {
-        Some(Waiter::Task(task)) => task.unpark(),
-        // A waker runs code from outside the core, in interrupt context.
-        // It can only do what safe code can do; if it blocks or takes long,
-        // that is a bug in its executor, not a memory-safety problem.
-        Some(Waiter::Waker(waker)) => waker.wake(),
-        None => {}
+    for line in Chain(first) {
+        line.pending.fetch_add(1, Ordering::AcqRel);
+        let waiter = line.waiter.lock().take();
+        match waiter {
+            Some(Waiter::Task(task)) => task.unpark(),
+            // A waker runs code from outside the core, in interrupt
+            // context. It can only do what safe code can do; if it blocks
+            // or takes long, that is a bug in its executor, not a
+            // memory-safety problem.
+            Some(Waiter::Waker(waker)) => waker.wake(),
+            None => {}
+        }
     }
 }

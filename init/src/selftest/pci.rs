@@ -18,6 +18,9 @@ use kestrel_domain::Domain;
 
 use super::wait_until;
 
+/// The command register's bit that silences the legacy pin.
+const INTX_DISABLE: u16 = 1 << 10;
+
 /// QEMU's `edu` device and its registers.
 pub(super) mod edu {
     pub const VENDOR: u16 = 0x1234;
@@ -480,6 +483,97 @@ pub fn intx_arrives() -> Result<(), String> {
         IrqLine::intx(&function).err() == Some(IrqError::Busy),
         "the pin was handed out twice"
     );
+    Ok(())
+}
+
+/// Functions share a legacy pin: here the test device and the NVMe disk,
+/// four slots apart. The disk's interrupts wait while the test device's
+/// holder has not dealt with one, and come once it has, or once it is gone
+/// and left its device interrupting.
+pub fn intx_is_shared() -> Result<(), String> {
+    let (Some(info), Some(entry)) = (find_edu(), kestrel_blk::genhd::find("nvme0n1")) else {
+        kestrel_core::kprintln!("        (needs the test device and an NVMe disk; not exercised)");
+        return Ok(());
+    };
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let shared = pci::functions().any(|other| {
+        (other.class >> 8) & 0xFFFF == 0x01_08
+            && other.address.bus == info.address.bus
+            && other.address.device % 4 == info.address.device % 4
+    });
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    let line = match IrqLine::intx(&function) {
+        Ok(line) if shared => line,
+        Err(IrqError::NoController) | Ok(_) => {
+            kestrel_core::kprintln!("        (no shared interrupt pins here; not exercised)");
+            return Ok(());
+        }
+        Err(other) => return Err(alloc::format!("INTx: {other:?}")),
+    };
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    let disk = kestrel_blk::Disk::new(entry.device);
+    let read = || {
+        disk.submit(kestrel_blk::Request {
+            operation: kestrel_blk::Operation::Read,
+            block: 0,
+            data: alloc::vec![0; kestrel_blk::BLOCK_SIZE],
+        })
+        .map_err(|error| alloc::format!("a read: {error:?}"))
+    };
+    // The line gets the disk's interrupts, too: deal with those first, or
+    // the pin stays masked.
+    let interrupted = |line: &IrqLine| {
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        line.poll_wait(&mut context).is_ready()
+    };
+    let raise = |line: &IrqLine| {
+        while interrupted(line) {}
+        registers.write32(edu::INTERRUPT_RAISE, 1);
+        wait_until(Duration::from_secs(2), || interrupted(line))
+    };
+
+    // The device's interrupt wakes the disk's handler, too. If that runs
+    // only after the read is done it rightly finds it, so there is time for
+    // it before the read, and more than one try.
+    let mut waiting = None;
+    for _ in 0..5 {
+        check!(raise(&line), "the device's interrupt did not arrive");
+        kestrel_sched::sleep(Duration::from_millis(20));
+        let pending = read()?;
+        if !wait_until(Duration::from_millis(100), || pending.is_done()) {
+            waiting = Some(pending);
+            break;
+        }
+        registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+    }
+    let waiting =
+        waiting.ok_or("the pin was unmasked before every holder had dealt with the interrupt")?;
+    registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+    check!(
+        wait_until(Duration::from_secs(2), || {
+            interrupted(&line);
+            waiting.is_done()
+        }),
+        "the disk's interrupt did not come once the pin was free"
+    );
+
+    check!(raise(&line), "the device's second interrupt did not arrive");
+    let waiting = read()?;
+    drop(line);
+    check!(
+        wait_until(Duration::from_secs(2), || waiting.is_done()),
+        "a holder that left kept the pin"
+    );
+    check!(
+        function.read16(COMMAND) & INTX_DISABLE != 0,
+        "the device still drives a pin nobody handles for it"
+    );
+    let _ = function.write16(COMMAND, function.read16(COMMAND) & !INTX_DISABLE);
+    check!(
+        function.read16(COMMAND) & INTX_DISABLE != 0,
+        "a pin nobody took could be switched on"
+    );
+    registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
     Ok(())
 }
 

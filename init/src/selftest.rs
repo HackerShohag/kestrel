@@ -538,6 +538,7 @@ const TESTS: &[(&str, Test)] = &[
         "virtio-blk: BusyBox runs from a virtio disk",
         virtio_blk::busybox_runs_from_a_virtio_disk,
     ),
+    ("pci: functions share an interrupt pin", pci::intx_is_shared),
     (
         "blk: disks discard and zero ranges for programs",
         virtio_blk::disks_discard_and_zero,

@@ -201,6 +201,12 @@ pub const COMMAND: u16 = 0x04;
 pub const COMMAND_IO: u16 = 1 << 0;
 pub const COMMAND_MEMORY: u16 = 1 << 1;
 pub const COMMAND_BUS_MASTER: u16 = 1 << 2;
+/// The command register's upper byte.
+#[cfg(target_os = "none")]
+const COMMAND_HIGH: u16 = COMMAND + 1;
+/// The function does not drive its legacy interrupt pin.
+#[cfg(target_os = "none")]
+const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 
 /// Read and size the six BARs of a type 0 header, which must not be
 /// decoding. With an allocator the memory BARs get new addresses from it
@@ -484,9 +490,10 @@ mod machine {
 
     use super::{
         Allocator, BarKind, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER,
-        COMMAND_IO, COMMAND_MEMORY, Config, FunctionInfo, InterruptMap, MSI_64_BIT, MSI_ENABLE,
-        MSIX_ENABLE, MSIX_ENTRY, MSIX_ENTRY_MASKED, MSIX_FUNCTION_MASK, PciAddress, Window,
-        find_capability, msix_table, probe_bars, protected_ranges, write_allowed,
+        COMMAND_HIGH, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, Config, FunctionInfo,
+        InterruptMap, MSI_64_BIT, MSI_ENABLE, MSIX_ENABLE, MSIX_ENTRY, MSIX_ENTRY_MASKED,
+        MSIX_FUNCTION_MASK, PciAddress, Window, find_capability, msix_table, probe_bars,
+        protected_ranges, write_allowed,
     };
     use crate::fdt::{Fdt, Node};
     use crate::io::{Claim, IoError, IoMem};
@@ -553,6 +560,10 @@ mod machine {
         /// The interrupt line that turned the function's MSI on, by its
         /// identifier (`irq`), if one did.
         msi: Option<u64>,
+        /// The interrupt line that took the function's legacy pin. The
+        /// function drives the pin only while there is one: others share
+        /// it, and an interrupt nobody handles would keep it from them.
+        intx: Option<u64>,
         /// Which line owns each MSI-X table entry, once MSI-X is on.
         msix: Option<Vec<Option<u64>>>,
         /// Where the core mapped the MSI-X table and how many entries it
@@ -753,6 +764,8 @@ mod machine {
                             COMMAND,
                             command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER) | decode,
                         );
+                        // Until somebody takes the pin.
+                        config.write16(COMMAND, config.read16(COMMAND) | COMMAND_INTX_DISABLE);
                         let protected = protected_ranges(&config);
                         let address = PciAddress {
                             segment: bridge.segment,
@@ -783,6 +796,7 @@ mod machine {
                                 space: None,
                                 enabled: false,
                                 msi: None,
+                                intx: None,
                                 msix: None,
                                 msix_table: None,
                             }),
@@ -884,13 +898,22 @@ mod machine {
             }
             let master = function.master.lock();
             self.claim.check();
-            // The bus-master bit is the lowest byte's bit 2 when the write
-            // covers the command register.
-            let value = if offset == COMMAND {
-                let bit = u32::from(COMMAND_BUS_MASTER);
-                value & !bit | if master.enabled { bit } else { 0 }
-            } else {
-                value
+            // The core keeps two bits of the command register: bus
+            // mastering, and that a pin nobody took stays silent.
+            let value = match offset {
+                COMMAND => {
+                    let bit = u32::from(COMMAND_BUS_MASTER);
+                    let value = value & !bit | if master.enabled { bit } else { 0 };
+                    if width > 1 && master.intx.is_none() {
+                        value | u32::from(COMMAND_INTX_DISABLE)
+                    } else {
+                        value
+                    }
+                }
+                COMMAND_HIGH if master.intx.is_none() => {
+                    value | u32::from(COMMAND_INTX_DISABLE >> 8)
+                }
+                _ => value,
             };
             match width {
                 1 => function.config.write8(offset, value as u8),
@@ -949,6 +972,23 @@ mod machine {
         /// says. For `irq`.
         pub(crate) fn intx(&self) -> Option<(u32, bool)> {
             self.function().intx
+        }
+
+        /// Let the function drive its legacy pin, on behalf of interrupt
+        /// line `line`. `Busy` if another line has it.
+        pub(crate) fn enable_intx(&self, line: u64) -> Result<(), IoError> {
+            let function = self.function();
+            let mut master = function.master.lock();
+            self.claim.check();
+            if master.intx.is_some() {
+                return Err(IoError::Busy);
+            }
+            master.intx = Some(line);
+            let command = function.config.read16(COMMAND);
+            function
+                .config
+                .write16(COMMAND, command & !COMMAND_INTX_DISABLE);
+            Ok(())
         }
 
         /// The function's place in the core's list, which outlives this
@@ -1093,6 +1133,25 @@ mod machine {
         }
     }
 
+    /// Silence the legacy pin of function `index`, if interrupt line `line`
+    /// took it.
+    pub(crate) fn disable_intx(index: usize, line: u64) {
+        let function = &pci().functions[index];
+        let mut master = function.master.lock();
+        if master.intx == Some(line) {
+            switch_intx_off(function, &mut master);
+        }
+    }
+
+    fn switch_intx_off(function: &Function, master: &mut Master) {
+        if master.intx.take().is_some() {
+            let command = function.config.read16(COMMAND);
+            function
+                .config
+                .write16(COMMAND, command | COMMAND_INTX_DISABLE);
+        }
+    }
+
     /// Mask MSI-X entry `entry` of function `index`, if interrupt line
     /// `line` aimed it.
     pub(crate) fn disable_msix_entry(index: usize, entry: usize, line: u64) {
@@ -1120,7 +1179,7 @@ mod machine {
 
     /// Stop the function mastering the bus and take it out of its DMA
     /// space: all of it, or only if it is in `only`. A function let go of
-    /// entirely (`only` is `None`) also stops sending MSI.
+    /// entirely (`only` is `None`) also stops interrupting.
     fn leave(function: &Function, only: Option<(usize, u64)>) {
         let mut master = function.master.lock();
         if only.is_some() && master.space != only {
@@ -1128,6 +1187,7 @@ mod machine {
         }
         if only.is_none() {
             switch_msi_off(function, &mut master);
+            switch_intx_off(function, &mut master);
             if master.msix.take().is_some()
                 && let Some(at) = find_capability(&function.config, CAPABILITY_MSIX)
             {
@@ -1177,7 +1237,9 @@ mod machine {
 #[cfg(target_os = "none")]
 pub use machine::{PciFunction, find, functions};
 #[cfg(target_os = "none")]
-pub(crate) use machine::{detach_space, disable_msi, disable_msix_entry, init, revoke};
+pub(crate) use machine::{
+    detach_space, disable_intx, disable_msi, disable_msix_entry, init, revoke,
+};
 
 #[cfg(test)]
 mod tests {
