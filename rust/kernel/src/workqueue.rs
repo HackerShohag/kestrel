@@ -39,8 +39,15 @@ use crate::time::Delta;
 /// An item of a queue.
 type Item = Box<dyn FnOnce() + Send>;
 
-/// A work queue (Linux's `struct workqueue_struct`).
+/// A work queue (Linux's `struct workqueue_struct`): one task that runs
+/// one item after the other.
 pub struct Queue {
+    /// Its task's name.
+    #[cfg(target_os = "none")]
+    name: &'static str,
+    /// Items stay until the test asks for them.
+    #[cfg(not(target_os = "none"))]
+    held: Option<SpinLock<Vec<Item>>>,
     #[cfg(target_os = "none")]
     items: SpinLock<rust_alloc::collections::VecDeque<Item>>,
     #[cfg(target_os = "none")]
@@ -50,14 +57,7 @@ pub struct Queue {
     started: core::sync::atomic::AtomicBool,
 }
 
-static SYSTEM: Queue = Queue {
-    #[cfg(target_os = "none")]
-    items: SpinLock::__new(rust_alloc::collections::VecDeque::new()),
-    #[cfg(target_os = "none")]
-    more: WaitQueue::new(),
-    #[cfg(target_os = "none")]
-    started: core::sync::atomic::AtomicBool::new(false),
-};
+static SYSTEM: Queue = Queue::make("kworker", false);
 
 /// The system work queue (Linux's `system_wq`).
 pub fn system() -> &'static Queue {
@@ -67,7 +67,7 @@ pub fn system() -> &'static Queue {
 impl Queue {
     /// Run `func` on the queue (Linux's `Queue::try_spawn`).
     pub fn try_spawn<T: 'static + Send + FnOnce()>(
-        &self,
+        &'static self,
         _flags: Flags,
         func: T,
     ) -> Result<(), AllocError> {
@@ -84,15 +84,59 @@ impl Queue {
         }
     }
 
-    #[cfg(target_os = "none")]
-    fn push(&self, item: Item) -> Result<(), AllocError> {
-        use core::sync::atomic::Ordering;
-        if !self.started.swap(true, Ordering::AcqRel) {
-            // Only the system queue exists, so its task can name it.
-            if kestrel_sched::spawn("kworker", || SYSTEM.run()).is_none() {
-                self.started.store(false, Ordering::Release);
-                return Err(AllocError);
+    /// A queue with a task of its own (`alloc_workqueue`), for a `static`.
+    ///
+    /// The system queue is not for items that wait for something an item of
+    /// that queue may be needed for: they would wait for ever.
+    pub const fn new(name: &'static str) -> Queue {
+        Queue::make(name, true)
+    }
+
+    /// `hold`: on the host, items wait for the test.
+    const fn make(name: &'static str, hold: bool) -> Queue {
+        let _ = (name, hold);
+        Queue {
+            #[cfg(target_os = "none")]
+            name,
+            #[cfg(not(target_os = "none"))]
+            held: if hold {
+                Some(SpinLock::__new(Vec::new()))
+            } else {
+                None
+            },
+            #[cfg(target_os = "none")]
+            items: SpinLock::__new(rust_alloc::collections::VecDeque::new()),
+            #[cfg(target_os = "none")]
+            more: WaitQueue::new(),
+            #[cfg(target_os = "none")]
+            started: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// On the host: run what was queued, on the caller. How many items that
+    /// were.
+    #[cfg(not(target_os = "none"))]
+    pub fn run_held(&self) -> usize {
+        let mut count = 0;
+        while let Some(held) = &self.held {
+            let items = core::mem::take(&mut *held.lock());
+            if items.is_empty() {
+                break;
             }
+            count += items.len();
+            items.into_iter().for_each(|item| item());
+        }
+        count
+    }
+
+    #[cfg(target_os = "none")]
+    fn push(&'static self, item: Item) -> Result<(), AllocError> {
+        use core::sync::atomic::Ordering;
+        if !self.started.swap(true, Ordering::AcqRel)
+            && kestrel_sched::spawn(self.name, || self.run()).is_none()
+        {
+            self.started.store(false, Ordering::Release);
+            return Err(AllocError);
         }
         self.items.lock().push_back(item);
         self.more.wake_all();
@@ -100,8 +144,11 @@ impl Queue {
     }
 
     #[cfg(not(target_os = "none"))]
-    fn push(&self, item: Item) -> Result<(), AllocError> {
-        item();
+    fn push(&'static self, item: Item) -> Result<(), AllocError> {
+        match &self.held {
+            Some(held) => held.lock().push(item),
+            None => item(),
+        }
         Ok(())
     }
 
@@ -248,16 +295,21 @@ impl Work {
     /// Have it run (`schedule_work`): false if it is queued already, or
     /// disabled. Callable from an interrupt callback.
     pub fn schedule(&self) -> bool {
-        self.queue(None)
+        self.queue(system(), None)
+    }
+
+    /// The same on `queue` (`queue_work`).
+    pub fn schedule_on(&self, queue: &'static Queue) -> bool {
+        self.queue(queue, None)
     }
 
     /// Have it run once `delay` has passed (`schedule_delayed_work`): false
     /// if it is queued already, for whatever time, or disabled.
     pub fn schedule_after(&self, delay: Delta) -> bool {
-        self.queue(Some(crate::time::now() + delay.as_duration()))
+        self.queue(system(), Some(crate::time::now() + delay.as_duration()))
     }
 
-    fn queue(&self, at: Option<Duration>) -> bool {
+    fn queue(&self, queue: &'static Queue, at: Option<Duration>) -> bool {
         let Some(lent) = &self.lent else {
             return false;
         };
@@ -277,7 +329,7 @@ impl Work {
             });
             match at {
                 Some(at) => push_at(at, item),
-                None => system().push(item),
+                None => queue.push(item),
             }
         });
         if queued.is_err() {
@@ -318,6 +370,28 @@ impl Work {
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn a_queue_of_its_own_runs_items_in_order() {
+        static QUEUE: Queue = Queue::new("test");
+        let seen = Arc::new(SpinLock::__new(Vec::new()));
+        let works: Vec<Work> = (0..3)
+            .map(|number| {
+                let seen = seen.clone();
+                Work::new(move || seen.lock().push(number))
+            })
+            .collect();
+        for work in works.iter().rev() {
+            assert!(work.schedule_on(&QUEUE));
+            assert!(!work.schedule_on(&QUEUE), "it is queued already");
+        }
+        assert!(works[1].disable());
+        assert!(seen.lock().is_empty());
+        assert_eq!(QUEUE.run_held(), 3);
+        // The one taken back did not run.
+        assert_eq!(*seen.lock(), [2, 0]);
+        assert_eq!(QUEUE.run_held(), 0);
+    }
 
     #[test]
     fn work_runs_when_scheduled_and_not_while_disabled() {

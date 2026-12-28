@@ -90,6 +90,7 @@ declare_errors! {
     ENOMSG = 42, "No message of desired type.";
     ENODATA = 61, "No data available.";
     ETIME = 62, "Timer expired.";
+    ENOSR = 63, "Out of streams resources.";
     ENOLINK = 67, "Link has been severed.";
     EPROTO = 71, "Protocol error.";
     EBADMSG = 74, "Not a data message.";
