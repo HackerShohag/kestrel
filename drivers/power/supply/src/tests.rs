@@ -89,6 +89,7 @@ impl Algorithm for GaugeBus {
 
 /// The charger's registers that are written.
 const CURRENT: u16 = 0x61;
+const INPUT: u16 = 0x370;
 const PET: u16 = 0x643;
 const WD_CFG: u16 = 0x651;
 const WD_TIMES: u16 = 0x653;
@@ -125,7 +126,7 @@ impl ControllerOps for Pmic {
         assert_eq!((sid, buf.len()), (2, 1));
         let register = addr - 0x1000;
         assert!(
-            [CURRENT, PET, WD_CFG, WD_TIMES].contains(&register),
+            [CURRENT, INPUT, PET, WD_CFG, WD_TIMES].contains(&register),
             "register {register:#x} is not to be written"
         );
         self.writes.lock().unwrap().push((register, buf[0]));
@@ -498,6 +499,10 @@ impl Pmic {
 const START: [(u16, u8); 4] = [(WD_TIMES, 0xf3), (PET, 1), (WD_CFG, 0x21), (CURRENT, 20)];
 const STOP: [(u16, u8); 3] = [(CURRENT, 0), (WD_CFG, 0x20), (WD_TIMES, 0x7f)];
 
+/// [`START`] with, and [`STOP`] from, a wall charger.
+const START_WALL: [(u16, u8); 5] = [START[0], START[1], START[2], START[3], (INPUT, 60)];
+const STOP_WALL: [(u16, u8); 4] = [STOP[0], STOP[1], STOP[2], (INPUT, 20)];
+
 fn unplug(platform: &'static Bus) {
     assert!(platform.unbind(c"c440000.spmi"));
     assert!(platform.unbind(c"a88000.i2c"));
@@ -656,4 +661,73 @@ fn no_current_without_a_watchdog_and_none_left_behind() {
     pass(5);
     assert_eq!(pmic.take_writes(), STOP);
     unplug(platform);
+}
+
+#[test]
+fn only_a_wall_charger_gives_more() {
+    let _serial = serial();
+    let pmic = Pmic::as_booted();
+    let (platform, gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+    let plug = |done, kind, adapts| {
+        pmic.set(0x307, done);
+        pmic.set(0x308, kind);
+        pmic.set(0x380, adapts);
+        pass(5);
+        let mut writes = pmic.take_writes();
+        writes.retain(|(register, _)| *register == INPUT);
+        writes
+    };
+    // Not found out yet; a computer; its charging port; an unknown one; a
+    // wall charger that the charger would not adapt to.
+    for (done, kind) in [(0, 1 << 3), (1, 1 << 0), (1, 1 << 2), (1, 1 << 4)] {
+        assert_eq!(plug(done, kind, 1 << 2), [], "{done} {kind:#x}");
+    }
+    assert_eq!(plug(1, 1 << 3, 0xff & !(1 << 2)), []);
+    for kind in [1 << 3, 1 << 1] {
+        assert_eq!(plug(1, 0x80 | kind, 1 << 2), [(INPUT, 60)]);
+        assert_eq!(plug(1, kind, 1 << 2), []);
+        // It is a computer now.
+        assert_eq!(plug(1, 1 << 0, 1 << 2), [(INPUT, 20)]);
+    }
+
+    // The cable goes.
+    assert_eq!(plug(1, 1 << 3, 1 << 2), [(INPUT, 60)]);
+    pmic.set(0x60b, 0);
+    assert_eq!(plug(1, 1 << 3, 1 << 2), [(INPUT, 20)]);
+    pmic.set(0x60b, 0x95);
+    assert_eq!(plug(1, 1 << 3, 1 << 2), [(INPUT, 60)]);
+
+    // Too hot: neither charged nor fed with more.
+    let temperature = |tenths: u16| {
+        let mut gauge = gauge.0.lock().unwrap();
+        gauge.registers.insert(0x02, tenths + 2731);
+    };
+    temperature(460);
+    pass(5);
+    assert_eq!(pmic.take_writes(), STOP_WALL);
+    temperature(245);
+    pass(5);
+    assert_eq!(pmic.take_writes(), START_WALL);
+
+    // The machine goes down.
+    unplug(platform);
+    assert_eq!(pmic.get(INPUT), 20);
+
+    // A higher limit is left alone; one that does not take stays.
+    for (limit, stuck, writes) in [
+        (60, None, &[][..]),
+        (20, Some(INPUT), &[(INPUT, 60), (INPUT, 20)][..]),
+    ] {
+        let pmic = Pmic::as_booted();
+        pmic.set(INPUT, limit);
+        pmic.set(0x307, 1);
+        pmic.set(0x308, 1 << 3);
+        pmic.set(0x380, 1 << 2);
+        *pmic.stuck.lock().unwrap() = stuck;
+        let (platform, _gauge) = machine(discharging(), Some(pmic.clone()), 1_800_000);
+        pass(5);
+        assert_eq!(pmic.take_writes()[4..], *writes);
+        unplug(platform);
+        assert_eq!(pmic.get(INPUT), limit);
+    }
 }

@@ -109,6 +109,11 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-28: more from wall chargers
+
+- On a wall charger the OnePlus 6 takes up to 1500 mA instead of 500 mA, Linux's limit, while the battery is charged; the battery still gets 500 mA at most. All other USB ports stay at the boot loader's 500 mA, also a computer's charging port and, unlike in Linux, a source that is not known. The limit goes back within 5 s when the cable goes or changes, and at a restart.
+- Tried on the phone with OnePlus's own charger: the limit goes up and comes back. The charger chip settled at 750 mA by itself. The battery was full and took nothing, so how much faster it charges is not measured yet. Without a cable the idle phone draws about 470 mA from the battery, which is why a computer's port leaves so little for it.
+
 #### 2026-12-28: milestone 5.20, the phone's battery and charger
 
 - The OnePlus 6 charges while Kestrel runs. The boot loader leaves the charging current at 0 mA; the battery now gets up to 500 mA while Kestrel finds it safe: every 5 s it looks at the fuel gauge, and stops the current unless the battery is between 10 and 45 °C, its voltage is sane, and gauge and charger report no trouble. The charging voltage (4350 mV) and the limit for the USB port (500 mA) stay as the boot loader set them. The charger's own temperature protection cannot be relied on: it is on, but always sees 25 °C.

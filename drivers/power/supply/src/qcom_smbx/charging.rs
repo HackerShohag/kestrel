@@ -19,8 +19,9 @@
 //! nobody looks any more, because the kernel hangs, the charger's own
 //! watchdog stops the charging after 24 s.
 //!
-//! The voltage it charges to and the current it takes from the USB port
-//! stay as the boot loader set them.
+//! While it charges, up to [`WALL_INPUT_UA`] are taken from a wall charger,
+//! which feeds the phone as well. From any other USB port it takes what the
+//! boot loader set, and the voltage it charges to stays as set there too.
 
 use alloc::sync::{Arc, Weak};
 
@@ -32,10 +33,13 @@ use kernel::sync::Mutex;
 use kernel::time::Delta;
 use kernel::workqueue::Work;
 
-use super::{Charger, Watchdog};
+use super::{Charger, WALL_INPUT, Watchdog};
 
 /// The charging current: a fifth of the OnePlus 6's battery an hour.
 pub const CURRENT_UA: i32 = 500_000;
+
+/// What is taken from a wall charger at most, as in Linux (`DCP_CURRENT_UA`).
+pub const WALL_INPUT_UA: i32 = 1_500_000;
 
 /// How often the battery is looked at. The watchdog waits for several.
 pub const PERIOD: Delta = Delta::from_secs(5);
@@ -105,6 +109,8 @@ struct State {
     /// The watchdog before it was armed; `None` if it is not.
     watchdog: Option<Watchdog>,
     charging: bool,
+    /// The boot loader's input limit, while there is a higher one.
+    input: Option<u8>,
     /// The last thing that was logged.
     said: Option<Result<(), Refusal>>,
     /// It is over.
@@ -173,6 +179,7 @@ impl Guard {
         if verdict.is_err() {
             self.refrain(&mut state);
         }
+        self.choose_input(&mut state, verdict.is_ok());
         if state.said != Some(verdict) {
             state.said = Some(verdict);
             match verdict {
@@ -196,6 +203,44 @@ impl Guard {
             registers.allow_current()?;
         }
         Ok(())
+    }
+
+    /// Take more from a wall charger while the battery is `charged`, and
+    /// what the boot loader set at all other times. What fails is tried
+    /// again at the next look.
+    fn choose_input(&self, state: &mut State, charged: bool) {
+        let registers = &self.charger.registers;
+        if charged && self.charger.on_wall_charger().unwrap_or(false) {
+            if state.input.is_some() {
+                return;
+            }
+            let Ok(before) = registers.input_limit() else {
+                return;
+            };
+            if before >= WALL_INPUT {
+                return;
+            }
+            // Also if it fails: the value may be there all the same.
+            state.input = Some(before);
+            match registers.raise_input_limit() {
+                Ok(()) => {
+                    kernel::pr_info!("a wall charger: up to {} mA\n", WALL_INPUT_UA / 1000);
+                    return;
+                }
+                Err(error) => kernel::pr_warn!("the input limit stays: {:?}\n", error),
+            }
+        }
+        if let Some(before) = state.input {
+            match registers.restore_input_limit(before) {
+                Ok(()) => {
+                    state.input = None;
+                    kernel::pr_info!("up to {} mA from USB again\n", i32::from(before) * 25);
+                }
+                Err(error) => {
+                    kernel::pr_err!("the input limit does not go down: {:?}\n", error);
+                }
+            }
+        }
     }
 
     /// Stop the current, then the watchdog, which has nothing to watch
@@ -222,6 +267,7 @@ impl Guard {
     fn stop(&self) {
         let mut state = self.state.lock();
         state.stopped = true;
+        self.choose_input(&mut state, false);
         self.refrain(&mut state);
     }
 }

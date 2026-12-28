@@ -49,7 +49,7 @@ Phones whose screen was replaced often have a touch controller of another maker,
 
 `cat /sys/class/power_supply/bq27411-0/uevent` shows the battery, `cat /sys/class/power_supply/pmi8998-charger/uevent` the charger.
 
-On a cable the battery is charged, slowly: with up to 500 mA, but the phone itself uses most of what it may take from USB, so about 90 mA are left with the screen on and nothing to do, and none when the CPUs are busy. The battery's `current_now` shows what really flows (µA, negative while it discharges). To fill the battery, charge the phone in Android.
+On a cable the battery is charged, slowly: with up to 500 mA, but the phone itself uses most of what it may take from USB, so about 90 mA are left with the screen on and nothing to do, and none when the CPUs are busy. The battery's `current_now` shows what really flows (µA, negative while it discharges). On a wall charger the phone may take up to 1500 mA (`current_max` of the charger shows the limit in force); the battery still gets at most 500 mA.
 
 Kestrel charges only while the battery is between 10 and 45 °C and nothing looks wrong, and says so in the log when that changes (`charging with up to 500 mA`, `not charging: TooHot`). When it stops looking, the charger's watchdog stops the charging within 24 s. After that the charger stays off until Android has run.
 

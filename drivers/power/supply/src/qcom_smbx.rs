@@ -51,6 +51,7 @@ const FLOAT_VOLTAGE_CFG: u32 = 0x70;
 const APSD_STATUS: u32 = 0x307;
 const APSD_DTC_STATUS_DONE_BIT: u8 = 1 << 0;
 const APSD_RESULT_STATUS: u32 = 0x308;
+const APSD_RESULT_STATUS_MASK: u8 = 0x7f;
 const FLOAT_CHARGER_BIT: u8 = 1 << 4;
 const DCP_CHARGER_BIT: u8 = 1 << 3;
 const CDP_CHARGER_BIT: u8 = 1 << 2;
@@ -58,6 +59,9 @@ const OCP_CHARGER_BIT: u8 = 1 << 1;
 const USBIN_CMD_IL: u32 = 0x340;
 const USBIN_CURRENT_LIMIT_CFG: u32 = 0x370;
 
+/// Whether the charger takes less by itself when its source gives in.
+const USBIN_AICL_OPTIONS_CFG: u32 = 0x380;
+const USBIN_AICL_EN_BIT: u8 = 1 << 2;
 const ICL_STATUS: u32 = 0x607;
 const POWER_PATH_STATUS: u32 = 0x60b;
 const P_PATH_USE_USBIN_BIT: u8 = 1 << 4;
@@ -86,6 +90,9 @@ const TAPER_CHARGE: u8 = 4;
 const TERMINATE_CHARGE: u8 = 5;
 const INHIBIT_CHARGE: u8 = 6;
 const DISABLE_CHARGE: u8 = 7;
+
+/// [`charging::WALL_INPUT_UA`] as the register has it.
+const WALL_INPUT: u8 = (charging::WALL_INPUT_UA / CURRENT_SCALE_FACTOR) as u8;
 
 /// How the watchdog was set up.
 #[derive(Clone, Copy)]
@@ -130,6 +137,21 @@ impl Registers {
     /// Charge it with nothing.
     fn stop_current(&self) -> Result {
         self.write_checked(FAST_CHARGE_CURRENT_CFG, 0)
+    }
+
+    /// What is taken from the USB port at most.
+    fn input_limit(&self) -> Result<u8> {
+        self.read(USBIN_CURRENT_LIMIT_CFG)
+    }
+
+    /// Take up to [`charging::WALL_INPUT_UA`] from it.
+    fn raise_input_limit(&self) -> Result {
+        self.write_checked(USBIN_CURRENT_LIMIT_CFG, WALL_INPUT)
+    }
+
+    /// Take from the USB port what the boot loader had it take.
+    fn restore_input_limit(&self, before: u8) -> Result {
+        self.write_checked(USBIN_CURRENT_LIMIT_CFG, before)
     }
 
     /// Have the watchdog stop the charging when it is not petted for 24 s.
@@ -255,6 +277,21 @@ impl Charger {
         Ok(self.usb_online()? && status & BATTERY_CHARGER_STATUS_MASK == DISABLE_CHARGE)
     }
 
+    /// Whether it hangs on a wall charger that may give more than a
+    /// computer. Unlike Linux, a source that is not known for one
+    /// (`FLOAT_CHARGER_BIT`) does not count, and the charger has to take
+    /// less by itself if the source cannot give that much.
+    fn on_wall_charger(&self) -> Result<bool> {
+        if !self.usb_online()?
+            || self.registers.read(APSD_STATUS)? & APSD_DTC_STATUS_DONE_BIT == 0
+            || self.registers.read(USBIN_AICL_OPTIONS_CFG)? & USBIN_AICL_EN_BIT == 0
+        {
+            return Ok(false);
+        }
+        let kind = self.registers.read(APSD_RESULT_STATUS)? & APSD_RESULT_STATUS_MASK;
+        Ok(matches!(kind, DCP_CHARGER_BIT | OCP_CHARGER_BIT))
+    }
+
     /// The voltage it charges to, in µV.
     fn float_voltage(&self) -> Result<i32> {
         let raw = self.registers.read(FLOAT_VOLTAGE_CFG)?;
@@ -275,12 +312,13 @@ impl Charger {
         );
         dev_info!(
             dev,
-            "enable command {:#04x}, configuration {:#04x}, input command {:#04x}, watchdog {:#04x} {:#04x}\n",
+            "enable command {:#04x}, configuration {:#04x}, input command {:#04x}, watchdog {:#04x} {:#04x}, input adaptation {:#04x}\n",
             read(CHARGING_ENABLE_CMD)?,
             read(CHGR_CFG2)?,
             read(USBIN_CMD_IL)?,
             read(WD_CFG)?,
-            read(SNARL_BARK_BITE_WD_CFG)?
+            read(SNARL_BARK_BITE_WD_CFG)?,
+            read(USBIN_AICL_OPTIONS_CFG)?
         );
         Ok(())
     }
