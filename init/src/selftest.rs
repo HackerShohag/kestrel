@@ -576,6 +576,10 @@ const TESTS: &[(&str, Test)] = &[
         direct::a_mapping_spans_two_tables,
     ),
     (
+        "linux: nobody reads what /dev/null gets",
+        direct::nobody_reads_what_dev_null_gets,
+    ),
+    (
         "direct I/O: fork leaves a device's pages alone",
         direct::fork_leaves_a_devices_pages_alone,
     ),

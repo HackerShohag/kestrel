@@ -11,6 +11,7 @@
 //! the rest of the queue.
 
 use kestrel_blk::Span;
+use kestrel_core::mm::vm::USER_END;
 use kestrel_core::sync::Mutex;
 use kestrel_vfs::{Errno, FileType, Result};
 
@@ -170,6 +171,14 @@ fn write(
     mode: Mode,
 ) -> Result<u64> {
     let file = files.lock().get(fd)?;
+    if file.ignores_data() {
+        // As Linux does, also for memory the program does not have
+        // (`access_ok`).
+        return match address.checked_add(u64::from(len)) {
+            Some(end) if end <= USER_END as u64 => Ok(u64::from(len)),
+            _ => Err(Errno::EFAULT),
+        };
+    }
     let whole = whole_count(&*file);
     let len = len as usize;
     let mut buffer = alloc::vec::Vec::new();

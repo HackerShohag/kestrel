@@ -18,7 +18,10 @@ use kestrel_core::mm::PAGE_SIZE;
 use kestrel_core::mm::pinned::PinnedPages;
 use kestrel_core::mm::vm::{UFrame, VmPerms};
 use kestrel_core::pci::PciFunction;
-use kestrel_linux::file::MemoryDevice;
+use kestrel_core::sync::Mutex;
+use kestrel_linux::file::{FileTable, Files, MemoryDevice, open_device};
+use kestrel_linux::io;
+use kestrel_linux::kq::Op;
 use kestrel_linux::memory::{Memory, Protection};
 use kestrel_linux::process::Exit;
 use kestrel_vfs::Errno;
@@ -459,6 +462,53 @@ pub fn a_mapping_spans_two_tables() -> Result<(), String> {
                 }),
             "page {} is still mapped",
             at / PAGE
+        );
+    }
+    Ok(())
+}
+
+/// What is written to `/dev/null` and `/dev/zero` is not looked at: any
+/// address a program could have will do, as on Linux.
+pub fn nobody_reads_what_dev_null_gets() -> Result<(), String> {
+    let memory = Mutex::new(program(1, 0x11)?);
+    let nowhere = START + 64 * PAGE;
+    for (minor, unread, full) in [(3, true, false), (5, true, false), (7, false, true)] {
+        let file = open_device((1, minor), 2).map_err(refused("opening the device"))?;
+        let files = FileTable::new(Files::default());
+        let fd = files
+            .lock()
+            .add(file, false)
+            .map_err(refused("a descriptor"))? as u64;
+        let write = |address, len| {
+            let op = Op::Write {
+                fd,
+                address,
+                len,
+                offset: None,
+            };
+            io::execute(&memory, &files, &op, io::Mode::Wait)
+        };
+        let whole = if full { Err(Errno::ENOSPC) } else { Ok(PAGE) };
+        let seen = write(START, PAGE as u32);
+        check!(seen == Some(whole), "minor {}: {:?}", minor, seen);
+        let expected = if unread {
+            Ok(4 * PAGE)
+        } else {
+            Err(Errno::EFAULT)
+        };
+        let seen = write(nowhere, 4 * PAGE as u32);
+        check!(
+            seen == Some(expected),
+            "minor {}, no memory: {:?}",
+            minor,
+            seen
+        );
+        let seen = write(u64::MAX - PAGE, PAGE as u32);
+        check!(
+            seen == Some(Err(Errno::EFAULT)),
+            "minor {}, the kernel's addresses: {:?}",
+            minor,
+            seen
         );
     }
     Ok(())

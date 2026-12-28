@@ -31,6 +31,12 @@ pub trait File: Send + Sync {
         Err(Errno::ESPIPE)
     }
 
+    /// Whether writes go nowhere, so that nobody has to look at the data:
+    /// Linux's `write_null`.
+    fn ignores_data(&self) -> bool {
+        false
+    }
+
     /// How many of the next `len` bytes from `offset` on (the file's
     /// position if `None`) can go to or from the caller's memory in place,
     /// with [`transfer`](File::transfer); 0 if none can, as for every file
@@ -563,6 +569,11 @@ impl File for MemoryDevice {
             return Err(Errno::ENOSPC);
         }
         Ok(data.len())
+    }
+
+    fn ignores_data(&self) -> bool {
+        // null and zero.
+        matches!(self.minor, 3 | 5)
     }
 
     fn metadata(&self) -> Metadata {
