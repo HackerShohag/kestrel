@@ -358,6 +358,10 @@ const TESTS: &[(&str, Test)] = &[
         "domains: a timer outlives its domain",
         domains::a_timer_outlives_its_domain,
     ),
+    (
+        "domains: a task stopped in its sleep is gone",
+        domains::a_task_stopped_in_its_sleep_is_gone,
+    ),
     ("thousands of futures on all CPUs", futures::many_futures),
     (
         "futures run ahead of busy tasks",

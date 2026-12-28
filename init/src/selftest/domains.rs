@@ -549,6 +549,31 @@ pub fn a_timer_outlives_its_domain() -> Result<(), String> {
     Ok(())
 }
 
+/// A task whose domain is stopped while it sleeps ends, and is gone: the
+/// timer does not keep it until the sleep would have been over.
+pub fn a_task_stopped_in_its_sleep_is_gone() -> Result<(), String> {
+    let domain = Arc::new(Domain::new("oversleeping"));
+    let asleep = Arc::new(AtomicBool::new(false));
+    let (inside, started) = (domain.clone(), asleep.clone());
+    let task = kestrel_sched::spawn("oversleeps", move || {
+        let _ = inside.call(move || {
+            started.store(true, Ordering::SeqCst);
+            kestrel_sched::sleep(Duration::from_secs(600));
+        });
+    })
+    .ok_or("out of memory")?;
+    super::wait_until(Duration::from_secs(5), || asleep.load(Ordering::SeqCst));
+    kestrel_sched::sleep(Duration::from_millis(20));
+    domain.stop();
+    let mine = || Arc::strong_count(&task) == 1;
+    check!(
+        super::wait_until(Duration::from_secs(5), mine),
+        "{} references to a task that ended",
+        Arc::strong_count(&task) - 1
+    );
+    Ok(())
+}
+
 pub fn a_call_too_late_is_refused() -> Result<(), String> {
     // Calls that come in at the very moment another one faults have not
     // begun: they are turned away, and are no faults of the domain's.

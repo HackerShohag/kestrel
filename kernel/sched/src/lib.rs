@@ -62,7 +62,7 @@ use core::task::Waker;
 use core::time::Duration;
 
 use kestrel_core::cpu::{self, MAX_CPUS};
-use kestrel_core::mm::in_kernel_heap;
+use kestrel_core::mm::{current_heap_id, in_kernel_heap};
 use kestrel_core::sync::{IrqGuard, SpinLock};
 use kestrel_core::task::{self, Runnable, Scheduler, Task};
 use kestrel_core::time::{self, TimerHandler};
@@ -128,6 +128,9 @@ pub struct SchedAttr {
     affinity: AtomicU64,
     /// The weight of a fair task, which can change ([`set_weight`]).
     weight: AtomicU32,
+    /// The timer of the task's latest sleep inside a domain. If the domain
+    /// was stopped in it, nobody else stops the timer.
+    asleep: SpinLock<Option<TimerId>>,
 }
 
 impl SchedAttr {
@@ -144,8 +147,39 @@ impl SchedAttr {
                 Class::Fair { weight } => weight,
                 _ => DEFAULT_WEIGHT,
             }),
+            asleep: SpinLock::new(None),
         }
     }
+}
+
+/// `entry`, and then nothing of the task's left behind: a timer refers to
+/// the task it wakes, and would keep it, stack and all, until the deadline.
+fn ending(entry: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+    move || {
+        entry();
+        falls_asleep(None);
+    }
+}
+
+/// The calling task sleeps with `timer` now, or not at all: whichever it
+/// slept with before inside a domain is over.
+fn falls_asleep(timer: Option<TimerId>) {
+    let task = Task::current();
+    let Some(attr) = attr(&task) else { return };
+    let before = core::mem::replace(&mut *attr.asleep.lock(), timer);
+    if let Some(before) = before {
+        stop_timer(before);
+    }
+}
+
+/// Take a timer out of its CPU's queue, if it is still there. The hardware
+/// timer stays as it is: at worst it finds nothing to do.
+fn stop_timer(timer: TimerId) {
+    // Dropped after the lock is released.
+    let _stopped = {
+        let mut cpu = POLICY.cpus[timer.cpu].lock();
+        cpu.timers.remove(&timer.key)
+    };
 }
 
 fn attr(task: &Task) -> Option<&SchedAttr> {
@@ -263,10 +297,16 @@ type Timers = BTreeMap<(Duration, u64), Sleeper>;
 /// early must not leave its timer behind until the deadline, because some
 /// wait with a timeout for every packet and are woken early every time.
 struct Armed {
+    timer: TimerId,
+    expired: Arc<AtomicBool>,
+}
+
+/// Names a timer, once and for all.
+#[derive(Clone, Copy)]
+struct TimerId {
     /// The CPU whose timer it is.
     cpu: usize,
     key: (Duration, u64),
-    expired: Arc<AtomicBool>,
 }
 
 impl Drop for Armed {
@@ -274,12 +314,7 @@ impl Drop for Armed {
         if self.expired.load(Ordering::Acquire) {
             return;
         }
-        // Dropped after the lock is released. The hardware timer stays as
-        // it is: at worst it finds nothing to do.
-        let _stopped = {
-            let mut cpu = POLICY.cpus[self.cpu].lock();
-            cpu.timers.remove(&self.key)
-        };
+        stop_timer(self.timer);
     }
 }
 
@@ -744,8 +779,7 @@ impl Policy {
         };
         time::arm(next);
         Armed {
-            cpu: index,
-            key,
+            timer: TimerId { cpu: index, key },
             expired,
         }
     }
@@ -949,7 +983,7 @@ pub fn spawn_like(
 ) -> Option<Arc<Task>> {
     let attr = SchedAttr::new(class_of(parent), None, None);
     attr.affinity.store(affinity(parent), Ordering::Relaxed);
-    Task::spawn(name, Box::new(attr), entry)
+    Task::spawn(name, Box::new(attr), ending(entry))
 }
 
 /// The CPUs `task` may run on, as [`set_affinity`] set them (0: any).
@@ -979,7 +1013,11 @@ pub fn spawn_with(
     cpu: Option<usize>,
     entry: impl FnOnce() + Send + 'static,
 ) -> Option<Arc<Task>> {
-    Task::spawn(name, Box::new(SchedAttr::new(class, cpu, None)), entry)
+    Task::spawn(
+        name,
+        Box::new(SchedAttr::new(class, cpu, None)),
+        ending(entry),
+    )
 }
 
 /// Start an ordinary task as a member of `group`. It runs only on CPUs the
@@ -990,7 +1028,7 @@ pub fn spawn_in(
     entry: impl FnOnce() + Send + 'static,
 ) -> Option<Arc<Task>> {
     let attr = SchedAttr::new(Class::NORMAL, None, Some(group.clone()));
-    Task::spawn(name, Box::new(attr), entry)
+    Task::spawn(name, Box::new(attr), ending(entry))
 }
 
 /// Start an ordinary task that may run on any CPU. Returns `None` if out
@@ -1017,13 +1055,23 @@ pub fn runtime(task: &Task) -> Duration {
     })
 }
 
+/// A timer that wakes the calling task.
+fn wake_me_at(deadline: Duration) -> Armed {
+    let timer = POLICY.add_timer(deadline, Target::Task(Task::current()));
+    // Only code in a domain is stopped in its sleep.
+    if current_heap_id().is_some() {
+        falls_asleep(Some(timer.timer));
+    }
+    timer
+}
+
 /// Block the calling task until `deadline`, a point in time as
 /// [`time::now`] counts it.
 pub fn sleep_until(deadline: Duration) {
     if time::now() >= deadline {
         return;
     }
-    let timer = POLICY.add_timer(deadline, Target::Task(Task::current()));
+    let timer = wake_me_at(deadline);
     while !timer.expired.load(Ordering::Acquire) {
         task::park();
     }
@@ -1040,10 +1088,7 @@ pub fn sleep(duration: Duration) {
 /// Like [`task::park`] this can return `true` without a matching unpark;
 /// callers re-check their condition.
 pub fn park_timeout(timeout: Duration) -> bool {
-    let timer = POLICY.add_timer(
-        time::now().saturating_add(timeout),
-        Target::Task(Task::current()),
-    );
+    let timer = wake_me_at(time::now().saturating_add(timeout));
     task::park();
     // Dropping the timer stops it if the task was woken early.
     !timer.expired.load(Ordering::Acquire)
