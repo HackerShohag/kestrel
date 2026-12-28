@@ -61,6 +61,12 @@ pub trait Attribute: Send + Sync {
     /// The file's contents now.
     fn show(&self) -> String;
 
+    /// The same for a file whose reading can fail, as a chip's may: the
+    /// error is the reader's. This is what a read calls.
+    fn try_show(&self) -> Result<String> {
+        Ok(self.show())
+    }
+
     /// Take what was written (one write's bytes). Read-only by default.
     fn store(&self, _text: &str) -> Result<()> {
         Err(Errno::EACCES)
@@ -283,7 +289,7 @@ impl Inode for RamInode {
             _ => return Err(self.not_a_file()),
         };
         drop(state);
-        let text = attribute.show();
+        let text = attribute.try_show()?;
         let bytes = text.as_bytes();
         let start = (offset.min(bytes.len() as u64)) as usize;
         let len = buffer.len().min(bytes.len() - start);
