@@ -109,6 +109,15 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-28: milestone 5.19, the phone's touch screen
+
+- The OnePlus 6's touch screen works: programs read fingers from `/dev/input/eventN` as on Linux, each in a slot of its own. The driver is translated from Linux 7.3.5's `rmi4` (Synaptics RMI4 over I2C: the function table, F01 and F12). Unlike Linux's, it notices when a chip has reset itself and configures it again. Firmware updates (F34) and diagnosis (F54) are left out.
+- Replacement screens work too. The phone this was tested on has one, whose controller only looks like Synaptics' S3706B: it answers the few registers the phone's own driver reads and has one packet for each interrupt, to be read in that driver's order. Linux 7.3.5 does not run it, and the patches for such controllers on the Linux mailing list are for a variant with a different table. The driver tells such a chip by its table and its name, and then reads what OnePlus's driver reads, and nothing else (`drivers/input/src/rmi4/replacement.rs`). No original screen was at hand: for Synaptics' own chips the driver has run against a simulated one only.
+- The input core has multi-touch slots (Linux's `input-mt.c`), with `EVIOCGMTSLOTS` and `EVIOCGPROP` for programs, and held keys repeat (`EV_REP`, `EVIOCGREP`, `EVIOCSREP`; gpio-keys' `autorepeat`).
+- An I2C chip's driver gets the interrupt of its device tree node (`I2cClient::irq`).
+- Fixed: the self-test of large blocks took so much of the phone's memory that the drivers starting at the same time ran out of it, and the kernel stopped.
+- Phone (on slot a): the self-test passes, 185 checks. In a test with a person's fingers on the screen, up to five at once were followed over the whole of it, 60 times a second, with no event lost and no finger jumping.
+
 #### 2026-12-27: large kernel blocks, and waits that only their own files wake
 
 - A kernel list may grow past 8 MiB, the largest piece of memory there is, or be allocated while memory is in small pieces. Before, that stopped the kernel, twice on the phone. Such a block is now put together from separate pages, 2 MiB ones where there are some, and mapped at addresses of its own, as Linux's `kvmalloc` does. A driver's domain keeps its own heap.
@@ -116,6 +125,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - The network's timer task no longer runs for every packet. It wakes when something is due, or when something is to happen earlier than it knew.
 - Fixed: a driver that was stopped while it looked at a value on the exchange heap could end the kernel, or leave the value in use for ever. The record of what it was looking at was put on the task's list before it was complete, and the recovery gate followed what happened to be on the stack. The exchange heap has had this since 2026-11-16; the disk driver's fault test hit it in a release build. Taking and giving back a pin is now one step, and a self-test stops 400 calls while they look at values.
 - Enabling interrupts is now a barrier for the compiler, as in Linux. Before, it was allowed to move a write out of a section with interrupts masked.
+- Phone (on slot a): the self-test passes, 182 checks. Three transfers of 128 MiB each way in one boot ran at 37 to 39 MB/s to the computer and 31 to 37 MB/s to the phone, where the two boots measured before the change gave 28 to 31 and 16.5 to 23 MB/s. The shell and the servers that wait meanwhile use no measurable CPU time; before, it was 12 to 48 seconds each.
 
 #### 2026-12-27: milestone 5.18, a network over the USB cable
 

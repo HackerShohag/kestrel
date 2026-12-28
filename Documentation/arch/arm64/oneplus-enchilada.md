@@ -39,6 +39,12 @@ With `CONFIG_INPUT_EVBUG=y` (`scripts/config --enable INPUT_EVBUG`) every key pr
 
 Value 1 is a press, 0 a release; the alert slider reports its position (`ABS_SND_PROFILE`, 0 to 2). A longer `reboot=` gives more time, and `reboot=300,bootloader` ends in fastboot mode, ready for the next image.
 
+## The touch screen
+
+It is an input device (`Synaptics S3706B`, 1080 x 2280 units, ten fingers) that programs read from `/dev/input/eventN`. With `CONFIG_INPUT_EVBUG=y` its events are printed too, but there are more of them than the console can print in time.
+
+Phones whose screen was replaced often have a touch controller of another maker, which the driver handles in its own way. The boot log says which it is: "found RMI device, manufacturer: Synaptics" for an original one, "a replacement for a Synaptics S3706B" for the other. Only the latter was tried on a phone so far.
+
 ## A shell
 
 With `console=ttyGS0 rdinit=/bin/sh` on the command line the kernel starts BusyBox's shell on the USB console (below) instead of running the self-test:
@@ -151,7 +157,7 @@ interface usb0
 option subnet 255.255.255.0
 ```
 
-The function is CDC NCM, which Linux (`cdc_ncm`), Windows 11 and macOS have drivers for. At high speed TCP moves 27 to 40 MB/s to the computer and 16 to 35 MB/s to the phone, in most boots, and a ping takes about 2 ms.
+The function is CDC NCM, which Linux (`cdc_ncm`), Windows 11 and macOS have drivers for. At high speed TCP moves 27 to 40 MB/s to the computer and 16 to 37 MB/s to the phone, in most boots, and a ping takes about 2 ms.
 
 User space can make the device instead, with the usual configfs scripts. The device that is there from boot holds the controller, so turn it off in the configuration (`CONFIG_USB_CDC_COMPOSITE` and `CONFIG_USB_G_SERIAL` both off; `CONFIG_USB_CONFIGFS` is on), and mount nothing: configfs is already at `/sys/kernel/config`.
 

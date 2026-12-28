@@ -30,7 +30,7 @@ States: **done** (merged and tested on the target), **in progress**, **todo**, *
 | Interrupt domains | `kernel::irq::domain`: interrupt controllers behind the GIC, virtual interrupt numbers, level and edge flows, device tree mapping | 5.5 | done, works on the phone |
 | Pin control and GPIO | `kernel::pinctrl` (pin ownership, mux and generic configuration from the device tree, states selected by the platform bus before probe, hogs) and `kernel::gpio` (chips, consumer descriptors with Linux's polarity rules, reserved lines, lines locked as interrupts) | 5.5 | done, works on the phone |
 | SPMI bus | `kernel::spmi` (Kestrel's, shaped like Linux's C API): controllers, devices by USID, register access, and a regmap over it | 5.6 | done, works on the phone |
-| Input | `kernel::input` (Kestrel's, shaped like Linux's input core): keys, switches and absolute axes with Linux's event filtering and frames; `/dev/input/eventN` with Linux's evdev ioctls | 5.6 | done, end to end on QEMU `virt` (the power button); binds on the phone. Autorepeat, force feedback and multi-touch slots left out; devices registered after boot get no `/dev/input` node yet |
+| Input | `kernel::input` (Kestrel's, shaped like Linux's input core): keys, switches and absolute axes with Linux's event filtering and frames; `/dev/input/eventN` with Linux's evdev ioctls | 5.6 | done, end to end on QEMU `virt` (the power button); binds on the phone. Multi-touch slots and autorepeat since 5.19. Force feedback left out; devices registered after boot get no `/dev/input` node yet |
 | Reboot notifiers, reboot mode | `kernel::reboot` (`register_reboot_notifier`, `kernel_restart`) and the reboot-mode library (`mode-*` properties) | 5.6 | done, works on the phone (`reboot=30,bootloader` restarts into fastboot). No sysfs |
 | I2C bus | `kernel::i2c`: adapters numbered from their `i2cN` aliases, clients from the device tree, `i2c_transfer`, SMBus emulated over messages, Linux's Rust I2C client API (its two samples unchanged); `/dev/i2c-N` in `kestrel-linux` | 5.7 | done, works on the phone (fuel gauge read on i2c-10). No interrupts for I2C clients yet, no `i2c-stub` |
 | Serial | `kernel::serial`: UART drivers and ports, a transmit buffer, received bytes handed on without calling back into the driver, settings and modem lines; ports as terminals (`/dev/ttyMSM0`, `/dev/ttyHSn`) in `kestrel-linux` | 5.7 | done, works on the phone (debug UART in loopback). No kernel console on a port, no `TIOCMGET`/`TIOCMSET` ioctls yet |
@@ -92,7 +92,7 @@ All Route B from Linux 7.3.5 unless noted. The tier is complete (milestone 5.11)
 | --- | --- | --- | --- |
 | DWC3 host mode, QMP USB PHY (SuperSpeed), more USB gadget functions (mass storage, HID) | `drivers/usb/dwc3/`, `drivers/phy/qualcomm/`, `drivers/usb/gadget/function/` | usable device | later |
 | USB Type-C role switching | `drivers/usb/typec/` | usable device | later |
-| Touch screen (Synaptics RMI4) | `drivers/input/rmi4/` | usable device | later |
+| Touch screen (Synaptics RMI4) | `drivers/input/rmi4/` | usable device | 5.19: done, works on the phone, whose replacement screen has a controller Linux 7.3.5 does not run; Synaptics' own chips in host tests only (simulated). F01 and F12 on I2C; no firmware update, diagnosis, buttons, SMBus, SPI or suspend |
 | Battery and charger (PMI8998) | `drivers/power/supply/qcom_*` | usable device | later |
 | Display (DPU, DSI, panel) | `drivers/gpu/drm/msm/` | complete phone | later |
 | Adreno 630 GPU | `drivers/gpu/drm/msm/adreno/` | complete phone | later |
