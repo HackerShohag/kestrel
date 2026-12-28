@@ -115,15 +115,8 @@ pub fn start() {
     ip_config();
     kestrel_linux::rtcdev::init();
     kestrel_linux::evdev::init();
-    for number in kestrel_linux::evdev::devices() {
-        crate::rootfs::add_device_node(
-            &alloc::format!("input/event{number}"),
-            (
-                kestrel_linux::evdev::INPUT_MAJOR,
-                kestrel_linux::evdev::EVDEV_MINOR_BASE + number,
-            ),
-        );
-    }
+    crate::rootfs::sync_input_devices();
+    kestrel_linux::evdev::set_listener(crate::rootfs::sync_input_devices);
     set_wall_clock();
     for port in kernel::serial::ports() {
         crate::rootfs::add_device_node(

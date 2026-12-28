@@ -370,19 +370,46 @@ pub fn add_block_device_node(name: &str, rdev: (u32, u32)) {
 pub fn sync_block_devices() {
     let changes = kestrel_linux::blockdev::sync_disks();
     for (name, rdev) in &changes.removed {
-        let vfs = root();
-        let top = vfs.root();
-        let path = alloc::format!("/dev/{name}");
-        // Only the node made for it: one somebody put there since stays.
-        let ours = vfs
-            .stat(&top, &path, false)
-            .is_ok_and(|node| node.kind == FileType::BlockDevice && node.rdev == *rdev);
-        if ours && let Err(error) = vfs.unlink(&top, &path, false) {
-            kestrel_core::warn!("cannot remove {path}: {error:?}");
-        }
+        remove_node(name, FileType::BlockDevice, *rdev);
     }
     for (name, rdev) in &changes.added {
         add_block_device_node(name, *rdev);
+    }
+}
+
+/// The numbers of the `/dev/input/eventN` made by
+/// [`sync_input_devices`].
+static INPUT_NODES: kestrel_sync::Mutex<alloc::collections::BTreeSet<u32>> =
+    kestrel_sync::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Bring `/dev/input` in line with the input devices, as devtmpfs does.
+/// Called after each change once the boot's devices are in.
+pub fn sync_input_devices() {
+    use kestrel_linux::evdev;
+    let mut nodes = INPUT_NODES.lock();
+    let present: alloc::collections::BTreeSet<u32> = evdev::devices().into_iter().collect();
+    let name = |number: u32| alloc::format!("input/event{number}");
+    let rdev = |number: u32| (evdev::INPUT_MAJOR, evdev::EVDEV_MINOR_BASE + number);
+    for &number in nodes.difference(&present) {
+        remove_node(&name(number), FileType::CharDevice, rdev(number));
+    }
+    for &number in present.difference(&nodes) {
+        add_device_node(&name(number), rdev(number));
+    }
+    *nodes = present;
+}
+
+/// Remove `/dev/<name>` if it is the node made for the device `rdev`: one
+/// somebody put there since stays.
+fn remove_node(name: &str, kind: FileType, rdev: (u32, u32)) {
+    let vfs = root();
+    let top = vfs.root();
+    let path = alloc::format!("/dev/{name}");
+    let ours = vfs
+        .stat(&top, &path, false)
+        .is_ok_and(|node| node.kind == kind && node.rdev == rdev);
+    if ours && let Err(error) = vfs.unlink(&top, &path, false) {
+        kestrel_core::warn!("cannot remove {path}: {error:?}");
     }
 }
 

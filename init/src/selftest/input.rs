@@ -26,7 +26,7 @@ fn ior(nr: u32, size: u32) -> u32 {
 }
 
 /// The events in `bytes`: type, code, value.
-fn events(bytes: &[u8]) -> Vec<(u16, u16, i32)> {
+pub(super) fn events(bytes: &[u8]) -> Vec<(u16, u16, i32)> {
     bytes
         .as_chunks::<EVENT_SIZE>()
         .0
@@ -41,7 +41,7 @@ fn events(bytes: &[u8]) -> Vec<(u16, u16, i32)> {
         .collect()
 }
 
-fn read_all(file: &dyn File) -> Result<Vec<u8>, Errno> {
+pub(super) fn read_all(file: &dyn File) -> Result<Vec<u8>, Errno> {
     let mut buffer = alloc::vec![0u8; EVENT_SIZE * 128];
     let read = file.try_read(&mut buffer)?;
     buffer.truncate(read);
@@ -73,7 +73,7 @@ pub fn evdev_delivers_frames() -> Result<(), String> {
     dev.set_abs_params(ABS_X, 0, 255, 0, 0);
     let registration = dev.register().map_err(|error| format!("{error:?}"))?;
     let device = registration.device().clone();
-    let number = device.index();
+    let number = evdev::number(&device).ok_or("no eventN")?;
     let a = evdev::open(number).map_err(|error| format!("open: {error:?}"))?;
     let b = evdev::open(number).map_err(|error| format!("open: {error:?}"))?;
     let ea = a.evdev().ok_or("not an input device")?;
@@ -238,7 +238,8 @@ pub fn fingers_reach_evdev() -> Result<(), String> {
     dev.mt_init_slots(10, mt::Flags::DIRECT).map_err(failed)?;
     let registration = dev.register().map_err(failed)?;
     let device = registration.device();
-    let file = evdev::open(device.index()).map_err(|error| format!("open: {error:?}"))?;
+    let file = evdev::open(evdev::number(device).ok_or("no eventN")?)
+        .map_err(|error| format!("open: {error:?}"))?;
     let evdev = file.evdev().ok_or("not an input device")?;
     let failed = |error: Errno| format!("{error:?}");
 
@@ -345,7 +346,8 @@ pub fn power_button_reaches_evdev() -> Result<(), String> {
         kestrel_core::kprintln!("        (nobody presses the power button; not exercised)");
         return Ok(());
     }
-    let file = evdev::open(device.index()).map_err(|error| format!("open: {error:?}"))?;
+    let file = evdev::open(evdev::number(&device).ok_or("no eventN")?)
+        .map_err(|error| format!("open: {error:?}"))?;
     kestrel_core::kprintln!("KESTREL-POWERDOWN");
     let mut seen = Vec::new();
     let start = kestrel_core::time::now();
@@ -377,7 +379,8 @@ pub fn held_keys_repeat() -> Result<(), String> {
     dev.enable_autorepeat();
     let registration = dev.register().map_err(|error| format!("{error:?}"))?;
     let device = registration.device();
-    let opened = evdev::open(device.index()).map_err(|error| format!("open: {error:?}"))?;
+    let opened = evdev::open(evdev::number(device).ok_or("no eventN")?)
+        .map_err(|error| format!("open: {error:?}"))?;
     let file = opened.evdev().ok_or("not an input device")?;
     let get = || {
         file.ioctl(evdev::EVIOCGREP, &[], 0)

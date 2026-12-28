@@ -114,17 +114,23 @@ pub struct EvdevFile {
     /// Which client it is, for the grab.
     id: u64,
     key: usize,
+    /// N.
+    number: u32,
     device: Arc<InputDevice>,
     queue: SpinLock<Queue>,
 }
 
-/// The open clients, by device number.
+/// The open clients, by the device's index.
 static CLIENTS: SpinLock<BTreeMap<u32, Vec<Weak<EvdevFile>>>> = SpinLock::new(BTreeMap::new());
-/// The client that grabbed each device.
+/// The client that grabbed each device, by the device's index.
 static GRABS: SpinLock<BTreeMap<u32, u64>> = SpinLock::new(BTreeMap::new());
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
-/// The devices that are registered.
+/// The devices that are registered, by the N of their `eventN`: the lowest
+/// that is free, while an index is never used again.
 static PRESENT: SpinLock<BTreeMap<u32, Arc<InputDevice>>> = SpinLock::new(BTreeMap::new());
+
+/// What to call when a device came or went.
+static LISTENER: SpinLock<Option<fn()>> = SpinLock::new(None);
 
 struct Evdev;
 
@@ -133,6 +139,32 @@ static EVDEV: Evdev = Evdev;
 /// Receive the input devices' events.
 pub fn init() {
     input::register_handler(&EVDEV);
+}
+
+/// Have `listener` called on the system work queue whenever a device came or
+/// went.
+pub fn set_listener(listener: fn()) {
+    *LISTENER.lock() = Some(listener);
+}
+
+fn changed() {
+    // Whoever reports the change may not wait.
+    if let Some(listener) = *LISTENER.lock()
+        && kernel::workqueue::system()
+            .try_spawn(kernel::alloc::flags::GFP_KERNEL, listener)
+            .is_err()
+    {
+        kestrel_core::warn!("evdev: no memory to tell of a change");
+    }
+}
+
+/// The N of `device`'s `eventN`, if it has one.
+pub fn number(device: &InputDevice) -> Option<u32> {
+    let present = PRESENT.lock();
+    let mut entries = present.iter();
+    entries
+        .find(|(_, other)| other.index() == device.index())
+        .map(|(number, _)| *number)
 }
 
 /// The numbers of the devices that have an `eventN`.
@@ -229,16 +261,25 @@ impl Queue {
 
 impl input::Handler for Evdev {
     fn connect(&self, device: &Arc<InputDevice>) {
-        if device.index() < EVDEV_MINORS {
-            PRESENT.lock().insert(device.index(), device.clone());
+        {
+            let mut present = PRESENT.lock();
+            let free = (0..EVDEV_MINORS).find(|number| !present.contains_key(number));
+            let Some(number) = free else {
+                return;
+            };
+            present.insert(number, device.clone());
         }
+        changed();
     }
 
     fn disconnect(&self, device: &Arc<InputDevice>) {
-        PRESENT.lock().remove(&device.index());
+        PRESENT
+            .lock()
+            .retain(|_, other| other.index() != device.index());
         GRABS.lock().remove(&device.index());
         CLIENTS.lock().remove(&device.index());
         crate::poll::notify();
+        changed();
     }
 
     fn events(&self, device: &InputDevice, frame: &[InputValue], time: Duration) {
@@ -273,6 +314,7 @@ pub fn open(number: u32) -> Result<Arc<dyn File>> {
     let client = Arc::new(EvdevFile {
         id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
         key: crate::poll::new_key(),
+        number,
         device,
         queue: SpinLock::new(Queue {
             events: VecDeque::new(),
@@ -283,7 +325,7 @@ pub fn open(number: u32) -> Result<Arc<dyn File>> {
         }),
     });
     let mut clients = CLIENTS.lock();
-    let list = clients.entry(number).or_default();
+    let list = clients.entry(client.device.index()).or_default();
     list.retain(|client| client.strong_count() > 0);
     list.push(Arc::downgrade(&client));
     Ok(client)
@@ -307,15 +349,15 @@ fn string(text: Option<&kernel::str::CStr>, size: usize) -> Result<Vec<u8>> {
 }
 
 impl EvdevFile {
-    /// The device's number.
+    /// The N of `eventN`.
     pub fn number(&self) -> u32 {
-        self.device.index()
+        self.number
     }
 
     fn exists(&self) -> bool {
         PRESENT
             .lock()
-            .get(&self.device.index())
+            .get(&self.number)
             .is_some_and(|device| Arc::ptr_eq(device, &self.device))
             && !self.queue.lock().revoked
     }
