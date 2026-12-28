@@ -109,6 +109,18 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-28: milestone 5.20, the phone's battery and charger
+
+- The OnePlus 6 charges while Kestrel runs. The boot loader leaves the charging current at 0 mA; the battery now gets up to 500 mA while Kestrel finds it safe: every 5 s it looks at the fuel gauge, and stops the current unless the battery is between 10 and 45 °C, its voltage is sane, and gauge and charger report no trouble. The charging voltage (4350 mV) and the limit for the USB port (500 mA) stay as the boot loader set them. The charger's own temperature protection cannot be relied on: it is on, but always sees 25 °C.
+- If the kernel hangs, the charger's watchdog stops the charging after 24 s. Tried on the phone: the current went from 81 mA to 0.
+- Known limit: charging is slow. With the screen on and nothing to do the battery got about 90 mA, at 89 % as at 100 %, most likely because the phone itself uses most of the 500 mA from USB. With all CPUs busy it still discharges, at about 700 mA.
+- Drivers' interrupt handlers run ahead of programs, as on Linux: the executor's workers are real-time tasks, and threaded handlers run at Linux's priority (FIFO 50). With every CPU busy, a handler ran 28 µs late instead of 2.4 ms in QEMU, and a touch packet on the phone takes 1.3 ms instead of 19 ms. Before, the phone's touch screen lost about one packet in ten on a busy phone, with "Failed to read a packet: EIO".
+- The driver for replacement touch screens begins again when a new packet takes the place of the one it reads.
+- The phone's CPUs slow down from 90 °C on. Linux's device tree leaves that to the chip's firmware, which Kestrel does not set up, so with all CPUs busy the phone reached its critical temperature after a quarter of an hour and restarted into the boot loader. Tried with the threshold at 50 °C: the temperature stayed at 50 to 52 °C under full load, and the speed came back afterwards.
+- Fixed: opening a FIFO for reading could wait for ever if the writer opened it, wrote and closed it at once. The self-test hung now and then on a busy computer because of it.
+- `Work::schedule_after`: work that runs later (Linux's `schedule_delayed_work`).
+- Phone (on slot a): the self-test passes, 188 checks. QEMU: `make test` passes on both architectures.
+
 #### 2026-12-28: the phone's battery and charger, read only
 
 - `/sys/class/power_supply` shows the OnePlus 6's battery (`bq27411-0`) and charger (`pmi8998-charger`), with Linux's files, units and words: charge, voltage, current, temperature and health of the battery, and whether USB feeds the phone, through what kind of port and with what limit. The drivers are translated from Linux 7.3.5's `bq27xxx_battery` and `qcom_smbx`.
