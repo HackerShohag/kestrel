@@ -209,7 +209,7 @@ impl EventRing {
     /// The next event, if there is one. The controller has to be told how
     /// far the driver is ([`dequeue`](EventRing::dequeue)) before the ring
     /// is full.
-    pub fn next(&mut self) -> Result<Option<Trb>> {
+    pub fn take(&mut self) -> Result<Option<Trb>> {
         let at = self.dequeue * TRB_LEN;
         let mut control = [0; 4];
         self.trbs.read_bytes(at + TRB_LEN - 4, &mut control)?;

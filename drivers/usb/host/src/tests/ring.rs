@@ -12,13 +12,13 @@ use crate::ring::{EventRing, RING_TRBS, Ring};
 use crate::trb::{Code, TRB_LEN, Trb, flag, kind};
 
 /// The controller reading a ring.
-struct Reader {
-    at: u64,
+pub struct Reader {
+    pub at: u64,
     cycle: bool,
 }
 
 impl Reader {
-    fn new(start: u64) -> Reader {
+    pub fn new(start: u64) -> Reader {
         Reader {
             at: start & !0xf,
             cycle: start & 1 != 0,
@@ -27,7 +27,7 @@ impl Reader {
 
     /// The next TRB that is the controller's, with its address, and whether
     /// it came to it over a link that says the transfer goes on.
-    fn next(&mut self) -> Option<(u64, Trb, bool)> {
+    pub fn next(&mut self) -> Option<(u64, Trb, bool)> {
         let mut over_chain = false;
         loop {
             let bytes = device_read(self.at, TRB_LEN).expect("the ring's memory");
@@ -178,7 +178,7 @@ fn events_are_seen_once_each_and_in_order() {
     let base = u64::from_le_bytes(table[..8].try_into().unwrap());
     assert_eq!(table[8..12], (RING_TRBS as u32).to_le_bytes());
     assert_eq!(ring.dequeue(), base);
-    assert_eq!(ring.next(), Ok(None));
+    assert_eq!(ring.take(), Ok(None));
     let (mut at, mut cycle, mut written) = (0, 1, 0);
     for burst in 0..600 {
         let count = burst % 5;
@@ -194,9 +194,9 @@ fn events_are_seen_once_each_and_in_order() {
             }
         }
         for number in written - count..written {
-            assert_eq!(ring.next().unwrap().unwrap().parameter, number);
+            assert_eq!(ring.take().unwrap().unwrap().parameter, number);
         }
-        assert_eq!(ring.next(), Ok(None));
+        assert_eq!(ring.take(), Ok(None));
         assert_eq!(ring.dequeue(), base + at * 16);
     }
     assert!(written > 4 * RING_TRBS as u64, "several rounds");

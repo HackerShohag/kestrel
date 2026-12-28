@@ -32,6 +32,7 @@ pub mod kind {
     pub const COMMAND_COMPLETION: u8 = 33;
     pub const PORT_STATUS: u8 = 34;
     pub const CONTROLLER_EVENT: u8 = 37;
+    pub const DEVICE_NOTIFICATION: u8 = 38;
 }
 
 /// Bits of the control word.
@@ -61,7 +62,10 @@ impl Code {
     pub const BABBLE: Code = Code(3);
     pub const TRANSACTION_ERROR: Code = Code(4);
     pub const STALL: Code = Code(6);
+    pub const NO_SLOTS: Code = Code(9);
     pub const SHORT_PACKET: Code = Code(13);
+    pub const RING_STOPPED: Code = Code(24);
+    pub const ABORTED: Code = Code(25);
     pub const STOPPED: Code = Code(26);
 }
 
@@ -82,6 +86,14 @@ impl Trb {
             status: 0,
             control: (kind as u32) << 10,
         }
+    }
+
+    /// A command about endpoint `endpoint` of slot `slot`; 0 where it is
+    /// about none.
+    pub const fn command(kind: u8, slot: u8, endpoint: u8) -> Trb {
+        let mut trb = Trb::new(kind);
+        trb.control |= (slot as u32) << 24 | (endpoint as u32) << 16;
+        trb
     }
 
     /// Its kind (`TRB_FIELD_TO_TYPE`).

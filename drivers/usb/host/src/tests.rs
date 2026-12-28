@@ -4,4 +4,6 @@
 
 //! Tests of the driver against a controller that is played here.
 
+mod context;
+mod regs;
 mod ring;
