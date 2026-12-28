@@ -18,11 +18,11 @@ use alloc::vec::Vec;
 use kernel::error::code::{EINVAL, ENODEV, ENOENT, ENOMEM, ENOSPC, EPROTO, ETIMEDOUT};
 use kernel::prelude::*;
 use kernel::sync::{Mutex, SpinLock};
-use kernel::usb::ch9::{EndpointDescriptor, Speed};
+use kernel::usb::ch9::Speed;
+use kernel::usb::config::HostEndpoint;
 
 use crate::context::{
-    CONTROL_ENDPOINT, Companion, DeviceContext, Endpoint, Hub, InputContext, Place, Slot,
-    identifier,
+    CONTROL_ENDPOINT, DeviceContext, Endpoint, Hub, InputContext, Place, Slot, identifier,
 };
 use crate::ctrl::Ctrl;
 use crate::transfer::Pipe;
@@ -49,13 +49,6 @@ pub struct Device {
     setup: Mutex<Setup>,
     /// The endpoints in use, by identifier.
     pipes: SpinLock<[Option<Arc<Pipe>>; ENDPOINTS]>,
-}
-
-/// An endpoint to be used from now on.
-#[derive(Clone, Copy, Debug)]
-pub struct NewEndpoint {
-    pub descriptor: EndpointDescriptor,
-    pub companion: Option<Companion>,
 }
 
 impl Device {
@@ -118,6 +111,11 @@ impl Device {
         pipe.ok_or(ENOENT)
     }
 
+    /// The size of the packets of endpoint `endpoint`.
+    pub fn packet(&self, endpoint: u8) -> Result<u16> {
+        Ok(self.context.endpoint(endpoint)?.packet())
+    }
+
     /// Let the control endpoint work, and give the device an address if
     /// `assign` (`xhci_setup_device`). Without one it is asked at address 0.
     ///
@@ -166,7 +164,7 @@ impl Device {
     /// Stop using the endpoints `drop`, given by identifier, and use those
     /// in `add` (`xhci_check_bandwidth`). All of it happens or nothing.
     /// Transfers on the ones that go end with `ESHUTDOWN`.
-    pub fn configure(&self, drop: &[u8], add: &[NewEndpoint]) -> Result {
+    pub fn configure(&self, drop: &[u8], add: &[HostEndpoint]) -> Result {
         let mut setup = self.setup.lock();
         let (mut dropped, mut added) = (0u32, 0u32);
         for &endpoint in drop {
@@ -177,7 +175,7 @@ impl Device {
         }
         let mut new = Vec::with_capacity(add.len());
         for wanted in add {
-            let endpoint = identifier(&wanted.descriptor);
+            let endpoint = identifier(&wanted.desc);
             let bit = 1 << endpoint;
             let taken = self.pipe(endpoint).is_ok() && dropped & bit == 0;
             if endpoint <= CONTROL_ENDPOINT || taken || added & bit != 0 {
@@ -191,7 +189,7 @@ impl Device {
                 self.place.translator.is_some(),
             )?;
             let context = Endpoint::new(
-                &wanted.descriptor,
+                &wanted.desc,
                 wanted.companion.as_ref(),
                 self.place.speed,
                 pipe.position(),

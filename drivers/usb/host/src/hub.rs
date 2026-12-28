@@ -17,26 +17,21 @@ use kernel::error::code::{EINVAL, ENODEV};
 use kernel::prelude::*;
 use kernel::sync::SpinLock;
 use kernel::usb::ch9::Speed;
+use kernel::usb::hcd::{PortStatus, change};
 
 use crate::ctrl::Ctrl;
 use crate::regs::{Protocol, port};
 
-/// What a port says.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Status {
-    /// A device is there, at this speed. A USB 2 one says its speed only
-    /// after a reset.
-    pub device: Option<Speed>,
-    /// Transfers get through.
-    pub enabled: bool,
-    pub resetting: bool,
-    pub powered: bool,
-    pub over_current: bool,
-    /// The SuperSpeed link is in a state that only a warm reset ends.
-    pub needs_warm_reset: bool,
-    /// What has changed since it was acknowledged, of [`port::CHANGES`].
-    pub changes: u32,
-}
+/// The bits of a port's register, and what the core calls them.
+const CHANGES: [(u32, u16); 7] = [
+    (port::CONNECT_CHANGE, change::CONNECTION),
+    (port::ENABLED_CHANGE, change::ENABLE),
+    (port::OVER_CURRENT_CHANGE, change::OVER_CURRENT),
+    (port::RESET_CHANGE, change::RESET),
+    (port::WARM_RESET_CHANGE, change::WARM_RESET),
+    (port::LINK_CHANGE, change::LINK_STATE),
+    (port::CONFIG_ERROR_CHANGE, change::CONFIG_ERROR),
+];
 
 /// The ports of a controller (`struct xhci_hub`, both of them).
 pub struct Ports {
@@ -96,7 +91,7 @@ impl Ports {
     }
 
     /// `xhci_get_port_status`.
-    pub fn status(&self, port: u8) -> Result<Status> {
+    pub fn status(&self, port: u8) -> Result<PortStatus> {
         let super_speed = self.is_super_speed(port).ok_or(EINVAL)?;
         let value = self.read(port)?;
         let link = value & port::LINK_MASK;
@@ -109,7 +104,7 @@ impl Ports {
             _ => Speed::Unknown,
         };
         let resetting = value & port::RESET != 0;
-        Ok(Status {
+        Ok(PortStatus {
             device: (value & port::CONNECT != 0).then_some(speed),
             enabled: value & port::ENABLED != 0,
             resetting,
@@ -119,14 +114,21 @@ impl Ports {
             needs_warm_reset: super_speed
                 && !resetting
                 && matches!(link, port::LINK_INACTIVE | port::LINK_COMPLIANCE),
-            changes: value & port::CHANGES,
+            changes: CHANGES
+                .iter()
+                .filter(|(bit, _)| value & bit != 0)
+                .fold(0, |changes, (_, change)| changes | change),
         })
     }
 
     /// The changes in `changes` have been seen (`xhci_clear_port_change_bit`).
     /// The next one is told of only when none is left.
-    pub fn acknowledge(&self, port: u8, changes: u32) -> Result {
-        self.change(port, |now| now | changes & port::CHANGES)
+    pub fn acknowledge(&self, port: u8, changes: u16) -> Result {
+        let bits = CHANGES
+            .iter()
+            .filter(|(_, change)| changes & change != 0)
+            .fold(0, |bits, (bit, _)| bits | bit);
+        self.change(port, |now| now | bits)
     }
 
     /// `xhci_set_port_power`.

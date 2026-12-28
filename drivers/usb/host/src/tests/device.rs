@@ -9,10 +9,11 @@ use std::sync::Arc;
 use kernel::error::code::{EINVAL, ENODEV, ENOENT, ENOMEM, ENOSPC, EPROTO, ESHUTDOWN, ETIMEDOUT};
 use kernel::sync::SpinLock;
 use kernel::usb::ch9::{EndpointDescriptor, Speed};
+use kernel::usb::config::HostEndpoint;
 
 use super::fake::{Bound, Quirks, controller};
 use crate::context::{Hub, Place, Translator};
-use crate::device::{Device, NewEndpoint};
+use crate::device::Device;
 use crate::transfer::{Outcome, normal};
 use crate::trb::{Code, Trb, flag, kind};
 
@@ -31,9 +32,9 @@ fn device(speed: Speed) -> (Bound, Arc<Device>) {
     (bound, device)
 }
 
-fn bulk(address: u8) -> NewEndpoint {
-    NewEndpoint {
-        descriptor: EndpointDescriptor {
+fn bulk(address: u8) -> HostEndpoint {
+    HostEndpoint {
+        desc: EndpointDescriptor {
             bEndpointAddress: address,
             bmAttributes: 2,
             wMaxPacketSize: 512,
@@ -56,7 +57,7 @@ fn submit(device: &Device, endpoint: u8) -> Arc<SpinLock<Option<Outcome>>> {
     let trbs = normal(&[(0x10_0000, 512)], true, 512, 0x100).unwrap();
     let done = Box::new(move |outcome| *told.lock() = Some(outcome));
     let pipe = device.pipe(endpoint).unwrap();
-    pipe.submit(&trbs, done).unwrap();
+    pipe.submit(0, &trbs, done).unwrap();
     ended
 }
 

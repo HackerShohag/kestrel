@@ -39,6 +39,8 @@ const COMMAND_TIMEOUT: Delta = Delta::from_secs(5);
 const ABORT_TIMEOUT: Delta = Delta::from_secs(5);
 /// How long the event about that may take after it.
 const STOPPED_TIMEOUT: Delta = Delta::from_secs(2);
+/// How long the driver may be out of reach of its supervisor.
+const SLICE: Delta = Delta::from_millis(250);
 /// The least time between interrupts, in units of 250 ns
 /// (`imod_interval`: 40 µs).
 const MODERATION: u32 = 160;
@@ -253,9 +255,32 @@ impl Ctrl {
         }
     }
 
+    /// Wait until an event makes `condition` true, `timeout` at most.
+    ///
+    /// A device may take as long to answer as a driver's call may last. As
+    /// this has an end of its own it does not count as hanging. It is done
+    /// in slices, so that the driver can be stopped meanwhile.
+    fn wait_for<R>(&self, timeout: Delta, mut condition: impl FnMut() -> Option<R>) -> Option<R> {
+        // The host's clock stands still while it waits.
+        let slice = if cfg!(target_os = "none") {
+            SLICE
+        } else {
+            timeout
+        };
+        let mut left = timeout.as_nanos();
+        while left > 0 {
+            let wait = || self.answered.wait_until_timeout(slice, &mut condition);
+            if let Some(result) = kernel::isolation::outside(wait) {
+                return Some(result);
+            }
+            left -= slice.as_nanos();
+        }
+        None
+    }
+
     /// Wait for the answer; `None` if there is none in time.
     fn answer(&self, timeout: Delta) -> Option<Result<Trb>> {
-        self.answered.wait_until_timeout(timeout, || {
+        self.wait_for(timeout, || {
             if let Sent::Done(event) = self.commands.lock().sent {
                 return Some(Ok(event));
             }
@@ -280,7 +305,7 @@ impl Ctrl {
             return Err(ESHUTDOWN);
         }
         // Some controllers never say that it stopped.
-        self.answered.wait_until_timeout(STOPPED_TIMEOUT, || {
+        self.wait_for(STOPPED_TIMEOUT, || {
             (self.commands.lock().stopped || self.is_dead()).then_some(())
         });
         let mut commands = self.commands.lock();

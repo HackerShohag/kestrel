@@ -588,6 +588,10 @@ impl Fake {
         });
     }
 
+    pub fn is_running(&self) -> bool {
+        self.state.lock().command & command::RUN != 0
+    }
+
     /// Plug a device with speed `speed` into port `port`.
     pub fn plug(&self, port: u8, speed: u8) {
         self.state.lock().plugged[usize::from(port) - 1] = Some(speed);

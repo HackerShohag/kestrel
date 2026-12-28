@@ -19,6 +19,7 @@
 //! - [`hub`]: the ports of the controller (`xhci-hub.c`).
 //! - [`transfer`]: transfers on an endpoint's ring, and getting it going
 //!   again after an error (the rest of `xhci-ring.c`).
+//! - [`host`]: what the USB core asks for, answered with all of these.
 //! - [`pci`]: the PCI driver (`xhci-pci.c`, and the hand-over from the
 //!   firmware of `pci-quirks.c`).
 
@@ -30,6 +31,7 @@ extern crate alloc;
 pub mod context;
 pub mod ctrl;
 pub mod device;
+pub mod host;
 pub mod hub;
 pub mod pci;
 pub mod regs;

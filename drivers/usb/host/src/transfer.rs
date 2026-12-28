@@ -26,6 +26,7 @@ use kernel::error::code::{
 use kernel::prelude::*;
 use kernel::sync::{Mutex, SpinLock};
 use kernel::usb::ch9::CtrlRequest;
+pub use kernel::usb::hcd::{Outcome, Piece};
 use kernel::workqueue::{Queue, Work};
 
 use crate::context::{DeviceContext, State as EndpointState};
@@ -43,9 +44,6 @@ const SOFT_RETRIES: u8 = 3;
 /// Where endpoints are got going again. Not on the system queue: an item of
 /// that may wait for a transfer which waits for this.
 pub static REPAIRS: Queue = Queue::new("xhci-repair");
-
-/// Memory of a transfer: where the controller sees it, and its length.
-pub type Piece = (u64, u32);
 
 /// A control transfer (`xhci_queue_ctrl_tx`), with its data at `data`.
 pub fn control(request: &CtrlRequest, data: u64, version: u16) -> Vec<Trb> {
@@ -134,14 +132,6 @@ fn td_size(sent: u32, length: u32, total: u32, more: bool, packet: u32, version:
     left.min(31) << 17
 }
 
-/// What became of a transfer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Outcome {
-    pub status: Result,
-    /// How many bytes were moved.
-    pub actual: u32,
-}
-
 /// Called once the controller has nothing to do with the transfer any more.
 /// It owns the transfer's memory until then. From the interrupt handler or a
 /// work item: it must not wait.
@@ -149,7 +139,10 @@ pub type Done = Box<dyn FnOnce(Outcome) + Send>;
 
 /// A transfer on the ring (`struct xhci_td`).
 struct Transfer {
+    /// What who submitted it calls it.
     id: u64,
+    /// How many came before it.
+    number: u64,
     span: Span,
     /// Where it begins, for `Set TR Dequeue Pointer`.
     start: u64,
@@ -300,17 +293,19 @@ impl Pipe {
 
     /// Put a transfer on the ring, which [`control`] or [`normal`] made.
     /// `EBUSY` if there is no room now. On an error `done` is not called.
-    pub fn submit(&self, trbs: &[Trb], done: Done) -> Result<u64> {
+    /// `id` is what [`cancel`](Pipe::cancel) finds it by.
+    pub fn submit(&self, id: u64, trbs: &[Trb], done: Done) -> Result {
         let mut inner = self.inner.lock();
         if inner.closed || self.ctrl.is_dead() {
             return Err(ESHUTDOWN);
         }
         let start = inner.ring.resume();
         let span = inner.ring.enqueue(trbs)?;
-        let id = inner.next;
+        let number = inner.next;
         inner.next += 1;
         inner.queue.push_back(Transfer {
             id,
+            number,
             span,
             start,
             stages: trbs
@@ -326,7 +321,7 @@ impl Pipe {
             done,
         });
         self.doorbell(&inner);
-        Ok(id)
+        Ok(())
     }
 
     /// Have the controller look at the ring, if it may. With the lock held:
@@ -555,7 +550,11 @@ impl Pipe {
         {
             let mut inner = self.inner.lock();
             // What comes before the next one is free.
-            if inner.queue.front().is_none_or(|next| next.id > transfer.id) {
+            if inner
+                .queue
+                .front()
+                .is_none_or(|next| next.number > transfer.number)
+            {
                 inner.ring.retire(transfer.span);
             }
         }

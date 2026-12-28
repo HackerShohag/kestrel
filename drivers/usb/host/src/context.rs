@@ -20,6 +20,8 @@ use kernel::usb::ch9::{
     EndpointDescriptor, Speed, USB_ENDPOINT_XFER_BULK, USB_ENDPOINT_XFER_CONTROL,
     USB_ENDPOINT_XFER_INT,
 };
+pub use kernel::usb::config::Companion;
+pub use kernel::usb::hcd::{Hub, Place, Translator};
 
 /// The endpoints of a device, in both directions, and the slot.
 const CONTEXTS: usize = 32;
@@ -28,38 +30,6 @@ const CONTEXTS: usize = 32;
 const WORDS: usize = 5;
 /// The identifier of the control endpoint that every device has.
 pub const CONTROL_ENDPOINT: u8 = 1;
-
-/// Where a device is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Place {
-    pub speed: Speed,
-    /// The port of the controller, counted from 1.
-    pub root_port: u8,
-    /// The ports of the hubs on the way, 4 bits each, the first in the
-    /// lowest.
-    pub route: u32,
-    /// For a slow device behind a fast hub: what translates for it.
-    pub translator: Option<Translator>,
-}
-
-/// The transaction translator of a high-speed hub.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Translator {
-    /// The hub's slot.
-    pub slot: u8,
-    pub port: u8,
-    /// The hub has one for each port.
-    pub multi: bool,
-}
-
-/// What a hub is, for the devices behind it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hub {
-    pub ports: u8,
-    pub multi: bool,
-    /// How long the translator thinks, 0 to 3.
-    pub think_time: u8,
-}
 
 /// `struct xhci_slot_ctx`.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -230,15 +200,6 @@ impl Endpoint {
     pub fn dequeue(&self) -> u64 {
         (u64::from(self.0[2]) | u64::from(self.0[3]) << 32) & !0xe
     }
-}
-
-/// What a SuperSpeed endpoint says beyond its descriptor
-/// (`struct usb_ss_ep_comp_descriptor`).
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub struct Companion {
-    /// Packets in a burst, less one.
-    pub max_burst: u8,
-    pub bytes_per_interval: u16,
 }
 
 /// How often the controller asks an endpoint, as a power of two of 125 µs

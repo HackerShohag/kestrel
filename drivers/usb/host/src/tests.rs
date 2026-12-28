@@ -8,6 +8,7 @@ mod context;
 mod ctrl;
 mod device;
 pub mod fake;
+mod host;
 mod hub;
 mod regs;
 mod ring;

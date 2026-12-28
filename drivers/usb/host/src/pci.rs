@@ -19,6 +19,7 @@ use kernel::sync::aref::ARef;
 use kernel::time::Delta;
 
 use crate::ctrl::{Ctrl, wait_at};
+use crate::host::Host;
 use crate::regs::{Registers, capability, op, status};
 
 struct Handler(Arc<Ctrl>);
@@ -35,7 +36,7 @@ impl irq::Handler for Handler {
 
 /// What the driver keeps for a bound function.
 pub struct Xhci<'bound> {
-    ctrl: Arc<Ctrl>,
+    host: Arc<Host>,
     _irq: irq::Registration<'bound, Handler>,
     _vectors: pci::IrqVectorRegistration<'bound>,
 }
@@ -65,11 +66,11 @@ impl pci::Driver for XhciDriver {
 
     /// `xhci_shutdown`.
     fn shutdown<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Xhci<'bound>>) {
-        this.ctrl.stop();
+        this.host.stop();
     }
 
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Xhci<'bound>>) {
-        this.ctrl.stop();
+        this.host.stop();
     }
 }
 
@@ -115,8 +116,9 @@ fn probe<'bound>(pdev: &'bound pci::Device<Core<'_>>) -> Result<Xhci<'bound>> {
         layout.ports,
         layout.slots
     );
+    let host = Host::register(ctrl.clone()).inspect_err(|_| ctrl.stop())?;
     Ok(Xhci {
-        ctrl,
+        host,
         _irq: irq,
         _vectors: vectors,
     })

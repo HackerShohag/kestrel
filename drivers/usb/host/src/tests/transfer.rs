@@ -149,7 +149,8 @@ impl Setup {
     fn submit(&self, name: u32, trbs: &[Trb]) -> u64 {
         let ended = self.ended.clone();
         let done = Box::new(move |outcome| ended.lock().push((name, outcome)));
-        self.pipe.submit(trbs, done).unwrap()
+        self.pipe.submit(name.into(), trbs, done).unwrap();
+        name.into()
     }
 
     /// Start one that reads `length` bytes to `DATA`.
@@ -401,7 +402,7 @@ fn memory_is_given_back_only_when_the_controller_is_done() {
     assert_eq!(setup.bound.fake.state.lock().command & 1, 0);
     let refused = setup
         .pipe
-        .submit(&[Trb::new(kind::NORMAL)], Box::new(|_| panic!()));
+        .submit(9, &[Trb::new(kind::NORMAL)], Box::new(|_| panic!()));
     assert_eq!(refused, Err(ESHUTDOWN));
 }
 
@@ -415,7 +416,7 @@ fn an_endpoint_that_is_closed_ends_everything() {
     assert_eq!(setup.ended(), [(1, gone), (2, gone)]);
     let refused = setup
         .pipe
-        .submit(&[Trb::new(kind::NORMAL)], Box::new(|_| panic!()));
+        .submit(9, &[Trb::new(kind::NORMAL)], Box::new(|_| panic!()));
     assert_eq!(refused, Err(ESHUTDOWN));
 }
 
@@ -462,14 +463,14 @@ fn a_transfer_may_be_started_when_another_ends() {
         let again = normal(&[(DATA + 0x2_0000, 512)], true, 512, 0x100).unwrap();
         let done = Box::new(move |_| {
             let done = Box::new(move |outcome| ended.lock().push((2, outcome)));
-            pipe.submit(&again, done).unwrap();
+            pipe.submit(2, &again, done).unwrap();
         });
         let first = normal(&[(DATA + 0x1_0000, 512)], true, 512, 0x100).unwrap();
-        let id = setup.pipe.submit(&first, done).unwrap();
+        setup.pipe.submit(1, &first, done).unwrap();
         let (address, _) = setup.next().unwrap();
         setup.doorbells();
         if give_up {
-            setup.pipe.cancel(id, ETIMEDOUT).unwrap();
+            setup.pipe.cancel(1, ETIMEDOUT).unwrap();
         } else {
             setup.ends(address, Code::STALL, 0);
         }

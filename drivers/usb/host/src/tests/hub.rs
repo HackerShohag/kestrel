@@ -9,6 +9,7 @@ use std::sync::Arc;
 use kernel::error::code::{EINVAL, ENODEV};
 use kernel::sync::SpinLock;
 use kernel::usb::ch9::Speed;
+use kernel::usb::hcd::change;
 
 use super::fake::{Bound, PORTS, Quirks, controller};
 use crate::ctrl::Listener;
@@ -76,7 +77,7 @@ fn a_reset_tells_how_fast_a_device_is() {
     let status = ports.status(2).unwrap();
     assert_eq!(status.device, Some(Speed::Full), "as far as it knows");
     assert!(status.powered && !status.enabled && !status.resetting);
-    assert_eq!(status.changes, port::CONNECT_CHANGE);
+    assert_eq!(status.changes, change::CONNECTION);
     ports.acknowledge(2, status.changes).unwrap();
     assert_eq!(ports.status(2).unwrap().changes, 0);
 
@@ -90,7 +91,7 @@ fn a_reset_tells_how_fast_a_device_is() {
     let status = ports.status(2).unwrap();
     assert_eq!(status.device, Some(Speed::High));
     assert!(status.enabled && !status.resetting);
-    assert_eq!(status.changes, port::RESET_CHANGE);
+    assert_eq!(status.changes, change::RESET);
 
     for (kind, speed) in [(1, Speed::Full), (2, Speed::Low), (7, Speed::Unknown)] {
         bound.fake.plug(1, kind);
@@ -110,20 +111,18 @@ fn a_change_leaves_the_rest_of_the_port_alone() {
     let (bound, ports, heard) = ports();
     bound.fake.plug(1, 3);
     ports.reset(1, false).unwrap();
-    let both = port::CONNECT_CHANGE | port::RESET_CHANGE;
+    let both = change::CONNECTION | change::RESET;
     assert_eq!(ports.status(1).unwrap().changes, both);
     // Only what was seen, and no port is disabled by it.
-    ports
-        .acknowledge(1, port::RESET_CHANGE | port::ENABLED)
-        .unwrap();
+    ports.acknowledge(1, change::RESET).unwrap();
     let status = ports.status(1).unwrap();
-    assert_eq!(status.changes, port::CONNECT_CHANGE);
+    assert_eq!(status.changes, change::CONNECTION);
     assert!(status.enabled && status.powered);
     // No event while something waits; the next one after that.
     heard.take();
     bound.fake.unplug(1);
     assert_eq!(heard.take(), []);
-    ports.acknowledge(1, port::CONNECT_CHANGE).unwrap();
+    ports.acknowledge(1, change::CONNECTION).unwrap();
     bound.fake.plug(1, 3);
     assert_eq!(heard.take(), [1]);
 
