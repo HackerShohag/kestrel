@@ -40,6 +40,7 @@
 
 use alloc::string::String;
 use core::fmt::{self, Write};
+use core::mem::ManuallyDrop;
 use core::panic::PanicInfo;
 use core::str;
 
@@ -447,11 +448,14 @@ fn run_in_gate<R>(
         shielded: false,
         previous: core::ptr::null_mut(),
     };
-    let mut result = None;
-    let mut action = Some(action);
+    // Dropped by nobody if the call is abandoned: it may have been stopped
+    // while it took its action or left its result, which are half there
+    // then.
+    let mut result = ManuallyDrop::new(None);
+    let mut action = ManuallyDrop::new(Some(action));
     let mut body = || {
         if let Some(action) = action.take() {
-            result = Some(match heap {
+            *result = Some(match heap {
                 Some(heap) => heap.run(action),
                 None => action(),
             });
@@ -461,7 +465,8 @@ fn run_in_gate<R>(
     let Some(state) = task::enter_gate(&raw mut gate) else {
         // No task yet: nothing to come back to, a panic is simply fatal.
         body();
-        return result.ok_or_else(|| Fault::new("the action did not run"));
+        return ManuallyDrop::into_inner(result)
+            .ok_or_else(|| Fault::new("the action did not run"));
     };
     gate.previous = state.previous();
     if let Some(abort) = &gate.abort {
@@ -489,7 +494,7 @@ fn run_in_gate<R>(
             gate.report.as_ref().map_or("unknown fault", Report::as_str),
         ));
     }
-    result.ok_or_else(|| Fault::new("the action did not run"))
+    ManuallyDrop::into_inner(result).ok_or_else(|| Fault::new("the action did not run"))
 }
 
 /// Called by the panic handler: if the panicking task is inside a

@@ -317,6 +317,80 @@ pub fn a_stop_as_a_call_begins_or_ends() -> Result<(), String> {
     Ok(())
 }
 
+/// Values that were dropped without being whole.
+static TORN: AtomicUsize = AtomicUsize::new(0);
+
+/// The only field of [`Bulky`] with values to spare, so an `Option` of it
+/// is told from `None` by this one, which is the first to be written.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Here {
+    Yes = 1,
+}
+
+/// A value that takes a while to move.
+#[repr(C)]
+struct Bulky {
+    here: Here,
+    rest: [u64; 511],
+}
+
+impl Bulky {
+    fn new() -> Self {
+        Self {
+            here: Here::Yes,
+            rest: [0x5EED; 511],
+        }
+    }
+}
+
+impl Drop for Bulky {
+    fn drop(&mut self) {
+        if self.here as u8 != 1 || self.rest.iter().any(|&word| word != 0x5EED) {
+            TORN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A stop while a call takes what it was given or leaves its result: what is
+/// half there then must not be dropped as if it were whole.
+pub fn a_stop_while_a_call_hands_over_values() -> Result<(), String> {
+    for turn in 0..500u64 {
+        let token = AbortToken::new();
+        let stopper = token.clone();
+        let inside = Arc::new(AtomicBool::new(false));
+        let ready = inside.clone();
+        let task = kestrel_sched::spawn("stopper", move || {
+            while !ready.load(Ordering::Acquire) {
+                kestrel_core::task::yield_now();
+            }
+            let start = time::now();
+            while time::now() - start < Duration::from_nanos(turn * 137 % 50_000) {
+                core::hint::spin_loop();
+            }
+            stopper.abort();
+        })
+        .ok_or("out of memory")?;
+        let outcome: Result<(), _> = catch_abortable(&token, move || {
+            inside.store(true, Ordering::Release);
+            loop {
+                let given = Bulky::new();
+                let _ = catch(move || given);
+            }
+        });
+        task.join();
+        check!(outcome.is_err(), "turn {}: the call went on", turn);
+        let torn = TORN.load(Ordering::Relaxed);
+        check!(
+            torn == 0,
+            "turn {}: {} half-written values dropped",
+            turn,
+            torn
+        );
+    }
+    Ok(())
+}
+
 /// A stop at any moment of looking at values, one inside the other. What
 /// the stopped call was looking at has to be let go: a pin that is lost
 /// keeps its value for ever.

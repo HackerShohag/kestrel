@@ -154,6 +154,10 @@ const TESTS: &[(&str, Test)] = &[
         isolation::a_stop_as_a_call_begins_or_ends,
     ),
     (
+        "recovery: a stop while a call hands over values",
+        isolation::a_stop_while_a_call_hands_over_values,
+    ),
+    (
         "recovery: a stop while looking at values",
         isolation::a_stop_while_looking_at_values,
     ),
