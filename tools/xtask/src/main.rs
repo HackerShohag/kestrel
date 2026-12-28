@@ -748,6 +748,10 @@ const VIRTIO_RNG: &str = "virtio-rng-pci,disable-legacy=on,iommu_platform=on";
 /// only and behind the IOMMU, as the entropy device.
 const VIRTIO_BLK: &str = "virtio-blk-pci,drive=vd0,disable-legacy=on,iommu_platform=on";
 
+/// The NVMe disk both QEMU machines get, on the drive `nvme0`. It is behind
+/// the IOMMU as every PCI device that is not virtio.
+const NVME: &str = "nvme,drive=nvme0,serial=kestrel";
+
 /// The network card both QEMU machines get, on QEMU's user network
 /// (`net0`, a NAT in which the host is 10.0.2.2): modern only and behind
 /// the IOMMU, without the firmware's boot ROM (UEFI would otherwise load
@@ -843,7 +847,17 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
             "-drive",
             &format!("if=none,id=vd0,format=raw,file={}", vd.display()),
         ])
-        .args(["-device", &virtio(options, VIRTIO_BLK)])
+        .args(["-device", &virtio(options, VIRTIO_BLK)]);
+    // An NVMe disk with the same contents.
+    let nvme = workspace_root().join(format!("target/nvme-{}.img", options.arch.dir()));
+    let busybox = busybox::built(&workspace_root(), options.arch)?;
+    disk::write(&nvme, busybox.as_ref())?;
+    command
+        .args([
+            "-drive",
+            &format!("if=none,id=nvme0,format=raw,file={}", nvme.display()),
+        ])
+        .args(["-device", NVME])
         .args(["-netdev", "user,id=net0"])
         .args(["-device", &virtio(options, VIRTIO_NET)]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
