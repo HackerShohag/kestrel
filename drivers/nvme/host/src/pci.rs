@@ -14,6 +14,7 @@
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::device::{self, Bound, Core};
 use kernel::dma::{BufferPool, Device as _, DmaDevice, DmaMask};
@@ -153,6 +154,8 @@ pub struct Nvme<'bound> {
     rescan: Arc<Work>,
     ctrl: Arc<Ctrl>,
     registers: Arc<Registers>,
+    /// The controller was shut down.
+    down: AtomicBool,
     // The handlers go before the queues they look at.
     _irqs: Vec<irq::Registration<'bound, Handler>>,
     _instance: Instance,
@@ -181,6 +184,14 @@ impl pci::Driver for NvmeDriver {
         kernel::init::pin_init_from_fn(move || probe(pdev))
     }
 
+    /// `nvme_shutdown`: a disk that is not told first may take long to
+    /// start the next time, and counts it as an unsafe shutdown.
+    fn shutdown<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Nvme<'bound>>) {
+        this.ctrl.admin.stop_listening();
+        this.rescan.disable_sync();
+        this.disable();
+    }
+
     /// `nvme_remove`.
     fn unbind<'bound>(_pdev: &'bound pci::Device<Core<'_>>, this: Pin<&Nvme<'bound>>) {
         this.ctrl.admin.stop_listening();
@@ -194,6 +205,9 @@ impl pci::Driver for NvmeDriver {
 impl Nvme<'_> {
     /// `nvme_dev_disable`, for good.
     fn disable(&self) {
+        if self.down.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let admin = &self.ctrl.admin;
         // The controller ends the commands of a queue it deletes.
         for opcode in [admin_op::DELETE_SQ, admin_op::DELETE_CQ] {
@@ -380,6 +394,7 @@ fn probe<'bound>(pdev: &'bound pci::Device<Core<'_>>) -> Result<Nvme<'bound>> {
         rescan,
         ctrl,
         registers,
+        down: AtomicBool::new(false),
         _irqs: vectors.irqs,
         _instance: instance,
     };

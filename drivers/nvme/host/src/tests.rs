@@ -1104,6 +1104,29 @@ fn the_controller_is_shut_down_when_unbound() {
 }
 
 #[test]
+fn the_controller_is_shut_down_when_the_machine_is() {
+    let _serial = start();
+    let fake = controller(Layout::default());
+    let kept = disk("nvme0n1");
+    pci::BUS.shutdown();
+    {
+        let state = fake.0.state.lock();
+        assert_eq!(state.submissions.len(), 1, "only the admin queue is left");
+        assert_eq!(state.csts >> 2 & 3, 2, "it was told to shut down");
+    }
+    // Still there, but of no more use.
+    assert!(listed("nvme0n1"));
+    assert!(kept.read(0, 1).is_err());
+    // Once is enough, and unbinding does not begin again.
+    fake.0.state.lock().csts = 0;
+    pci::BUS.shutdown();
+    let inner = fake.0.clone();
+    drop(fake);
+    assert_eq!(inner.state.lock().csts, 0);
+    assert!(!listed("nvme0n1"));
+}
+
+#[test]
 fn a_controller_that_is_gone_is_not_used() {
     let _serial = start();
     // The registers of a function that fell off the bus read as ones.
