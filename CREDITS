@@ -317,6 +317,14 @@ D: drivers/hid/usbhid/src/usbkbd.rs and usbmouse.rs are translated from
 D: Linux 7.3.5's drivers/hid/usbhid/usbkbd.c and usbmouse.c
 D: (GPL-2.0-or-later). Copyright (c) 1999-2001 Vojtech Pavlik.
 
+N: Matthew Dharm, Alan Stern and the other authors of Linux's USB storage driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/storage
+D: drivers/usb/storage/src/lib.rs is translated in part from Linux 7.3.5's
+D: drivers/usb/storage/transport.c, usb.c and scsiglue.c
+D: (GPL-2.0-or-later). (c) 1999-2002 Matthew Dharm; (c) 2000 David L.
+D: Brown, Jr.; (c) 2000 Stephen J. Gowdy; (c) 2002 Alan Stern; (c) 1999
+D: Michael Gee.
+
 N: Greg Kroah-Hartman, Alan Stern and the other authors of Linux's USB core
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/core
 D: rust/kernel/src/usb/config.rs is translated in part from Linux 7.3.5's

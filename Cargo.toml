@@ -17,6 +17,7 @@ members = [
     "drivers/usb/dwc3",
     "drivers/usb/gadget",
     "drivers/usb/host",
+    "drivers/usb/storage",
     "drivers/hid/usbhid",
     "drivers/input",
     "drivers/mfd",
@@ -87,6 +88,7 @@ kestrel-rtc = { path = "drivers/rtc" }
 kestrel-pstore = { path = "fs/pstore" }
 kestrel-i2c = { path = "drivers/i2c" }
 kestrel-ufs = { path = "drivers/ufs" }
+kestrel-usb-storage = { path = "drivers/usb/storage" }
 kestrel-usbhid = { path = "drivers/hid/usbhid" }
 kestrel-dwc3 = { path = "drivers/usb/dwc3" }
 kestrel-usb-gadget = { path = "drivers/usb/gadget" }

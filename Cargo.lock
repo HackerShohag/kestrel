@@ -437,6 +437,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-usb-storage"
+version = "0.1.0"
+dependencies = [
+ "kestrel-blk",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "kestrel-usbhid"
 version = "0.1.0"
 dependencies = [
