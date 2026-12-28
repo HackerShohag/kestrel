@@ -114,6 +114,22 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - On a wall charger the OnePlus 6 takes up to 1500 mA instead of 500 mA, Linux's limit, while the battery is charged; the battery still gets 500 mA at most. All other USB ports stay at the boot loader's 500 mA, also a computer's charging port and, unlike in Linux, a source that is not known. The limit goes back within 5 s when the cable goes or changes, and at a restart.
 - Tried on the phone with OnePlus's own charger: the limit goes up and comes back. The charger chip settled at 750 mA by itself. The battery was full and took nothing, so how much faster it charges is not measured yet. Without a cable the idle phone draws about 470 mA from the battery, which is why a computer's port leaves so little for it.
 
+#### 2026-12-28: milestone 5.21, NVMe disks
+
+- NVMe disks on PCI Express work, as `/dev/nvme0n1` and so on: a driver translated in part from Linux 7.3.5's (`drivers/nvme/host`), with one queue per CPU, scatter gather lists and page lists, shadow doorbells and transfers straight into a program's memory. Kestrel boots from such a disk with `root=/dev/nvme0n1`. Tried in QEMU only, not on a real disk yet.
+- The driver runs in a supervised domain, like the virtio drivers. The self-test makes it fail at each point where it touches the kernel or its device. Before a driver is started again, its PCI function is reset if it can be (Linux's function-level reset).
+- `cargo xtask difftrace` compares the driver with Linux's as well: what both ask of the disk and how they set it up is the same, apart from a few queries that only Linux makes. `cargo xtask bench` measures it.
+- PCI functions can share a legacy interrupt pin.
+- Drivers are told when the machine goes down (`pci::Driver::shutdown`), so that a disk can write back what it holds.
+- Fixed, all found by making the new driver fail everywhere:
+  - The timer of a driver that was stopped in its sleep stayed armed, with its record in memory that was gone. The kernel stopped when it ran out.
+  - A driver stopped at the moment a call into it began or returned could leave a half-written value, which the kernel then took for a whole one and followed.
+  - Each driver stopped while it waited for its device cost the kernel a stack of 64 KiB for good. A task's stack is now given back as soon as the task has finished.
+  - A driver that was unbound on purpose could count as one that had crashed.
+- Every fault of the full sweeps over the disk, NVMe and network drivers was recovered: 2513 on x86 and 2306 on AArch64.
+- Speed in QEMU against Linux 7.3.5 (x86 with KVM, release build, direct I/O; two benchmark runs, each the best of three; they vary a lot): reads of 4 KiB 1.09 times Linux's speed, writes of 4 KiB 1.12 to 1.14, writes of 1 MiB 0.91 to 1.14, reads of 1 MiB 0.78 to 0.88. Why Linux is ahead in the last is not known; asking for 128 KiB at a time, as it does, makes no difference.
+- Phone (on slot a): the self-test passes, 198 checks. QEMU: `make test` passes on both architectures.
+
 #### 2026-12-28: milestone 5.20, the phone's battery and charger
 
 - The OnePlus 6 charges while Kestrel runs. The boot loader leaves the charging current at 0 mA; the battery now gets up to 500 mA while Kestrel finds it safe: every 5 s it looks at the fuel gauge, and stops the current unless the battery is between 10 and 45 °C, its voltage is sane, and gauge and charger report no trouble. The charging voltage (4350 mV) and the limit for the USB port (500 mA) stay as the boot loader set them. The charger's own temperature protection cannot be relied on: it is on, but always sees 25 °C.
