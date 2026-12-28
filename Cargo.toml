@@ -28,6 +28,7 @@ members = [
     "drivers/soc/qcom",
     "drivers/spmi",
     "drivers/thermal/qcom",
+    "drivers/power/supply",
     "drivers/tty/serial",
     "drivers/video/fbdev",
     "drivers/block",
@@ -92,6 +93,7 @@ kestrel-qcom-pmdomain = { path = "drivers/pmdomain/qcom" }
 kestrel-qcom-pinctrl = { path = "drivers/pinctrl/qcom" }
 kestrel-nvmem = { path = "drivers/nvmem" }
 kestrel-qcom-phy = { path = "drivers/phy/qualcomm" }
+kestrel-power-supply = { path = "drivers/power/supply" }
 kestrel-qcom-thermal = { path = "drivers/thermal/qcom" }
 kestrel-cpufreq = { path = "drivers/cpufreq" }
 kestrel-regulator = { path = "drivers/regulator" }

@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+//! Host tests of the fuel gauge and charger drivers, on simulated chips
+//! that count what is written to them, which has to stay nothing.
+
+use std::boxed::Box;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use kernel::device::Core;
+use kernel::i2c::{
+    AdapterRegistration, Algorithm, I2C_FUNC_I2C, I2C_FUNC_SMBUS_EMUL, I2C_M_RD, I2cMsg,
+};
+use kernel::of;
+use kernel::platform::{self, Adapter, Bus};
+use kernel::prelude::*;
+use kernel::spmi::{self, ControllerOps};
+use kernel::sysfs;
+use kernel::testing::FdtBuilder;
+
+/// Held by each test: the buses and the supplies are global.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A gauge: 16-bit registers by address, and the flag register's reads.
+#[derive(Default)]
+struct GaugeChip {
+    registers: BTreeMap<u8, u16>,
+    flag_reads: usize,
+    writes: usize,
+    /// How often it is busy before it answers.
+    busy: usize,
+    gone: bool,
+}
+
+struct GaugeBus(Mutex<GaugeChip>);
+
+impl Algorithm for GaugeBus {
+    fn xfer(&self, msgs: &mut [I2cMsg<'_>]) -> Result<usize> {
+        let mut chip = self.0.lock().unwrap();
+        if chip.gone {
+            return Err(ENXIO);
+        }
+        if chip.busy > 0 {
+            chip.busy -= 1;
+            return Err(EBUSY);
+        }
+        let mut register = None;
+        for msg in msgs.iter_mut() {
+            assert_eq!(msg.addr, 0x55);
+            if msg.flags & I2C_M_RD == 0 {
+                // One byte says which register is read next; more would
+                // change the register.
+                chip.writes += usize::from(msg.data().len() != 1);
+                register = msg.data().first().copied();
+                continue;
+            }
+            let at = register.expect("a read without an address");
+            chip.flag_reads += usize::from(at == 0x06);
+            let word = chip.registers.get(&at).copied().expect("unknown register");
+            assert_eq!(msg.data().len(), 2);
+            msg.data_mut().copy_from_slice(&word.to_le_bytes());
+        }
+        // An address alone, without a read, is a write too.
+        chip.writes += usize::from(msgs.last().is_none_or(|msg| msg.flags & I2C_M_RD == 0));
+        Ok(msgs.len())
+    }
+
+    fn functionality(&self) -> u32 {
+        I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL
+    }
+}
+
+/// PMICs whose registers are memory.
+#[derive(Default)]
+struct Pmic {
+    registers: Mutex<BTreeMap<(u8, u16), u8>>,
+    writes: Mutex<usize>,
+}
+
+impl Pmic {
+    fn set(&self, register: u16, value: u8) {
+        self.registers
+            .lock()
+            .unwrap()
+            .insert((2, 0x1000 + register), value);
+    }
+}
+
+impl ControllerOps for Pmic {
+    fn read_cmd(&self, _opcode: u8, sid: u8, addr: u16, buf: &mut [u8]) -> Result {
+        let registers = self.registers.lock().unwrap();
+        for (at, byte) in buf.iter_mut().enumerate() {
+            *byte = *registers.get(&(sid, addr + at as u16)).unwrap_or(&0);
+        }
+        Ok(())
+    }
+
+    fn write_cmd(&self, _opcode: u8, _sid: u8, _addr: u16, _buf: &[u8]) -> Result {
+        *self.writes.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+static GAUGE: Mutex<Option<Arc<GaugeBus>>> = Mutex::new(None);
+static PMIC: Mutex<Option<Arc<Pmic>>> = Mutex::new(None);
+
+struct I2cController;
+struct SpmiController;
+
+kernel::of_device_table!(I2C_TABLE, (), [(of::DeviceId::new(c"test,gauge-bus"), ())]);
+kernel::of_device_table!(
+    SPMI_TABLE,
+    (),
+    [(of::DeviceId::new(c"test,charger-spmi"), ())]
+);
+
+impl platform::Driver for I2cController {
+    type IdInfo = ();
+    type Data<'bound> = AdapterRegistration;
+    const OF_ID_TABLE: Option<of::IdTable<()>> = Some(&I2C_TABLE);
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<AdapterRegistration, Error> + 'bound {
+        let bus = GAUGE.lock().unwrap().clone().ok_or(ENODEV)?;
+        AdapterRegistration::add(pdev.as_ref(), c"gauge test bus", bus)
+    }
+}
+
+impl platform::Driver for SpmiController {
+    type IdInfo = ();
+    type Data<'bound> = spmi::Registration;
+    const OF_ID_TABLE: Option<of::IdTable<()>> = Some(&SPMI_TABLE);
+
+    fn probe<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        _info: Option<&'bound ()>,
+    ) -> impl PinInit<spmi::Registration, Error> + 'bound {
+        let pmic = PMIC.lock().unwrap().clone().ok_or(ENODEV)?;
+        spmi::Registration::add(pdev, pmic)
+    }
+}
+
+static I2C_CONTROLLER: Adapter<I2cController> = Adapter::new("test-gauge-bus");
+static SPMI_CONTROLLER: Adapter<SpmiController> = Adapter::new("test-charger-spmi");
+
+fn begin() -> FdtBuilder {
+    let mut tree = FdtBuilder::new();
+    tree.begin("");
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[1]);
+    tree
+}
+
+fn new_bus() -> &'static Bus {
+    Box::leak(Box::new(Bus::new()))
+}
+
+/// A machine with `chip` on its bus, and the gauge's driver.
+fn with_gauge(chip: GaugeChip) -> (&'static Bus, Arc<GaugeBus>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::bq27xxx_battery::THIS_MODULE.init());
+    let gauge = Arc::new(GaugeBus(Mutex::new(chip)));
+    *GAUGE.lock().unwrap() = Some(gauge.clone());
+    let mut tree = begin();
+    // The phone's nodes: the battery's lowest voltage is what makes Linux
+    // write to the gauge.
+    tree.begin("battery");
+    tree.strings("compatible", &["simple-battery"]);
+    tree.cells("charge-full-design-microamp-hours", &[3_300_000]);
+    tree.cells("voltage-min-design-microvolt", &[3_400_000]);
+    tree.cells("phandle", &[1]);
+    tree.end();
+    tree.begin("i2c@a88000");
+    tree.strings("compatible", &["test,gauge-bus"]);
+    tree.cells("reg", &[0xa88000, 0x4000]);
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[0]);
+    tree.begin("bq27441-battery@55");
+    tree.strings("compatible", &["ti,bq27411"]);
+    tree.cells("reg", &[0x55]);
+    tree.cells("monitored-battery", &[1]);
+    tree.end();
+    tree.end();
+    tree.end();
+    let platform = new_bus();
+    platform.register(&I2C_CONTROLLER);
+    platform.populate(tree.finish());
+    (platform, gauge)
+}
+
+fn battery(name: &str) -> Result<String> {
+    sysfs::read(&format!("class/power_supply/bq27411-0/{name}"))
+}
+
+fn charger(name: &str) -> String {
+    sysfs::read(&format!("class/power_supply/pmi8998-charger/{name}")).unwrap()
+}
+
+/// A battery that empties: 3.85 V, 24.5 degrees, 71 %, 350 mA out.
+fn discharging() -> GaugeChip {
+    GaugeChip {
+        registers: BTreeMap::from([
+            (0x02, 2976),
+            (0x04, 3850),
+            (0x06, 0),
+            (0x08, 1700),
+            (0x0e, 2440),
+            (0x10, -350i16 as u16),
+            (0x1c, 71),
+            (0x3c, 3240),
+        ]),
+        ..GaugeChip::default()
+    }
+}
+
+#[test]
+fn the_gauge_reads_as_in_linux_and_is_never_written() {
+    let _serial = serial();
+    let (platform, gauge) = with_gauge(discharging());
+    for (name, text) in [
+        ("type", "Battery\n"),
+        ("status", "Discharging\n"),
+        ("present", "1\n"),
+        ("voltage_now", "3850000\n"),
+        ("current_now", "-350000\n"),
+        ("capacity", "71\n"),
+        ("capacity_level", "Normal\n"),
+        ("temp", "245\n"),
+        ("technology", "Li-ion\n"),
+        ("charge_now", "1700000\n"),
+        ("charge_full", "2440000\n"),
+        ("charge_full_design", "3240000\n"),
+        ("health", "Good\n"),
+        ("manufacturer", "Texas Instruments\n"),
+    ] {
+        assert_eq!(battery(name).unwrap(), text, "{name}");
+    }
+
+    // The current's sign says which way the charge goes.
+    for (current, status) in [(120, "Charging\n"), (0, "Not charging\n")] {
+        gauge.0.lock().unwrap().registers.insert(0x10, current);
+        assert_eq!(battery("status").unwrap(), status);
+    }
+    gauge.0.lock().unwrap().registers.insert(0x06, 1 << 9);
+    assert_eq!(battery("status").unwrap(), "Full\n");
+
+    // A busy bus is asked three times.
+    gauge.0.lock().unwrap().busy = 2;
+    assert_eq!(battery("voltage_now").unwrap(), "3850000\n");
+    gauge.0.lock().unwrap().busy = 3;
+    assert_eq!(battery("voltage_now"), Err(EBUSY));
+
+    assert_eq!(gauge.0.lock().unwrap().writes, 0);
+    assert!(platform.unbind(c"a88000.i2c"));
+    assert!(battery("type").is_err());
+}
+
+#[test]
+fn the_gauges_flags_are_cached_and_say_how_the_battery_is() {
+    let _serial = serial();
+    for (flags, health, level) in [
+        (1 << 1, "Dead\n", "Critical\n"),
+        (1 << 2, "Dead\n", "Low\n"),
+        (1 << 9, "Good\n", "Full\n"),
+        (1 << 14, "Cold\n", "Normal\n"),
+        (1 << 15, "Overheat\n", "Normal\n"),
+    ] {
+        let mut chip = discharging();
+        chip.registers.insert(0x06, flags);
+        let (platform, gauge) = with_gauge(chip);
+        assert_eq!(battery("health").unwrap(), health);
+        assert_eq!(battery("capacity_level").unwrap(), level);
+        assert_eq!(battery("capacity").unwrap(), "71\n");
+        // Once, when the driver started.
+        assert_eq!(gauge.0.lock().unwrap().flag_reads, 1);
+        assert!(platform.unbind(c"a88000.i2c"));
+    }
+}
+
+#[test]
+fn a_gauge_that_does_not_answer_is_not_present() {
+    let _serial = serial();
+    let (platform, _gauge) = with_gauge(GaugeChip {
+        gone: true,
+        ..GaugeChip::default()
+    });
+    assert_eq!(battery("present").unwrap(), "0\n");
+    assert_eq!(battery("capacity"), Err(ENXIO));
+    assert!(platform.unbind(c"a88000.i2c"));
+}
+
+#[test]
+fn the_charger_is_watched_and_never_written() {
+    let _serial = serial();
+    let pmic = Arc::new(Pmic::default());
+    *PMIC.lock().unwrap() = Some(pmic.clone());
+    let mut tree = begin();
+    tree.begin("spmi@c440000");
+    tree.strings("compatible", &["test,charger-spmi"]);
+    tree.cells("#address-cells", &[2]);
+    tree.cells("#size-cells", &[0]);
+    tree.begin("pmic@2");
+    tree.strings("compatible", &["qcom,pmi8998", "qcom,spmi-pmic"]);
+    tree.cells("reg", &[2, 0]);
+    tree.cells("#address-cells", &[1]);
+    tree.cells("#size-cells", &[0]);
+    tree.begin("charger@1000");
+    tree.strings("compatible", &["qcom,pmi8998-charger"]);
+    tree.cells("reg", &[0x1000]);
+    tree.end();
+    tree.end();
+    tree.end();
+    tree.end();
+    let bus = new_bus();
+    bus.register(&SPMI_CONTROLLER);
+    bus.populate(tree.finish());
+    kestrel_mfd::qcom_spmi_pmic::THIS_MODULE.init();
+    crate::qcom_smbx::THIS_MODULE.init_on(bus);
+
+    // No cable.
+    assert_eq!(charger("online"), "0\n");
+    assert_eq!(charger("status"), "Discharging\n");
+    assert_eq!(charger("usb_type"), "[Unknown] SDP DCP CDP\n");
+    assert_eq!(charger("model_name"), "pmi8998\n");
+    assert_eq!(charger("manufacturer"), "Qualcomm\n");
+
+    // Either bit alone is no supply: USB chosen but dead, or another
+    // source.
+    for path in [1 << 4, 1 << 0] {
+        pmic.set(0x60b, path);
+        assert_eq!(charger("online"), "0\n");
+    }
+    pmic.set(0x60b, 1 << 4 | 1 << 0);
+    assert_eq!(charger("online"), "1\n");
+    pmic.set(0x607, 20);
+    assert_eq!(charger("current_max"), "500000\n");
+
+    // The kind of port, once it is known.
+    let path = "class/power_supply/pmi8998-charger/usb_type";
+    assert_eq!(sysfs::read(path), Err(EAGAIN));
+    pmic.set(0x307, 1);
+    for (result, kind) in [
+        (1 << 0, "Unknown [SDP] DCP CDP\n"),
+        (1 << 1, "Unknown SDP [DCP] CDP\n"),
+        (1 << 2, "Unknown SDP DCP [CDP]\n"),
+        (1 << 3, "Unknown SDP [DCP] CDP\n"),
+        (1 << 4, "Unknown SDP [DCP] CDP\n"),
+    ] {
+        pmic.set(0x308, result);
+        assert_eq!(charger("usb_type"), kind);
+    }
+
+    for (state, status) in [
+        (0, "Charging\n"),
+        (4, "Charging\n"),
+        (5, "Full\n"),
+        (6, "Full\n"),
+        (7, "Not charging\n"),
+        // The other bits are not the state.
+        (0xf8 | 2, "Charging\n"),
+    ] {
+        pmic.set(0x06, state);
+        assert_eq!(charger("status"), status, "state {state:#x}");
+    }
+    for (bits, health) in [
+        (0, "Good\n"),
+        (1 << 0, "Cold\n"),
+        (1 << 1, "Overheat\n"),
+        (1 << 2, "Cool\n"),
+        (1 << 3, "Warm\n"),
+        (1 << 5 | 1 << 1, "Over voltage\n"),
+    ] {
+        pmic.set(0x07, bits);
+        assert_eq!(charger("health"), health);
+    }
+    // Overvoltage stops the charging whatever the state.
+    assert_eq!(charger("status"), "Not charging\n");
+
+    assert_eq!(
+        *pmic.writes.lock().unwrap(),
+        0,
+        "the charger was written to"
+    );
+}

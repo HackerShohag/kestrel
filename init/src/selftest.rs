@@ -479,6 +479,10 @@ const TESTS: &[(&str, Test)] = &[
     ("i2c: the fuel gauge answers", qup::fuel_gauge_answers),
     ("i2c: the touchscreen runs", qup::touchscreen_runs),
     (
+        "power: the battery and the charger report",
+        power::supplies_report,
+    ),
+    (
         "tty: the debug UART receives what it sends in loopback",
         qup::debug_uart_loops_back,
     ),
@@ -702,6 +706,7 @@ mod memory;
 mod net;
 mod pci;
 mod phy;
+mod power;
 mod qup;
 mod rcu;
 mod rfl;

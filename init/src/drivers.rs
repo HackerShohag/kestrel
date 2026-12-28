@@ -75,6 +75,8 @@ pub fn start() {
     kestrel_input::evbug::init();
     kernel::module::init(kestrel_input::MODULES);
     kernel::module::init(kestrel_rtc::MODULES);
+    // The battery's fuel gauge and the charger.
+    kernel::module::init(kestrel_power_supply::MODULES);
     // Temperature sensors, whose zones the device tree's thermal-zones give.
     kernel::module::init(kestrel_qcom_thermal::MODULES);
     // CPU frequency scaling; its policies cool the thermal zones.
