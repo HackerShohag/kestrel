@@ -127,7 +127,8 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
   - Each driver stopped while it waited for its device cost the kernel a stack of 64 KiB for good. A task's stack is now given back as soon as the task has finished.
   - A driver that was unbound on purpose could count as one that had crashed.
 - Every fault of the full sweeps over the disk, NVMe and network drivers was recovered: 2513 on x86 and 2306 on AArch64.
-- Speed in QEMU against Linux 7.3.5 (x86 with KVM, release build, direct I/O; two benchmark runs, each the best of three; they vary a lot): reads of 4 KiB 1.09 times Linux's speed, writes of 4 KiB 1.12 to 1.14, writes of 1 MiB 0.91 to 1.14, reads of 1 MiB 0.78 to 0.88. Why Linux is ahead in the last is not known; asking for 128 KiB at a time, as it does, makes no difference.
+- Speed in QEMU against Linux 7.3.5 (x86 with KVM, release build, direct I/O; three benchmark runs, each the best of three; they vary a lot): reads of 4 KiB 1.09 times Linux's speed, writes of 4 KiB 1.12 to 1.14, writes of 1 MiB 0.91 to 1.14, reads of 1 MiB 0.59 to 0.88. Why Linux is ahead in the last is not known; asking for 128 KiB at a time, as it does, makes no difference.
+- LTP on x86-64: 964 passed, 74 failed, 300 not applicable, 92.9 %. Since milestone 5.14 `bind06` and `semctl06` pass, `sendto03` fails instead of being skipped (it needs packet sockets' options), and `fork14` ran into its limit of 30 s; it needs about that long on the older kernels too, and passes most of the time.
 - Phone (on slot a): the self-test passes, 198 checks. QEMU: `make test` passes on both architectures.
 
 #### 2026-12-28: milestone 5.20, the phone's battery and charger
