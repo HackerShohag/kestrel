@@ -121,6 +121,8 @@ pub enum IoError {
     NoIommu,
     /// The device lacks what was asked of it (an MSI capability, say).
     Unsupported,
+    /// The driver domain it belonged to has ended.
+    Gone,
 }
 
 /// I/O ports exist on x86 only.

@@ -251,16 +251,14 @@ impl<T: ?Sized> Coherent<T> {
     /// `EINVAL` if they are not all inside it.
     pub fn read_bytes(&self, offset: usize, bytes: &mut [u8]) -> Result {
         self.check(offset, bytes.len())?;
-        self.buffer.read(offset, bytes);
-        Ok(())
+        self.buffer.try_read(offset, bytes)
     }
 
     /// Copy `bytes` into the allocation at byte `offset`. `EINVAL` if they
     /// do not all fit.
     pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result {
         self.check(offset, bytes.len())?;
-        self.buffer.write(offset, bytes);
-        Ok(())
+        self.buffer.try_write(offset, bytes)
     }
 
     fn check(&self, offset: usize, len: usize) -> Result {
@@ -449,8 +447,7 @@ impl<T: AsBytes + FromBytes> Coherent<[T]> {
         }
         let mut bytes = vec![0; size];
         value.write_to(&mut bytes);
-        self.buffer.write(index * size, &bytes);
-        Ok(())
+        self.buffer.try_write(index * size, &bytes)
     }
 
     /// Copy the `T`s from `index` on into `out`; `EINVAL` if they run past
@@ -464,7 +461,7 @@ impl<T: AsBytes + FromBytes> Coherent<[T]> {
             return Err(EINVAL);
         }
         let mut bytes = vec![0; core::mem::size_of_val(out)];
-        self.buffer.read(index * size, &mut bytes);
+        self.buffer.try_read(index * size, &mut bytes)?;
         for (item, chunk) in out.iter_mut().zip(bytes.chunks_exact(size)) {
             *item = T::from_bytes_copy(chunk).expect("an element is the size of T");
         }
@@ -485,8 +482,7 @@ impl<T: AsBytes + FromBytes> Coherent<[T]> {
         for (item, chunk) in data.iter().zip(bytes.chunks_exact_mut(size)) {
             item.write_to(chunk);
         }
-        self.buffer.write(index * size, &bytes);
-        Ok(())
+        self.buffer.try_write(index * size, &bytes)
     }
 }
 
@@ -772,6 +768,16 @@ mod backend {
             self.buffer.write(offset, bytes);
         }
 
+        pub(super) fn try_read(&self, offset: usize, bytes: &mut [u8]) -> Result {
+            point();
+            self.buffer.try_read(offset, bytes).map_err(error)
+        }
+
+        pub(super) fn try_write(&self, offset: usize, bytes: &[u8]) -> Result {
+            point();
+            self.buffer.try_write(offset, bytes).map_err(error)
+        }
+
         pub(super) fn lease(&self) -> Option<kestrel_core::dma::DmaLease> {
             self.buffer.lease()
         }
@@ -854,6 +860,16 @@ mod backend {
 
         pub(super) fn write(&self, offset: usize, bytes: &[u8]) {
             self.memory.bytes.write(offset, bytes);
+        }
+
+        pub(super) fn try_read(&self, offset: usize, bytes: &mut [u8]) -> Result {
+            self.read(offset, bytes);
+            Ok(())
+        }
+
+        pub(super) fn try_write(&self, offset: usize, bytes: &[u8]) -> Result {
+            self.write(offset, bytes);
+            Ok(())
         }
     }
 

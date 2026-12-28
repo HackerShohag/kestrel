@@ -488,6 +488,8 @@ pub fn faults_of(requester: u16) -> Vec<DmaFault> {
 }
 
 /// An address space for devices. Dropping the handle destroys it.
+/// So does the end of the domain that made it, whoever holds the handle
+/// then: it gives [`IoError::Gone`].
 pub struct DmaSpace {
     slot: usize,
     generation: u64,
@@ -611,8 +613,7 @@ impl DmaSpace {
         let pages = len.div_ceil(PAGE_SIZE);
         in_kernel_heap(|| {
             let mut spaces = SPACES.lock();
-            let space = space(&mut spaces, self.slot, self.generation)
-                .expect("this DMA space was destroyed");
+            let space = space(&mut spaces, self.slot, self.generation).ok_or(IoError::Gone)?;
             let mut own = OwnPages(Vec::with_capacity(pages));
             for _ in 0..pages {
                 own.0.push(alloc_page().ok_or(IoError::OutOfMemory)?);
@@ -657,8 +658,7 @@ impl DmaSpace {
         }
         in_kernel_heap(|| {
             let mut spaces = SPACES.lock();
-            let space = space(&mut spaces, self.slot, self.generation)
-                .expect("this DMA space was destroyed");
+            let space = space(&mut spaces, self.slot, self.generation).ok_or(IoError::Gone)?;
             let mapping = Mapping {
                 paddrs: (offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE)).map(|page| pages.paddr(page)),
                 writable,
@@ -740,8 +740,7 @@ impl DmaSpace {
     /// time: attaching it elsewhere moves it.
     pub fn attach(&self, function: &PciFunction) -> Result<(), IoError> {
         let mut spaces = SPACES.lock();
-        let space =
-            space(&mut spaces, self.slot, self.generation).expect("this DMA space was destroyed");
+        let space = space(&mut spaces, self.slot, self.generation).ok_or(IoError::Gone)?;
         let hardware = space.hardware;
         function.attach((self.slot, self.generation), |segment, requester| {
             iommu::attach(hardware, segment, requester)
@@ -756,7 +755,7 @@ impl DmaSpace {
             .get(self.slot)
             .and_then(Option::as_ref)
             .filter(|space| space.generation == self.generation)
-            .expect("this DMA space was destroyed")
+            .ok_or(IoError::Gone)?
             .hardware;
         let mut masters = MASTERS.lock();
         let record = master.record(&mut masters);
@@ -848,6 +847,8 @@ pub(crate) fn revoke(owner: u64) {
     }
 }
 
+const FREED: &str = "this DMA buffer was freed with its space";
+
 impl DmaBuffer {
     /// Where the space's devices find the buffer.
     pub fn io_address(&self) -> u64 {
@@ -864,44 +865,55 @@ impl DmaBuffer {
         false
     }
 
-    /// Run `action` on the memory. Panics if the buffer is gone.
-    fn with_pages<R>(&self, action: impl FnOnce(&Pages) -> R) -> R {
-        self.memory
-            .try_with(|pages| action(pages))
-            .expect("this DMA buffer was freed with its space")
-    }
-
     /// Read `bytes.len()` bytes at `offset`. Panics if they are not all
     /// inside the buffer or the buffer is gone.
     pub fn read(&self, offset: usize, bytes: &mut [u8]) {
-        check_range(offset, bytes.len(), self.len);
-        let len = bytes.len();
-        if len > SMALL {
-            return self.with_pages(|pages| pages.read(offset, bytes));
-        }
-        // `bytes` is touched outside the locked part: it may be in the heap
-        // of a domain that is gone, and that has to be an ordinary fault.
-        let mut small = [0; SMALL];
-        self.memory
-            .try_with_locked(|pages| pages.read(offset, &mut small[..len]))
-            .expect("this DMA buffer was freed with its space");
-        bytes.copy_from_slice(&small[..len]);
+        self.try_read(offset, bytes).expect(FREED);
     }
 
     /// Write `bytes` at `offset`: an aligned number of 2, 4 or 8 bytes all
     /// at once, as the device sees it. Panics if they do not all fit or the
     /// buffer is gone.
     pub fn write(&self, offset: usize, bytes: &[u8]) {
+        self.try_write(offset, bytes).expect(FREED);
+    }
+
+    /// [`read`](DmaBuffer::read) for those who use the buffer of a domain
+    /// that may end at any time: [`IoError::Gone`] if it has.
+    pub fn try_read(&self, offset: usize, bytes: &mut [u8]) -> Result<(), IoError> {
         check_range(offset, bytes.len(), self.len);
         let len = bytes.len();
         if len > SMALL {
-            return self.with_pages(|pages| pages.write(offset, bytes));
+            return self
+                .memory
+                .try_with(|pages| pages.read(offset, bytes))
+                .ok_or(IoError::Gone);
+        }
+        // `bytes` is touched outside the locked part: it may be in the heap
+        // of a domain that is gone, and that has to be an ordinary fault.
+        let mut small = [0; SMALL];
+        self.memory
+            .try_with_locked(|pages| pages.read(offset, &mut small[..len]))
+            .ok_or(IoError::Gone)?;
+        bytes.copy_from_slice(&small[..len]);
+        Ok(())
+    }
+
+    /// [`write`](DmaBuffer::write), or [`IoError::Gone`].
+    pub fn try_write(&self, offset: usize, bytes: &[u8]) -> Result<(), IoError> {
+        check_range(offset, bytes.len(), self.len);
+        let len = bytes.len();
+        if len > SMALL {
+            return self
+                .memory
+                .try_with(|pages| pages.write(offset, bytes))
+                .ok_or(IoError::Gone);
         }
         let mut small = [0; SMALL];
         small[..len].copy_from_slice(bytes);
         self.memory
             .try_with_locked(|pages| pages.write(offset, &small[..len]))
-            .expect("this DMA buffer was freed with its space");
+            .ok_or(IoError::Gone)
     }
 
     /// Keep the memory for reading, whatever happens to the buffer. `None`

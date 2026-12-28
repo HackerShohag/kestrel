@@ -648,6 +648,38 @@ pub fn a_loan_ends_with_its_owner() -> Result<(), String> {
     Ok(())
 }
 
+/// The space a domain made is gone when the domain is, whoever has the handle:
+/// they are told so when they allocate from it, or use a buffer.
+fn dma_ends_with_its_domain() -> Result<(), String> {
+    let error = |error| alloc::format!("{error:?}");
+    let domain = Domain::new("dma-lender");
+    let space = domain
+        .call(DmaSpace::new)
+        .map_err(|error| alloc::format!("{error:?}"))?
+        .map_err(error)?;
+    let buffer = space.allocate(4096, true).map_err(error)?;
+    let mut bytes = [1; 2048];
+    check!(
+        buffer.try_read(0, &mut bytes).is_ok() && bytes == [0; 2048],
+        "a new buffer does not read as zeros"
+    );
+    domain.stop();
+    let gone = Some(kestrel_core::io::IoError::Gone);
+    check!(
+        space.allocate(4096, true).err() == gone,
+        "a space that is gone gives memory"
+    );
+    for len in [4, bytes.len()] {
+        check!(
+            buffer.try_read(0, &mut bytes[..len]).err() == gone
+                && buffer.try_write(0, &bytes[..len]).err() == gone,
+            "{} bytes of a buffer that is gone",
+            len
+        );
+    }
+    Ok(())
+}
+
 pub fn a_dma_lease_outlives_its_space() -> Result<(), String> {
     if !dma::available() {
         kestrel_core::kprintln!("        (not exercised: no IOMMU)");
@@ -699,6 +731,7 @@ pub fn a_dma_lease_outlives_its_space() -> Result<(), String> {
         "the memory changed when the space went"
     );
     drop(lease);
+    dma_ends_with_its_domain()?;
 
     // A buffer used after its space is a fault of the call, not the end of
     // the kernel: small and large copies alike.
