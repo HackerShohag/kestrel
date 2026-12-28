@@ -254,8 +254,16 @@ const HEADER_LINES: usize = 25;
 
 /// Whether `line` states a copyright: `Copyright (C) 2026 ...`, or the
 /// forms some Linux files use, kept as they wrote them, `Copyright 2005
-/// ...` and `Copyright IBM Corp. 2007`, a holder and then the year.
+/// ...` and `Copyright IBM Corp. 2007`, a holder and then the year, or just
+/// `(c) 1999-2002 ...`.
 fn is_copyright_line(line: &str) -> bool {
+    let bare = line.trim_start_matches(|c: char| "/*#; ".contains(c));
+    if bare
+        .strip_prefix("(c) ")
+        .is_some_and(|rest| rest.get(..4).is_some_and(is_year))
+    {
+        return true;
+    }
     line.split_once(COPYRIGHT_MARK).is_some_and(|(_, rest)| {
         rest.starts_with('(')
             || rest.starts_with(|c: char| c.is_ascii_digit())
@@ -445,6 +453,8 @@ mod license_tests {
         assert!(is_copyright_line("// Copyright 2005 Phil Blundell"));
         assert!(is_copyright_line("// Copyright IBM Corp. 2007"));
         assert!(is_copyright_line(" * Copyright Red Hat, Inc. 2014"));
+        assert!(is_copyright_line("// (c) 1999-2002 Matthew Dharm"));
+        assert!(!is_copyright_line("// (c) of 1999"));
         assert!(!is_copyright_line("// Copyright holders are named below."));
         assert!(!is_copyright_line("// No copyright here"));
         assert!(!is_copyright_line("// Copyright holders of 12345 files"));
