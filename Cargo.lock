@@ -459,6 +459,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-xhci"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-rfl",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
 dependencies = [

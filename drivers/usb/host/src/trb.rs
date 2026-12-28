@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Copyright (C) 2008 Intel Corp.
+
+// Translated in part from Linux 7.3.5's drivers/usb/host (GPL-2.0-only), onto
+// kestrel-rfl.
+
+//! Transfer request blocks: 16 bytes that ask the controller for something
+//! or tell what became of it (`union xhci_trb`).
+
+/// The size of one.
+pub const TRB_LEN: usize = 16;
+
+/// The kind of a TRB (`TRB_NORMAL` and so on).
+pub mod kind {
+    pub const NORMAL: u8 = 1;
+    pub const SETUP: u8 = 2;
+    pub const DATA: u8 = 3;
+    pub const STATUS: u8 = 4;
+    pub const LINK: u8 = 6;
+    pub const ENABLE_SLOT: u8 = 9;
+    pub const DISABLE_SLOT: u8 = 10;
+    pub const ADDRESS_DEVICE: u8 = 11;
+    pub const CONFIGURE_ENDPOINT: u8 = 12;
+    pub const EVALUATE_CONTEXT: u8 = 13;
+    pub const RESET_ENDPOINT: u8 = 14;
+    pub const STOP_ENDPOINT: u8 = 15;
+    pub const SET_DEQUEUE: u8 = 16;
+    pub const RESET_DEVICE: u8 = 17;
+    pub const NOOP_COMMAND: u8 = 23;
+    pub const TRANSFER_EVENT: u8 = 32;
+    pub const COMMAND_COMPLETION: u8 = 33;
+    pub const PORT_STATUS: u8 = 34;
+    pub const CONTROLLER_EVENT: u8 = 37;
+}
+
+/// Bits of the control word.
+pub mod flag {
+    /// Whose the TRB is; what it means changes with each round of a ring.
+    pub const CYCLE: u32 = 1 << 0;
+    /// Of a link: the next round begins (`LINK_TOGGLE`).
+    pub const TOGGLE: u32 = 1 << 1;
+    /// An event for a short packet, too (`TRB_ISP`).
+    pub const SHORT_PACKET: u32 = 1 << 2;
+    /// The transfer goes on in the next TRB (`TRB_CHAIN`).
+    pub const CHAIN: u32 = 1 << 4;
+    /// An event when it is done (`TRB_IOC`).
+    pub const COMPLETION: u32 = 1 << 5;
+    /// The data is in the TRB itself (`TRB_IDT`).
+    pub const IMMEDIATE: u32 = 1 << 6;
+    /// Data or status stage from the device (`TRB_DIR_IN`).
+    pub const DIRECTION_IN: u32 = 1 << 16;
+}
+
+/// How a transfer or a command ended (`COMP_SUCCESS` and so on).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Code(pub u8);
+
+impl Code {
+    pub const SUCCESS: Code = Code(1);
+    pub const BABBLE: Code = Code(3);
+    pub const TRANSACTION_ERROR: Code = Code(4);
+    pub const STALL: Code = Code(6);
+    pub const SHORT_PACKET: Code = Code(13);
+    pub const STOPPED: Code = Code(26);
+}
+
+/// A transfer request block.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Trb {
+    /// An address, or up to 8 bytes of data.
+    pub parameter: u64,
+    pub status: u32,
+    pub control: u32,
+}
+
+impl Trb {
+    /// One of kind `kind` with nothing else in it.
+    pub const fn new(kind: u8) -> Trb {
+        Trb {
+            parameter: 0,
+            status: 0,
+            control: (kind as u32) << 10,
+        }
+    }
+
+    /// Its kind (`TRB_FIELD_TO_TYPE`).
+    pub fn kind(&self) -> u8 {
+        (self.control >> 10 & 0x3f) as u8
+    }
+
+    pub fn has(&self, flag: u32) -> bool {
+        self.control & flag != 0
+    }
+
+    /// Of an event: how what it is about ended (`GET_COMP_CODE`).
+    pub fn code(&self) -> Code {
+        Code((self.status >> 24) as u8)
+    }
+
+    /// Of a transfer event: how many bytes were not moved
+    /// (`EVENT_TRB_LEN`).
+    pub fn residue(&self) -> u32 {
+        self.status & 0xff_ffff
+    }
+
+    /// Of an event: the device slot it is about (`TRB_TO_SLOT_ID`).
+    pub fn slot(&self) -> u8 {
+        (self.control >> 24) as u8
+    }
+
+    /// Of a transfer event: the endpoint's identifier, 1 to 31
+    /// (`TRB_TO_EP_ID`).
+    pub fn endpoint(&self) -> u8 {
+        (self.control >> 16 & 0x1f) as u8
+    }
+
+    /// Of a port status event: the port, counted from 1.
+    pub fn port(&self) -> u8 {
+        (self.parameter >> 24) as u8
+    }
+
+    pub fn to_bytes(&self) -> [u8; TRB_LEN] {
+        let mut bytes = [0; TRB_LEN];
+        bytes[..8].copy_from_slice(&self.parameter.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.status.to_le_bytes());
+        bytes[12..].copy_from_slice(&self.control.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; TRB_LEN]) -> Trb {
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        Trb {
+            parameter: u64::from(word(0)) | u64::from(word(4)) << 32,
+            status: word(8),
+            control: word(12),
+        }
+    }
+}

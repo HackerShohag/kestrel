@@ -920,6 +920,20 @@ pub mod fake {
     static NEXT: AtomicU64 = AtomicU64::new(0x10_0000);
     static MADE: AtomicU64 = AtomicU64::new(0);
 
+    /// A device that can do DMA and nothing else, for tests of a part of a
+    /// driver.
+    pub fn device() -> super::DmaDevice {
+        let mut tree = crate::testing::FdtBuilder::new();
+        tree.begin("");
+        tree.cells("iommus", &[1, 0x3]);
+        tree.end();
+        let name = crate::str::CString::try_from_str("dma").expect("a name");
+        let node = crate::device::property::FwNode::root(tree.finish());
+        let inner = crate::device::DeviceInner::new(name, node);
+        let dev = super::device::Device::<super::device::Bound>::from_inner(inner);
+        super::DmaDevice::new(&dev).expect("the node has an IOMMU")
+    }
+
     /// How many allocations have been made so far, for tests of drivers
     /// that keep their buffers.
     pub fn allocations() -> u64 {

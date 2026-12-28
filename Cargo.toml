@@ -16,6 +16,7 @@ members = [
     "drivers/ufs",
     "drivers/usb/dwc3",
     "drivers/usb/gadget",
+    "drivers/usb/host",
     "drivers/input",
     "drivers/mfd",
     "drivers/nvme/host",

@@ -305,6 +305,12 @@ D: drivers/block/src/virtio_blk.rs is translated in part (read, write and
 D: flush on multiple queues) from Linux 7.3.5's drivers/block/virtio_blk.c,
 D: which Rusty Russell wrote at IBM in 2007.
 
+N: Sarah Sharp, Mathias Nyman, Intel and the other authors of Linux's xHCI driver
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/usb/host
+D: drivers/usb/host/src (but for its tests) is translated in part from Linux
+D: 7.3.5's drivers/usb/host/xhci-ring.c and xhci.h (GPL-2.0-only; Copyright
+D: (C) 2008 Intel Corp.).
+
 N: Matthew Wilcox, Keith Busch, Christoph Hellwig, Intel and the other authors of Linux's NVMe driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/nvme/host
 D: drivers/nvme/host/src (but for its tests) is translated in part from Linux
