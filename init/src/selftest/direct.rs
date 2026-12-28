@@ -379,6 +379,91 @@ const SCRIPT: &str = "cd /tmp && head -c 1048576 /bin/busybox > d1 && \
                       dd if=/dev/vda bs=1048064 count=1 skip=67109376 iflag=skip_bytes 2>/dev/null \
                       | cmp - d3 && echo same; rm d1 d2 d3; exit 5";
 
+/// A mapping whose pages are in two tables of the IOMMU's, which each hold
+/// 512: the device reaches the pages at both ends, and none once it is gone.
+pub fn a_mapping_spans_two_tables() -> Result<(), String> {
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    if !dma::available() {
+        return no_iommu();
+    }
+    if !dma::coherent() {
+        return Ok(());
+    }
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    const PAGES: u64 = (dma::MAX_BUFFER / PAGE_SIZE) as u64;
+    const TABLE: u64 = 512 * PAGE;
+    let mut memory = program(PAGES, 0x11)?;
+    let space = DmaSpace::new().map_err(error("a DMA space"))?;
+    let pages = memory
+        .pin(START, dma::MAX_BUFFER, true)
+        .map_err(refused("pinning"))?;
+    // The same pages at one IO address after the other, up to one that has
+    // the border inside.
+    let mut mappings = Vec::new();
+    let across = loop {
+        let mapping = space
+            .map(&pages, 0, dma::MAX_BUFFER, true)
+            .map_err(error("mapping the pages"))?;
+        let first = mapping.io_address();
+        if first / TABLE != (first + dma::MAX_BUFFER as u64 - 1) / TABLE {
+            break mapping;
+        }
+        check!(mappings.len() < 8, "no mapping crosses into another table");
+        mappings.push(mapping);
+    };
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    space
+        .attach(&function)
+        .map_err(error("attaching the device"))?;
+    function
+        .set_bus_master(true)
+        .map_err(error("bus mastering"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    let requester = info.address.requester_id();
+    let _ = dma::faults_of(requester);
+
+    let first = across.io_address();
+    let border = (first / TABLE + 1) * TABLE - first;
+    let places = [0, border - PAGE, border, (PAGES - 1) * PAGE];
+    for (turn, at) in places.into_iter().enumerate() {
+        let byte = 0x40 + turn as u8;
+        memory
+            .write(START + at, &alloc::vec![byte; PAGE_SIZE])
+            .map_err(refused("writing"))?;
+        // To the device and back to the next page of the four.
+        let to = places[(turn + 1) % places.len()];
+        check!(
+            copy(&registers, first + at, edu::BUFFER, PAGE, false)
+                && copy(&registers, edu::BUFFER, first + to, PAGE, true),
+            "the device did not finish copying"
+        );
+        check!(
+            bytes(&mut memory, START + to, PAGE_SIZE)? == alloc::vec![byte; PAGE_SIZE],
+            "page {} did not get to page {}",
+            at / PAGE,
+            to / PAGE
+        );
+    }
+    check!(
+        dma::faults_of(requester).is_empty(),
+        "the device was kept from pages it was given"
+    );
+    drop(across);
+    for at in places {
+        check!(
+            copy(&registers, first + at, edu::BUFFER, PAGE, false)
+                && wait_until(Duration::from_secs(1), || {
+                    !dma::faults_of(requester).is_empty()
+                }),
+            "page {} is still mapped",
+            at / PAGE
+        );
+    }
+    Ok(())
+}
+
 /// A program's large reads and writes of a disk go to and from its own
 /// pages, and move the right bytes.
 pub fn a_program_reads_and_writes_a_disk_in_place() -> Result<(), String> {

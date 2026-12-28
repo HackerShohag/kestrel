@@ -35,6 +35,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::iommu;
@@ -91,12 +92,38 @@ impl IoTable {
         unsafe { Self::entry(table, index).read_volatile() }
     }
 
-    fn write(table: usize, index: usize, value: u64) {
-        let entry = Self::entry(table, index);
+    /// Write an entry, which the IOMMU sees only after [`Self::sync`].
+    fn put(table: usize, index: usize, value: u64) {
         // SAFETY: as in `read`. Only this tree writes its tables, under the
         // lock of the space that owns it.
-        unsafe { entry.write_volatile(value) };
-        iommu::sync(entry as usize, 8);
+        unsafe { Self::entry(table, index).write_volatile(value) };
+    }
+
+    /// Make the entries `range` of `table` visible to the IOMMU: all at
+    /// once, as many share a cache line and each round is a barrier.
+    fn sync(table: usize, range: Range<usize>) {
+        iommu::sync(Self::entry(table, range.start) as usize, range.len() * 8);
+    }
+
+    fn write(table: usize, index: usize, value: u64) {
+        Self::put(table, index, value);
+        Self::sync(table, index..index + 1);
+    }
+
+    /// The `pages` pages from `address` on, cut where another last-level
+    /// table begins: the address of each piece and its entries there.
+    fn pieces(address: u64, pages: usize) -> impl Iterator<Item = (u64, Range<usize>)> {
+        let mut page = 0;
+        core::iter::from_fn(move || {
+            if page == pages {
+                return None;
+            }
+            let at = address + (page * PAGE_SIZE) as u64;
+            let first = Self::index(at, 0);
+            let count = (512 - first).min(pages - page);
+            page += count;
+            Some((at, first..first + count))
+        })
     }
 
     fn index(address: u64, level: usize) -> usize {
@@ -126,17 +153,15 @@ impl IoTable {
     fn map(
         &mut self,
         address: u64,
-        paddrs: impl Iterator<Item = usize>,
+        mut paddrs: impl ExactSizeIterator<Item = usize>,
         writable: bool,
     ) -> Option<()> {
-        let mut table = 0;
-        for (page, paddr) in paddrs.enumerate() {
-            let at = address + (page * PAGE_SIZE) as u64;
-            let index = Self::index(at, 0);
-            if page == 0 || index == 0 {
-                table = self.last_table(at)?;
+        for (at, entries) in Self::pieces(address, paddrs.len()) {
+            let table = self.last_table(at)?;
+            for (index, paddr) in entries.clone().zip(&mut paddrs) {
+                Self::put(table, index, iommu::leaf_entry(paddr, writable));
             }
-            Self::write(table, index, iommu::leaf_entry(paddr, writable));
+            Self::sync(table, entries);
         }
         Some(())
     }
@@ -144,16 +169,14 @@ impl IoTable {
     /// Unmap the `pages` pages from `address` on. The IOMMU may still have
     /// them cached until the space is flushed.
     fn unmap(&mut self, address: u64, pages: usize) {
-        let mut table = None;
-        for page in 0..pages {
-            let at = address + (page * PAGE_SIZE) as u64;
-            let index = Self::index(at, 0);
-            if page == 0 || index == 0 {
-                table = self.find_last_table(at);
+        for (at, entries) in Self::pieces(address, pages) {
+            let Some(table) = self.find_last_table(at) else {
+                continue;
+            };
+            for index in entries.clone() {
+                Self::put(table, index, 0);
             }
-            if let Some(table) = table {
-                Self::write(table, index, 0);
-            }
+            Self::sync(table, entries);
         }
     }
 

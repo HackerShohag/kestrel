@@ -572,6 +572,10 @@ const TESTS: &[(&str, Test)] = &[
         direct::a_device_moves_a_programs_pages,
     ),
     (
+        "direct I/O: a mapping spans two of the IOMMU's tables",
+        direct::a_mapping_spans_two_tables,
+    ),
+    (
         "direct I/O: fork leaves a device's pages alone",
         direct::fork_leaves_a_devices_pages_alone,
     ),
