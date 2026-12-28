@@ -164,6 +164,8 @@ struct Options {
     /// The virtio disk's image, instead of one made afresh with BusyBox on
     /// Kestrel's file system.
     virtio_disk: Option<PathBuf>,
+    /// The same for the NVMe disk.
+    nvme_disk: Option<PathBuf>,
     /// Give the virtio devices packed rings (`packed=on`).
     packed: bool,
 }
@@ -326,6 +328,7 @@ impl Default for Options {
             initrd: None,
             ltp: false,
             virtio_disk: None,
+            nvme_disk: None,
             packed: false,
         }
     }
@@ -849,9 +852,15 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
         ])
         .args(["-device", &virtio(options, VIRTIO_BLK)]);
     // An NVMe disk with the same contents.
-    let nvme = workspace_root().join(format!("target/nvme-{}.img", options.arch.dir()));
-    let busybox = busybox::built(&workspace_root(), options.arch)?;
-    disk::write(&nvme, busybox.as_ref())?;
+    let nvme = match &options.nvme_disk {
+        Some(image) => image.clone(),
+        None => {
+            let nvme = workspace_root().join(format!("target/nvme-{}.img", options.arch.dir()));
+            let busybox = busybox::built(&workspace_root(), options.arch)?;
+            disk::write(&nvme, busybox.as_ref())?;
+            nvme
+        }
+    };
     command
         .args([
             "-drive",
@@ -1089,17 +1098,21 @@ fn test(mut options: Options) -> Result<()> {
         );
         return Ok(());
     }
-    // Once more with drivers that keep failing: the script must not
-    // notice.
-    let mut boots = vec![(String::new(), ROOT_MARKER)];
+    // The same from the NVMe disk. Then once more with drivers that keep
+    // failing: the script must not notice.
+    let mut boots = vec![
+        ("vda", String::new(), ROOT_MARKER),
+        ("nvme0n1", String::new(), ROOT_MARKER),
+    ];
     if options.features.contains(&"fault-injection") {
-        boots.push((format!(" driver_faults={FAULT_PERIOD}"), RESTART_MARKER));
+        let faults = format!(" driver_faults={FAULT_PERIOD}");
+        boots.push(("vda", faults, RESTART_MARKER));
     }
     let mut booted = Ok(());
-    for (faults, marker) in boots {
+    for (disk, faults, marker) in boots {
         options.cmdline = Some(
             format!(
-                "{cmdline} {DHCP_CONFIG} root=/dev/vda init={}{faults}",
+                "{cmdline} {DHCP_CONFIG} root=/dev/{disk} init={}{faults}",
                 disk::ROOT_TEST
             )
             .trim()
@@ -1112,7 +1125,7 @@ fn test(mut options: Options) -> Result<()> {
     options.cmdline = Some(format!("{cmdline} typist {IP_CONFIG}").trim().to_string());
     build(&options)?;
     booted?;
-    println!("xtask: BusyBox booted from the virtio disk");
+    println!("xtask: BusyBox booted from the virtio disk and the NVMe disk");
     Ok(())
 }
 

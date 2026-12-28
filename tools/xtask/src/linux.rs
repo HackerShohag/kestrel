@@ -125,6 +125,7 @@ CONFIG_VIRTIO_PCI=y
 CONFIG_BLOCK=y
 CONFIG_BLK_DEV=y
 CONFIG_VIRTIO_BLK=y
+CONFIG_BLK_DEV_NVME=y
 CONFIG_PARTITION_ADVANCED=y
 CONFIG_NET=y
 CONFIG_INET=y
@@ -148,6 +149,8 @@ const TRACE_CONFIG_OFF: &[&str] = &[
     "EFI_PARTITION",
     "IPV6",
     "ETHERNET",
+    "NVME_MULTIPATH",
+    "NVME_HWMON",
 ];
 
 /// The parts of the trace machine that differ by architecture. x86 boots

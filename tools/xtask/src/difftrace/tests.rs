@@ -177,6 +177,56 @@ fn diff_shows_lines_only_in_one() {
 }
 
 #[test]
+fn nvme_requests_have_their_details() {
+    let text = "\
+pci_nvme_admin_cmd cid 1 sqid 0 opc 0x6 opname 'NVME_ADM_CMD_IDENTIFY'
+pci_nvme_io_cmd cid 1 nsid 0x1 sqid 2 opc 0x2 opname 'NVME_NVM_CMD_READ'
+pci_nvme_read cid 1 nsid 1 nlb 8 count 4096 lba 0x10
+pci_nvme_io_cmd cid 2 nsid 0x1 sqid 2 opc 0x0 opname 'NVME_NVM_CMD_FLUSH'
+pci_nvme_io_cmd cid 3 nsid 0x1 sqid 2 opc 0x9 opname 'NVME_NVM_CMD_DSM'
+pci_nvme_dsm_deallocate slba 2048 nlb 128
+pci_nvme_io_cmd cid 4 nsid 0x1 sqid 2 opc 0x8 opname 'NVME_NVM_CMD_WRITE_ZEROES'
+pci_nvme_write cid 4 opname 'NVME_NVM_CMD_WRITE_ZEROES' nsid 1 nlb 8 count 4096 lba 0x1000
+bdrv_co_pwrite_zeroes bs 0x55 offset 2097152 bytes 4096 flags 0x4
+";
+    let trace = parse(text);
+    assert_eq!(trace.nvme_admin, ["identify"]);
+    assert_eq!(
+        trace.nvme_requests,
+        [
+            "read 16+8",
+            "flush",
+            "discard 2048+128",
+            "write-zeroes 4096+8 flags 0x4"
+        ]
+    );
+    assert!(trace.disk_requests.is_empty());
+}
+
+#[test]
+fn requests_that_continue_each_other_are_joined() {
+    let requests = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let made = requests(&[
+        "read 0+256",
+        "read 256+256",
+        "write 512+8",
+        "flush",
+        "write 520+8",
+        "write 536+8",
+    ]);
+    assert_eq!(
+        joined(&made),
+        requests(&[
+            "read 0+512",
+            "write 512+8",
+            "flush",
+            "write 520+8",
+            "write 536+8"
+        ])
+    );
+}
+
+#[test]
 fn firmware_differences_are_reported_but_not_counted() {
     let session = |extra: bool| {
         let mut lines = vec![status("virtio-blk", 0), status("virtio-blk", 1)];
@@ -209,6 +259,7 @@ fn the_workload_starts_at_the_marker() {
     let trace = |requests: &[&str]| Trace {
         accesses: Vec::new(),
         disk_requests: requests.iter().map(|s| s.to_string()).collect(),
+        ..Trace::default()
     };
     let marker = format!("read {MARKER_SECTOR}+8");
     let linux = trace(&["read 0+8", &marker, "read 128+8"]);

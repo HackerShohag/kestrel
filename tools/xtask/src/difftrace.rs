@@ -2,7 +2,7 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! `cargo xtask difftrace`: Kestrel's virtio drivers against Linux's.
+//! `cargo xtask difftrace`: Kestrel's virtio and NVMe drivers against Linux's.
 //!
 //! Kestrel's virtio-blk and virtio-net, and the PCI transport under them,
 //! are translations of Linux 7.3.5's C drivers. This boots each kernel
@@ -18,6 +18,11 @@
 //!   features offered and taken;
 //! - the disk requests of the workload, in order: operation, sector and
 //!   length;
+//! - the same for the NVMe disk's I/O queues, with requests that continue
+//!   each other counted as one: behind an IOMMU, Linux asks an NVMe disk
+//!   for no more than 128 KiB at a time and Kestrel for as much as the disk
+//!   takes. The requests as they were, and the commands of the admin
+//!   queue, are reported but not counted;
 //! - the frames the guest sends before its first TCP segment (ARP and
 //!   ping), which both kernels make the same.
 //!
@@ -67,6 +72,17 @@ blkdiscard -o 1048576 -l 65536 /dev/vda && echo discarded
 /usr/test/linux zero /dev/vda 2097152 8192 zeroout
 /usr/test/linux zero /dev/vda 2162688 4096 punch
 dd if=/dev/vda bs=4096 count=17 skip=512 iflag=direct 2>/dev/null | md5sum
+dd if=/dev/nvme0n1 of=/dev/null bs=4096 count=1 skip=12345
+dd if=/dev/nvme0n1 bs=4096 count=1 skip=16 2>/tmp/dd | md5sum; head -2 /tmp/dd
+dd if=/dev/nvme0n1 bs=65536 count=1 skip=32 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
+dd if=/dev/nvme0n1 bs=1048576 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
+dd if=/dev/nvme0n1 bs=2097152 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
+dd if=/dev/nvme0n1 of=/dev/nvme0n1 bs=4096 count=4 skip=64 seek=200 iflag=direct oflag=direct conv=fsync
+dd if=/dev/nvme0n1 of=/dev/nvme0n1 bs=1048576 count=1 skip=2 seek=8 iflag=direct oflag=direct conv=fsync
+blkdiscard -o 1048576 -l 65536 /dev/nvme0n1 && echo discarded
+/usr/test/linux zero /dev/nvme0n1 2097152 8192 zeroout
+/usr/test/linux zero /dev/nvme0n1 2162688 4096 punch
+dd if=/dev/nvme0n1 bs=4096 count=17 skip=512 iflag=direct 2>/dev/null | md5sum
 ping -c 2 10.0.2.2
 wget -q -O - http://10.0.2.2:47815/big | md5sum
 ifconfig eth0 promisc
@@ -89,6 +105,11 @@ const EVENTS: &[&str] = &[
     "virtio_blk_handle_read",
     "virtio_blk_handle_write",
     "bdrv_co_pwrite_zeroes",
+    "pci_nvme_admin_cmd",
+    "pci_nvme_io_cmd",
+    "pci_nvme_read",
+    "pci_nvme_write",
+    "pci_nvme_dsm_deallocate",
 ];
 
 /// The guest's MAC address on QEMU's user network, and the one the
@@ -171,7 +192,7 @@ impl Access {
     }
 }
 
-/// What QEMU's trace says about the virtio devices.
+/// What QEMU's trace says about the devices.
 #[derive(Default, Debug)]
 pub struct Trace {
     /// Register accesses, by device (`virtio-blk`, `virtio-net`...), in
@@ -182,6 +203,42 @@ pub struct Trace {
     /// flags F` (QEMU's block layer flags), or `other in I out O` (a flush
     /// or a discard, for two) with its buffer counts.
     pub disk_requests: Vec<String>,
+    /// The commands of the NVMe disk's I/O queues, in the same form:
+    /// `flush` and `discard SECTOR+COUNT` have names of their own here.
+    pub nvme_requests: Vec<String>,
+    /// The names of the commands of its admin queue.
+    pub nvme_admin: Vec<String>,
+}
+
+/// The command name in a trace line: `NVME_NVM_CMD_FLUSH` is `flush`.
+fn opname(line: &str) -> String {
+    let name = line.split('\'').nth(1).unwrap_or("?");
+    let name = name.rsplit("_CMD_").next().unwrap_or(name);
+    name.to_lowercase().replace('_', "-")
+}
+
+/// `requests` with those that go on where the one before ended, doing the
+/// same, made one with it.
+pub fn joined(requests: &[String]) -> Vec<String> {
+    let parts = |request: &str| -> Option<(String, u64, u64)> {
+        let (op, range) = request.split_once(' ')?;
+        let (start, count) = range.split_once('+')?;
+        Some((op.to_string(), start.parse().ok()?, count.parse().ok()?))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for request in requests {
+        if let Some((op, start, count)) = parts(request)
+            && let Some(last) = out.last_mut()
+            && let Some((last_op, last_start, last_count)) = parts(last)
+            && op == last_op
+            && start == last_start + last_count
+        {
+            *last = format!("{op} {last_start}+{}", last_count + count);
+        } else {
+            out.push(request.clone());
+        }
+    }
+    out
 }
 
 /// The value of `key` (followed by a space) in a trace line.
@@ -214,6 +271,8 @@ pub fn parse(text: &str) -> Trace {
     let mut queues: Vec<(String, String)> = Vec::new();
     let mut popped: Vec<(String, String, usize)> = Vec::new();
     let mut disks: Vec<String> = Vec::new();
+    // The NVMe disk has just been told to write zeroes.
+    let mut nvme_zeroes = false;
     for line in text.lines() {
         let Some(event) = line.split_whitespace().next() else {
             continue;
@@ -310,6 +369,33 @@ pub fn parse(text: &str) -> Trace {
                     popped.iter().rev().find(|(v, e, _)| v == vdev && e == req)
                 {
                     trace.disk_requests[index] = format!("{op} {sector}+{count}");
+                }
+            }
+            "pci_nvme_admin_cmd" => trace.nvme_admin.push(opname(line)),
+            // Its details, if it has any, come in the next event.
+            "pci_nvme_io_cmd" => {
+                nvme_zeroes = false;
+                trace.nvme_requests.push(opname(line));
+            }
+            "pci_nvme_read" | "pci_nvme_write" | "pci_nvme_dsm_deallocate" => {
+                let discard = event == "pci_nvme_dsm_deallocate";
+                let (Some(start), Some(count), Some(last)) = (
+                    field(line, if discard { "slba" } else { "lba" }).and_then(number),
+                    field(line, "nlb").and_then(number),
+                    trace.nvme_requests.last_mut(),
+                ) else {
+                    continue;
+                };
+                nvme_zeroes = last == "write-zeroes";
+                let op = if discard { "discard" } else { last.as_str() };
+                *last = format!("{op} {start}+{count}");
+            }
+            "bdrv_co_pwrite_zeroes" if nvme_zeroes => {
+                nvme_zeroes = false;
+                if let (Some(flags), Some(last)) =
+                    (field(line, "flags"), trace.nvme_requests.last_mut())
+                {
+                    let _ = write!(last, " flags {flags}");
                 }
             }
             // The block layer's, with no device: it belongs to the disk's
@@ -643,23 +729,36 @@ pub fn compare(linux_run: &Run<'_>, kestrel_run: &Run<'_>) -> Report {
             true,
         );
     }
-    let workload = |trace: &Trace| {
+    let workload = |requests: &[String]| {
         let marker = format!("read {MARKER_SECTOR}+8");
-        let at = trace
-            .disk_requests
-            .iter()
-            .position(|request| *request == marker);
-        match at {
-            Some(at) => (
-                trace.disk_requests[..at].to_vec(),
-                trace.disk_requests[at..].to_vec(),
-            ),
-            None => (trace.disk_requests.clone(), Vec::new()),
-        }
+        let at = requests.iter().position(|request| *request == marker);
+        let (boot, workload) = requests.split_at(at.unwrap_or(requests.len()));
+        (boot.to_vec(), workload.to_vec())
     };
-    let ((lb, lw), (kb, kw)) = (workload(linux), workload(kestrel));
+    let ((lb, lw), (kb, kw)) = (
+        workload(&linux.disk_requests),
+        workload(&kestrel.disk_requests),
+    );
     report.section("virtio-blk: requests while booting", &lb, &kb, false);
     report.section("virtio-blk: requests of the workload", &lw, &kw, true);
+    let ((lb, lw), (kb, kw)) = (
+        workload(&linux.nvme_requests),
+        workload(&kestrel.nvme_requests),
+    );
+    report.section(
+        "nvme: commands of the admin queue",
+        &linux.nvme_admin,
+        &kestrel.nvme_admin,
+        false,
+    );
+    report.section("nvme: requests while booting", &lb, &kb, false);
+    report.section("nvme: requests of the workload, as made", &lw, &kw, false);
+    report.section(
+        "nvme: requests of the workload, joined",
+        &joined(&lw),
+        &joined(&kw),
+        true,
+    );
     report.section(
         "virtio-net: frames from the guest before TCP",
         &guest_frames_before_tcp(linux_frames),
@@ -902,7 +1001,10 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     // Linux, on the same machine.
     let linux_disk = dir.join("disk-linux.img");
     fs::copy(&disk, &linux_disk).map_err(|e| e.to_string())?;
+    let linux_nvme = dir.join("nvme-linux.img");
+    fs::copy(&disk, &linux_nvme).map_err(|e| e.to_string())?;
     options.virtio_disk = Some(linux_disk);
+    options.nvme_disk = Some(linux_nvme);
     let boot_from = linux_machine(root, &dir, options, &initrd)?;
     let mut command = crate::qemu(options, &boot_from)?;
     recording(&mut command, &dir, "linux");
@@ -921,7 +1023,10 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     // Kestrel.
     let kestrel_disk = dir.join("disk-kestrel.img");
     fs::copy(&disk, &kestrel_disk).map_err(|e| e.to_string())?;
+    let kestrel_nvme = dir.join("nvme-kestrel.img");
+    fs::copy(&disk, &kestrel_nvme).map_err(|e| e.to_string())?;
     options.virtio_disk = Some(kestrel_disk);
+    options.nvme_disk = Some(kestrel_nvme);
     options.initrd = Some(initrd);
     options.cmdline = Some(format!("{IP_CONFIG} rdinit=/init"));
     let boot_from = crate::build(options)?;

@@ -2,12 +2,13 @@
 
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
-//! `cargo xtask bench`: Kestrel's virtio drivers against Linux's, by speed.
+//! `cargo xtask bench`: Kestrel's virtio and NVMe drivers against
+//! Linux's, by speed.
 //!
 //! The same QEMU machine as `cargo xtask difftrace` (and `cargo xtask
 //! run`), the same Linux 7.3.5, the same initramfs: its `/init` runs each
 //! test a few times and BusyBox's `dd` says how long each took. The disk
-//! tests use direct I/O on the virtio disk, so that they time the block
+//! tests use direct I/O on the virtio disk and the NVMe disk, so that they time the block
 //! layer and the driver rather than a cache; the network tests move data
 //! over TCP to and from the host's server ([`crate::http`]). The best run
 //! of each test counts. `--cmdline` adds words to Kestrel's command line.
@@ -44,6 +45,22 @@ const TESTS: &[(&str, &str)] = &[
     (
         "disk write, 4 KiB direct",
         "dd if=/dev/zero of=/dev/vda bs=4k count=16384 oflag=direct conv=fsync",
+    ),
+    (
+        "NVMe read, 1 MiB direct",
+        "dd if=/dev/nvme0n1 of=/dev/null bs=1M count=256 iflag=direct",
+    ),
+    (
+        "NVMe read, 4 KiB direct",
+        "dd if=/dev/nvme0n1 of=/dev/null bs=4k count=16384 iflag=direct",
+    ),
+    (
+        "NVMe write, 1 MiB direct",
+        "dd if=/dev/zero of=/dev/nvme0n1 bs=1M count=256 oflag=direct conv=fsync",
+    ),
+    (
+        "NVMe write, 4 KiB direct",
+        "dd if=/dev/zero of=/dev/nvme0n1 bs=4k count=16384 oflag=direct conv=fsync",
     ),
     (
         "TCP receive, 256 MiB",
@@ -165,6 +182,9 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let linux_disk = dir.join("disk-linux.img");
     disk(&linux_disk)?;
     options.virtio_disk = Some(linux_disk);
+    let linux_nvme = dir.join("nvme-linux.img");
+    disk(&linux_nvme)?;
+    options.nvme_disk = Some(linux_nvme);
     let boot_from = linux_machine(root, &dir, options, &initrd)?;
     let command = crate::qemu(options, &boot_from)?;
     println!("xtask: Linux {}: running the tests", crate::linux::VERSION);
@@ -179,6 +199,9 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let kestrel_disk = dir.join("disk-kestrel.img");
     disk(&kestrel_disk)?;
     options.virtio_disk = Some(kestrel_disk);
+    let kestrel_nvme = dir.join("nvme-kestrel.img");
+    disk(&kestrel_nvme)?;
+    options.nvme_disk = Some(kestrel_nvme);
     options.initrd = Some(initrd);
     let words = options.cmdline.take().unwrap_or_default();
     options.cmdline = Some(format!("{IP_CONFIG} rdinit=/init {words}").trim().into());
@@ -239,11 +262,9 @@ BENCH-TEST 2 0
         assert_eq!(rates[0], Some(268435456.0 / 0.25));
         assert_eq!(rates[1], None);
         assert_eq!(rates[2], Some(1e6));
-        let text = report(
-            "heading",
-            &rates,
-            &[Some(5e8), None, Some(2e6), None, None, None],
-        );
+        let mut kestrel = vec![None; TESTS.len()];
+        (kestrel[0], kestrel[2]) = (Some(5e8), Some(2e6));
+        let text = report("heading", &rates, &kestrel);
         assert!(text.contains("disk read, 1 MiB direct"));
         assert!(text.contains("1073.7      500.0     0.47"), "{text}");
         assert!(text.contains("1.0        2.0     2.00"), "{text}");
