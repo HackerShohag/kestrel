@@ -18,6 +18,7 @@ pub mod kind {
     pub const DATA: u8 = 3;
     pub const STATUS: u8 = 4;
     pub const LINK: u8 = 6;
+    pub const NOOP: u8 = 8;
     pub const ENABLE_SLOT: u8 = 9;
     pub const DISABLE_SLOT: u8 = 10;
     pub const ADDRESS_DEVICE: u8 = 11;
@@ -49,6 +50,9 @@ pub mod flag {
     pub const COMPLETION: u32 = 1 << 5;
     /// The data is in the TRB itself (`TRB_IDT`).
     pub const IMMEDIATE: u32 = 1 << 6;
+    /// Of a reset of an endpoint: the transfer goes on where it was
+    /// (`TRB_TSP`).
+    pub const KEEP_STATE: u32 = 1 << 9;
     /// Data or status stage from the device (`TRB_DIR_IN`).
     pub const DIRECTION_IN: u32 = 1 << 16;
 }
@@ -59,14 +63,20 @@ pub struct Code(pub u8);
 
 impl Code {
     pub const SUCCESS: Code = Code(1);
+    pub const DATA_BUFFER_ERROR: Code = Code(2);
     pub const BABBLE: Code = Code(3);
     pub const TRANSACTION_ERROR: Code = Code(4);
+    pub const TRB_ERROR: Code = Code(5);
     pub const STALL: Code = Code(6);
     pub const NO_SLOTS: Code = Code(9);
     pub const SHORT_PACKET: Code = Code(13);
+    pub const CONTEXT_STATE_ERROR: Code = Code(19);
     pub const RING_STOPPED: Code = Code(24);
     pub const ABORTED: Code = Code(25);
     pub const STOPPED: Code = Code(26);
+    pub const STOPPED_LENGTH_INVALID: Code = Code(27);
+    pub const STOPPED_SHORT_PACKET: Code = Code(28);
+    pub const SPLIT_ERROR: Code = Code(36);
 }
 
 /// A transfer request block.

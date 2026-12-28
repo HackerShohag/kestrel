@@ -15,6 +15,8 @@
 //!   (the context half of `xhci-mem.c`).
 //! - [`ctrl`]: the controller: starting and stopping it, commands, events
 //!   (`xhci.c`).
+//! - [`transfer`]: transfers on an endpoint's ring, and getting it going
+//!   again after an error (the rest of `xhci-ring.c`).
 //! - [`pci`]: the PCI driver (`xhci-pci.c`, and the hand-over from the
 //!   firmware of `pci-quirks.c`).
 
@@ -28,6 +30,7 @@ pub mod ctrl;
 pub mod pci;
 pub mod regs;
 pub mod ring;
+pub mod transfer;
 pub mod trb;
 
 /// The modules of this crate, for the kernel to start.

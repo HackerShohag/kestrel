@@ -6,6 +6,7 @@
 //! carries commands out when the doorbell is rung, as the xHCI specification
 //! has it, unless a test wants it to misbehave.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Once};
 
 use kernel::dma::fake::{device_read, device_write};
@@ -95,8 +96,43 @@ pub struct State {
     /// The handler has not said that it is done (`EHB`): no more
     /// interrupts until then.
     busy: bool,
+    /// Endpoints in use, by slot and identifier.
+    endpoints: BTreeMap<(u8, u8), Endpoint>,
     /// Doorbells of slots that were rung.
     pub rung: Vec<(u8, u32)>,
+}
+
+/// The controller's side of an endpoint.
+struct Endpoint {
+    reader: Reader,
+    /// Where its context is.
+    context: u64,
+}
+
+impl Endpoint {
+    /// 1 running, 2 halted, 3 stopped, 4 error.
+    fn state(&self) -> u8 {
+        device_read(self.context, 1).unwrap()[0] & 7
+    }
+
+    fn set_state(&self, state: u8) {
+        assert!(device_write(self.context, &[state]));
+    }
+
+    fn command(&mut self, trb: &Trb) -> Code {
+        match (trb.kind(), self.state()) {
+            (kind::RESET_ENDPOINT, 2) | (kind::STOP_ENDPOINT, 1) => self.set_state(3),
+            (kind::SET_DEQUEUE, 3 | 4) => {
+                self.reader = Reader::new(trb.parameter);
+                self.set_state(3);
+            }
+            (kind::RESET_ENDPOINT | kind::STOP_ENDPOINT | kind::SET_DEQUEUE, _) => {
+                return Code::CONTEXT_STATE_ERROR;
+            }
+            _ => {}
+        }
+        Code::SUCCESS
+    }
 }
 
 pub struct Fake {
@@ -305,8 +341,12 @@ impl Fake {
                 self.commands();
             }
             _ if offset > DOORBELLS && offset <= DOORBELLS + usize::from(SLOTS) * 4 => {
-                let slot = (offset - DOORBELLS) / 4;
-                state.rung.push((slot as u8, value));
+                let slot = ((offset - DOORBELLS) / 4) as u8;
+                state.rung.push((slot, value));
+                if let Some(endpoint) = state.endpoints.get(&(slot, value as u8)) {
+                    assert!(matches!(endpoint.state(), 1 | 3), "it does not run");
+                    endpoint.set_state(1);
+                }
             }
             _ => panic!("the driver writes {value:#x} to {offset:#x}"),
         }
@@ -340,12 +380,55 @@ impl Fake {
                         kind::DISABLE_SLOT => state.slots.retain(|used| *used != slot),
                         _ => {}
                     }
-                    Code::SUCCESS
+                    let key = (trb.slot(), trb.endpoint());
+                    match state.endpoints.get_mut(&key) {
+                        Some(endpoint) => endpoint.command(&trb),
+                        None => Code::SUCCESS,
+                    }
                 }
             };
             drop(state);
             self.answer(address, code, slot);
         }
+    }
+
+    /// Endpoint `endpoint` of slot `slot` is in use from now on.
+    pub fn open(&self, slot: u8, endpoint: u8, start: u64, context: u64) {
+        let opened = Endpoint {
+            reader: Reader::new(start),
+            context,
+        };
+        opened.set_state(3);
+        self.state.lock().endpoints.insert((slot, endpoint), opened);
+    }
+
+    /// The next TRB of a running endpoint, with its address.
+    pub fn trb(&self, slot: u8, endpoint: u8) -> Option<(u64, Trb)> {
+        let mut state = self.state.lock();
+        let endpoint = state.endpoints.get_mut(&(slot, endpoint)).unwrap();
+        assert_eq!(endpoint.state(), 1, "it does not run");
+        loop {
+            let (address, trb, _) = endpoint.reader.next()?;
+            if trb.kind() != kind::NOOP {
+                return Some((address, trb));
+            }
+        }
+    }
+
+    /// The TRB at `address` ended with `code`.
+    pub fn transferred(&self, slot: u8, endpoint: u8, address: u64, code: Code, residue: u32) {
+        let halts = match code {
+            Code::STALL | Code::BABBLE | Code::TRANSACTION_ERROR | Code::SPLIT_ERROR => Some(2),
+            Code::TRB_ERROR => Some(4),
+            _ => None,
+        };
+        if let Some(halted) = halts {
+            self.state.lock().endpoints[&(slot, endpoint)].set_state(halted);
+        }
+        let mut event = Trb::command(kind::TRANSFER_EVENT, slot, endpoint);
+        event.parameter = address;
+        event.status = u32::from(code.0) << 24 | residue;
+        self.event(event);
     }
 
     fn answer(&self, address: u64, code: Code, slot: u8) {

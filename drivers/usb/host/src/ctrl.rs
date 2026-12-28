@@ -213,6 +213,13 @@ impl Ctrl {
         self.answered.wake_all();
     }
 
+    /// It does not do as it is told: nothing more is asked of it.
+    pub fn give_up(&self) {
+        // It says itself what fails.
+        let _ = halt(&self.dev, &self.registers);
+        self.died();
+    }
+
     /// Who hears of events from now on.
     pub fn set_listener(&self, listener: Option<Arc<dyn Listener>>) {
         let old = core::mem::replace(&mut *self.listener.lock(), listener);
@@ -269,8 +276,7 @@ impl Ctrl {
         let stopped = wait(&self.registers, op::COMMAND_RING, running, 0, ABORT_TIMEOUT);
         if stopped.is_err() {
             kernel::dev_err!(&*self.dev, "Abort failed to stop command ring\n");
-            let _ = halt(&self.dev, &self.registers);
-            self.died();
+            self.give_up();
             return Err(ESHUTDOWN);
         }
         // Some controllers never say that it stopped.
@@ -347,8 +353,7 @@ impl Ctrl {
                 "System"
             };
             kernel::dev_warn!(&*self.dev, "WARNING: Host {} Error\n", what);
-            let _ = halt(&self.dev, registers);
-            self.died();
+            self.give_up();
             return Ok(true);
         }
         // All of these are cleared by writing 1, so only this one is.

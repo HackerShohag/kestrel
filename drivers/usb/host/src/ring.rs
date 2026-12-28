@@ -127,6 +127,27 @@ impl Ring {
         self.dequeue = (span.last + 1) % LINK;
     }
 
+    /// Make the group at `span` one that does nothing (`td_to_noop`), while
+    /// the controller does not read the ring.
+    pub fn blank(&self, span: Span) -> Result {
+        let mut at = span.first;
+        loop {
+            let mut control = [0; 4];
+            let place = (at + 1) * TRB_LEN - 4;
+            self.trbs.read_bytes(place, &mut control)?;
+            let cycle = u32::from_le_bytes(control) & flag::CYCLE != 0;
+            let nothing = match at {
+                LINK => self.link(false),
+                _ => Trb::new(kind::NOOP),
+            };
+            self.write(at, &nothing, cycle)?;
+            if at == span.last {
+                return Ok(());
+            }
+            at = (at + 1) % RING_TRBS;
+        }
+    }
+
     /// The place of the TRB at `address`, which an event names; `None` if
     /// there is none.
     pub fn position(&self, address: u64) -> Option<usize> {
