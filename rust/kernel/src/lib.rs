@@ -76,6 +76,7 @@ pub mod phy;
 pub mod pinctrl;
 pub mod platform;
 pub mod pm_domain;
+pub mod power_supply;
 pub mod prelude;
 pub mod print;
 pub mod reboot;
