@@ -13,21 +13,28 @@
 //! [`Work`] is C's `struct work_struct` for drivers translated from C:
 //! one function, queued at most once at a time (`schedule_work` says
 //! false when it already is), which can be held back and waited for
-//! (`disable_work_sync`) and let run again (`enable_work`). Linux's Rust
+//! (`disable_work_sync`) and let run again (`enable_work`).
+//! [`Work::schedule_after`] queues it later, as a `struct delayed_work`;
+//! one task keeps the times of all of them. Linux's Rust
 //! `Work<T, ID>` with `impl_has_work!` is not here yet.
 //!
 //! An item of a driver in a domain runs in the domain; the queue and its
 //! task are the kernel's.
 //!
-//! On the host there are no tasks: an item runs at once, on the caller.
+//! On the host there are no tasks: an item runs at once, on the caller,
+//! and one that was to run later when the test calls [`run_due_work`].
 
 use kestrel_core::exchange::Loaned;
 use rust_alloc::boxed::Box;
 use rust_alloc::sync::Arc;
+use rust_alloc::vec::Vec;
+
+use core::time::Duration;
 
 use crate::alloc::{AllocError, Flags};
 use crate::isolation::{Held, Life, Visit, lend, outside};
 use crate::sync::{SpinLock, WaitQueue};
+use crate::time::Delta;
 
 /// An item of a queue.
 type Item = Box<dyn FnOnce() + Send>;
@@ -116,6 +123,77 @@ struct WorkState {
     running: bool,
     /// Times it was disabled and not yet enabled again.
     disabled: u32,
+    /// Counts the times it was queued, so that an item left over from a
+    /// time that was cancelled does nothing.
+    turn: u64,
+}
+
+/// An item that is to be queued at a time.
+struct Timed {
+    at: Duration,
+    item: Item,
+}
+
+static TIMED: SpinLock<Vec<Timed>> = SpinLock::__new(Vec::new());
+static TIMED_CHANGED: WaitQueue = WaitQueue::new();
+
+/// Queue the items whose time has come. When the next one is due.
+pub fn run_due_work() -> Option<Duration> {
+    let now = crate::time::now();
+    let due: Vec<Timed> = {
+        let mut timed = TIMED.lock();
+        let (due, later) = core::mem::take(&mut *timed)
+            .into_iter()
+            .partition(|entry| entry.at <= now);
+        *timed = later;
+        due
+    };
+    for entry in due {
+        if system().push(entry.item).is_err() {
+            crate::pr_err!("workqueue: no memory for delayed work\n");
+        }
+    }
+    TIMED.lock().iter().map(|entry| entry.at).min()
+}
+
+/// Have `item` queued at `at`.
+fn push_at(at: Duration, item: Item) -> Result<(), AllocError> {
+    #[cfg(target_os = "none")]
+    {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if !STARTED.swap(true, Ordering::AcqRel)
+            && kestrel_sched::spawn("kworker-timer", keep_times).is_none()
+        {
+            STARTED.store(false, Ordering::Release);
+            return Err(AllocError);
+        }
+    }
+    TIMED.lock().push(Timed { at, item });
+    TIMED_CHANGED.wake_all();
+    Ok(())
+}
+
+/// The task that queues timed items.
+#[cfg(target_os = "none")]
+fn keep_times() {
+    loop {
+        let next = run_due_work();
+        let earlier = || {
+            let first = TIMED.lock().iter().map(|entry| entry.at).min();
+            first
+                .is_some_and(|first| next.is_none_or(|next| first < next))
+                .then_some(())
+        };
+        match next {
+            Some(at) => {
+                let wait = at.saturating_sub(crate::time::now()).as_nanos() as i64;
+                let _ =
+                    TIMED_CHANGED.wait_until_timeout(crate::time::Delta::from_nanos(wait), earlier);
+            }
+            None => TIMED_CHANGED.wait_until(earlier),
+        }
+    }
 }
 
 struct WorkInner {
@@ -125,11 +203,12 @@ struct WorkInner {
 }
 
 impl WorkInner {
-    fn run(&self) {
+    /// Run it, if the time it was queued as `turn` still stands.
+    fn run(&self, turn: u64) {
         {
             let mut state = self.state.lock();
-            // Cancelled meanwhile, or run by an earlier item.
-            if !state.pending {
+            // Cancelled meanwhile.
+            if !state.pending || state.turn != turn {
                 return;
             }
             state.pending = false;
@@ -169,21 +248,37 @@ impl Work {
     /// Have it run (`schedule_work`): false if it is queued already, or
     /// disabled. Callable from an interrupt callback.
     pub fn schedule(&self) -> bool {
+        self.queue(None)
+    }
+
+    /// Have it run once `delay` has passed (`schedule_delayed_work`): false
+    /// if it is queued already, for whatever time, or disabled.
+    pub fn schedule_after(&self, delay: Delta) -> bool {
+        self.queue(Some(crate::time::now() + delay.as_duration()))
+    }
+
+    fn queue(&self, at: Option<Duration>) -> bool {
         let Some(lent) = &self.lent else {
             return false;
         };
-        {
+        let turn = {
             let mut state = self.inner.state.lock();
             if state.pending || state.disabled > 0 {
                 return false;
             }
             state.pending = true;
-        }
+            state.turn += 1;
+            state.turn
+        };
         let work = Visit::to(lent);
         let queued = outside(|| {
-            system().push(Box::new(move || {
-                work.visit(|inner| inner.run());
-            }))
+            let item = Box::new(move || {
+                work.visit(move |inner| inner.run(turn));
+            });
+            match at {
+                Some(at) => push_at(at, item),
+                None => system().push(item),
+            }
         });
         if queued.is_err() {
             self.inner.state.lock().pending = false;
@@ -251,5 +346,36 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(ran.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn delayed_work_runs_when_its_time_has_come() {
+        use crate::time::delay::fsleep;
+        let runs = Arc::new(AtomicU32::new(0));
+        let counted = runs.clone();
+        let work = Work::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        let after = |millis| {
+            fsleep(Delta::from_millis(millis));
+            run_due_work();
+            runs.load(Ordering::Relaxed)
+        };
+        assert!(work.schedule_after(Delta::from_millis(100)));
+        // Queued already.
+        assert!(!work.schedule_after(Delta::from_millis(1)));
+        assert!(!work.schedule());
+        assert_eq!(after(99), 0);
+        assert_eq!(after(1), 1);
+        assert_eq!(after(500), 1);
+
+        // Cancelled and queued again: the first time does not count.
+        assert!(work.schedule_after(Delta::from_millis(100)));
+        assert!(work.disable_sync());
+        assert!(!work.schedule_after(Delta::from_millis(1)));
+        assert!(work.enable());
+        assert!(work.schedule_after(Delta::from_millis(300)));
+        assert_eq!(after(200), 1);
+        assert_eq!(after(100), 2);
     }
 }

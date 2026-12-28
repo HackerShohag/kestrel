@@ -62,7 +62,7 @@ impl Delta {
         self.nanos / 1_000_000
     }
 
-    fn as_duration(self) -> core::time::Duration {
+    pub(crate) fn as_duration(self) -> core::time::Duration {
         core::time::Duration::from_nanos(self.nanos.max(0) as u64)
     }
 }
