@@ -118,6 +118,18 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-30: milestone 5.23, Intel's gigabit network cards
+
+- The first driver for a network card that real PCs have: Intel's 82571, 82572, 82573, 82574 and 82583 with copper ports, translated in part from Linux 7.3.5's `e1000e`. Tried in QEMU only, whose `e1000e` is an 82574; the network chips built into PC chipsets (I217 to I219) are not in QEMU and not supported yet.
+- The driver runs in a supervised domain. When it fails, it is restarted, its interface stays, and the link comes back.
+- It was made to fail at every point of its start and of a download: 1407 failures on x86 and 1173 on AArch64. Every one was recovered, and nothing leaked.
+- `cargo xtask difftrace` compares what the driver writes to the card with Linux's: it is the same, but for differences that are on purpose and listed in `tools/xtask/src/difftrace/nic.rs`. The first runs found that unused address filters were cleared in the wrong order, which let the card match half an address for a moment, and that an interface that was brought up again started with its old receive mode.
+- `cargo xtask bench` measures the card. Kestrel receives at 0.85 of Linux's speed and sends at 0.63, as it does not use the card's checksums and segmentation yet.
+- Fixed in TCP: a sender whose peer has a window that is not a multiple of the segments could get stuck with small segments, and a transfer then took several times as long. In the benchmark that was about one in fifty. It waits for room for a whole segment now (RFC 1122).
+- Fixed in the core: when one of three devices that share an interrupt pin, or the older one of two, was let go, a debug kernel stopped with a report of its lock checker.
+- Not there yet: fibre ports, checksums and segmentation by the card, jumbo frames, time stamps, ethtool, and waking the machine.
+- QEMU: both machines have the card as a second one, `eth1`, on a network of its own.
+
 #### 2026-12-29: milestone 5.22, USB on PCs
 
 - USB keyboards, mice, hubs and sticks work on PCs: a driver for xHCI controllers, a USB core, and drivers for the devices, translated in part from Linux 7.3.5. They can be plugged in and pulled out at any time; `/dev/input/eventN` and `/dev/sdX` follow. Tried in QEMU only, not on a real controller yet.

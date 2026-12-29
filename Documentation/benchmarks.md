@@ -22,6 +22,8 @@ Geometric means of each group's tests. 1 is as fast as Linux, 2 twice as fast, 0
 | Disks, direct I/O; Linux without one | 0.71 |
 | Network (virtio), TCP to and from the host; both with an IOMMU | 1.72 |
 | Network (virtio), TCP to and from the host; Linux without one | 0.85 |
+| Network (Intel 82574), TCP to and from the host; both with an IOMMU | 0.73 |
+| Network (Intel 82574), TCP to and from the host; Linux without one | 0.34 |
 | Start-up and memory | 1.19 |
 
 - **Linux is clearly faster at what programs ask of the kernel directly.** The simplest system call takes 239 ns instead of 54 ns, `stat` and `open` about five times as long. Only signals come close. With four processes at once the gap widens: `getppid` then takes 702 ns on Kestrel and 65 ns on Linux, so on Kestrel the processes get in each other's way.
@@ -29,16 +31,18 @@ Geometric means of each group's tests. 1 is as fast as Linux, 2 twice as fast, 0
 - **Starting programs costs more.** `fork` alone takes 1.3 times as long, with `execve` 2.6 times, and `sh -c /bin/true` 11 times (1.43 ms against 130 µs).
 - **Close to Linux:** mapping memory, reading and writing files in memory (about 0.8), and `fork` with four processes at once, where Kestrel is slightly ahead (1.12).
 - **Disks and network depend on the IOMMU.** With one for both, which is how Kestrel always runs, Kestrel is ahead on most tests: 1.4 times as fast on disks, 1.7 times on the network. Linux without one is faster than Kestrel, 1.4 times on disks and 1.2 times on the network. [Why](#linux-without-an-iommu) is below.
+- **The Intel network card is slower than on Linux**, also with an IOMMU for both: 0.85 when receiving, 0.63 when sending. Linux lets the card cut large pieces of data into segments and compute their checksums; Kestrel's driver does not use that yet, and hands over every segment by itself.
 - **Kestrel starts sooner and needs less memory.** QEMU's start to the first program takes 3.1 s instead of 3.7 s, and 76 MiB are in use then instead of 90 MiB. Linux's `defconfig` has many more drivers built in, and the firmware's time counts for both.
 
 ## How it was measured
 
 - **Computer:** AMD Ryzen 7 4800H (8 cores, 16 threads), Linux 7.3.6, QEMU 11.1.4 with KVM. A desktop session was running. During the main run files were copied for about a minute; an earlier set of runs, with one more of the 16 threads busy, gave the same picture.
-- **Virtual machine, the same for both:** `q35`, 4 CPUs, 512 MiB of memory, a virtio disk, an NVMe disk and a virtio network card, all behind an emulated Intel IOMMU.
+- **Virtual machine, the same for both:** `q35`, 4 CPUs, 512 MiB of memory, a virtio disk, an NVMe disk, a virtio network card and, for its own tests, an Intel one, all behind an emulated Intel IOMMU.
 - **Linux:** 7.3.5 as it configures itself (`defconfig`), with the drivers the machine needs built in, and the IOMMU's strict mode, which is how Kestrel uses it. Mitigations for speculative execution are off (`mitigations=off`), because Kestrel has none. That is in Linux's favour.
 - **Kestrel:** the release build with its default configuration for `q35`. Drivers run in isolation domains, as they always do.
 - **Programs:** `usr/bench`, a small program that uses system calls directly, and BusyBox's `dd` for disks and network. Both kernels run the same binaries from the same initramfs.
 - **Repetitions:** each kernel starts 5 times (3 times for the runs without an IOMMU), in turn, and the order alternates. In each start `usr/bench` measures every test 11 times for at least 20 ms, and every `dd` runs 3 times. The tables have the median, and the lowest and highest result.
+- **The Intel card** was added and measured later on the same day, on its own, in the same way. Both kernels had a second network card then, which the other tests did not have. A mistake in Kestrel's TCP that was found on the way was fixed before (it could make a transfer several times slower); the other network results are from before the fix, and a shorter run after it gave the same picture.
 - **Control:** a loop of arithmetic that no kernel is involved in. It has to come out the same on both.
 
 ## What the numbers do not say
@@ -132,6 +136,13 @@ Geometric means of each group's tests. 1 is as fast as Linux, 2 twice as fast, 0
 | Receive, 256 MiB | 191 MB/s (164 to 207) | 272 MB/s (245 to 289) | 1.43 |
 | Send, 256 MiB | 46.3 MB/s (41.2 to 49.1) | 96.0 MB/s (90.5 to 100) | 2.07 |
 
+### Network (Intel 82574), TCP to and from the host
+
+| Test | Linux | Kestrel | Kestrel / Linux |
+| --- | --- | --- | --- |
+| Receive, 128 MiB | 60.3 MB/s (58.2 to 63.4) | 51.0 MB/s (49.9 to 52.8) | 0.85 |
+| Send, 128 MiB | 37.7 MB/s (36.4 to 40.2) | 23.7 MB/s (23.4 to 24.5) | 0.63 |
+
 ### Start-up and memory
 
 | Test | Linux | Kestrel | Kestrel / Linux |
@@ -162,6 +173,13 @@ With the IOMMU on, Linux maps memory in it for every request and removes the map
 | --- | --- | --- | --- |
 | Receive, 256 MiB | 371 MB/s (357 to 425) | 282 MB/s (254 to 290) | 0.76 |
 | Send, 256 MiB | 106 MB/s (103 to 111) | 101 MB/s (98.8 to 107) | 0.95 |
+
+### Network (Intel 82574), TCP to and from the host, Linux without an IOMMU
+
+| Test | Linux | Kestrel | Kestrel / Linux |
+| --- | --- | --- | --- |
+| Receive, 128 MiB | 163 MB/s (73.6 to 168) | 51.3 MB/s (49.9 to 51.7) | 0.32 |
+| Send, 128 MiB | 63.3 MB/s (54.2 to 82.1) | 23.8 MB/s (23.0 to 24.4) | 0.38 |
 
 ## Run it yourself
 
