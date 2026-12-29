@@ -109,6 +109,22 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 ### Stage 5: drivers, translated from Linux
 
+#### 2026-12-29: milestone 5.22, USB on PCs
+
+- USB keyboards, mice, hubs and sticks work on PCs: a driver for xHCI controllers, a USB core, and drivers for the devices, translated in part from Linux 7.3.5. They can be plugged in and pulled out at any time; `/dev/input/eventN` and `/dev/sdX` follow. Tried in QEMU only, not on a real controller yet.
+- Kestrel boots from a USB stick: `root=/dev/sdb rootwait`. `rootwait` and `usb-storage.delay_use=` are Linux's.
+- The controller's driver runs in a supervised domain. When it fails, it is restarted, and every device is found again, as if it had been plugged in anew. Unlike with virtio and NVMe disks, what was being read or written on a stick at that moment fails.
+- `cargo xtask difftrace` compares the controller's commands, the requests to each device and the stick's SCSI commands with Linux's. The first runs found that Kestrel asked sticks in ways that some real ones are known not to survive (READ CAPACITY(16) first), and that it let each port of a hub settle on its own; both are as in Linux now. The differences that are left are on purpose, and listed in `tools/xtask/src/difftrace/usb.rs`.
+- SCSI disks write back their cache when their host goes away, as Linux's do.
+- Fixed, found by making the driver fail:
+  - Using DMA memory of a driver that had just been stopped stopped the kernel. It is an error now (`IoError::Gone`).
+  - The kernel could go on using a list that the stopped driver had allocated. What a driver's domain hands out has to be a plain value now, which the compiler checks.
+- Fixed: the numbers of `/dev/input/eventN` are the lowest free ones, as on Linux.
+- `make check` runs the tests of the USB host, NVMe and fbdev crates as well, which it had left out.
+- The self-test takes about 140 s with both architectures side by side, so a test boot may take 240 s now instead of 120 s.
+- In a longer sweep the USB driver was made to fail 302 times on AArch64 and 373 times on x86, while it started, set up its devices and used the stick: at every point of the stick's requests on x86, at every second one on AArch64, and at every twelfth to fourteenth of the start. Every fault was recovered, and nothing leaked.
+- Phone (on slot a): the self-test passes, 204 checks; it has no PCI, so the USB tests have nothing to do there. QEMU: `make test` passes on both architectures.
+
 #### 2026-12-28: more from wall chargers
 
 - On a wall charger the OnePlus 6 takes up to 1500 mA instead of 500 mA, Linux's limit, while the battery is charged; the battery still gets 500 mA at most. All other USB ports stay at the boot loader's 500 mA, also a computer's charging port and, unlike in Linux, a source that is not known. The limit goes back within 5 s when the cable goes or changes, and at a restart.
