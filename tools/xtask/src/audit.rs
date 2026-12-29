@@ -265,6 +265,8 @@ fn is_copyright_line(line: &str) -> bool {
     {
         return true;
     }
+    // Intel's files have no space there.
+    let line = line.replace("Copyright(", "Copyright (");
     line.split_once(COPYRIGHT_MARK).is_some_and(|(_, rest)| {
         rest.starts_with('(')
             || rest.starts_with(|c: char| c.is_ascii_digit())
@@ -451,6 +453,9 @@ mod license_tests {
             "// Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>"
         ));
         assert!(is_copyright_line(" * Copyright (c) 2009 Nokia Corporation"));
+        assert!(is_copyright_line(
+            "/* Copyright(c) 1999 - 2018 Intel Corporation. */"
+        ));
         assert!(is_copyright_line("// Copyright 2005 Phil Blundell"));
         assert!(is_copyright_line("// Copyright IBM Corp. 2007"));
         assert!(is_copyright_line(" * Copyright Red Hat, Inc. 2014"));
