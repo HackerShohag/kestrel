@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
+
+[package]
+name = "kestrel-usr-bench"
+description = "Times what the kernel does for a program, on Linux and on Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+test = false
+bench = false

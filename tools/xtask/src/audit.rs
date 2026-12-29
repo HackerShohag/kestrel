@@ -39,6 +39,7 @@ const NOT_KERNEL: &[&str] = &[
     "arch/x86/boot/uefi",
     "tools/xtask",
     "usr/selftest",
+    "usr/bench",
     "usr/linux-test",
 ];
 
