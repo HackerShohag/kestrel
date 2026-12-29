@@ -624,8 +624,20 @@ const TESTS: &[(&str, Test)] = &[
         virtio_net::a_dhcp_client_gets_an_address,
     ),
     (
+        "e1000e: BusyBox's wget reaches the host",
+        e1000e::wget_reaches_the_host,
+    ),
+    (
+        "e1000e: the interface goes down and up, and takes modes",
+        e1000e::the_interface_goes_down_and_up,
+    ),
+    (
         "driver domains: a network driver that fails comes back",
         driver_domains::a_network_driver_that_fails_comes_back,
+    ),
+    (
+        "driver domains: an e1000e driver that fails comes back",
+        driver_domains::an_e1000e_driver_that_fails_comes_back,
     ),
     (
         "driver domains: a disk driver that fails loses nothing",
@@ -646,6 +658,10 @@ const TESTS: &[(&str, Test)] = &[
     (
         "driver domains: a network driver may fail at any point",
         driver_domains::a_network_driver_may_fail_at_any_point,
+    ),
+    (
+        "driver domains: an e1000e driver may fail at any point",
+        driver_domains::an_e1000e_driver_may_fail_at_any_point,
     ),
     (
         "driver domains: a USB driver that fails brings its devices back",
@@ -769,6 +785,7 @@ mod direct;
 mod domains;
 mod driver;
 mod driver_domains;
+mod e1000e;
 mod exchange;
 mod fs;
 mod futures;

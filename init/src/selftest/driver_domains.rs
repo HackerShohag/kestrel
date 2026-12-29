@@ -3,8 +3,8 @@
 // Copyright (C) 2026 Md. Abdullah Al Mamun (Shohag) <HackerShohag@outlook.com>
 
 //! Self-tests of drivers in domains of their own
-//! ([`kernel::isolation::domains`]): the virtio drivers of QEMU's network
-//! card and disk are made to fail in every way there is while programs use
+//! ([`kernel::isolation::domains`]): the drivers of QEMU's network cards
+//! and disks are made to fail in every way there is while programs use
 //! their devices, and the programs must not notice. Without such a device
 //! (the phone), or with `driver_domains=off`, they say so.
 
@@ -96,6 +96,33 @@ fn fail(domain: &Arc<Domain>, kind: Injected, stale: &Stale) -> Result<(), Strin
     Ok(())
 }
 
+/// The PCI device identifiers of the network cards.
+const VIRTIO_CARD: u16 = 0x1041;
+const E1000E_CARD: u16 = 0x10d3;
+
+/// The driver domain of the network card `device` and the host's HTTP
+/// server as it is reached through that card; `None` after saying what is
+/// missing.
+fn network(device: u16) -> Result<Option<(Arc<Domain>, String)>, String> {
+    let Some(domain) = domain_of(device) else {
+        kestrel_core::kprintln!("        (no network driver in a domain; not exercised)");
+        return Ok(None);
+    };
+    if !busybox::present() {
+        return Ok(None);
+    }
+    let server = if device == E1000E_CARD {
+        super::e1000e::configure()?
+    } else {
+        crate::option("selftest.http=").map(String::from)
+    };
+    let Some(server) = server else {
+        kestrel_core::kprintln!("        (no HTTP server; not exercised)");
+        return Ok(None);
+    };
+    Ok(Some((domain, server)))
+}
+
 /// Fetch the test page of the host's HTTP server.
 fn fetch(server: &str) -> Result<(), String> {
     let script = alloc::format!("wget -q -T 20 -O - http://{server}/hello; exit 3");
@@ -111,23 +138,24 @@ fn fetch(server: &str) -> Result<(), String> {
 }
 
 pub fn a_network_driver_that_fails_comes_back() -> Result<(), String> {
-    let Some(domain) = domain_of(0x1041) else {
-        kestrel_core::kprintln!("        (no network driver in a domain; not exercised)");
+    network_failing_comes_back(VIRTIO_CARD)
+}
+
+/// The same for the Intel card's driver.
+pub fn an_e1000e_driver_that_fails_comes_back() -> Result<(), String> {
+    network_failing_comes_back(E1000E_CARD)
+}
+
+fn network_failing_comes_back(device: u16) -> Result<(), String> {
+    let Some((domain, server)) = network(device)? else {
         return Ok(());
     };
-    let Some(server) = crate::option("selftest.http=") else {
-        kestrel_core::kprintln!("        (no HTTP server; not exercised)");
-        return Ok(());
-    };
-    if !busybox::present() {
-        return Ok(());
-    }
     let _usual = UsualPolicy::replaced_by(TEST_POLICY);
     let stale = Stale::new();
     let faults = domain.fault_count();
     for kind in Injected::ALL {
         fail(&domain, kind, &stale)?;
-        fetch(server).map_err(|why| alloc::format!("after {kind:?}: {why}"))?;
+        fetch(&server).map_err(|why| alloc::format!("after {kind:?}: {why}"))?;
     }
     check!(
         domain.fault_count() >= faults + 5,
@@ -417,17 +445,22 @@ fn fails_at_any_point((device, name): PciDisk) -> Result<(), String> {
 
 /// The same for the network card's driver.
 pub fn a_network_driver_may_fail_at_any_point() -> Result<(), String> {
+    network_fails_at_any_point(VIRTIO_CARD)
+}
+
+/// The same for the Intel card's driver.
+pub fn an_e1000e_driver_may_fail_at_any_point() -> Result<(), String> {
+    network_fails_at_any_point(E1000E_CARD)
+}
+
+#[cfg_attr(not(feature = "fault-injection"), allow(unused_variables))]
+fn network_fails_at_any_point(device: u16) -> Result<(), String> {
     #[cfg(feature = "fault-injection")]
-    if let (Some(domain), Some(server), true) = (
-        domain_of(0x1041),
-        crate::option("selftest.http="),
-        busybox::present(),
-    ) {
+    if let Some((domain, server)) = network(device)? {
         let _usual = UsualPolicy::replaced_by(TEST_POLICY);
         sweep(&domain, "probe", 16, &|_| start_again(&domain))?;
-        return sweep(&domain, "a download", 8, &|_| fetch(server));
+        return sweep(&domain, "a download", 8, &|_| fetch(&server));
     }
-    kestrel_core::kprintln!("        (no network driver in a domain; not exercised)");
     Ok(())
 }
 

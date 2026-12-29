@@ -777,6 +777,12 @@ const USB: &[&str] = &[
 /// iPXE for it).
 const VIRTIO_NET: &str = "virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on,romfile=";
 
+/// The second network card both QEMU machines get, an Intel 82574 (Linux's
+/// `e1000e`), on a network of its own (`net1`): the host is 10.0.3.2 there,
+/// so that an address says which card a frame went through.
+const E1000E_NET: &str = "user,id=net1,net=10.0.3.0/24";
+const E1000E: &str = "e1000e,netdev=net1,mac=52:54:00:12:34:58,romfile=";
+
 /// A virtio device's QEMU options, with packed rings if asked for.
 fn virtio(options: &Options, device: &str) -> String {
     if options.packed {
@@ -902,7 +908,9 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
     }
     command
         .args(["-netdev", "user,id=net0"])
-        .args(["-device", &virtio(options, VIRTIO_NET)]);
+        .args(["-device", &virtio(options, VIRTIO_NET)])
+        .args(["-netdev", E1000E_NET])
+        .args(["-device", E1000E]);
     if let Ok(extra) = env::var("KESTREL_QEMU_ARGS") {
         command.args(extra.split_whitespace());
     }
