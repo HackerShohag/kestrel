@@ -156,6 +156,44 @@ pub fn functions_end_with_their_domain() -> Result<(), String> {
     Ok(())
 }
 
+/// A driver that starts again and again claims the same registers each
+/// time. That must not cost anything, such as page tables for ever new
+/// addresses.
+pub fn registers_are_mapped_once() -> Result<(), String> {
+    let Some(info) = find_edu() else {
+        return Ok(());
+    };
+    const TIMES: usize = 64;
+    let bar = info.bars[0].ok_or("the edu device has no BAR 0")?;
+    // Tables of 512 pages that as many mappings of the BAR would take.
+    let tables = bar.size as usize / 4096 * TIMES / 512;
+    let claim = || -> Result<(), String> {
+        let function = PciFunction::claim(info.address)
+            .map_err(|error| alloc::format!("claiming {}: {error:?}", info.address))?;
+        let registers = function
+            .bar(0)
+            .map_err(|error| alloc::format!("claiming BAR 0: {error:?}"))?;
+        check!(
+            registers.read32(edu::IDENTIFICATION) & 0xFFFF == 0x00ED,
+            "the device does not answer"
+        );
+        Ok(())
+    };
+    claim()?;
+    let before = kestrel_mem::report().uncommitted_frames();
+    for _ in 0..TIMES {
+        claim()?;
+    }
+    let gone = before.saturating_sub(kestrel_mem::report().uncommitted_frames());
+    check!(
+        gone < tables / 2,
+        "{} claims of the same registers took {} frames",
+        TIMES,
+        gone
+    );
+    Ok(())
+}
+
 /// Have the device copy `count` bytes from `source` to `destination` (one
 /// of them its own buffer) and wait until it is done.
 pub(super) fn copy(

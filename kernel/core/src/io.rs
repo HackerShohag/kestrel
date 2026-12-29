@@ -268,6 +268,54 @@ pub use ports::IoPort;
 
 static MEMORY_CLAIMS: SpinLock<Vec<(usize, usize, Arc<Claim>)>> = SpinLock::new(Vec::new());
 
+/// How a claimed range is mapped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caching {
+    /// As device registers.
+    Device,
+    /// As memory whose writes are gathered.
+    WriteCombining,
+}
+
+/// Whole pages at `paddr`, mapped at `vaddr` for good.
+struct Mapped {
+    paddr: usize,
+    len: usize,
+    caching: Caching,
+    vaddr: usize,
+}
+
+/// What was mapped for claims, which outlasts them. A driver that starts
+/// again claims the same registers again; were they mapped anew each time,
+/// every start would cost addresses and, now and then, a page table.
+static MAPPED: SpinLock<Vec<Mapped>> = SpinLock::new(Vec::new());
+
+/// The address of `len` bytes at `paddr`, both whole pages, mapping them if
+/// no earlier claim had. The caller holds the claim to the range: an older
+/// handle to the same address is stopped by its claim, which has ended.
+fn map_once(paddr: usize, len: usize, caching: Caching) -> Result<usize, IoError> {
+    let mut mapped = MAPPED.lock();
+    let earlier = mapped
+        .iter()
+        .find(|it| it.caching == caching && it.paddr <= paddr && paddr + len <= it.paddr + it.len);
+    if let Some(it) = earlier {
+        return Ok(it.vaddr + (paddr - it.paddr));
+    }
+    mapped.try_reserve(1).map_err(|_| IoError::OutOfMemory)?;
+    let vaddr = match caching {
+        Caching::Device => kspace::map_device(paddr, len),
+        Caching::WriteCombining => kspace::map_write_combining(paddr, len),
+    }
+    .ok_or(IoError::OutOfMemory)?;
+    mapped.push(Mapped {
+        paddr,
+        len,
+        caching,
+        vaddr,
+    });
+    Ok(vaddr)
+}
+
 /// Whether physical range `start..end` may hold device registers that
 /// safe code drives: it must not touch RAM in any state, nor the interrupt
 /// controllers, nor what the core reserved. `through_function` is set for
@@ -327,18 +375,18 @@ impl IoMem {
         if !reserved_ram {
             return Err(IoError::Reserved);
         }
-        Self::claim_mapped(paddr, len, false, kspace::map_write_combining)
+        Self::claim_mapped(paddr, len, false, Caching::WriteCombining)
     }
 
     fn claim_with(paddr: usize, len: usize, bar: bool) -> Result<IoMem, IoError> {
-        Self::claim_mapped(paddr, len, bar, kspace::map_device)
+        Self::claim_mapped(paddr, len, bar, Caching::Device)
     }
 
     fn claim_mapped(
         paddr: usize,
         len: usize,
         bar: bool,
-        map: fn(usize, usize) -> Option<usize>,
+        caching: Caching,
     ) -> Result<IoMem, IoError> {
         let end = paddr
             .checked_add(len)
@@ -357,7 +405,7 @@ impl IoMem {
         {
             return Err(IoError::Busy);
         }
-        let base = map(first_page, end_page - first_page).ok_or(IoError::OutOfMemory)?;
+        let base = map_once(first_page, end_page - first_page, caching)?;
         claims.push((first_page, end_page, claim.clone()));
         Ok(IoMem {
             paddr,
@@ -450,9 +498,9 @@ register_access!(read64, write64, u64);
 
 impl Drop for IoMem {
     fn drop(&mut self) {
-        // The mapping stays; nothing can reach it without a handle. A
-        // revoked claim is not in the table any more, and the range may
-        // belong to somebody else by now.
+        // The mapping stays for the next claim ([`map_once`]); nothing can
+        // reach it without a handle. A revoked claim is not in the table
+        // any more, and the range may belong to somebody else by now.
         MEMORY_CLAIMS
             .lock()
             .retain(|(_, _, claim)| !Arc::ptr_eq(claim, &self.claim));
