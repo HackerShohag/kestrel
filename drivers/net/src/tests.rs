@@ -4,7 +4,9 @@
 
 //! Host tests of the network drivers: `virtio_net` against a simulated
 //! virtio network card (`kernel::virtio::fake`), used through
-//! `kestrel-net`'s stack.
+//! `kestrel-net`'s stack; `e1000e` in a file of its own.
+
+mod e1000e;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Once};
@@ -20,7 +22,10 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 fn start() -> std::sync::MutexGuard<'static, ()> {
     static START: Once = Once::new();
-    START.call_once(|| crate::virtio_net::THIS_MODULE.init());
+    START.call_once(|| {
+        crate::virtio_net::THIS_MODULE.init();
+        crate::e1000e::THIS_MODULE.init();
+    });
     SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

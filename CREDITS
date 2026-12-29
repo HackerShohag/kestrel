@@ -340,6 +340,14 @@ D: drivers/nvme/host/src (but for its tests) is translated in part from Linux
 D: 7.3.5's drivers/nvme/host/pci.c and core.c and include/linux/nvme.h
 D: (GPL-2.0-only; Copyright (c) 2011-2014, Intel Corporation).
 
+N: Intel and the other authors of Linux's e1000e driver
+E: intel-wired-lan@lists.osuosl.org
+W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/net/ethernet/intel/e1000e
+D: drivers/net/src/e1000e is translated in part (the 82571 to 82574 and
+D: 82583, copper ports) from Linux 7.3.5's
+D: drivers/net/ethernet/intel/e1000e (GPL-2.0-only; Copyright(c) 1999 -
+D: 2018 Intel Corporation).
+
 N: Rusty Russell, IBM and the other authors of Linux's virtio network driver
 W: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/drivers/net/virtio_net.c
 D: drivers/net/src/virtio_net.rs is translated in part (one queue pair,
