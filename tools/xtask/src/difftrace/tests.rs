@@ -161,8 +161,8 @@ fn guest_frames_mask_what_each_stack_picks_and_stop_at_tcp() {
     from_host[6..12].fill(0x99);
     let mut ipv6 = ping_a.clone();
     ipv6[12..14].copy_from_slice(&[0x86, 0xdd]);
-    let a = guest_frames_before_tcp(&[&from_host, &ipv6, &ping_a, &tcp, &later]);
-    let b = guest_frames_before_tcp(&[&ping_b, &tcp]);
+    let a = guest_frames_before_tcp(&[&from_host, &ipv6, &ping_a, &tcp, &later], GUEST_MAC);
+    let b = guest_frames_before_tcp(&[&ping_b, &tcp], GUEST_MAC);
     assert_eq!(a.len(), 1);
     assert_eq!(a, b);
     assert!(a[0].contains("icmp 0800 bytes"));
@@ -275,6 +275,7 @@ fn run(trace: &Trace) -> Run<'_> {
     Run {
         trace,
         frames: &[],
+        nic_frames: &[],
         console: "",
         rx_filter: "",
     }
@@ -336,4 +337,93 @@ round-trip min/avg/max = 0.459/0.609/0.760 ms\nDIFFTRACE-END\npower off\n";
         ]
     );
     assert!(workload_output("no markers").is_empty());
+}
+
+#[test]
+fn the_intel_card_is_told_through_its_registers() {
+    let access = |write: bool, offset: u64, value: u64| {
+        format!(
+            "memory_region_ops_{} cpu 0 mr 0x55d0 addr {:#x} value {value:#x} size 4 name 'e1000e-mmio'",
+            if write { "write" } else { "read" },
+            0xfe06_0000u64 + offset,
+        )
+    };
+    let lines = [
+        access(true, 0x00000, 0x0400_0000),
+        // Polling.
+        access(false, 0x00008, 0x80),
+        access(false, 0x00008, 0x80),
+        access(false, 0x00008, 0x83),
+        // The PHY: register 2 of the one at address 1, then 0 is written.
+        access(true, 0x00020, 0x0822_0000),
+        access(false, 0x00020, 0x0822_0000),
+        access(false, 0x00020, 0x1822_0141),
+        access(true, 0x00020, 0x0420_1140),
+        access(false, 0x00020, 0x1420_1140),
+        // A ring's address and its tail, a cause and a counter.
+        access(true, 0x02800, 0x1234_5000),
+        access(true, 0x02818, 16),
+        access(false, 0x000c0, 4),
+        access(false, 0x04074, 9),
+        access(true, 0x0540c, 0x8000_5634),
+    ];
+    let trace = parse(&lines.join("\n"));
+    assert_eq!(
+        trace.nic.lines(),
+        [
+            "W CTRL 0x4000000",
+            "R STATUS 0x80",
+            "R STATUS 0x83",
+            "R PHY 2 0x0141",
+            "W PHY 0 0x1140",
+            "W RDBAL <address>",
+            "W RAH[1] 0x80005634",
+        ]
+    );
+}
+
+#[test]
+fn what_linux_does_with_the_intel_card_beyond_kestrel_does_not_count() {
+    let settings = |accesses: &[(u64, u64)]| {
+        let lines: Vec<String> = accesses
+            .iter()
+            .map(|(offset, value)| {
+                format!(
+                    "memory_region_ops_write cpu 0 mr 0x1 addr {:#x} value {value:#x} size 4 name 'e1000e-mmio'",
+                    0xfe06_0000u64 + offset,
+                )
+            })
+            .collect();
+        parse(&lines.join("\n")).nic.settings()
+    };
+    let linux = settings(&[
+        // The VLAN filter goes on and off again.
+        (0x00100, 0x0404_8002),
+        (0x0540c, 0),
+        (0x00100, 0x0400_8002),
+        (0x00000, 0x4014_0241),
+        (0x05c80, 0x1234),
+        (0x05818, 0x0037_0000),
+        (0x05000, 0x2300),
+        (0x03820, 0x8000_0008),
+        (0x01000, 0x20),
+        // Off.
+        (0x00000, 0x1814_0245),
+        (0x05800, 0),
+        (0x05808, 0),
+        (0x00018, 0x0040_0000),
+    ]);
+    let kestrel = settings(&[
+        (0x00100, 0x0404_8002),
+        (0x0540c, 0),
+        (0x00000, 0x0014_0241),
+        (0x05000, 0x100),
+        (0x01000, 0x20),
+        (0x000dc, 0),
+        (0x00018, 0x0040_0000),
+    ]);
+    assert_eq!(linux, kestrel);
+    assert_eq!(linux.len(), 5);
+    // What it does differently does.
+    assert_ne!(linux, settings(&[(0x00100, 0x0404_8002), (0x01000, 0x30)]));
 }

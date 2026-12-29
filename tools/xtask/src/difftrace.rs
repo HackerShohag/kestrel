@@ -41,6 +41,7 @@ use std::{fs, thread};
 use crate::linux::Flavor;
 use crate::{Arch, IP_CONFIG, Options, Result};
 
+mod nic;
 mod usb;
 
 /// The host's HTTP server for the workload's `wget`. Fixed, as the x86
@@ -92,11 +93,22 @@ dd if=$U of=/dev/null bs=4096 count=1 skip=12345
 dd if=$U bs=65536 count=1 skip=32 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
 dd if=$U bs=1048576 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
 dd if=$U of=$U bs=4096 count=4 skip=64 seek=200 iflag=direct oflag=direct conv=fsync
+card() { ifconfig -a | grep \"HWaddr 52:54:00:12:34:$1\" | cut -d' ' -f1; }
+V=$(card 56); I=$(card 58)
+ifconfig $I 10.0.3.15 netmask 255.255.255.0 up
+link() { for n in $(seq 100); do ifconfig $I | grep -q 'UP .*RUNNING' && break; usleep 50000; done; }
+link; ping -c 2 10.0.3.2
+wget -q -O - http://10.0.3.2:47815/big | md5sum
+ifconfig $I promisc; ifconfig $I -promisc
+ifconfig $I allmulti; ifconfig $I -allmulti
+ifconfig $I hw ether 52:54:00:12:34:59
+ifconfig $I down; ifconfig $I up; link; ping -c 1 10.0.3.2
+ifconfig $I down
 ping -c 2 10.0.2.2
 wget -q -O - http://10.0.2.2:47815/big | md5sum
-ifconfig eth0 promisc
-ifconfig eth0 allmulti
-ifconfig eth0 hw ether 52:54:00:12:34:57
+ifconfig $V promisc
+ifconfig $V allmulti
+ifconfig $V hw ether 52:54:00:12:34:57
 sleep 1
 echo DIFFTRACE-QMP
 sleep 3
@@ -125,6 +137,8 @@ const EVENTS: &[&str] = &[
 /// workload gives it at the end.
 const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const NEW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+/// The Intel card's.
+const NIC_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x58];
 
 /// What the workload prints when xtask is to ask QEMU, over QMP, for
 /// the card's receive filter (what the driver's commands set) and then
@@ -219,6 +233,8 @@ pub struct Trace {
     pub nvme_admin: Vec<String>,
     /// The USB controller and its devices.
     pub usb: usb::UsbTrace,
+    /// The Intel network card.
+    pub nic: nic::NicTrace,
 }
 
 /// The command name in a trace line: `NVME_NVM_CMD_FLUSH` is `flush`.
@@ -301,6 +317,7 @@ pub fn parse(text: &str) -> Trace {
                     continue;
                 };
                 let Some(rest) = name.strip_prefix("virtio-pci-") else {
+                    trace.nic.access(event.ends_with("write"), name, line);
                     continue;
                 };
                 let Some((region, device)) = rest.split_once('-') else {
@@ -544,10 +561,10 @@ pub fn rx_filter_lines(answer: &str) -> Vec<String> {
 /// The frames the guest sent before its first TCP segment, as text: ARP
 /// whole; IPv4 with what each stack picks for itself masked (the
 /// identification, checksums, ICMP's identifier, sequence and data).
-pub fn guest_frames_before_tcp(frames: &[&[u8]]) -> Vec<String> {
+pub fn guest_frames_before_tcp(frames: &[&[u8]], guest: [u8; 6]) -> Vec<String> {
     let mut lines = Vec::new();
     for frame in frames {
-        if frame.len() < 14 || frame[6..12] != GUEST_MAC {
+        if frame.len() < 14 || frame[6..12] != guest {
             continue;
         }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
@@ -687,6 +704,8 @@ impl Report {
 pub struct Run<'a> {
     pub trace: &'a Trace,
     pub frames: &'a [&'a [u8]],
+    /// The same on the Intel card's network.
+    pub nic_frames: &'a [&'a [u8]],
     pub console: &'a str,
     /// QEMU's answer to `query-rx-filter`.
     pub rx_filter: &'a str,
@@ -797,8 +816,8 @@ pub fn compare(linux_run: &Run<'_>, kestrel_run: &Run<'_>) -> Report {
     report.section("usb-storage: SCSI commands", &l.scsi, &k.scsi, false);
     report.section(
         "virtio-net: frames from the guest before TCP",
-        &guest_frames_before_tcp(linux_frames),
-        &guest_frames_before_tcp(kestrel_frames),
+        &guest_frames_before_tcp(linux_frames, GUEST_MAC),
+        &guest_frames_before_tcp(kestrel_frames, GUEST_MAC),
         true,
     );
     report.section(
@@ -811,6 +830,30 @@ pub fn compare(linux_run: &Run<'_>, kestrel_run: &Run<'_>) -> Report {
         "virtio-net: frames from the guest after TCP (the announcement)",
         &guest_frames_after_tcp(linux_frames),
         &guest_frames_after_tcp(kestrel_frames),
+        true,
+    );
+    report.section(
+        "e1000e: every register access",
+        &linux.nic.lines(),
+        &kestrel.nic.lines(),
+        false,
+    );
+    report.section(
+        "e1000e: words read from the NVM",
+        &linux.nic.nvm_words(),
+        &kestrel.nic.nvm_words(),
+        false,
+    );
+    report.section(
+        "e1000e: how the driver sets the card, but for the known differences",
+        &linux.nic.settings(),
+        &kestrel.nic.settings(),
+        true,
+    );
+    report.section(
+        "e1000e: frames from the guest before TCP",
+        &guest_frames_before_tcp(linux_run.nic_frames, NIC_MAC),
+        &guest_frames_before_tcp(kestrel_run.nic_frames, NIC_MAC),
         true,
     );
     report
@@ -972,16 +1015,16 @@ fn recording(command: &mut Command, dir: &Path, name: &str) {
     for event in EVENTS.iter().chain(usb::EVENTS) {
         command.args(["-trace", event]);
     }
-    command
-        .arg("-D")
-        .arg(dir.join(format!("{name}.trace")))
-        .args([
+    command.arg("-D").arg(dir.join(format!("{name}.trace")));
+    for (net, file) in [("net0", "pcap"), ("net1", "nic.pcap")] {
+        command.args([
             "-object",
             &format!(
-                "filter-dump,id=dump,netdev=net0,file={}",
-                dir.join(format!("{name}.pcap")).display()
+                "filter-dump,id=dump-{net},netdev={net},file={}",
+                dir.join(format!("{name}.{file}")).display()
             ),
         ]);
+    }
 }
 
 /// Set `options` (whose command line may have words for Linux) up to boot
@@ -1011,6 +1054,12 @@ pub(crate) fn linux_machine(
     let words = options.cmdline.take().unwrap_or_default();
     let linux_cmdline =
         format!("console={console} quiet {cmdline} {mitigations}{IP_CONFIG} rdinit=/init {words}");
+    let linux_cmdline = match arch {
+        Arch::X86_64 => linux_cmdline,
+        // On arm64 Linux finds the IOMMU after the cards. The virtio driver
+        // waits for it, so the Intel card's comes first and takes `eth0`.
+        Arch::Aarch64 => linux_cmdline.replace(":eth0:", ":eth1:"),
+    };
     let linux_cmdline = linux_cmdline.trim_end().to_string();
     let image = crate::linux::build(
         root,
@@ -1109,25 +1158,27 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
         filter("kestrel").map_err(|e| format!("kestrel.rxfilter: {e}"))?,
     );
 
-    let read = |name: &str| -> Result<(Trace, Vec<u8>)> {
+    let read = |name: &str| -> Result<(Trace, Vec<u8>, Vec<u8>)> {
         let trace = fs::read_to_string(dir.join(format!("{name}.trace")))
             .map_err(|e| format!("{name}.trace: {e}"))?;
-        let pcap = fs::read(dir.join(format!("{name}.pcap"))).unwrap_or_default();
-        Ok((parse(&trace), pcap))
+        let pcap = |file| fs::read(dir.join(format!("{name}.{file}"))).unwrap_or_default();
+        Ok((parse(&trace), pcap("pcap"), pcap("nic.pcap")))
     };
-    let (linux, linux_pcap) = read("linux")?;
-    let (kestrel, kestrel_pcap) = read("kestrel")?;
+    let (linux, linux_pcap, linux_nic) = read("linux")?;
+    let (kestrel, kestrel_pcap, kestrel_nic) = read("kestrel")?;
     let (linux_frames, kestrel_frames) = (pcap_frames(&linux_pcap), pcap_frames(&kestrel_pcap));
     let report = compare(
         &Run {
             trace: &linux,
             frames: &linux_frames,
+            nic_frames: &pcap_frames(&linux_nic),
             console: &linux_console,
             rx_filter: &linux_filter,
         },
         &Run {
             trace: &kestrel,
             frames: &kestrel_frames,
+            nic_frames: &pcap_frames(&kestrel_nic),
             console: &kestrel_console,
             rx_filter: &kestrel_filter,
         },
