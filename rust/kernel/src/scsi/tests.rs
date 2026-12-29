@@ -374,7 +374,8 @@ fn a_scan_finds_disks_with_partitions_and_they_read_and_write() {
 
     // The 4096-byte disk, read in commands of 16 * 512 bytes: two
     // sectors each.
-    let whole = Disk::new(genhd::find(&names[1]).unwrap().device);
+    let whole_device = genhd::find(&names[1]).unwrap().device;
+    let whole = Disk::new(whole_device.clone());
     assert_eq!(whole.blocks(), 64);
     let reads_before = fake
         .seen
@@ -395,7 +396,11 @@ fn a_scan_finds_disks_with_partitions_and_they_read_and_write() {
     assert!(whole.read(63, 2).is_err());
 
     drop(host);
-    assert!(genhd::find(&names[0]).is_none() && genhd::find(&first.name).is_none());
+    // The names may be those of another test's disks by now.
+    let listed = |name: &str, device: &Arc<_>| {
+        genhd::find(name).is_some_and(|entry| Arc::ptr_eq(&entry.device, device))
+    };
+    assert!(!listed(&names[1], &whole_device) && !listed(&first.name, &first.device));
     // A disk still held fails cleanly once its host is gone.
     assert!(whole.read(0, 1).is_err());
 }
@@ -681,6 +686,27 @@ fn a_polled_host_finishes_commands_through_mq_poll() {
     let disk = Disk::new(genhd::find(&host.disk_names()[0]).unwrap().device);
     assert_eq!(disk.read(2, 1).unwrap(), vec![3; BLOCK_SIZE]);
     assert!(polled.polls.load(Ordering::Relaxed) >= 3);
+}
+
+#[test]
+fn a_disk_that_comes_while_another_goes_gets_a_name() {
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..100 {
+                    let fake = Arc::new(FakeHost::new(vec![unit(0, 512, vec![0; 64 * 512])]));
+                    let host = Host::new(fake, config(false)).unwrap();
+                    host.scan().unwrap();
+                    let names = host.disk_names();
+                    assert_eq!(names.len(), 1);
+                    assert!(genhd::find(&names[0]).is_some());
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
 }
 
 #[test]

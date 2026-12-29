@@ -96,20 +96,28 @@ pub fn allow_partition_writes(name: &str) -> Result<String> {
     Ok(entry.name)
 }
 
-fn take_index() -> usize {
-    let mut taken = INDICES.lock();
-    let index = taken.iter().position(|&used| !used).unwrap_or(taken.len());
-    if index == taken.len() {
-        taken.push(true);
-    } else {
-        taken[index] = true;
+/// The number of a disk, taken until this is dropped.
+struct Index(usize);
+
+impl Index {
+    /// The first that is free.
+    fn take() -> Index {
+        let mut taken = INDICES.lock();
+        let index = taken.iter().position(|&used| !used).unwrap_or(taken.len());
+        if index == taken.len() {
+            taken.push(true);
+        } else {
+            taken[index] = true;
+        }
+        Index(index)
     }
-    index
 }
 
-fn put_index(index: usize) {
-    if let Some(used) = INDICES.lock().get_mut(index) {
-        *used = false;
+impl Drop for Index {
+    fn drop(&mut self) {
+        if let Some(used) = INDICES.lock().get_mut(self.0) {
+            *used = false;
+        }
     }
 }
 
@@ -180,23 +188,18 @@ struct Disk {
 /// A unit bound to `sd`: dropping it takes the disk away again.
 pub struct ScsiDisk {
     disk: Arc<Disk>,
-    index: usize,
     _handle: DiskHandle,
+    /// After the handle, for fields are dropped in this order: the next disk
+    /// gets the number as soon as it is free, and with it the name, which
+    /// must not be listed any more.
+    _index: Index,
 }
 
 impl ScsiDisk {
     /// `sd_probe` and `sd_revalidate_disk`: make `device` a disk.
     pub fn probe(device: Arc<ScsiDevice>) -> Result<ScsiDisk> {
-        let index = take_index();
-        let result = Self::probe_as(device, index);
-        if result.is_err() {
-            put_index(index);
-        }
-        result
-    }
-
-    fn probe_as(device: Arc<ScsiDevice>, index: usize) -> Result<ScsiDisk> {
-        let name = format_disk_name("sd", index);
+        let index = Index::take();
+        let name = format_disk_name("sd", index.0);
         let prefix = rust_alloc::format!("sd {}: [{name}]", device.name());
         spinup_disk(&device, &prefix);
         let (capacity, sector_size) = read_capacity(&device, &prefix)?;
@@ -250,8 +253,8 @@ impl ScsiDisk {
         );
         Ok(ScsiDisk {
             disk,
-            index,
             _handle: handle,
+            _index: index,
         })
     }
 
@@ -283,7 +286,6 @@ impl Drop for ScsiDisk {
         if !self.disk.read_only() {
             let _ = self.disk.synchronize_cache();
         }
-        put_index(self.index);
     }
 }
 
