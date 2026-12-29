@@ -576,6 +576,10 @@ const TESTS: &[(&str, Test)] = &[
     ),
     ("pci: functions share an interrupt pin", pci::intx_is_shared),
     (
+        "pci: one of those that share a pin leaves",
+        pci::intx_sharer_leaves,
+    ),
+    (
         "blk: disks discard and zero ranges for programs",
         virtio_blk::disks_discard_and_zero,
     ),

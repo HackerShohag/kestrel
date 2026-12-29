@@ -208,10 +208,12 @@ fn unlink(slot: &mut Option<Arc<Line>>, line: &Arc<Line>) -> bool {
         *slot = line.next.lock().clone();
         return true;
     }
+    // Before the loop takes a lock: nothing orders the locks of two lines.
+    let after = line.next.lock().clone();
     for before in Chain(slot.clone()) {
         let mut next = before.next.lock();
         if next.as_ref().is_some_and(|next| Arc::ptr_eq(next, line)) {
-            *next = line.next.lock().clone();
+            *next = after;
             return true;
         }
     }

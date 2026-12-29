@@ -644,6 +644,79 @@ pub fn intx_is_shared() -> Result<(), String> {
     Ok(())
 }
 
+/// A holder of a shared pin leaves while another took it after them: the
+/// others keep their lines. The test device and the NVMe disk again, this
+/// time without its driver.
+pub fn intx_sharer_leaves() -> Result<(), String> {
+    let disk = pci::functions().find(|info| info.class == 0x01_0802);
+    let (Some(info), Some(disk)) = (find_edu(), disk) else {
+        kestrel_core::kprintln!("        (needs the test device and an NVMe disk; not exercised)");
+        return Ok(());
+    };
+    if disk.address.bus != info.address.bus || disk.address.device % 4 != info.address.device % 4 {
+        kestrel_core::kprintln!("        (no shared interrupt pins here; not exercised)");
+        return Ok(());
+    }
+    let name = kernel::str::CString::try_from_str(&alloc::format!("{}", disk.address))
+        .map_err(|error| alloc::format!("its name: {error:?}"))?;
+    check!(kernel::pci::BUS.unbind(&name), "{name:?} has no driver");
+    let result = leave_shared(info, disk);
+    kernel::pci::BUS.reprobe();
+    result?;
+    check!(
+        kestrel_blk::genhd::find("nvme0n1").is_some(),
+        "the disk did not come back"
+    );
+    Ok(())
+}
+
+fn leave_shared(info: &'static FunctionInfo, disk: &'static FunctionInfo) -> Result<(), String> {
+    let error = |what: &'static str| move |error: IoError| alloc::format!("{what}: {error:?}");
+    let pin = |function: &PciFunction| {
+        IrqLine::intx(function).map_err(|error| alloc::format!("INTx: {error:?}"))
+    };
+    let function = PciFunction::claim(info.address).map_err(error("claiming the device"))?;
+    let disk = PciFunction::claim(disk.address).map_err(error("claiming the disk"))?;
+    let registers = function.bar(0).map_err(error("BAR 0"))?;
+    let first = match IrqLine::intx(&function) {
+        Err(IrqError::NoController) => {
+            kestrel_core::kprintln!("        (legacy interrupt routing unknown; not exercised)");
+            return Ok(());
+        }
+        line => line.map_err(|error| alloc::format!("INTx: {error:?}"))?,
+    };
+    let second = pin(&disk)?;
+    let interrupted = |line: &IrqLine| {
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        line.poll_wait(&mut context).is_ready()
+    };
+
+    // The older line goes, then comes back as the newer one.
+    drop(first);
+    let first = pin(&function)?;
+    registers.write32(edu::INTERRUPT_RAISE, 1);
+    check!(
+        wait_until(Duration::from_secs(2), || interrupted(&first)),
+        "the interrupt did not reach the holder that came back"
+    );
+    check!(
+        wait_until(Duration::from_secs(2), || interrupted(&second)),
+        "the holder that stayed lost its line"
+    );
+    registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+
+    // The other one is the older now.
+    drop(second);
+    while interrupted(&first) {}
+    registers.write32(edu::INTERRUPT_RAISE, 1);
+    check!(
+        wait_until(Duration::from_secs(2), || interrupted(&first)),
+        "the pin did not outlast the holder that left"
+    );
+    registers.write32(edu::INTERRUPT_ACKNOWLEDGE, 1);
+    Ok(())
+}
+
 pub fn dma_ends_with_its_domain() -> Result<(), String> {
     let Some(info) = find_edu() else {
         return Ok(());
