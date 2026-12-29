@@ -167,6 +167,8 @@ struct Options {
     virtio_disk: Option<PathBuf>,
     /// The same for the NVMe disk.
     nvme_disk: Option<PathBuf>,
+    /// And the USB stick's.
+    usb_disk: Option<PathBuf>,
     /// Give the virtio devices packed rings (`packed=on`).
     packed: bool,
 }
@@ -330,6 +332,7 @@ impl Default for Options {
             ltp: false,
             virtio_disk: None,
             nvme_disk: None,
+            usb_disk: None,
             packed: false,
         }
     }
@@ -880,9 +883,15 @@ fn qemu(options: &Options, esp: &Path) -> Result<Command> {
         ])
         .args(["-device", NVME]);
     // And a USB stick.
-    let stick = workspace_root().join(format!("target/usb-{}.img", options.arch.dir()));
-    let busybox = busybox::built(&workspace_root(), options.arch)?;
-    disk::write(&stick, busybox.as_ref())?;
+    let stick = match &options.usb_disk {
+        Some(image) => image.clone(),
+        None => {
+            let stick = workspace_root().join(format!("target/usb-{}.img", options.arch.dir()));
+            let busybox = busybox::built(&workspace_root(), options.arch)?;
+            disk::write(&stick, busybox.as_ref())?;
+            stick
+        }
+    };
     command.args([
         "-drive",
         &format!("if=none,id=usb0,format=raw,file={}", stick.display()),

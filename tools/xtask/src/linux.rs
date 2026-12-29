@@ -87,8 +87,8 @@ pub fn source(root: &Path) -> Result<()> {
 }
 
 /// What Linux needs to run on the trace machine (`cargo xtask
-/// difftrace`), on top of `tinyconfig`: the virtio drivers Kestrel's are
-/// compared with and the PCI transport under them, the machine's IOMMU,
+/// difftrace`), on top of `tinyconfig`: the virtio, NVMe and USB
+/// drivers Kestrel's are compared with and the PCI transport under them, the machine's IOMMU,
 /// a serial console, an initramfs, and the network for `ip=`. No
 /// partition parsers: Kestrel's block layer reads no table on a virtio
 /// disk either, and their reads would only be noise before the workload.
@@ -126,6 +126,18 @@ CONFIG_BLOCK=y
 CONFIG_BLK_DEV=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_BLK_DEV_NVME=y
+CONFIG_EXPERT=y
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_HID_SUPPORT=y
+CONFIG_USB_SUPPORT=y
+CONFIG_USB=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_STORAGE=y
+CONFIG_USB_KBD=y
+CONFIG_USB_MOUSE=y
 CONFIG_PARTITION_ADVANCED=y
 CONFIG_NET=y
 CONFIG_INET=y
@@ -151,6 +163,9 @@ const TRACE_CONFIG_OFF: &[&str] = &[
     "ETHERNET",
     "NVME_MULTIPATH",
     "NVME_HWMON",
+    // Kestrel's keyboard and mouse drivers are the simple ones of Linux.
+    "USB_HID",
+    "USB_EHCI_HCD",
 ];
 
 /// The parts of the trace machine that differ by architecture. x86 boots

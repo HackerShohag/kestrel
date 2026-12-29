@@ -31,6 +31,7 @@
 //! sessions are compared as well but only reported. Linux is built from
 //! the pinned release by [`crate::linux::build_for_trace`].
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,6 +39,8 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use crate::{Arch, IP_CONFIG, Options, Result};
+
+mod usb;
 
 /// The host's HTTP server for the workload's `wget`. Fixed, as the x86
 /// Linux image carries its command line, and so the address, built in.
@@ -83,6 +86,11 @@ blkdiscard -o 1048576 -l 65536 /dev/nvme0n1 && echo discarded
 /usr/test/linux zero /dev/nvme0n1 2097152 8192 zeroout
 /usr/test/linux zero /dev/nvme0n1 2162688 4096 punch
 dd if=/dev/nvme0n1 bs=4096 count=17 skip=512 iflag=direct 2>/dev/null | md5sum
+while ! U=$(grep ' 65536 sd.$' /proc/partitions); do sleep 1; done; U=/dev/${U##* }
+dd if=$U of=/dev/null bs=4096 count=1 skip=12345
+dd if=$U bs=65536 count=1 skip=32 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
+dd if=$U bs=1048576 count=1 skip=2 iflag=direct 2>/tmp/dd | md5sum; head -2 /tmp/dd
+dd if=$U of=$U bs=4096 count=4 skip=64 seek=200 iflag=direct oflag=direct conv=fsync
 ping -c 2 10.0.2.2
 wget -q -O - http://10.0.2.2:47815/big | md5sum
 ifconfig eth0 promisc
@@ -208,12 +216,19 @@ pub struct Trace {
     pub nvme_requests: Vec<String>,
     /// The names of the commands of its admin queue.
     pub nvme_admin: Vec<String>,
+    /// The USB controller and its devices.
+    pub usb: usb::UsbTrace,
 }
 
 /// The command name in a trace line: `NVME_NVM_CMD_FLUSH` is `flush`.
 fn opname(line: &str) -> String {
     let name = line.split('\'').nth(1).unwrap_or("?");
-    let name = name.rsplit("_CMD_").next().unwrap_or(name);
+    opname_of(name.rsplit("_CMD_").next().unwrap_or(name))
+}
+
+/// The command `name` of QEMU's source, as text.
+fn opname_of(name: &str) -> String {
+    let name = name.strip_prefix("CR_").unwrap_or(name);
     name.to_lowercase().replace('_', "-")
 }
 
@@ -418,9 +433,12 @@ pub fn parse(text: &str) -> Trace {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                trace.usb.event(event, line);
+            }
         }
     }
+    trace.usb.finish();
     // Only the disk's rings count: the element lists of the others go.
     let kept: Vec<usize> = popped
         .iter()
@@ -607,7 +625,8 @@ pub fn diff(a: &[String], b: &[String]) -> Vec<String> {
 }
 
 /// What the workload printed, between its markers, without what differs
-/// from run to run: how long the copies and the pings took.
+/// from run to run: how long the copies and the pings took. Kestrel's log
+/// goes to the same console; it is not the workload's.
 pub fn workload_output(console: &str) -> Vec<String> {
     let Some((_, rest)) = console.split_once("DIFFTRACE-START") else {
         return Vec::new();
@@ -616,6 +635,9 @@ pub fn workload_output(console: &str) -> Vec<String> {
     text.lines()
         .map(|line| line.trim_end_matches('\r'))
         .filter(|line| !line.is_empty() && !line.starts_with("round-trip"))
+        .filter(|line| !line.starts_with("[info] "))
+        // The end of a line that the log came into.
+        .filter(|line| !line.ends_with("B/s") || line.contains(" copied, "))
         .map(|line| {
             let line = line.split(" copied, ").next().unwrap_or(line);
             line.split(" time=").next().unwrap_or(line).to_string()
@@ -759,6 +781,19 @@ pub fn compare(linux_run: &Run<'_>, kestrel_run: &Run<'_>) -> Report {
         &joined(&kw),
         true,
     );
+    let (l, k) = (&linux.usb, &kestrel.usb);
+    report.section("xhci: registers", &l.controller, &k.controller, false);
+    let ports: BTreeSet<&String> = l.devices.keys().chain(k.devices.keys()).collect();
+    for port in ports {
+        let of = |trace: &usb::UsbTrace| trace.devices.get(port).cloned().unwrap_or_default();
+        report.section(
+            &format!("usb: the device on port {port}, but for the known differences"),
+            &usb::without_extras(&of(l)),
+            &usb::without_boot_protocol(&of(k)),
+            true,
+        );
+    }
+    report.section("usb-storage: SCSI commands", &l.scsi, &k.scsi, false);
     report.section(
         "virtio-net: frames from the guest before TCP",
         &guest_frames_before_tcp(linux_frames),
@@ -926,7 +961,7 @@ fn recording(command: &mut Command, dir: &Path, name: &str) {
     command
         .arg("-qmp")
         .arg(format!("unix:{},server=on,wait=off", socket.display()));
-    for event in EVENTS {
+    for event in EVENTS.iter().chain(usb::EVENTS) {
         command.args(["-trace", event]);
     }
     command
@@ -1005,6 +1040,9 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     fs::copy(&disk, &linux_nvme).map_err(|e| e.to_string())?;
     options.virtio_disk = Some(linux_disk);
     options.nvme_disk = Some(linux_nvme);
+    let linux_usb = dir.join("usb-linux.img");
+    fs::copy(&disk, &linux_usb).map_err(|e| e.to_string())?;
+    options.usb_disk = Some(linux_usb);
     let boot_from = linux_machine(root, &dir, options, &initrd)?;
     let mut command = crate::qemu(options, &boot_from)?;
     recording(&mut command, &dir, "linux");
@@ -1027,6 +1065,9 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     fs::copy(&disk, &kestrel_nvme).map_err(|e| e.to_string())?;
     options.virtio_disk = Some(kestrel_disk);
     options.nvme_disk = Some(kestrel_nvme);
+    let kestrel_usb = dir.join("usb-kestrel.img");
+    fs::copy(&disk, &kestrel_usb).map_err(|e| e.to_string())?;
+    options.usb_disk = Some(kestrel_usb);
     options.initrd = Some(initrd);
     options.cmdline = Some(format!("{IP_CONFIG} rdinit=/init"));
     let boot_from = crate::build(options)?;
