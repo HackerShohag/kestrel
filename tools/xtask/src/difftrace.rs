@@ -29,7 +29,7 @@
 //! The firmware drives the devices too before a kernel starts (OVMF's
 //! virtio drivers, on x86); it does the same in both runs, so its
 //! sessions are compared as well but only reported. Linux is built from
-//! the pinned release by [`crate::linux::build_for_trace`].
+//! the pinned release by [`crate::linux::build`].
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -38,6 +38,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use crate::linux::Flavor;
 use crate::{Arch, IP_CONFIG, Options, Result};
 
 mod usb;
@@ -854,6 +855,13 @@ pub(crate) fn initramfs(root: &Path, arch: Arch, path: &Path, script: &str) -> R
     let test = fs::read(&test).map_err(|e| format!("{}: {e}", test.display()))?;
     archive.add("usr/test", crate::cpio::Kind::Directory, 0o755);
     archive.add("usr/test/linux", crate::cpio::Kind::File(&test), 0o755);
+    crate::cargo_build("kestrel-usr-bench", arch.kernel_target(), true, None)?;
+    let bench = root
+        .join("target")
+        .join(arch.kernel_target())
+        .join("release/bench");
+    let bench = fs::read(&bench).map_err(|e| format!("{}: {e}", bench.display()))?;
+    archive.add("usr/test/bench", crate::cpio::Kind::File(&bench), 0o755);
     archive.add("init", crate::cpio::Kind::File(script.as_bytes()), 0o755);
     fs::write(path, archive.finish()).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -976,13 +984,16 @@ fn recording(command: &mut Command, dir: &Path, name: &str) {
         ]);
 }
 
-/// Set `options` up to boot Linux 7.3.5 with `initrd`, whose `/init` is
-/// the workload, on the same machine Kestrel runs on; what QEMU boots.
+/// Set `options` (whose command line may have words for Linux) up to boot
+/// Linux 7.3.5 of `flavor` with `initrd`, whose
+/// `/init` is the workload, on the same machine Kestrel runs on; what QEMU
+/// boots.
 pub(crate) fn linux_machine(
     root: &Path,
     dir: &Path,
     options: &mut Options,
     initrd: &Path,
+    flavor: Flavor,
 ) -> Result<PathBuf> {
     let arch = options.arch;
     let (console, cmdline) = match arch {
@@ -991,10 +1002,20 @@ pub(crate) fn linux_machine(
         Arch::Aarch64 => ("ttyAMA0", "pci=nomsi"),
     };
     // Quiet, so that its messages do not run into the workload's.
-    let linux_cmdline = format!("console={console} quiet {cmdline} {IP_CONFIG} rdinit=/init");
-    let image = crate::linux::build_for_trace(
+    // Kestrel has no mitigations for speculative execution, so a race with
+    // them on would not be one.
+    let mitigations = match flavor {
+        Flavor::Trace => "",
+        Flavor::Bench => "mitigations=off ",
+    };
+    let words = options.cmdline.take().unwrap_or_default();
+    let linux_cmdline =
+        format!("console={console} quiet {cmdline} {mitigations}{IP_CONFIG} rdinit=/init {words}");
+    let linux_cmdline = linux_cmdline.trim_end().to_string();
+    let image = crate::linux::build(
         root,
         arch,
+        flavor,
         (arch == Arch::X86_64).then_some((linux_cmdline.as_str(), initrd)),
     )?;
     options.initrd = Some(initrd.to_path_buf());
@@ -1043,7 +1064,8 @@ pub fn run(root: &Path, options: &mut Options) -> Result<()> {
     let linux_usb = dir.join("usb-linux.img");
     fs::copy(&disk, &linux_usb).map_err(|e| e.to_string())?;
     options.usb_disk = Some(linux_usb);
-    let boot_from = linux_machine(root, &dir, options, &initrd)?;
+    options.cmdline = None;
+    let boot_from = linux_machine(root, &dir, options, &initrd, Flavor::Trace)?;
     let mut command = crate::qemu(options, &boot_from)?;
     recording(&mut command, &dir, "linux");
     println!(

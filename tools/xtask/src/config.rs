@@ -29,6 +29,7 @@ pub const DOT_CONFIG: &str = ".config";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A machine the kernel can be configured for.
+#[derive(Clone)]
 pub struct Machine {
     pub name: &'static str,
     /// The member of the board choice in `arch/Kconfig` that selects it.

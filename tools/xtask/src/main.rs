@@ -135,6 +135,7 @@ const FIRMWARE_ATTEMPTS: u32 = 6;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+#[derive(Clone)]
 struct Options {
     /// A defconfig to use instead of `.config`.
     defconfig: Option<String>,
@@ -285,8 +286,8 @@ Building and running (they read .config):
   difftrace       - Boot Linux {linux_version} (built from target/linux/) and Kestrel in
                     QEMU with the same workload, trace what their virtio drivers
                     do to the devices and compare (target/difftrace/ARCH/)
-  bench           - Time the same disk and network tests on Linux {linux_version} and
-                    Kestrel in QEMU and compare (target/bench/ARCH/report.txt)
+  bench           - Time the same programs on Linux {linux_version} and Kestrel in
+                    QEMU and compare (target/bench/ARCH/report.md); use --kvm
   linux-source    - Download and unpack Linux {linux_version}, the release drivers
                     are translated from (C, kept in target/linux/)
 

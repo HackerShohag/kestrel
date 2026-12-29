@@ -92,8 +92,8 @@ pub fn source(root: &Path) -> Result<()> {
 /// a serial console, an initramfs, and the network for `ip=`. No
 /// partition parsers: Kestrel's block layer reads no table on a virtio
 /// disk either, and their reads would only be noise before the workload.
-/// Built for speed, with the timers of a distribution's kernel, because
-/// `cargo xtask bench` measures this kernel too.
+/// Built for speed, with the timers of a distribution's kernel. `cargo
+/// xtask bench` needs the same drivers, on top of `defconfig`.
 const TRACE_CONFIG: &str = "\
 CONFIG_64BIT=y
 CONFIG_SMP=y
@@ -152,6 +152,27 @@ CONFIG_HW_RANDOM_VIRTIO=y
 CONFIG_IOMMU_SUPPORT=y
 CONFIG_IOMMU_DEFAULT_DMA_STRICT=y
 ";
+
+/// Which Linux to build.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flavor {
+    /// The smallest that has the drivers: its traces show nothing else.
+    Trace,
+    /// As Linux configures itself (`defconfig`), for `cargo xtask bench`.
+    /// `tinyconfig` would not be fair: it saves memory where that costs
+    /// speed (`SLUB_TINY`, for one).
+    Bench,
+}
+
+impl Flavor {
+    /// The configuration it starts from.
+    pub fn base(self) -> &'static str {
+        match self {
+            Flavor::Trace => "tinyconfig",
+            Flavor::Bench => "defconfig",
+        }
+    }
+}
 
 /// The options `TRACE_CONFIG` turns off, which `tinyconfig` or a default
 /// would otherwise leave on.
@@ -222,16 +243,25 @@ fn kbuild(
     }
 }
 
-/// Build Linux for the trace machine of `arch` in `target/linux/build-<arch>`
-/// (out of the source tree) and return its image. `builtin` is the command
+/// Build Linux for the trace machine of `arch` in `target/linux/build-<arch>`,
+/// or `build-<arch>-bench` (out of the source tree), and return its image. `builtin` is the command
 /// line and the initramfs to build in, for x86. Configured again only when
 /// what it is configured from changes.
-pub fn build_for_trace(root: &Path, arch: Arch, builtin: Option<(&str, &Path)>) -> Result<PathBuf> {
+pub fn build(
+    root: &Path,
+    arch: Arch,
+    flavor: Flavor,
+    builtin: Option<(&str, &Path)>,
+) -> Result<PathBuf> {
     source(root)?;
     let source = dir(root);
+    let suffix = match flavor {
+        Flavor::Trace => "",
+        Flavor::Bench => "-bench",
+    };
     let out = root
         .join("target/linux")
-        .join(format!("build-{}", arch.dir()));
+        .join(format!("build-{}{suffix}", arch.dir()));
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let (make_arch, cross, target, image) = kbuild(arch);
     let make = || {
@@ -247,8 +277,16 @@ pub fn build_for_trace(root: &Path, arch: Arch, builtin: Option<(&str, &Path)>) 
     };
     let mut fragment = String::from(TRACE_CONFIG);
     fragment.push_str(trace_config_for(arch));
-    for option in TRACE_CONFIG_OFF {
-        fragment.push_str(&format!("# CONFIG_{option} is not set\n"));
+    match flavor {
+        Flavor::Trace => {
+            for option in TRACE_CONFIG_OFF {
+                fragment.push_str(&format!("# CONFIG_{option} is not set\n"));
+            }
+        }
+        // `defconfig` has the full HID driver, which rules these two out.
+        Flavor::Bench => {
+            fragment = fragment.replace("CONFIG_USB_KBD=y\nCONFIG_USB_MOUSE=y\n", "");
+        }
     }
     if let Some((cmdline, initramfs)) = builtin {
         fragment.push_str(&format!("CONFIG_CMDLINE=\"{cmdline}\"\n"));
@@ -266,7 +304,9 @@ pub fn build_for_trace(root: &Path, arch: Arch, builtin: Option<(&str, &Path)>) 
             arch.dir()
         );
         fs::write(&fragment_path, &fragment).map_err(|e| e.to_string())?;
-        run(make().arg("tinyconfig").stdout(std::process::Stdio::null()))?;
+        run(make()
+            .arg(flavor.base())
+            .stdout(std::process::Stdio::null()))?;
         run(Command::new(source.join("scripts/kconfig/merge_config.sh"))
             .current_dir(&source)
             .env("ARCH", make_arch)
