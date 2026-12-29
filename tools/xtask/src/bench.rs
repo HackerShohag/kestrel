@@ -126,6 +126,13 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Network (Intel 82574), TCP to and from the host",
+        &[
+            ("e1000e-receive", "Receive, 128 MiB"),
+            ("e1000e-send", "Send, 128 MiB"),
+        ],
+    ),
+    (
         "Start-up and memory",
         &[
             ("start", "QEMU's start to the first program"),
@@ -176,6 +183,14 @@ const DD_TESTS: &[(&str, &str)] = &[
         "net-send",
         "{ printf 'PUT /sink HTTP/1.1\\r\\nContent-Length: 268435456\\r\\n\\r\\n'; dd if=/dev/zero bs=1M count=256; } | nc 10.0.2.2 PORT >/dev/null",
     ),
+    (
+        "e1000e-receive",
+        "wget -q -O - http://10.0.3.2:PORT/stream/128 | dd of=/dev/null bs=64k",
+    ),
+    (
+        "e1000e-send",
+        "{ printf 'PUT /sink HTTP/1.1\\r\\nContent-Length: 134217728\\r\\n\\r\\n'; dd if=/dev/zero bs=1M count=128; } | nc 10.0.3.2 PORT >/dev/null",
+    ),
 ];
 
 /// What a number means.
@@ -208,6 +223,10 @@ ifconfig lo 127.0.0.1 up 2>/dev/null
 /usr/test/bench {only}
 # The first reads are slower, whoever makes them.
 for disk in vda nvme0n1; do dd if=/dev/$disk of=/dev/null bs=1M iflag=direct 2>/dev/null; done
+# The Intel card, whichever name it has.
+card=$(ifconfig -a | grep 'HWaddr 52:54:00:12:34:58' | cut -d' ' -f1)
+ifconfig $card 10.0.3.15 netmask 255.255.255.0 up
+for n in $(seq 100); do ifconfig $card | grep -q 'UP .*RUNNING' && break; usleep 50000; done
 "
     );
     for _ in 0..rounds {
