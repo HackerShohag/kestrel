@@ -18,8 +18,8 @@
 //! retransmission included; segments that arrive
 //! out of order are kept; acknowledgements are delayed (40 ms, or until
 //! more than a full segment came, quick ones at first, as Linux does); Nagle's
-//! algorithm, `TCP_CORK` and `MSG_MORE`; the receiver's silly window
-//! avoidance (RFC 1122); probes into a closed window; keepalive probes;
+//! algorithm, `TCP_CORK` and `MSG_MORE`; silly window avoidance (RFC
+//! 1122) of the receiver and of the sender; probes into a closed window; keepalive probes;
 //! orderly close with `FIN` and `TIME_WAIT`; resets; timestamps (RFC
 //! 7323), for round-trip times and to drop old duplicates (PAWS);
 //! D-SACK (RFC 2883) both ways, undoing a window cut that a D-SACK shows
@@ -370,6 +370,8 @@ pub struct Tcb {
     /// `snd_sml`, for Minshall's Nagle).
     snd_sml: u32,
     snd_wnd: u32,
+    /// The largest window the peer has offered.
+    max_wnd: u32,
     /// The segment and acknowledgement that last set `snd_wnd` (RFC 9293's
     /// SND.WL1 and SND.WL2).
     snd_wl1: u32,
@@ -547,6 +549,7 @@ impl Tcb {
             snd_max: iss.wrapping_add(1),
             snd_sml: iss,
             snd_wnd: 0,
+            max_wnd: 0,
             snd_wl1: 0,
             snd_wl2: iss,
             snd_shift: 0,
@@ -674,6 +677,7 @@ impl Tcb {
     /// window shift and whether it takes SACK.
     fn peer_options(&mut self, syn: &Segment) {
         self.snd_wnd = u32::from(syn.window);
+        self.max_wnd = self.snd_wnd;
         self.snd_wl1 = syn.seq;
         self.snd_wl2 = syn.ack;
         if let Some(mss) = syn.mss {
@@ -1319,8 +1323,18 @@ impl Tcb {
             } else {
                 0
             };
-            let len = self.mss.min(window).min(room).min(unsent);
+            let whole = self.mss.min(unsent);
+            let len = whole.min(window).min(room);
             if len == 0 {
+                break;
+            }
+            // The sender's silly window avoidance (RFC 1122 4.2.3.4): what
+            // the windows would cut waits for the next acknowledgement. A
+            // small segment would be acknowledged by itself, make room for
+            // one as small, and so on for as long as there is data. A peer
+            // whose window is never large gets half of it.
+            let worth_it = len == window && window >= self.max_wnd as usize / 2;
+            if len < whole && in_flight > 0 && !worth_it {
                 break;
             }
             // A short last piece waits: for more data (`MSG_MORE`, the
@@ -2247,6 +2261,7 @@ impl Tcb {
                 self.rto_at = None;
             }
             self.snd_wnd = window;
+            self.max_wnd = self.max_wnd.max(window);
             self.snd_wl1 = segment.seq;
             self.snd_wl2 = ack;
         }
@@ -4232,6 +4247,74 @@ mod tests {
         assert_eq!(link.b.recv.len(), 2 * mss + 10 + 4);
         assert_eq!(link.a.retransmissions(), (0, 0));
         assert!(link.now < now + MIN_RTO);
+    }
+
+    #[test]
+    fn windows_do_not_cut_segments() {
+        // A window that is not a multiple of the segments, as a peer
+        // without window scaling has it.
+        let big = Options {
+            rcv_buf: 1 << 20,
+            snd_buf: 1 << 20,
+            ..Options::default()
+        };
+        let (a, mut syn) = Tcb::connect(40000, 80, 1, 1460, &big, Duration::ZERO);
+        syn.window_scale = None;
+        let (b, syn_ack) = Tcb::accept(80, &syn, 9, 1460, &big, Duration::ZERO);
+        let mut link = super::tests::link(a, b, Duration::ZERO);
+        link.run(Vec::new(), alloc::vec![syn_ack]);
+        assert_ne!(link.a.snd_wnd as usize % link.a.mss(), 0);
+
+        let data = pattern(3 << 20);
+        let (mut offset, mut received, mut short) = (0, Vec::new(), 0);
+        let mut wire = alloc::collections::VecDeque::new();
+        let mut buffer = alloc::vec![0u8; 1 << 16];
+        while received.len() < data.len() {
+            if let Ok((taken, out)) = link.a.send(&data[offset..], false, link.now) {
+                offset += taken;
+                wire.extend(out);
+            }
+            // One segment at a time: every acknowledgement moves the window
+            // by what it was for.
+            let answers = match wire.pop_front() {
+                Some(segment) => {
+                    short += usize::from(segment.payload.len() < link.a.mss());
+                    link.now += Duration::from_micros(50);
+                    link.b.input(&segment, link.now)
+                }
+                None => {
+                    link.now = link
+                        .a
+                        .deadline()
+                        .into_iter()
+                        .chain(link.b.deadline())
+                        .min()
+                        .unwrap();
+                    wire.extend(link.a.timer(link.now));
+                    link.b.timer(link.now)
+                }
+            };
+            for answer in answers {
+                wire.extend(link.a.input(&answer, link.now));
+            }
+            while let Ok((len @ 1.., _)) = link.b.recv(&mut buffer, false) {
+                received.extend_from_slice(&buffer[..len]);
+            }
+        }
+        assert!(received == data);
+        // The ends of what the application wrote at once.
+        assert!(short <= 4, "{short} short segments");
+        assert_eq!(link.a.retransmissions(), (0, 0));
+
+        link.run(wire.into(), Vec::new());
+
+        // Nor does it wait for ever for a peer with little room.
+        link.a.snd_wnd = 300;
+        link.a.max_wnd = 500;
+        link.a.mss = 1000;
+        let (_, out) = link.a.send(&pattern(2000), false, link.now).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload.len(), 300);
     }
 
     #[test]
