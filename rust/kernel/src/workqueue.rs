@@ -309,6 +309,16 @@ impl Work {
         self.queue(system(), Some(crate::time::now() + delay.as_duration()))
     }
 
+    /// Have it run once `delay` has passed from now, even if it is queued
+    /// for another time (`mod_delayed_work`): whether it was. Nothing if it
+    /// is disabled. Callable from an interrupt callback.
+    pub fn reschedule_after(&self, delay: Delta) -> bool {
+        // An item that is queued already finds that its turn is over.
+        let pending = core::mem::replace(&mut self.inner.state.lock().pending, false);
+        self.schedule_after(delay);
+        pending
+    }
+
     fn queue(&self, queue: &'static Queue, at: Option<Duration>) -> bool {
         let Some(lent) = &self.lent else {
             return false;
@@ -451,5 +461,22 @@ mod tests {
         assert!(work.schedule_after(Delta::from_millis(300)));
         assert_eq!(after(200), 1);
         assert_eq!(after(100), 2);
+
+        // Moved, to a later time and to an earlier one: it runs once.
+        assert!(!work.reschedule_after(Delta::from_millis(100)));
+        assert!(work.reschedule_after(Delta::from_millis(300)));
+        assert_eq!(after(200), 2);
+        assert_eq!(after(100), 3);
+        assert!(work.schedule_after(Delta::from_millis(300)));
+        assert!(work.reschedule_after(Delta::from_millis(100)));
+        assert_eq!(after(100), 4);
+        assert_eq!(after(500), 4);
+
+        // Not while it is disabled.
+        assert!(work.schedule_after(Delta::from_millis(100)));
+        assert!(work.disable());
+        assert!(!work.reschedule_after(Delta::from_millis(100)));
+        assert_eq!(after(500), 4);
+        assert!(work.enable());
     }
 }
