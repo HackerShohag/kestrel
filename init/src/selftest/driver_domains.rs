@@ -338,6 +338,33 @@ const SWEEP: [Injected; 8] = [
     Injected::Block,
 ];
 
+/// Wait until the driver in `domain` is up and has nothing left to do for
+/// its start. A network card is opened again after its driver's probe, from
+/// the work queue: until then what the driver holds is not what it will hold.
+#[cfg(feature = "fault-injection")]
+fn at_rest(domain: &Arc<Domain>) -> Result<(), String> {
+    use kernel::alloc::flags::GFP_KERNEL;
+    loop {
+        check!(domains::settle(), "the driver was given up");
+        let generation = domain.generation();
+        // The queue runs one item after the other.
+        let passed = Arc::new(AtomicBool::new(false));
+        let pass = passed.clone();
+        kernel::workqueue::system()
+            .try_spawn(GFP_KERNEL, move || pass.store(true, Ordering::SeqCst))
+            .map_err(|_| "out of memory")?;
+        check!(
+            super::wait_until(Duration::from_secs(20), || passed.load(Ordering::SeqCst)),
+            "the work queue is stuck"
+        );
+        // It may have failed in what it did meanwhile.
+        check!(domains::settle(), "the driver was given up");
+        if domain.generation() == generation {
+            return Ok(());
+        }
+    }
+}
+
 /// Have the driver in `domain` fail at one point after the other of what it
 /// does during `exercise`, which must work each time. `faults` of them,
 /// evenly spread, or as many as `selftest.sweep=N` says, or all with
@@ -353,10 +380,10 @@ fn sweep(
     // Once with a fault before measuring: caches fill up.
     inject::arm(domain.id(), 0, Injected::Panic);
     exercise(0)?;
-    domains::settle();
+    at_rest(domain)?;
     inject::count(domain.id());
     exercise(1)?;
-    domains::settle();
+    at_rest(domain)?;
     let points = inject::seen();
     check!(points > 0, "{}: the driver passed no point", what);
     let faults = match crate::option("selftest.sweep=") {
@@ -374,14 +401,8 @@ fn sweep(
         inject::arm(domain.id(), at, kind);
         exercise(turn as u32 + 2)
             .map_err(|why| alloc::format!("{what}, {kind:?} at point {at} of {points}: {why}"))?;
-        check!(
-            domains::settle(),
-            "{}, {:?} at point {} of {}: the driver was given up",
-            what,
-            kind,
-            at,
-            points
-        );
+        at_rest(domain)
+            .map_err(|why| alloc::format!("{what}, {kind:?} at point {at} of {points}: {why}"))?;
         fired += inject::fired();
     }
     inject::disarm();
@@ -412,8 +433,7 @@ fn sweep(
 #[cfg(feature = "fault-injection")]
 fn start_again(domain: &Arc<Domain>) -> Result<(), String> {
     domain.stop();
-    check!(domains::settle(), "the driver was given up");
-    Ok(())
+    at_rest(domain)
 }
 
 /// The disk's driver fails at any point of its probe, and of what it does
