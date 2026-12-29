@@ -45,15 +45,36 @@ The tree follows the layout of the Linux source tree.
 | `init/` | The kernel image: `main` and the self-test |
 | `lib/` | Shared definitions; the loader-to-kernel protocol |
 | `rust/`, `samples/rust/` | `kestrel-rfl`, Linux's Rust driver API on Kestrel, and Linux's Rust driver samples that test it |
-| `usr/` | Programs that run at user privilege: the self-test's Tier 2 domain and a Linux test program |
+| `usr/` | Programs that run at user privilege: the self-test's Tier 2 domain, a Linux test program and the benchmark program |
 | `tools/xtask/` | Build, run, test and audit tooling (`cargo xtask ...`) |
-| `Documentation/` | The developer's guide, the changelog, and notes per machine (`arch/arm64/`) |
+| `Documentation/` | The developer's guide, the changelog, the benchmarks, and notes per machine (`arch/arm64/`) |
 | `COPYING`, `LICENSES/`, `CREDITS` | The license, its text, and who did the work |
+
+## How fast it is
+
+Kestrel is not tuned yet, and at most things Linux is faster. The same programs on Linux 7.3.5 and on Kestrel, on the same virtual machine (x86-64, QEMU with KVM, 4 CPUs), on 2026-12-30; 1 is as fast as Linux, 0.5 half as fast:
+
+| What | Kestrel / Linux |
+| --- | --- |
+| System calls and signals | 0.29 |
+| Processes | 0.30 |
+| Memory | 0.83 |
+| Between processes | 0.20 |
+| Files in memory (tmpfs) | 0.71 |
+| Four processes at once, one per CPU | 0.40 |
+| Disks, direct I/O; both with an IOMMU | 1.41 |
+| Disks, direct I/O; Linux without one | 0.71 |
+| Network (virtio), TCP to and from the host; both with an IOMMU | 1.72 |
+| Network (virtio), TCP to and from the host; Linux without one | 0.85 |
+| Start-up and memory | 1.19 |
+
+Kestrel always confines devices with the IOMMU. Under an emulated IOMMU Linux pays more for that than Kestrel does; without one, Linux is ahead on disks and network too. `Documentation/benchmarks.md` has every test, how it was measured, and what the numbers do not say.
 
 ## Read next
 
 - `Documentation/DEVELOPERS_GUIDE.md`: what a framekernel is, the roadmap, building and testing, the boot flow, the memory layout, and the rules every change has to follow.
 - `Documentation/CHANGELOG.md`: what has been built, milestone by milestone.
+- `Documentation/benchmarks.md`: Kestrel against Linux, test by test.
 - `Documentation/arch/arm64/oneplus-enchilada.md`: running it on the phone.
 
 ## License

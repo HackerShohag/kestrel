@@ -107,6 +107,15 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - The self-test passes on the phone (95 tests), BusyBox's shell script among them. The phone has no keyboard, so the tests that need typing say "not exercised". Read over the USB serial console.
 - The first attempt ran the initramfs's placeholder `/init` instead of the self-test, because the boot loader appends `init=/init`. That is why the first program is named with `rdinit=`.
 
+### Project
+
+#### 2026-12-30: Kestrel against Linux, measured
+
+- `Documentation/benchmarks.md` compares Kestrel with Linux 7.3.5 on the same virtual machine: system calls, signals, processes, memory, pipes and sockets, files in memory, disks, network, start-up and memory use. Linux is faster at most of it, by three to five times for system calls and by up to seventeen times for data between processes. With an emulated IOMMU for both, Kestrel is ahead on disks and network; Linux without one is ahead there as well.
+- `usr/bench` is a new test program that times system calls. It runs on both kernels, and on the host.
+- `cargo xtask bench` runs it as well, starts each kernel five times in turn, and writes a Markdown report with medians and ranges. It timed only disks and network before, and took the best of three runs.
+- It compares with Linux's own `defconfig` now, without mitigations for speculative execution, as Kestrel has none. Before, it used the small Linux of `difftrace`, which is configured for size, with a memory allocator to match (`SLUB_TINY`).
+
 ### Stage 5: drivers, translated from Linux
 
 #### 2026-12-29: milestone 5.22, USB on PCs
