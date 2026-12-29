@@ -281,6 +281,9 @@ fn probe<'bound>(pdev: &'bound pci::Device<Core<'_>>, info: &'static Info) -> Re
     }
     // The firmware, or this driver's last life, may have left them on.
     regs.write(reg::IMC, !0);
+    if info.flags & flag::HAS_MSIX != 0 {
+        regs.write(reg::EIAC_82574, 0);
+    }
     regs.flush();
 
     let get_link_status = Arc::new(AtomicBool::new(true));

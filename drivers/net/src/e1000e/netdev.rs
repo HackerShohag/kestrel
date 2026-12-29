@@ -310,8 +310,11 @@ impl Adapter {
     /// `e1000_configure` and the rest of `e1000e_up`; the card was reset.
     fn start(&self, hw: &mut Hw) {
         self.apply_rx_mode(hw);
+        // The reset cleared the table.
         for (n, vlans) in self.vlans.lock().iter().enumerate() {
-            hw.write(reg::VFTA + 4 * n, *vlans);
+            if *vlans != 0 {
+                hw.write(reg::VFTA + 4 * n, *vlans);
+            }
         }
         if hw.mng_pass_thru() {
             hw.init_manageability_pt();
@@ -542,10 +545,14 @@ impl Adapter {
             if mode.unicast.len() > free {
                 control |= rctl::UPE;
             } else {
-                for index in (1..=free).rev() {
-                    let addr = mode.unicast.get(index - 1).copied().unwrap_or_default();
-                    hw.rar_set(index, &addr);
+                let mut entries = (1..=free).rev();
+                for (addr, index) in mode.unicast.iter().zip(&mut entries) {
+                    hw.rar_set(index, addr);
                 }
+                for index in entries {
+                    hw.rar_clear(index);
+                }
+                hw.flush();
             }
         }
         hw.write(reg::RCTL, control);
@@ -919,6 +926,9 @@ impl NetDeviceOps for Ops {
         }
         *adapter.tx.lock() = None;
         *adapter.rx.lock() = None;
+        // The stack leaves its groups while the interface is down, and says
+        // what it wants when it is up again.
+        *adapter.rx_mode.lock() = RxMode::default();
         if hw.has(flag::HAS_AMT) {
             hw.set_hw_control(false);
         }

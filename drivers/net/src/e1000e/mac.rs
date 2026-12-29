@@ -249,6 +249,13 @@ impl Hw {
         }
     }
 
+    /// Free entry `index` of the address filter. The half that says it is
+    /// valid goes first: the card must not match half an address.
+    pub fn rar_clear(&self, index: usize) {
+        self.write(reg::rah(index), 0);
+        self.write(reg::ral(index), 0);
+    }
+
     /// `e1000e_rar_set_generic`: filter by `addr`; all zeros frees the
     /// entry.
     pub fn rar_set(&self, index: usize, addr: &[u8; ETH_ALEN]) {
