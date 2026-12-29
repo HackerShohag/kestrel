@@ -51,6 +51,7 @@ audit miri help linux-source:
 check:
 	cargo test -p kestrel-core
 	cargo test -p kestrel-fbcon
+	cargo test -p kestrel-fbdev
 	cargo test -p kestrel-driver
 	cargo test -p kestrel-vfs
 	cargo test -p kestrel-blk
@@ -85,6 +86,10 @@ check:
 	cargo test -p kestrel-net-drivers
 	cargo test -p kestrel-dwc3
 	cargo test -p kestrel-usb-gadget
+	cargo test -p kestrel-xhci
+	cargo test -p kestrel-usb-storage
+	cargo test -p kestrel-usbhid
+	cargo test -p kestrel-nvme
 	cargo test -p xtask
 
 clean:
