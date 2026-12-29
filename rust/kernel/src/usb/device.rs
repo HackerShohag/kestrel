@@ -199,7 +199,7 @@ impl UsbDevice {
 
     /// The strings that `device` names.
     pub fn strings(&self, device: &DeviceDescriptor) -> Strings {
-        let numbers = [device.iManufacturer, device.iProduct, device.iSerialNumber];
+        let numbers = [device.iProduct, device.iManufacturer, device.iSerialNumber];
         if numbers == [0; 3] {
             return Strings::default();
         }
@@ -210,7 +210,7 @@ impl UsbDevice {
             }
             _ => ENGLISH,
         };
-        let [manufacturer, product, serial] = numbers.map(|number| {
+        let [product, manufacturer, serial] = numbers.map(|number| {
             if number == 0 {
                 return None;
             }

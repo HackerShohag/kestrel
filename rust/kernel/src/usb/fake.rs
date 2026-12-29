@@ -132,8 +132,11 @@ impl State {
                 let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
                 [&[text.len() as u8 + 2, 3][..], &text].concat()
             }
+            // It has no others.
+            (0x80, 6) => return Err(EPIPE),
             (0x80, 0) => vec![0, 0],
-            (0x00, 9) => vec![],
+            // SET_CONFIGURATION and SET_ISOCH_DELAY.
+            (0x00, 9 | 0x31) => vec![],
             // The endpoint goes on.
             (0x02, 1) => {
                 let endpoint = request.wIndex as u8;

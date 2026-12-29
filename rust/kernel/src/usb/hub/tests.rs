@@ -63,6 +63,8 @@ struct World {
     log: Vec<String>,
     /// Nothing is cancelled.
     forgetful: bool,
+    /// How often the state of one of its own ports was asked for.
+    looks: u32,
 }
 
 /// USB 2 on ports 1 and 2, SuperSpeed on 3 and 4, and one of no use.
@@ -139,6 +141,10 @@ impl World {
                 self.log.push(format!("configure {at} {value}"));
                 vec![]
             }
+            (0x00, 0x31) => {
+                self.log.push(format!("delay {at} {value}"));
+                vec![]
+            }
             (0x01, 11) if index != 0 => return Err(EPIPE),
             (0x01, 11) => {
                 device.setting = value;
@@ -148,6 +154,9 @@ impl World {
                 assert_eq!(kind, if super_speed { 0x2a } else { 0x29 });
                 let mut bytes = vec![9, kind, model.ports, 0x20, 0, 10, 0, 0, 0];
                 bytes.resize(if super_speed { 12 } else { 9 }, 0);
+                if super_speed {
+                    bytes[8] = 100;
+                }
                 bytes
             }
             (0x20, 12) => {
@@ -235,6 +244,7 @@ impl HostOps for Driver {
         KINDS[usize::from(port) - 1]
     }
     fn port_status(&self, port: u8) -> Result<PortStatus> {
+        self.world.lock().looks += 1;
         let world = self.world.lock();
         Ok(world.status(&world.roots[usize::from(port) - 1]))
     }
@@ -569,6 +579,7 @@ fn a_super_speed_device_gets_its_address_first() {
         [
             "reset 4",
             "address 1 true",
+            "delay 0 40",
             "endpoints 1 -[] +[81]",
             "configure 0 1",
         ]
@@ -589,6 +600,35 @@ fn what_is_there_from_the_start_is_found() {
     setup.start();
     let found = [place(Speed::Low, 1, 0), place(Speed::Super, 3, 0)];
     assert_eq!(setup.slots(), found);
+}
+
+#[test]
+fn what_settles_late_at_the_start_is_waited_for() {
+    let setup = Setup::new();
+    for (port, bounces) in [(1, 3), (2, 1000)] {
+        setup.put(&[port], device(Speed::High));
+        let mut world = setup.driver.world.lock();
+        let port = world.port(&[port]);
+        port.bounces = bounces;
+        port.changes |= change::CONNECTION;
+    }
+    setup.start();
+    assert_eq!(setup.slots(), [place(Speed::High, 1, 0)]);
+    assert_eq!(setup.resets(&[2]), 0);
+}
+
+#[test]
+fn ports_settle_together_at_the_start() {
+    let looks = |setup: &Setup| setup.driver.world.lock().looks;
+    let setup = Setup::new();
+    setup.put(&[1], device(Speed::High));
+    setup.start();
+    let at_start = looks(&setup);
+    setup.unplug(&[1]);
+    let before = looks(&setup);
+    setup.plug(&[1], device(Speed::High));
+    // One that comes later is watched for a while on its own.
+    assert!(looks(&setup) - before > at_start, "{at_start}");
 }
 
 #[test]
@@ -756,6 +796,10 @@ fn a_super_speed_hub_knows_how_deep_it_is() {
     let log = setup.log();
     for depth in ["depth 0 0", "depth 1 1"] {
         assert!(log.contains(&depth.to_string()), "{log:?}");
+    }
+    // Each says 100 ns, and Linux adds 40.
+    for delay in ["delay 0 40", "delay 1 180", "delay 2 320"] {
+        assert!(log.contains(&delay.to_string()), "{log:?}");
     }
     assert_eq!(setup.slots()[2], place(Speed::Super, 3, 0x21));
 }

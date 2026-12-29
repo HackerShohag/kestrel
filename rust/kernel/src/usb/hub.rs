@@ -57,6 +57,13 @@ const RESET_TIMEOUT: u32 = 800;
 const DEBOUNCE_TIMEOUT: u32 = 2000;
 const DEBOUNCE_STEP: u32 = 25;
 const DEBOUNCE_STABLE: u32 = 100;
+/// `USB_TP_TRANSMISSION_DELAY`, in ns: what a hub adds to the delay it names.
+const PACKET_DELAY: u16 = 40;
+/// `USB_DT_DEVICE_QUALIFIER`, and how long it is.
+const DT_DEVICE_QUALIFIER: u8 = 6;
+const QUALIFIER_LEN: u16 = 10;
+/// `USB_REQ_SET_ISOCH_DELAY`.
+const SET_ISOCH_DELAY: u8 = 0x31;
 
 /// Hubs in a row, the root hub included: what a route has room for.
 const MAX_LEVEL: u8 = 6;
@@ -85,6 +92,9 @@ trait Ports: Send + Sync {
     fn power_delay(&self) -> u32;
     /// What a device at a port may draw, in mA.
     fn current(&self) -> u32;
+    /// How long a packet takes from the controller to here, in ns
+    /// (`hub_delay`).
+    fn packet_delay(&self) -> u16;
     /// Where a device at a port is.
     fn place(&self, port: u8, speed: Speed) -> Place;
 }
@@ -156,6 +166,10 @@ impl Ports for Root {
         full_load(self.super_speed)
     }
 
+    fn packet_delay(&self) -> u16 {
+        PACKET_DELAY
+    }
+
     fn place(&self, port: u8, speed: Speed) -> Place {
         Place {
             speed,
@@ -206,6 +220,8 @@ struct HubDescriptor {
     characteristics: u16,
     /// In units of 2 ms.
     power_delay: u8,
+    /// How long a SuperSpeed hub takes to pass a packet on, in ns.
+    packet_delay: u16,
 }
 
 impl HubDescriptor {
@@ -213,8 +229,8 @@ impl HubDescriptor {
         let (kind, len, least) = if super_speed {
             (DT_SS_HUB, 12, 12)
         } else {
-            // As long as its ports are many.
-            (DT_HUB, 71, 7)
+            // Two bits for each of the 31 ports it may have at most.
+            (DT_HUB, 15, 7)
         };
         let value = u16::from(kind) << 8;
         let bytes = device.control_in(TO_HUB, USB_REQ_GET_DESCRIPTOR, value, 0, len)?;
@@ -225,6 +241,11 @@ impl HubDescriptor {
             ports: bytes[2],
             characteristics: u16::from_le_bytes([bytes[3], bytes[4]]),
             power_delay: bytes[5],
+            packet_delay: if super_speed {
+                u16::from_le_bytes([bytes[8], bytes[9]])
+            } else {
+                0
+            },
         })
     }
 
@@ -242,6 +263,7 @@ struct External {
     translates: bool,
     multi: bool,
     current: u32,
+    packet_delay: u16,
 }
 
 impl External {
@@ -338,6 +360,10 @@ impl Ports for External {
 
     fn current(&self) -> u32 {
         self.current
+    }
+
+    fn packet_delay(&self) -> u16 {
+        self.packet_delay
     }
 
     fn place(&self, port: u8, speed: Speed) -> Place {
@@ -567,6 +593,7 @@ impl Controller {
         }
         msleep(ports.power_delay());
         let mut look = Vec::new();
+        let mut changed = false;
         for port in 1..=ports.count() {
             let Ok(now) = ports.status(port) else {
                 continue;
@@ -576,6 +603,7 @@ impl Controller {
             }
             let seen = change::CONNECTION | change::ENABLE | change::RESET | change::WARM_RESET;
             if now.changes & seen != 0 {
+                changed = true;
                 let _ = ports.acknowledge(port, now.changes & seen);
             }
             let current = now.over_current || now.changes & change::OVER_CURRENT != 0;
@@ -583,8 +611,12 @@ impl Controller {
                 look.push(port);
             }
         }
+        // They settle all at once, rather than one after the other.
+        if changed || !look.is_empty() {
+            msleep(DEBOUNCE_STABLE);
+        }
         for port in look {
-            self.connect(tree, id, port);
+            self.connect(tree, id, port, true);
         }
     }
 
@@ -645,12 +677,13 @@ impl Controller {
             }
         }
         if connect {
-            self.connect(tree, id, port);
+            self.connect(tree, id, port, false);
         }
     }
 
-    /// `hub_port_connect_change` and `hub_port_connect`.
-    fn connect(self: &Arc<Self>, tree: &mut Tree, id: u32, port: u8) {
+    /// `hub_port_connect_change` and `hub_port_connect`. A port that is
+    /// `settled` was given time to, and needs more only if it changed since.
+    fn connect(self: &Arc<Self>, tree: &mut Tree, id: u32, port: u8, settled: bool) {
         tree.unplug(id, port);
         let Some(hub) = tree.hubs.get(&id) else {
             return;
@@ -658,7 +691,15 @@ impl Controller {
         let ports = hub.ports.clone();
         let level = hub.device.as_ref().map_or(0, |device| device.level) + 1;
         let path = format!("{}{}", hub.prefix, port);
-        let now = match debounce(&*ports, port) {
+        let mut now = if settled {
+            ports.status(port)
+        } else {
+            Err(EAGAIN)
+        };
+        if !now.is_ok_and(|now| now.changes & change::CONNECTION == 0) {
+            now = debounce(&*ports, port);
+        }
+        let now = match now {
             Ok(now) => now,
             Err(ENODEV) => return,
             Err(_) => {
@@ -767,7 +808,7 @@ impl Controller {
         };
         let mut new = None;
         if let (true, Some(config)) = (is_hub, &config) {
-            match self.new_hub(&device, &about, config, current) {
+            match self.new_hub(&device, &about, config, &*ports) {
                 Ok(hub) => {
                     new = Some(tree.next);
                     child.hub = new;
@@ -800,7 +841,7 @@ impl Controller {
         device: &Arc<UsbDevice>,
         about: &DeviceDescriptor,
         config: &HostConfig,
-        current: u32,
+        above: &dyn Ports,
     ) -> Result<Hub> {
         if device.level >= MAX_LEVEL {
             crate::pr_err!(
@@ -849,6 +890,15 @@ impl Controller {
                 0
             },
         };
+        // Its power and over-current, which are not acted on, but a hub that
+        // cannot say is none.
+        if device
+            .control_in(TO_HUB, USB_REQ_GET_STATUS, 0, 0, 4)?
+            .len()
+            != 4
+        {
+            return Err(EMSGSIZE);
+        }
         let slot = device.slot;
         device.hcd.ask(move |ops| ops.set_hub(slot, what))??;
         if super_speed {
@@ -881,8 +931,12 @@ impl Controller {
                 current: if own {
                     full_load(super_speed)
                 } else {
-                    unit_load(super_speed).min(current)
+                    unit_load(super_speed).min(above.current())
                 },
+                packet_delay: above
+                    .packet_delay()
+                    .saturating_add(descriptor.packet_delay)
+                    .saturating_add(PACKET_DELAY),
             }),
             device: Some(device.clone()),
         })
@@ -1241,6 +1295,18 @@ fn set_up(
         let _ = reset(ports, port, WARM_RESET_TIME, true);
         return Err(EINVAL);
     }
+    // It could be faster if it says what it would be then
+    // (`check_highspeed`).
+    if speed == Speed::Full
+        && about.bcdUSB >= 0x0200
+        && let Ok(other) = device.descriptor(DT_DEVICE_QUALIFIER, 0, 0, QUALIFIER_LEN)
+        && other.len() == usize::from(QUALIFIER_LEN)
+    {
+        crate::pr_info!(
+            "usb {}: not running at top speed; connect to a high speed hub\n",
+            path
+        );
+    }
     Ok((device, about))
 }
 
@@ -1309,6 +1375,14 @@ fn first_contact(
     msleep(10);
     match size {
         Some(size) => Ok(size),
-        None => read(8),
+        None => {
+            let size = read(8)?;
+            if device.speed() >= Speed::Super {
+                // For isochronous transfers; it need not know.
+                let delay = ports.packet_delay();
+                let _ = device.control_out(USB_RECIP_DEVICE, SET_ISOCH_DELAY, delay, 0, &[]);
+            }
+            Ok(size)
+        }
     }
 }
