@@ -81,6 +81,10 @@ impl Algorithm for FakeBus {
 }
 
 /// The buses the controllers get, by their `reg`.
+/// Held by the tests that look at the numbers adapters get, which are the
+/// same for all: another's adapter could have the one the aliases name.
+static NUMBERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 static FAKES: SpinLock<BTreeMap<u32, Arc<FakeBus>>> = SpinLock::__new(BTreeMap::new());
 
 /// The controller's platform driver.
@@ -238,6 +242,7 @@ fn client_names() -> Vec<(String, Option<&'static str>)> {
 
 #[test]
 fn chips_become_clients_and_talk_through_the_adapter() {
+    let _numbers = NUMBERS.lock().unwrap_or_else(|broken| broken.into_inner());
     let eeprom = FakeBus::new(I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL);
     {
         let mut chips = eeprom.chips.lock();
@@ -441,6 +446,7 @@ fn smbus_with_pec_appends_and_checks_it() {
 
 #[test]
 fn an_adapter_may_do_smbus_itself_and_belong_to_no_device() {
+    let _numbers = NUMBERS.lock().unwrap_or_else(|broken| broken.into_inner());
     /// An adapter whose SMBus reads bytes (0x5a) but not words, with or
     /// without I2C transfers.
     struct Native {
@@ -514,6 +520,7 @@ fn an_adapter_may_do_smbus_itself_and_belong_to_no_device() {
 
 #[test]
 fn adapters_registered_at_once_get_numbers_of_their_own() {
+    let _numbers = NUMBERS.lock().unwrap_or_else(|broken| broken.into_inner());
     let threads: Vec<_> = (0..8)
         .map(|_| {
             std::thread::spawn(|| {

@@ -141,17 +141,38 @@ pub(crate) fn now() -> core::time::Duration {
     kestrel_core::time::now()
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(all(not(target_os = "none"), not(test)))]
 static FAKE_NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+// Tests run side by side, a thread each. One that sleeps must not make time
+// pass for another.
+#[cfg(test)]
+std::thread_local! {
+    static FAKE_NOW: core::sync::atomic::AtomicU64 =
+        const { core::sync::atomic::AtomicU64::new(0) };
+}
+
+/// Call `f` with the clock of the tests.
+#[cfg(not(target_os = "none"))]
+fn with_fake_now<T>(f: impl FnOnce(&core::sync::atomic::AtomicU64) -> T) -> T {
+    #[cfg(test)]
+    return FAKE_NOW.with(f);
+    #[cfg(not(test))]
+    f(&FAKE_NOW)
+}
 
 #[cfg(not(target_os = "none"))]
 pub(crate) fn now() -> core::time::Duration {
-    core::time::Duration::from_nanos(FAKE_NOW.load(core::sync::atomic::Ordering::Acquire))
+    core::time::Duration::from_nanos(with_fake_now(|now| {
+        now.load(core::sync::atomic::Ordering::Acquire)
+    }))
 }
 
 #[cfg(not(target_os = "none"))]
 fn advance(span: core::time::Duration) {
-    FAKE_NOW.fetch_add(span.as_nanos() as u64, core::sync::atomic::Ordering::AcqRel);
+    with_fake_now(|now| {
+        now.fetch_add(span.as_nanos() as u64, core::sync::atomic::Ordering::AcqRel)
+    });
 }
 
 /// Delays.
