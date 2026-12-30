@@ -122,11 +122,14 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 
 - The first driver for a network card that real PCs have: Intel's 82571, 82572, 82573, 82574 and 82583 with copper ports, translated in part from Linux 7.3.5's `e1000e`. Tried in QEMU only, whose `e1000e` is an 82574; the network chips built into PC chipsets (I217 to I219) are not in QEMU and not supported yet.
 - The driver runs in a supervised domain. When it fails, it is restarted, its interface stays, and the link comes back.
-- It was made to fail at every point of its start and of a download: 1407 failures on x86 and 1173 on AArch64. Every one was recovered, and nothing leaked.
+- It was made to fail at every point of its start and of a download: 3060 failures on x86 and 3016 on AArch64. Every one was recovered. A failure costs a few hundred bytes of the kernel's memory on average, what the interrupted call held of it (see "Panics and recovery" in the developer's guide); a restart without one costs nothing.
 - `cargo xtask difftrace` compares what the driver writes to the card with Linux's: it is the same, but for differences that are on purpose and listed in `tools/xtask/src/difftrace/nic.rs`. The first runs found that unused address filters were cleared in the wrong order, which let the card match half an address for a moment, and that an interface that was brought up again started with its old receive mode.
 - `cargo xtask bench` measures the card. Kestrel receives at 0.85 of Linux's speed and sends at 0.63, as it does not use the card's checksums and segmentation yet.
 - Fixed in TCP: a sender whose peer has a window that is not a multiple of the segments could get stuck with small segments, and a transfer then took several times as long. In the benchmark that was about one in fifty. It waits for room for a whole segment now (RFC 1122).
 - Fixed in the core: when one of three devices that share an interrupt pin, or the older one of two, was let go, a debug kernel stopped with a report of its lock checker.
+- Fixed in the core: every restart of a driver mapped its device's registers at new addresses and kept the old mapping, which cost a page of memory every few restarts. A range is mapped once now.
+- Fixed for SCSI and USB disks: a disk that was plugged in at the moment another went could be refused, because it got the other's name while that was still in use.
+- Fixed in the fault sweeps: they did not wait for a network card to be opened again after a restart, so what a driver does there was not tried.
 - Not there yet: fibre ports, checksums and segmentation by the card, jumbo frames, time stamps, ethtool, and waking the machine.
 - QEMU: both machines have the card as a second one, `eth1`, on a network of its own.
 
