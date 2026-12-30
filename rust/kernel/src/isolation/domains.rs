@@ -258,9 +258,15 @@ impl Supervised for DriverDomain {
             let life = self.domain.life();
             // Until its driver is there again.
             self.missing.store(true, Ordering::SeqCst);
+            life.stop();
+            // Not with the lock held: this can take a while, and `renew`
+            // is the one to say so if it does not end.
+            wait(|| life.has_ended());
+            // From here on the function would be taken by a driver, but it
+            // is still to be reset.
+            let _offering = OFFERING.lock();
             let generation = self.renew(&life)?;
             self.reset_device();
-            let _offering = OFFERING.lock();
             // Whoever saw the driver fail may still be on the way out of
             // its probe.
             let dev = self.base.inner();

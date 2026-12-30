@@ -676,6 +676,10 @@ const TESTS: &[(&str, Test)] = &[
         driver_domains::a_usb_driver_may_fail_at_any_point,
     ),
     (
+        "driver domains: drivers that fail together come back",
+        driver_domains::drivers_that_fail_together_come_back,
+    ),
+    (
         "driver domains: mistakes that only the device sees",
         driver_domains::mistakes_that_only_the_device_sees,
     ),

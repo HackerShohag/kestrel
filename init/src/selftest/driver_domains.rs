@@ -338,6 +338,38 @@ const SWEEP: [Injected; 8] = [
     Injected::Block,
 ];
 
+/// Drivers that end at the same moment are restarted side by side. None may
+/// be given the other's device, or its own before that was reset: each comes
+/// back with one restart.
+pub fn drivers_that_fail_together_come_back() -> Result<(), String> {
+    let domains: Vec<_> = [VIRTIO_DISK.0, NVME_DISK.0, E1000E_CARD]
+        .into_iter()
+        .filter_map(domain_of)
+        .collect();
+    if domains.len() < 2 {
+        kestrel_core::kprintln!("        (no two drivers in domains; not exercised)");
+        return Ok(());
+    }
+    let _usual = UsualPolicy::replaced_by(TEST_POLICY);
+    for round in 0..10 {
+        let before: Vec<_> = domains.iter().map(|domain| domain.generation()).collect();
+        for domain in &domains {
+            domain.stop();
+        }
+        check!(domains::settle(), "round {}: a driver was given up", round);
+        for (domain, before) in domains.iter().zip(before) {
+            check!(
+                domain.generation() == before + 1,
+                "round {}: {} was restarted {} times",
+                round,
+                domain.name(),
+                domain.generation() - before
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Wait until the driver in `domain` is up and has nothing left to do for
 /// its start. A network card is opened again after its driver's probe, from
 /// the work queue: until then what the driver holds is not what it will hold.
