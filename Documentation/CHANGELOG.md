@@ -128,6 +128,7 @@ The tree is laid out like the Linux source tree. Nothing but paths changed; crat
 - Fixed in TCP: a sender whose peer has a window that is not a multiple of the segments could get stuck with small segments, and a transfer then took several times as long. In the benchmark that was about one in fifty. It waits for room for a whole segment now (RFC 1122).
 - Fixed in the core: when one of three devices that share an interrupt pin, or the older one of two, was let go, a debug kernel stopped with a report of its lock checker.
 - Fixed in the core: every restart of a driver mapped its device's registers at new addresses and kept the old mapping, which cost a page of memory every few restarts. A range is mapped once now.
+- Fixed for drivers in domains: when several failed at the same moment, one could be started on another's behalf while its device was still being reset. It was then restarted several times instead of once.
 - Fixed for SCSI and USB disks: a disk that was plugged in at the moment another went could be refused, because it got the other's name while that was still in use.
 - Fixed in the fault sweeps: they did not wait for a network card to be opened again after a restart, so what a driver does there was not tried.
 - Not there yet: fibre ports, checksums and segmentation by the card, jumbo frames, time stamps, ethtool, and waking the machine.
