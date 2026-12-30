@@ -438,6 +438,10 @@ fn sweep(
         fired += inject::fired();
     }
     inject::disarm();
+    // A task of the driver may be at the last fault just now, and hoard
+    // memory until it is stopped. What is lost does not come back.
+    super::wait_until(Duration::from_secs(2), || usage().1 + 64 > frames);
+    at_rest(domain)?;
     let (records_after, frames_after) = usage();
     kestrel_core::kprintln!(
         "        ({what}: {fired} faults at {points} points in {} ms; {} records, {} frames gone)",
